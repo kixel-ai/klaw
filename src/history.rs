@@ -20,8 +20,8 @@ pub trait History {
 	/// What the environment offers. The search compares a history's offers to evaluate equal
 	/// ones once, and clones them to build histories, so equal events must replay alike.
 	type Event: Clone + Eq + fmt::Debug;
-	/// What a replay observed, read by the [invariant](History::invariant) and a
-	/// [`find`](Histories::find) goal, then dropped: it need not be `Clone`, `Eq`, or `Hash`.
+	/// What a replay observed, read by the [invariant](History::invariant), the
+	/// [quiet rule](History::quiet), and a [`find`](Histories::find) goal, then dropped: it need not be `Clone`, `Eq`, or `Hash`.
 	type Observation;
 
 	/// Push every event that may extend `history`, in order; [`replay`](History::replay)
@@ -35,6 +35,14 @@ pub trait History {
 	/// Check the rules every accepted history keeps, naming the first one broken.
 	fn invariant(&self, _observation: &Self::Observation) -> Result<(), &'static str> {
 		Ok(())
+	}
+
+	/// Check a history shorter than the depth that no event extends, naming the rule it breaks,
+	/// or `Ok(())` where it may legitimately end there. Like
+	/// [`Explore::quiet`](crate::Explore::quiet), it defaults to `"Deadlock"`. Only these terminal
+	/// histories are replayed a second time, to observe them for this rule.
+	fn quiet(&self, _observation: &Self::Observation) -> Result<(), &'static str> {
+		Err("Deadlock")
 	}
 }
 
@@ -114,18 +122,19 @@ pub struct Histories<H> {
 
 impl<H: History> Histories<H> {
 	/// Check every accepted history with at most the depth's events, breadth first, and return
-	/// a shortest one breaking a rule: the [invariant](History::invariant), or `"Deadlock"` for
-	/// a history shorter than the depth that no event extends. A history at the depth is never
-	/// extended, so it cannot deadlock. A pass proves the rules only up to the depth.
+	/// a shortest one breaking a rule: the [invariant](History::invariant), or the
+	/// [quiet rule](History::quiet) for a history shorter than the depth that no event extends.
+	/// A history at the depth is never extended, so its quiet rule is never checked. A pass
+	/// proves the rules only up to the depth.
 	///
-	/// Of the shortest, a broken invariant comes before a deadlock, then the first in the order
-	/// histories are offered. [`Stats::distinct`] counts the histories checked, the empty one
-	/// included, and [`Stats::queue`] the widest level kept to extend.
+	/// Of the shortest, a broken invariant comes before a broken quiet rule, then the first in
+	/// the order histories are offered. [`Stats::distinct`] counts the histories checked, the
+	/// empty one included, and [`Stats::queue`] the widest level kept to extend.
 	///
 	/// # Panics
 	///
-	/// If the empty history does not replay, since that model has no history to check, or past
-	/// 2^32 histories kept to extend.
+	/// If the empty history does not replay, since that model has no history to check, if a
+	/// terminal history refuses its second replay, or past 2^32 histories kept to extend.
 	pub fn check(self) -> Result<Stats, Broken<H::Event>> {
 		match search(&self.model, self.depth, None::<fn(&H, &H::Observation) -> bool>) {
 			Outcome::Complete(stats) => Ok(stats),
@@ -137,9 +146,9 @@ impl<H: History> Histories<H> {
 	/// A shortest accepted history with at most the depth's events whose observation `goal`
 	/// holds of, the first offered of those, or [`Unreached`] once every one is checked
 	/// without it. `goal` also receives the model, so it can ask about any rule, broken or not:
-	/// rules are not checked, so the search goes on past a broken one or a deadlock. Unlike
-	/// [`Checker::find`](crate::Checker::find), a history search has no inconclusive outcome, so
-	/// a missing witness is the `Err`.
+	/// rules are not checked, so the search goes on past a broken invariant or quiet rule.
+	/// Unlike [`Checker::find`](crate::Checker::find), a history search has no inconclusive
+	/// outcome, so a missing witness is the `Err`.
 	///
 	/// # Panics
 	///
@@ -157,7 +166,7 @@ impl<H: History> Histories<H> {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Broken<E> {
-	/// The rule's name: the invariant's, or `"Deadlock"`.
+	/// The rule's name: the invariant's or the quiet rule's.
 	pub rule: &'static str,
 	/// The history, which [`History::replay`] reproduces.
 	pub events: Vec<E>,
@@ -251,7 +260,7 @@ fn search<H: History>(
 	for length in 1..=depth {
 		// The last level is checked but never extended, so it is not kept.
 		let keep = length < depth;
-		// A child's broken rule, reported once the level's shorter deadlocks are ruled out.
+		// A child's broken rule, reported once the level's shorter quiet rules are checked.
 		let mut pending = None;
 		for parent in level.clone() {
 			path.clear();
@@ -300,7 +309,13 @@ fn search<H: History>(
 				}
 			}
 			if !enabled && goal.is_none() {
-				return Outcome::Broken("Deadlock", path);
+				// Only terminal histories pay this second replay, so nothing else is stored.
+				let Ok(observation) = model.replay(&path) else {
+					panic!("an accepted history no longer replays: replay must be deterministic");
+				};
+				if let Err(rule) = model.quiet(&observation) {
+					return Outcome::Broken(rule, path);
+				}
 			}
 		}
 		if let Some(broken) = pending {

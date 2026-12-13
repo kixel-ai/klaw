@@ -12,7 +12,6 @@ Update `skills/klaw/SKILL.md`, [README.md](/README.md), and crate rustdoc to tea
 
 ## Required
 
-- [Support History::quiet terminal states in bounded history checks](/quest/m1/history-quiet.md) - included in 0.5.0
 - [Add refusal counts and per-depth frontier breakdown to Stats and Exceeded](/quest/m1/search-diagnostics.md) - included in 0.5.0
 - [Add single-pass named .cover() goals with shortest witnesses](/quest/m1/coverage-goals.md) - included in 0.5.0
 - [Add opt-in .audit() runtime model contract validation](/quest/m1/model-audit.md) - included in 0.5.0

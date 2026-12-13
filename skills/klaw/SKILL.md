@@ -56,10 +56,9 @@ For each rule, in order of how much a violation would cost in production:
   event cannot happen. The empty history must replay.
 - `invariant(observation)` checks the result. `history(model, depth).check()` returns `Stats` or `Broken` (`rule` and
   `events`); `.find(|model, observation| goal)` returns a shortest witness or `Unreached`.
-- `check` also reports `"Deadlock"` for a history shorter than the depth that no event extends; histories reaching the
-  depth are exempt. Where a history may legitimately finish, offer a no-op event only in finished states, have
-  `invariant` assert nothing is left undone there, and state that in the report. Never offer it elsewhere, or it hides
-  real deadlocks.
+- `History::quiet(observation)` runs on a history shorter than the depth that no event extends and defaults to
+  `Err("Deadlock")`; histories reaching the depth are exempt. Override it only to accept the terminal histories that
+  are actually correct, and assert what they may leave undone; never return a blanket `Ok(())`.
 - Pick the smallest depth that reaches every witness, then one or two deeper, and report it.
 
 ## Keep the model sound
