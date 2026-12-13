@@ -57,11 +57,11 @@
 		<section class="wrap" id="moq">
 			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>Caught in production Rust</p>
 			<h2>Three calls break <span>MoQ’s</span> group spans.</h2>
-			<p class="intro-text"><a href="https://github.com/moq-dev/moq">Media over QUIC</a> promises that no group starts inside a finished group’s span (<code>StartOutsideSpans</code>). klaw replayed every short history through MoQ’s production producers and returned the shortest one that breaks it.</p>
+			<p class="intro-text"><a href="https://github.com/moq-dev/moq">Media over QUIC</a> promises that no group starts inside a finished group’s span (<code>StartOutsideSpans</code>). klaw replayed histories, shortest first, through MoQ’s production producers until one broke it.</p>
 			<ol class="trace">
 				<li><p class="step">Step 1</p><h3><code>append_group(1)</code></h3><p>Group 0 starts at 1 ms.</p></li>
 				<li><p class="step">Step 2</p><h3><code>append_group(2)</code></h3><p>Group 1 starts at 2 ms.</p></li>
-				<li class="broken"><p class="step">Step 3 · broken</p><h3><code>finish_at(3)</code></h3><p>Group 0’s span <code>[1, 3)</code> now covers group 1’s start. The producer never checks it.</p></li>
+				<li class="broken"><p class="step">Step 3 · broken</p><h3><code>finish_at(3)</code></h3><p>Group 0’s span <code>[1, 3)</code> now covers group 1’s start. No producer checks it.</p></li>
 			</ol>
 			<pre><code>impl klaw::History for Spans {
     type Event = Op; // Append(time), Frame(group, time), Finish(group, end), ...
@@ -87,7 +87,7 @@
 let trace = klaw::history(Spans, 3)
     .find(|model, spans| model.invariant(spans) == Err("StartOutsideSpans"))?;
 // [Append(1), Append(2), Finish(0, 3)] in 0.8 ms and 215 replays</code></pre>
-			<p class="method">The bug is still open: MoQ’s <a href="https://github.com/moq-dev/moq/blob/ae16402742ed6fe9f20861206204f97150efe1da/rs/moq-net/src/model/spans_model.rs#L210-L222"><code>spans_overlap</code> test</a> pins this trace until <a href="https://github.com/moq-dev/moq/blob/main/quest/0.22.0/group-span-overlap.md">the producers refuse it</a>.</p>
+			<p class="method">The bug is still open: MoQ’s <a href="https://github.com/moq-dev/moq/blob/ae16402742ed6fe9f20861206204f97150efe1da/rs/moq-net/src/model/spans_model.rs#L210-L222"><code>spans_overlap</code> test</a> pins this trace until <a href="https://github.com/moq-dev/moq/blob/ae16402742ed6fe9f20861206204f97150efe1da/quest/0.22.0/group-span-overlap.md">the producers refuse it</a>.</p>
 			<a class="text-link" href="https://github.com/kixel-ai/klaw/tree/main/bench/history-baseline#reproduce">Reproduce the search <svg aria-hidden="true"><use href="#external"/></svg></a>
 		</section>
 		<section class="wrap" id="how">
