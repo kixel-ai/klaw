@@ -54,8 +54,8 @@ For each rule, in order of how much a violation would cost in production:
 - `History::events(history, out)` offers the events that may extend a history; `replay(history)` rebuilds the
   production object from scratch, applies every event, and returns an `Observation`, or `Err(Disabled)` where the last
   event cannot happen. The empty history must replay.
-- `invariant(observation)` checks the result. `history(model, depth).check()` returns `Stats` or `Broken` (`rule` and
-  `events`); `.find(|model, observation| goal)` returns a shortest witness or `Unreached`.
+- `invariant(observation)` checks the result. `history(model, depth).check()` returns `Stats` or
+  `history::Error::Broken` (`rule` and `events`); `.find(|model, observation| goal)` returns a shortest witness or `Unreached`.
 - `check` also reports `"Deadlock"` for a history shorter than the depth that no event extends; histories reaching the
   depth are exempt. Where a history may legitimately finish, offer a no-op event only in finished states, have
   `invariant` assert nothing is left undone there, and state that in the report. Never offer it elsewhere, or it hides

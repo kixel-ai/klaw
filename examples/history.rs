@@ -4,7 +4,7 @@
 //! so shared states are checked once and cycles end. It also checks transition rules and
 //! liveness. Choose it whenever the production object can be the state.
 //!
-//! A history search, [`klaw::history`], needs none of that. It replays each candidate sequence of
+//! A history search, [`klaw::history()`], needs none of that. It replays each candidate sequence of
 //! events on a fresh production object and checks what that replay observed. Choose it when the
 //! object cannot be cloned or compared, such as one holding channels, tasks, or sockets, and a
 //! bound on the number of events defines the model. It never merges histories, so it replays

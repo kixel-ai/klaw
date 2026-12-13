@@ -298,7 +298,8 @@ pub fn search_history<H: Replayed>(root: H, depth: usize, search: Search) -> Ver
 	match search {
 		Search::Check => match histories.check() {
 			Ok(stats) => Verdict::Pass(stats),
-			Err(broken) => Verdict::Broken(broken.rule, calls(&broken.events)),
+			Err(klaw::history::Error::Broken(broken)) => Verdict::Broken(broken.rule, calls(&broken.events)),
+			Err(error) => panic!("{error}"),
 		},
 		Search::Find(rule) => match histories.find(|model, observation| model.invariant(observation) == Err(rule)) {
 			Ok(events) => Verdict::Found(calls(&events)),

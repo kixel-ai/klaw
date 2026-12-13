@@ -185,19 +185,34 @@ impl<M: Fair> Checker<M> {
 	/// assert_eq!(violation.cycle.unwrap().len(), 2);
 	/// ```
 	pub fn live(self, properties: &[Property<M>]) -> Result<Stats, Error<M>> {
+		self.run_live(properties, |_, _, _, _| false).map(|(stats, _)| stats)
+	}
+}
+
+impl<M: Fair, G> Checker<M, crate::Full, Identity, G> {
+	pub(crate) fn run_live(
+		&self,
+		properties: &[Property<M>],
+		observe: impl FnMut(&M, bool, usize, u32) -> bool,
+	) -> Result<(Stats, Vec<Node>), Error<M>> {
 		if self.exact {
-			live::<M, Exact>(self.init, self.bounds, properties)
+			live::<M, Exact>(&self.init, self.bounds, properties, observe)
 		} else {
-			live::<M, Wide>(self.init, self.bounds, properties)
+			live::<M, Wide>(&self.init, self.bounds, properties, observe)
 		}
 	}
 }
 
-fn live<M: Fair, K: Matching<M>>(init: M, bounds: Bounds, properties: &[Property<M>]) -> Result<Stats, Error<M>> {
+fn live<M: Fair, K: Matching<M>>(
+	init: &M,
+	bounds: Bounds,
+	properties: &[Property<M>],
+	observe: impl FnMut(&M, bool, usize, u32) -> bool,
+) -> Result<(Stats, Vec<Node>), Error<M>> {
 	let mut graph = Graph::<M, K>::new(properties);
 	let mut nodes = Vec::new();
-	let done = search(&init, bounds, true, |_, _| false, &Identity, &mut graph, &mut nodes);
-	let stats = verdict(&init, &nodes, done)?;
+	let done = search(init, bounds, true, observe, &Identity, &mut graph, &mut nodes);
+	let stats = verdict(init, &nodes, done)?;
 	graph.offsets.push(graph.edges.len());
 
 	// Nodes are in visiting order, so a parent precedes each child.
@@ -207,10 +222,10 @@ fn live<M: Fair, K: Matching<M>>(init: M, bounds: Bounds, properties: &[Property
 	}
 	for (i, property) in properties.iter().enumerate() {
 		if let Some(lasso) = graph.lasso(i, &property.kind, &depth) {
-			return Err(Error::Violation(graph.replay(&init, &nodes, lasso, property.name)));
+			return Err(Error::Violation(graph.replay(init, &nodes, lasso, property.name)));
 		}
 	}
-	Ok(stats)
+	Ok((stats, nodes))
 }
 
 /// A fairness class's index into `Graph::strong`, stored one up so an edge's

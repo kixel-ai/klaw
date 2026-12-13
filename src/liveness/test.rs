@@ -538,3 +538,23 @@ fn compact() {
 	assert_eq!(size_of::<Option<Group>>(), 8);
 	assert_eq!(size_of::<Edge>(), 8);
 }
+
+#[test]
+fn coverage_uses_the_live_graph_after_checking_properties() {
+	let ring = || checker(walk(3, &[(0, 1, W), (1, 2, W), (2, 0, W)])).cover("two", |s, _| s.at == 2);
+	let reached = Prop::Eventually(0b100).property();
+	let report = ring().exact().live(&[reached]).unwrap();
+	assert_eq!(report.witness("two").unwrap().events, [0, 1]);
+	let missing = || ring().cover("never", |_, _| false);
+	assert!(matches!(
+		missing().live(&[Prop::Eventually(0).property()]),
+		Err(Error::Violation(_))
+	));
+	assert!(matches!(missing().max_states(1).live(&[]), Err(Error::Exceeded(_))));
+	let Err(Error::Uncovered(e)) = missing().live(&[]) else {
+		panic!()
+	};
+	assert_eq!(e.reached[0].path.events, [0, 1]);
+	assert!(e.to_string().contains("never"));
+	assert!(e.to_string().contains("distinct: 3"));
+}
