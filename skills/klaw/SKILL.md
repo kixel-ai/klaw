@@ -78,13 +78,13 @@ For each rule, in order of how much a violation would cost in production:
 ## Keep the model sound
 
 - **Audit while developing:** `.audit()` on `checker(..)` or `history(..)` panics on a broken model contract instead of
-  passing silently. A history audit repeats each `events` and `replay` and panics where acceptance or a rule or goal
-  result differs. A state audit is a serial preflight that repeats each `events`, `step`, rule, and goal call and
-  panics where they disagree, where a refused `step` changed the state or outputs, where unequal states share a fingerprint
-  (unless `.exact()`), and, with `.canonical`, where states sharing a key behave differently. `Event` and `Output` need
-  stable `Debug` output, since audit compares it. It keeps every concrete state it visits, so audit a small instance.
-  Repeating calls exposes nondeterminism but cannot prove purity, so a passing audit is not a proof; a panic names the
-  events leading to the fault.
+  passing silently. A history audit repeats each `events` and `replay` during the search and panics where acceptance or
+  a rule or goal result differs. A state audit is a serial preflight that repeats each `events`, `step`, rule, and goal
+  call and panics where they disagree, where a refused `step` changed the state or outputs, where unequal states share
+  a fingerprint (unless `.exact()`), and, with `.canonical`, where states sharing a key behave differently; it names
+  the events leading to the fault and keeps every concrete state it visits, so run it on a small instance. `Event` and
+  `Output` need stable `Debug` output, since audit compares it. Repeating calls exposes nondeterminism but cannot prove
+  purity, so a passing audit is not a proof.
 - **Deterministic:** no clocks, sleeps, OS randomness, threads, or I/O in `step`, `events`, or `replay`. Inject time
   and randomness as events. Equal states must offer the same events in the same order, so iterate `BTreeMap`/`Vec`,
   never a `HashMap` or `HashSet`.

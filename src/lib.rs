@@ -54,11 +54,13 @@
 //! and tells states apart by `Eq`, which on moq's largest model took 1.4 to 2.8 times the
 //! memory and 1.4 to 1.9 times as long.
 //!
-//! [`audit`](Checker::audit) (and [`Histories::audit`]) checks the model's side of the bargain before the
+//! [`audit`](Checker::audit) checks the model's side of the bargain before the
 //! search: it repeats `events`, `step`, rules and goals and panics where they disagree, where a refused step
 //! changed the machine, where unequal states share a fingerprint, or where states sharing a
 //! [`canonical`](Checker::canonical) key behave differently. It keeps every concrete state, so run it on a
-//! small instance while developing the model. It exposes nondeterminism but cannot prove purity.
+//! small instance while developing the model. [`Histories::audit`] instead repeats `events` and `replay`
+//! during the search and panics where acceptance or a rule or goal result differs. Neither can prove
+//! purity.
 //!
 //! ```
 //! use klaw::{Disabled, Explore, Machine};
