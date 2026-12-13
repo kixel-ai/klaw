@@ -122,7 +122,21 @@ p { color: var(--dim); font-size: 1.14rem; text-wrap: pretty }
 .primary:hover { background: #ffab66; color: #150f19 }
 .actions > span { font-size: .9rem; color: var(--dim) }
 section { border-bottom: 1px solid var(--line); padding-block: 5.25rem }
-#how { padding-top: 3.25rem }
+#moq { padding-top: 3.25rem }
+code { font-family: var(--mono); font-size: .9em; color: var(--text) }
+.trace .step { color: var(--mint); text-transform: uppercase; letter-spacing: .115em; font: 700 .8rem/1.45 var(--mono) }
+.trace h3 code { font-size: 1.15rem; font-weight: 700 }
+.trace .broken .step, .trace .broken h3 code { color: var(--orange) }
+pre {
+	margin: 3rem 0 0;
+	padding: 1.4rem 1.6rem;
+	overflow-x: auto;
+	border: 1px solid #42425e;
+	border-radius: 1rem;
+	background: #111426;
+	font: 500 .9rem/1.6 var(--mono);
+}
+pre code { font-size: inherit }
 h2 { font-size: clamp(2.3rem, 3.85vw, 3.45rem); line-height: 1.08; margin: .4em 0 }
 .text-link { gap: .55em; width: fit-content; color: var(--orange); margin-top: 1.3em; font-weight: 700 }
 ol { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4rem; list-style: none; margin: 3.5rem 0 0; padding: 0 }
@@ -161,7 +175,7 @@ footer img { max-width: 5.5rem }
 	.scene { transform: translateX(-68.47%); mask-image: linear-gradient(transparent 8%, black 24%) }
 	header { padding-top: 1.4rem }
 	nav { gap: 1.35rem }
-	nav a:first-child, nav a:nth-child(2) { display: none }
+	nav a:nth-child(-n+3) { display: none }
 	.intro { padding-top: 3.2rem; text-align: center }
 	h1 { font-size: clamp(2.5rem, 9.9vw, 4.4rem); margin-block: .35em }
 	.intro .label, .actions { justify-content: center }
@@ -169,11 +183,14 @@ footer img { max-width: 5.5rem }
 	.actions { margin-top: 1.55rem }
 	#benchmarks { display: block }
 	table { margin-top: 1.5rem }
-	section, #how { padding-block: 4rem }
+	section, #moq { padding-block: 4rem }
 	ol { grid-template-columns: auto; gap: 2rem; margin-top: 2.5rem }
 	li { display: grid; grid-template-columns: 4.6rem 1fr; gap: .5rem 1.35rem }
 	li p { grid-column: 2 }
 	h3 { margin: 0; align-self: center }
+	.trace li { display: block }
+	.trace h3 { margin: .3rem 0 }
+	pre { font-size: .8rem; padding: 1.1rem }
 }
 @media (max-width: 590px) {
 	.brand img { width: min(29vw, 7rem) }
@@ -191,7 +208,7 @@ footer img { max-width: 5.5rem }
 	h3 { margin: .4rem 0 }
 	.hero { --sky: 218vw }
 	h1 { font-size: clamp(2rem, 10.5vw, 3.7rem) }
-	section, #how { padding-block: 3.25rem }
+	section, #moq { padding-block: 3.25rem }
 	h2 { font-size: clamp(2rem, 8.6vw, 2.6rem) }
 	table { font-size: clamp(.8rem, 3.7vw, 1rem) }
 	thead { font-size: .85rem }

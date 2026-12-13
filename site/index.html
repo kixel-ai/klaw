@@ -29,6 +29,7 @@
 			<header class="wrap">
 				<a class="brand" href="/" aria-label="klaw home"><img src="klaw.svg" width="760" height="220" alt="klaw"></a>
 				<nav aria-label="Main">
+					<a href="#moq">MoQ bug</a>
 					<a href="#how">Why klaw</a>
 					<a href="#benchmarks">Benchmarks</a>
 					<a href="https://docs.rs/klaw/">Docs <svg aria-hidden="true"><use href="#external"/></svg></a>
@@ -53,6 +54,42 @@
 				</div>
 			</div>
 		</div>
+		<section class="wrap" id="moq">
+			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>Caught in production Rust</p>
+			<h2>Three calls break <span>MoQ’s</span> group spans.</h2>
+			<p class="intro-text"><a href="https://github.com/moq-dev/moq">Media over QUIC</a> promises that no group starts inside a finished group’s span (<code>StartOutsideSpans</code>). klaw replayed every short history through MoQ’s production producers and returned the shortest one that breaks it.</p>
+			<ol class="trace">
+				<li><p class="step">Step 1</p><h3><code>append_group(1)</code></h3><p>Group 0 starts at 1 ms.</p></li>
+				<li><p class="step">Step 2</p><h3><code>append_group(2)</code></h3><p>Group 1 starts at 2 ms.</p></li>
+				<li class="broken"><p class="step">Step 3 · broken</p><h3><code>finish_at(3)</code></h3><p>Group 0’s span <code>[1, 3)</code> now covers group 1’s start. The producer never checks it.</p></li>
+			</ol>
+			<pre><code>impl klaw::History for Spans {
+    type Event = Op; // Append(time), Frame(group, time), Finish(group, end), ...
+    type Observation = Vec&lt;Span&gt;;
+
+    fn events(&amp;self, history: &amp;[Op], out: &amp;mut Vec&lt;Op&gt;) { /* every call at 1, 2 and 3 ms */ }
+
+    // Replay on a fresh moq-net track. A call the producer refuses is Disabled.
+    fn replay(&amp;self, history: &amp;[Op]) -&gt; Result&lt;Vec&lt;Span&gt;, klaw::Disabled&gt; { /* ... */ }
+
+    fn invariant(&amp;self, spans: &amp;Vec&lt;Span&gt;) -&gt; Result&lt;(), &amp;'static str&gt; {
+        for a in spans {
+            for b in spans {
+                if a.end.is_some_and(|end| a.start &lt; b.start &amp;&amp; b.start &lt; end) {
+                    return Err("StartOutsideSpans");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+let trace = klaw::history(Spans, 3)
+    .find(|model, spans| model.invariant(spans) == Err("StartOutsideSpans"))?;
+// [Append(1), Append(2), Finish(0, 3)] in 0.8 ms and 215 replays</code></pre>
+			<p class="method">The bug is still open: MoQ’s <a href="https://github.com/moq-dev/moq/blob/ae16402742ed6fe9f20861206204f97150efe1da/rs/moq-net/src/model/spans_model.rs#L210-L222"><code>spans_overlap</code> test</a> pins this trace until <a href="https://github.com/moq-dev/moq/blob/main/quest/0.22.0/group-span-overlap.md">the producers refuse it</a>.</p>
+			<a class="text-link" href="https://github.com/kixel-ai/klaw/tree/main/bench/history-baseline#reproduce">Reproduce the search <svg aria-hidden="true"><use href="#external"/></svg></a>
+		</section>
 		<section class="wrap" id="how">
 			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>Why klaw</p>
 			<h2>Catch bugs your tests miss.</h2>
@@ -87,7 +124,7 @@
 		<section id="benchmarks" class="wrap">
 			<div>
 				<p class="label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V14M12 20V9M20 20V4"/></svg>TLA+ benchmark</p>
-				<h2><span>100x</span> faster than TLC,<br> same results</h2>
+				<h2><span>100x</span> faster than TLC,<br> matching state count</h2>
 				<p>Both checkers passed MoQ’s SendCreditStreams safety check and counted <strong>296,373 distinct states</strong>. klaw used <strong>under 0.5%</strong> of TLC’s peak memory.</p>
 			</div>
 			<table aria-label="Safety check on MoQ’s SendCreditStreams model">
