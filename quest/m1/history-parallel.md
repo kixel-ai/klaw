@@ -6,7 +6,7 @@ Decide again whether `klaw::history` should replay a level on several threads, o
 
 ## Plan
 
-[kixel-ai/klaw#17](https://github.com/kixel-ai/klaw/pull/17) built and measured an opt-in threaded search (`Histories::threads`/`parallel`) and landed only the measurements ([On several threads](/bench/history-baseline/README.md#on-several-threads)). Start from `b71d0c017a65a26d5ba6aa552b55cdf1b3c35c00`, the last commit with the threaded code and an ancestor of the PR's final head (`git fetch origin pull/17/head`, then check out that SHA, not `FETCH_HEAD`): the per-level claim and ordered-combine code, its differential tests (forced out-of-order completion, deadlock versus child verdicts, claim boundaries), and the bench harness's threaded cases.
+[kixel-ai/klaw#17](https://github.com/kixel-ai/klaw/pull/17) built and measured an opt-in threaded search (`Histories::threads`/`parallel`) and landed only the measurements ([On several threads](/bench/history-baseline/README.md#on-several-threads)). Start from `b71d0c017a65a26d5ba6aa552b55cdf1b3c35c00`, the last commit with the threaded code and an ancestor of the PR's final head (`git fetch origin pull/17/head`, then check out that SHA, not `FETCH_HEAD`): the per-level claim and ordered-combine code, its differential tests (forced out-of-order completion, deadlock versus child verdicts, claim boundaries), and the bench harness's threaded cases. That code predates `History::quiet`: the revived combine must check a terminal parent's quiet rule on a fresh replay, with the precedence `check` documents, instead of returning `"Deadlock"`.
 
 What it found at MoQ `b73c6234`, fastest of five on a loaded 15-core M5 Pro:
 

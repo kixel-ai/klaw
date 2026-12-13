@@ -1,5 +1,6 @@
 //! Exact bounded history search: every accepted event sequence up to a depth, each replayed
-//! once from scratch, in a breadth-first tree with no state matching.
+//! once from scratch (a terminal one twice when checked), in a breadth-first tree with no
+//! state matching.
 
 use std::fmt;
 
@@ -15,7 +16,8 @@ use crate::{Disabled, Stats};
 /// where states recur, by shared states or cycles, or for transition rules and liveness.
 ///
 /// The search assumes [`events`](History::events) and [`replay`](History::replay) are
-/// deterministic: it replays each history once and never checks a second replay agrees.
+/// deterministic: it replays each history once, and only replays a history again to check
+/// its [quiet rule](History::quiet), panicking if that replay is refused.
 pub trait History {
 	/// What the environment offers. The search compares a history's offers to evaluate equal
 	/// ones once, and clones them to build histories, so equal events must replay alike.

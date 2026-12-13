@@ -29,7 +29,7 @@ For each rule, in order of how much a violation would cost in production:
 
 - **Explore states** (`Machine` + `Explore`, run by `klaw::checker(init)`) when a cloneable, hashable snapshot decides
   everything that can happen next. Paths reaching the same state merge, so cycles and long runs stay cheap. Needed for
-  `transition` rules, accepting terminal states through `quiet`, and liveness.
+  `transition` rules and liveness.
 - **Replay histories** (`History`, run by `klaw::history(model, depth)`) when live state cannot be cloned, compared, or
   hashed, such as an object owning I/O handles or async state. Each history replays from scratch with no state
   matching, so cost grows exponentially with depth and a pass covers only histories up to `depth`.

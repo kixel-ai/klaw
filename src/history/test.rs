@@ -558,8 +558,9 @@ fn kind(result: &Result<Stats, Broken<u8>>) -> String {
 }
 
 /// Every small drawn model at every depth up to three: `check` and `find` report what the
-/// enumeration of its sequences says, replay each history at most once and, when they cover
-/// every history, exactly the accepted and refused ones, and agree exactly with the graph
+/// enumeration of its sequences says, replay each history at most once (a terminal one twice
+/// in `check`) and, when they cover every history, exactly the accepted and refused ones, and
+/// agree exactly with the graph
 /// checker on a machine keyed by the full history.
 #[test]
 fn verdicts_match_every_small_history() {

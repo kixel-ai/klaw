@@ -7,7 +7,8 @@ Each `step` replays the history plus one call through the real producers to see 
 accept it, and each `invariant` replays the history again to check the rules. This benchmark
 separates the cost of that second replay from the cost of storing and matching histories in
 klaw's graph search, records what every search must find, and measures klaw's
-[history search](/src/history.rs), which replays each candidate once and matches nothing, against
+[history search](/src/history.rs), which replays each candidate once (none of these models has a terminal history to replay again
+for its quiet rule) and matches nothing, against
 both.
 
 ## Workloads
