@@ -473,7 +473,7 @@ fn graph_check<P: Probe>(model: P, depth: usize, variant: Variant) -> (Result<St
 			rule: violation.rule,
 			events: violation.trace.events,
 		}),
-		Err(Error::Exceeded(_)) => unreachable!("unbounded"),
+		Err(Error::Exceeded(_) | Error::Uncovered(_)) => unreachable!("unbounded without goals"),
 	};
 	(result, log)
 }
@@ -488,7 +488,10 @@ fn graph_find<P: Probe>(model: P, depth: usize) -> Option<Vec<u8>> {
 
 fn check<P: Probe>(model: P, depth: usize) -> (Result<Stats, Broken<u8>>, Log) {
 	let (model, log) = Recorded::new(model);
-	let result = history(model, depth).check();
+	let result = history(model, depth).check().map_err(|error| match error {
+		super::Error::Broken(e) => e,
+		super::Error::Uncovered(_) => unreachable!(),
+	});
 	(
 		result,
 		Rc::try_unwrap(log).expect("the search dropped the model").into_inner(),
@@ -569,6 +572,51 @@ fn verdicts_match_every_small_history() {
 				context()
 			);
 
+			let (recorded, calls) = Recorded::new(Tiny { seed });
+			let covered = history(recorded, depth)
+				.cover("goal", Probe::goal)
+				.cover("empty", |_, _| true)
+				.check();
+			match (&checked, covered) {
+				(Err(want), Err(super::Error::Broken(got))) => assert_eq!(want, &got),
+				(Ok(stats), result) => {
+					oracle.expect_coverage(&calls.borrow()).unwrap();
+					let model = Tiny { seed };
+					let expected = oracle
+						.accepted
+						.iter()
+						.filter(|(_, j)| j.goal)
+						.map(|(path, _)| path)
+						.min_by_key(|path| {
+							let positions: Vec<_> = path
+								.iter()
+								.enumerate()
+								.map(|(i, e)| {
+									let mut events = Vec::new();
+									model.events(&path[..i], &mut events);
+									events.iter().position(|offered| offered == e).unwrap()
+								})
+								.collect();
+							(path.len(), positions)
+						});
+					match (expected, result) {
+						(Some(path), Ok(report)) => {
+							assert_eq!(&report.stats, stats);
+							assert_eq!(report.witness("goal"), Some(path));
+							assert!(model.goal(&model.replay(path).unwrap()));
+							assert!(report.witness("empty").unwrap().is_empty());
+						}
+						(None, Err(super::Error::Uncovered(e))) => {
+							assert_eq!(&e.stats, stats);
+							assert_eq!(e.missing, ["goal"]);
+							assert_eq!(e.reached.len(), 1);
+							assert!(e.reached[0].path.is_empty());
+						}
+						other => panic!("{other:?}"),
+					}
+				}
+				other => panic!("{other:?}"),
+			}
 			let (found, log) = find(Tiny { seed }, depth);
 			tally(
 				&mut seen,
@@ -879,10 +927,10 @@ fn checks_the_empty_history_at_depth_zero() {
 	}
 	assert_eq!(
 		history(Broke, 0).check(),
-		Err(Broken {
+		Err(super::Error::Broken(Broken {
 			rule: "Never",
 			events: vec![]
-		})
+		}))
 	);
 	let unreached = history(Broke, 0).find(|_, ()| false).unwrap_err();
 	assert_eq!(unreached.stats.distinct, 1);
@@ -959,4 +1007,12 @@ fn find_witnesses_a_broken_rule_and_goes_past_it() {
 	assert_eq!(broken.to_string(), "AtMostLimit broken after 3 events: [(), (), ()]");
 	let error: Box<dyn std::error::Error> = Box::new(broken);
 	assert!(error.to_string().starts_with("AtMostLimit"));
+}
+
+#[test]
+#[should_panic(expected = "duplicate coverage goal")]
+fn duplicate_goals_fail_at_registration() {
+	let _ = history(Counter { limit: 2 }, 1)
+		.cover("same", |_, _| true)
+		.cover("same", |_, _| false);
 }

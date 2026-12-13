@@ -40,7 +40,7 @@ pub(crate) fn pass<M, C, K>(
 	init: &M,
 	bounds: Bounds,
 	rules: bool,
-	goal: &(impl Fn(&M, bool) -> bool + Sync),
+	goal: &(impl Fn(&M, bool, usize) -> bool + Sync),
 	canonical: &C,
 	threads: NonZeroUsize,
 	spread: usize,
@@ -58,7 +58,8 @@ where
 	let key = canonical.key(init);
 	seen.insert(&key, K::probe(&key));
 	drop(key);
-	let shared = Shared {
+	let mut shared = Shared {
+		depth: 0,
 		seen: &seen,
 		admitted: AtomicUsize::new(1),
 		stop: AtomicBool::new(false),
@@ -84,6 +85,7 @@ where
 				panic,
 			})
 		};
+		shared.depth = stats.depth;
 		let (batches, generated) = match shared.level(&level, last, workers) {
 			Ok(expanded) => expanded,
 			Err(panic) => return stop(Some(panic)),
@@ -105,6 +107,7 @@ where
 
 /// What every thread of a pass shares.
 struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, G> {
+	depth: usize,
 	seen: &'a Seen<C::Key, K>,
 	/// The states marked visited, counting any past the state bound.
 	admitted: AtomicUsize,
@@ -165,7 +168,7 @@ where
 	C: Canonical<M> + Sync,
 	K: Matching<C::Key>,
 	K::Key: Send,
-	G: Fn(&M, bool) -> bool + Sync,
+	G: Fn(&M, bool, usize) -> bool + Sync,
 {
 	/// Expand every state of `level` on `workers` threads, returning the new states each
 	/// reached and the steps taken, or the first thread's panic.
@@ -285,7 +288,7 @@ where
 			}
 			scratch.next.push(next);
 		}
-		!((self.goal)(state, quiet) || self.rules && quiet && state.quiet().is_err())
+		!((self.goal)(state, quiet, self.depth) || self.rules && quiet && state.quiet().is_err())
 	}
 }
 

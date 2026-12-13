@@ -383,6 +383,7 @@ impl Got {
 				assert!(violation.cycle.is_none(), "a rule broken with a cycle");
 				Self::Broken(violation.rule, violation.trace)
 			}
+			Err(Error::Uncovered(_)) => unreachable!(),
 			Err(Error::Exceeded(exceeded)) => Self::Exceeded(exceeded),
 		}
 	}
@@ -552,6 +553,14 @@ fn safety_verdicts_match_tiny_graphs() {
 					one.bounds.depth = limits.depth;
 					one
 				};
+				let covered = one().cover("never", |_, _| false).check();
+				match covered {
+					Err(Error::Uncovered(e)) => {
+						assert_eq!(e.missing, ["never"]);
+						compare(&graph, &check, Got::Pass(e.stats), false);
+					}
+					other => compare(&graph, &check, Got::check(other.map(|r| r.stats)), false),
+				}
 				let context = || format!("{:?} {limits:?} exact {exact}", graph_context(&graph));
 				let run = |threads: Option<usize>| {
 					let Some(threads) = threads else {
@@ -608,4 +617,88 @@ fn graph_context(graph: &Graph) -> String {
 		"edges {:?} invariant {:#b} quiet {:#b} bad {} goal {:#b} goal_quiet {}",
 		graph.edges, graph.invariant, graph.quiet, graph.bad, graph.goal, graph.goal_quiet
 	)
+}
+
+#[test]
+fn coverage_matches_offer_order() {
+	for edges in edge_lists()
+		.into_iter()
+		.filter(|edges| edges.iter().all(|edge| edge.2 == 0))
+	{
+		let graph = Arc::new(Graph {
+			edges,
+			invariant: 0,
+			quiet: 0,
+			bad: false,
+			goal: 0,
+			goal_quiet: false,
+		});
+		let order = Order::new(&graph);
+		let expected = [
+			("two", order.nodes.iter().copied().find(|&n| n == 2)),
+			("root", Some(0)),
+			("quiet", order.nodes.iter().copied().find(|&n| graph.stuck(n))),
+			("away", order.nodes.iter().copied().find(|&n| n != 0)),
+		];
+		let missing: Vec<_> = expected
+			.iter()
+			.filter_map(|&(name, node)| node.is_none().then_some(name))
+			.collect();
+		for exact in [false, true] {
+			let init = Walk {
+				at: 0,
+				graph: graph.clone(),
+			};
+			let mut one = checker(init)
+				.cover("two", |s, _| s.at == 2)
+				.max_depth(2)
+				.cover("root", |_, _| true)
+				.max_states(3)
+				.cover("quiet", |_, q| q)
+				.cover("away", |s, _| s.at != 0);
+			if exact {
+				one = one.exact();
+			}
+			let mut many = checker(Walk {
+				at: 0,
+				graph: graph.clone(),
+			})
+			.threads(NonZeroUsize::new(3).unwrap())
+			.cover("two", |s, _| s.at == 2)
+			.canonical(|s| s.at)
+			.cover("root", |_, _| true)
+			.cover("quiet", |_, q| q)
+			.cover("away", |s, _| s.at != 0);
+			many.searches.spread = 1;
+			if exact {
+				many = many.exact();
+			}
+			for result in [one.check(), many.check()] {
+				let (stats, witnesses) = match result {
+					Ok(report) => {
+						assert!(missing.is_empty());
+						assert!(report.witness("root").unwrap().events.is_empty());
+						assert!(report.witness("absent").is_none());
+						(report.stats, report.witnesses)
+					}
+					Err(Error::Uncovered(e)) => {
+						assert!(!missing.is_empty());
+						assert_eq!(e.missing, missing);
+						(e.stats, e.reached)
+					}
+					Err(e) => panic!("{e}"),
+				};
+				assert_eq!(stats.distinct, order.nodes.len());
+				assert_eq!(witnesses.len() + missing.len(), expected.len());
+				for (w, (name, node)) in witnesses
+					.iter()
+					.zip(expected.iter().filter_map(|&(name, n)| Some((name, n?))))
+				{
+					assert_eq!(w.name, name);
+					assert_eq!(w.path.events, order.path(&graph, node));
+					assert_eq!(walk(&graph, &w.path).0, node);
+				}
+			}
+		}
+	}
 }

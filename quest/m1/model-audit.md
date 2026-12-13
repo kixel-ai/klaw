@@ -23,4 +23,3 @@ Implementation:
 ## Required
 
 - [Support History::quiet terminal states in bounded history checks](/quest/m1/history-quiet.md) - audit `History::quiet` determinism alongside `replay` and `invariant`
-- [Add single-pass named .cover() goals with shortest witnesses](/quest/m1/coverage-goals.md) - ensure `.audit()` composes cleanly with `.cover()`
