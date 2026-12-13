@@ -72,6 +72,10 @@ impl Machine for Model {
 
 impl Explore for Model {
 	fn events(&self, out: &mut Vec<u8>) {
+		assert!(
+			!(self.0 == 4 && matches!(self.1, Fault::AsymmetricRule | Fault::AsymmetricEdge)),
+			"expanded invalid state"
+		);
 		out.push(0);
 		if self.1 == Fault::Events && flip() {
 			return;
@@ -170,6 +174,16 @@ fn every_concrete_member_matters() {
 	rejects("leaf", || {
 		let _ = run().cover("leaf", |s, q| q && s.0 == 4).parallel().check();
 	});
+}
+
+#[test]
+fn safety_stops_before_invalid_states() {
+	for fault in [Fault::AsymmetricRule, Fault::AsymmetricEdge] {
+		let run = || checker(Model(0, fault));
+		let plain = run().check().unwrap_err();
+		let audited = run().audit().check().unwrap_err();
+		assert_eq!(format!("{plain:?}"), format!("{audited:?}"));
+	}
 }
 
 #[test]

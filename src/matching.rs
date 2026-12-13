@@ -14,6 +14,8 @@ use crate::Identity;
 /// What a safety search matches a state by: the state itself, or the key a
 /// [`canonical`](crate::Checker::canonical) closure maps it to.
 pub trait Canonical<M> {
+	/// Whether distinct concrete states can share a key.
+	const REDUCED: bool;
 	/// What visited states are told apart by.
 	type Key: Clone + Eq + Hash;
 
@@ -22,6 +24,7 @@ pub trait Canonical<M> {
 }
 
 impl<M: Clone + Eq + Hash> Canonical<M> for Identity {
+	const REDUCED: bool = false;
 	type Key = M;
 
 	fn key<'a>(&self, state: &'a M) -> Cow<'a, M> {
@@ -30,6 +33,7 @@ impl<M: Clone + Eq + Hash> Canonical<M> for Identity {
 }
 
 impl<M, K: Clone + Eq + Hash, F: Fn(&M) -> K> Canonical<M> for F {
+	const REDUCED: bool = true;
 	type Key = K;
 
 	fn key<'a>(&self, state: &'a M) -> Cow<'a, K> {

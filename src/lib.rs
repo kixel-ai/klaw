@@ -582,7 +582,8 @@ impl<M: Machine, S, C, G> Checker<M, S, C, G> {
 	///
 	/// On unequal keys sharing a fingerprint (unless exact), inconsistent events, steps,
 	/// rules or goals, or differing behavior within a canonical class. Events and outputs
-	/// are compared by Debug. Repeating calls can expose nondeterminism but cannot prove purity.
+	/// need stable Debug output for comparison. Repeating calls can expose nondeterminism
+	/// but cannot prove purity.
 	pub fn audit(self) -> Self {
 		Self { audit: true, ..self }
 	}
@@ -870,7 +871,7 @@ impl<M: Explore, C: Canonical<M>> Checker<M, Full, C> {
 	/// search or the replay ends somewhere else because [`events`](Explore::events) or `step`
 	/// is not deterministic.
 	pub fn check(self) -> Result<Stats, Error<M>> {
-		self.validate(|_, _| Vec::new());
+		self.validate(true, |_, _| Vec::new());
 		self.run(|_, _, _| {})
 	}
 
@@ -885,7 +886,7 @@ impl<M: Explore, C: Canonical<M>> Checker<M, Full, C> {
 	/// If [`step`](Machine::step) changes a machine it refuses an event in, or if the replay
 	/// ends somewhere else because [`events`](Explore::events) or `step` is not deterministic.
 	pub fn find(self, goal: impl Fn(&M, bool) -> bool) -> Result<Option<Trace<M>>, Exceeded<M>> {
-		self.validate(|s, q| vec![("find", goal(s, q))]);
+		self.validate(false, |s, q| vec![("find", goal(s, q))]);
 		let mut nodes = Vec::new();
 		let found = self.paths(self.bounds, |s, q, _, _| goal(s, q), &mut nodes);
 		witness(&self.init, &nodes, found)
@@ -956,7 +957,7 @@ where
 	/// deterministic or `Hash` skips a field that `Eq` compares. Unlike on one thread, it does
 	/// not check that the second search stops for the same reason as the first.
 	pub fn check(self) -> Result<Stats, Error<M>> {
-		self.validate(|_, _| Vec::new());
+		self.validate(true, |_, _| Vec::new());
 		self.run(|_, _, _| {})
 	}
 
@@ -968,7 +969,7 @@ where
 	///
 	/// As [`check`](Checker::check) on several threads.
 	pub fn find(self, goal: impl Fn(&M, bool) -> bool + Sync) -> Result<Option<Trace<M>>, Exceeded<M>> {
-		self.validate(|s, q| vec![("find", goal(s, q))]);
+		self.validate(false, |s, q| vec![("find", goal(s, q))]);
 		let Safety { threads, spread } = self.searches;
 		let canonical = &self.canonical;
 		if self.exact {
