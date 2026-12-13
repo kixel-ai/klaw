@@ -9,7 +9,9 @@
 //! [quiet-state rule](Explore::quiet) on each, and returns the shortest trace to the first
 //! rule broken. As in TLC, a state where no event is enabled is a deadlock unless the machine
 //! says what such a state may look like. [`Checker::find`] returns the shortest trace to a state a goal holds in
-//! instead, a witness that the search reaches the behavior a rule is about.
+//! instead, a witness that the search reaches the behavior a rule is about, and
+//! [`Checker::cover`] registers named goals that `check` requires, with a shortest witness for each, while
+//! it checks the rules.
 //! [`Checker::live`] checks the rules too, then temporal
 //! [properties](Property) of whole behaviors, such as "every behavior eventually settles", under
 //! the weak and strong fairness a [`Fair`] machine promises its events, and returns a lasso,
@@ -17,14 +19,16 @@
 //!
 //! A model whose state is the events it accepted, such as production code replayed from
 //! scratch that cannot be cloned or hashed, implements [`History`] instead, and
-//! [`history()`] checks every such history up to a depth, exactly, with no state matching.
+//! [`history()`] checks every such history up to a depth, exactly, with no state matching. A history
+//! shorter than the depth that no event extends is a deadlock unless [`History::quiet`] accepts it, and
+//! [`Histories::cover`] requires named witnesses as [`Checker::cover`] does.
 //!
 //! The checker needs only `Clone + Eq + Hash` state, so the machine production runs, with
 //! `Vec`, `BTreeMap`, and `u64` fields, checks as it is. The environment bounds the
 //! search: offer events that keep the reachable states finite, such as a cap on
 //! arrivals, or the search never ends. [`max_states`](Checker::max_states) and
 //! [`max_depth`](Checker::max_depth) stop a search that outgrows what it was meant to cover
-//! with a trace into the excess, rather than letting it exhaust memory.
+//! with a trace into the excess and the states admitted at each depth, rather than letting it exhaust memory.
 //! [`parallel`](Checker::parallel) and [`threads`](Checker::threads) run `check` and `find` on
 //! several threads for the same verdict and trace, given a `Send + Sync` machine.
 //! [`canonical`](Checker::canonical) matches states by a key, visiting one state of each set
@@ -49,6 +53,14 @@
 //! [`exact`](Checker::exact) matching: the checker then keeps a clone of every visited state
 //! and tells states apart by `Eq`, which on moq's largest model took 1.4 to 2.8 times the
 //! memory and 1.4 to 1.9 times as long.
+//!
+//! [`audit`](Checker::audit) checks the model's side of the bargain before the
+//! search: it repeats `events`, `step`, rules and goals and panics where they disagree, where a refused step
+//! changed the machine, where unequal states share a fingerprint, or where states sharing a
+//! [`canonical`](Checker::canonical) key behave differently. It keeps every concrete state, so run it on a
+//! small instance while developing the model. [`Histories::audit`] instead repeats `events` and `replay`
+//! during the search and panics where acceptance or a rule or goal result differs. Neither can prove
+//! purity.
 //!
 //! ```
 //! use klaw::{Disabled, Explore, Machine};
@@ -93,6 +105,9 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let stats = klaw::checker(Counter { n: 0, cap: 3 }).check()?;
 //! assert_eq!(stats.distinct, 4);
+//!
+//! // While developing the model, panic on a broken contract rather than pass.
+//! klaw::checker(Counter { n: 0, cap: 3 }).audit().check()?;
 //!
 //! let covered = klaw::checker(Counter { n: 0, cap: 3 })
 //!     .cover("full", |s, _| s.n == s.cap)
@@ -196,7 +211,7 @@ pub struct Stats {
 	/// [several threads](Checker::threads) that passes, the most states in one level.
 	pub queue: usize,
 	/// Offered events refused: each [`step`](Machine::step), or for a
-	/// [history search](crate::history) each [`replay`](crate::History::replay), that returned
+	/// [history search](mod@crate::history) each [`replay`](crate::History::replay), that returned
 	/// [`Disabled`].
 	pub refused: usize,
 }

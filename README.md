@@ -122,9 +122,14 @@ Point your agent at the [klaw skill](skills/klaw/SKILL.md) for the full workflow
 - **Find a witness.** Confirm that the model can reach the condition each rule depends on.
   Use `.cover(name, predicate).check()` to require a witness while checking rules. A broken
   rule takes precedence over missing goals. Replay failures against production code.
+- **Audit the model.** Add `.audit()` while developing. It panics when the model breaks the
+  checker's assumptions: events or steps that differ on repeat, a refused step that changes the
+  state, unequal states sharing a fingerprint, or states sharing a symmetry key that behave
+  differently. A pass is not a proof of purity.
 - **Report the limits.** State the bounds you checked. The default 128-bit fingerprints assume
-  no collisions. Compare full states to remove that assumption. A search cut short by a resource
-  limit is inconclusive.
+  no collisions. Compare full states with `.exact()` to remove that assumption. A search cut short
+  by a resource limit is inconclusive: its `Exceeded::levels` show how many states each depth
+  added, and `Stats::refused` counts offered events the machine refused.
 
 ---
 

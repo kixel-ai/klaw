@@ -43,6 +43,42 @@ pub trait History {
 	/// or `Ok(())` where it may legitimately end there. Like
 	/// [`Explore::quiet`](crate::Explore::quiet), it defaults to `"Deadlock"`. Without [audit](Histories::audit), only these terminal
 	/// histories are replayed a second time, to observe them for this rule.
+	///
+	/// ```
+	/// use klaw::{Disabled, History};
+	///
+	/// /// A latch that opens once, after which nothing else can happen.
+	/// struct Latch {
+	///     may_stop_open: bool,
+	/// }
+	///
+	/// impl History for Latch {
+	///     type Event = ();
+	///     type Observation = bool;
+	///
+	///     fn events(&self, history: &[()], out: &mut Vec<()>) {
+	///         if history.is_empty() {
+	///             out.push(());
+	///         }
+	///     }
+	///
+	///     fn replay(&self, history: &[()]) -> Result<bool, Disabled> {
+	///         Ok(!history.is_empty())
+	///     }
+	///
+	///     fn quiet(&self, open: &bool) -> Result<(), &'static str> {
+	///         if self.may_stop_open || !open { Ok(()) } else { Err("StuckOpen") }
+	///     }
+	/// }
+	///
+	/// // The default would report a "Deadlock" for [()], which is shorter than the depth.
+	/// let Err(klaw::history::Error::Broken(broken)) = klaw::history(Latch { may_stop_open: false }, 3).check() else {
+	///     panic!("expected a broken quiet rule");
+	/// };
+	/// assert_eq!(broken.rule, "StuckOpen");
+	/// assert_eq!(broken.events, [()]);
+	/// klaw::history(Latch { may_stop_open: true }, 3).check().unwrap();
+	/// ```
 	fn quiet(&self, _observation: &Self::Observation) -> Result<(), &'static str> {
 		Err("Deadlock")
 	}
@@ -99,6 +135,12 @@ pub trait History {
 /// // A shortest history filling the stack, read against the model's own cap.
 /// let full = klaw::history(Stack { cap: 2 }, 2).find(|stack, len| *len == stack.cap)?;
 /// assert_eq!(full, [Op::Push, Op::Push]);
+///
+/// // Require a witness while checking the rules.
+/// let covered = klaw::history(Stack { cap: 2 }, 2)
+///     .cover("full", |stack, len| *len == stack.cap)
+///     .check()?;
+/// assert_eq!(covered.witness("full").unwrap(), &[Op::Push, Op::Push]);
 ///
 /// // Three operations overfill it.
 /// let Err(klaw::history::Error::Broken(broken)) = klaw::history(Stack { cap: 2 }, 3).check() else { panic!() };
