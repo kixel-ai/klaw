@@ -17,13 +17,16 @@ For each rule, in order of how much a violation would cost in production:
    dropped". Skip rules the type system already enforces; an example-based test covers a few orders, not every one.
 2. **Pick a mode** (below) and build the model in the production crate's tests, calling the shipped functions. Add
    klaw with `cargo add --dev klaw`. Never reimplement the logic under test in the model.
-3. **Prove reachability.** For every precondition the rule depends on, `find` a witness trace that reaches it. A rule
-   whose precondition no state reaches passes vacuously.
-4. **Run a negative control.** Break the code or the environment on purpose (drop a check, flip a comparison, skip an
+3. **Prove reachability.** For every precondition the rule depends on, register a named goal with
+   `.cover(name, predicate)` and run `.check()`, so the same pass that checks the rules also requires a shortest witness
+   for each goal. A rule whose precondition no state reaches passes vacuously. Use `find` for a one-off witness.
+4. **Audit the model.** Add `.audit()` to the search while developing (see Keep the model sound), and fix every panic
+   before trusting a verdict.
+5. **Run a negative control.** Break the code or the environment on purpose (drop a check, flip a comparison, skip an
    ack) and confirm the check fails with the expected rule. Revert it afterwards.
-5. **Check.** On a violation, replay the trace against production code, fix the root cause, and keep the trace as a
+6. **Check.** On a violation, replay the trace against production code, fix the root cause, and keep the trace as a
    plain `#[test]` regression that steps the same events.
-6. **Report** each rule's verdict with its bounds, assumptions, and what stays unchecked (see Report).
+7. **Report** each rule's verdict with its bounds, assumptions, and what stays unchecked (see Report).
 
 ## Pick a mode
 
@@ -50,6 +53,11 @@ For each rule, in order of how much a violation would cost in production:
   in that state, never one that could be enabled.
 - `checker(init).find(|state, quiet| goal)` returns a shortest trace to a goal state, `None` once every reachable
   state was visited without one, or `Err(Exceeded)` when a bound stopped it first, which proves nothing about the goal.
+- `checker(init).cover(name, |state, quiet| goal)` registers a named goal, repeatable with distinct names, and
+  `.check()` then returns `Coverage` (`stats` and a shortest `Trace` per goal, read with `.witness(name)`) or
+  `Error::Uncovered` (`missing` and `reached`) when a complete pass missed one. A `Violation` or `Exceeded` takes
+  precedence over missing goals, so a goal missed only because a bound stopped the search is never reported as
+  unreachable.
 
 ## Replay histories
 
@@ -57,31 +65,42 @@ For each rule, in order of how much a violation would cost in production:
   production object from scratch, applies every event, and returns an `Observation`, or `Err(Disabled)` where the last
   event cannot happen. The empty history must replay.
 - `invariant(observation)` checks the result. `history(model, depth).check()` returns `Stats` or
-  `history::Error::Broken` (`rule` and `events`); `.find(|model, observation| goal)` returns a shortest witness or `Unreached`.
+  `history::Error::Broken` (`rule` and `events`); `.find(|model, observation| goal)` returns a shortest witness or
+  `Unreached`. Its `stats.refused` counts the replays that returned `Disabled`.
 - `History::quiet(observation)` runs on a history shorter than the depth that no event extends and defaults to
   `Err("Deadlock")`; histories reaching the depth are exempt. Override it only to accept the terminal histories that
   are actually correct, and assert what they may leave undone; never return a blanket `Ok(())`.
-- Use `.cover(name, predicate).check()` to require witnesses while checking rules. A terminal history can witness a
-  goal. A broken rule takes precedence over `history::Error::Uncovered` for missing goals.
+- `.cover(name, |model, observation| goal).check()` requires a shortest witness per named goal while checking rules,
+  returning `Coverage` (`.witness(name)` gives the events) or `history::Error::Uncovered`. A terminal history can
+  witness a goal. A broken rule, including `quiet`, takes precedence over `Uncovered` for missing goals.
 - Pick the smallest depth that reaches every witness, then one or two deeper, and report it.
 
 ## Keep the model sound
 
+- **Audit while developing:** `.audit()` on `checker(..)` or `history(..)` panics on a broken model contract instead of
+  passing silently. A history audit repeats each `events` and `replay` and panics where acceptance or a rule or goal
+  result differs. A state audit is a serial preflight that repeats each `events`, `step`, rule, and goal call and
+  panics where they disagree, where a refused `step` changed the state or outputs, where unequal states share a fingerprint
+  (unless `.exact()`), and, with `.canonical`, where states sharing a key behave differently. `Event` and `Output` need
+  stable `Debug` output, since audit compares it. It keeps every concrete state it visits, so audit a small instance.
+  Repeating calls exposes nondeterminism but cannot prove purity, so a passing audit is not a proof; a panic names the
+  events leading to the fault.
 - **Deterministic:** no clocks, sleeps, OS randomness, threads, or I/O in `step`, `events`, or `replay`. Inject time
   and randomness as events. Equal states must offer the same events in the same order, so iterate `BTreeMap`/`Vec`,
   never a `HashMap` or `HashSet`.
 - **Complete `Eq` and `Hash`:** both must cover every field that steps or rules read. A field either one skips silently
-  merges distinct states. Prefer derived impls. Develop with `.exact()`, which matches states by `Eq`, and compare
-  `stats.distinct` with and without it; a difference means `Hash` skips a field `Eq` reads (it cannot catch a field
-  `Eq` skips too).
+  merges distinct states. Prefer derived impls. `.audit()` panics where `Hash` skips a field `Eq` reads and two
+  reachable states then share a fingerprint; `.exact()` matches by `Eq` and removes the fingerprint assumption, but
+  neither catches a field both skip.
 - **Small finite domains:** two or three peers, ids, or messages, caps on arrivals and retries, and saturating counters.
   Bound the environment so the reachable state space is finite; use `max_states`/`max_depth` as a backstop, not the
   bound itself.
 - **Symmetry:** where parts are interchangeable (identical workers, peers, streams), `.canonical(|s| key)` visits one
   state per key, such as the sorted worker states. The key must be a true symmetry: invariants, `quiet`, and goals answer
   the same for every state sharing it, and renaming one such state into another renames each enabled event into one
-  reaching a state with the same key and the same `transition` verdict. A small instance agreeing with and without the
-  key is a smoke test, not a proof of that contract.
+  reaching a state with the same key and the same `transition` verdict. `.audit()` checks the
+  contract on the concrete states the bounded search reaches. A small instance agreeing with and without the key is
+  only a smoke test, and neither proves the contract for states beyond the bounds.
 - **Differential checking:** to compare two implementations (old vs new, optimized vs reference), wrap both in one
   `Machine` or `History`, feed each the same event, and have `invariant` compare their observations. Record a
   divergence in state (such as one accepting an event the other refuses) rather than returning `Disabled`, so the
@@ -103,7 +122,9 @@ For each rule, state:
 
 - The verdict: proved within the model, counterexample (with the shortest trace and the regression test added), or
   inconclusive (`Exceeded`, or too shallow a history depth).
-- The bounds: domain sizes, caps, `stats.distinct`, `stats.depth`, and history depth.
+- The bounds: domain sizes, caps, `stats.distinct`, `stats.depth`, and history depth. For `Exceeded`, add the bound
+  and `levels`.
 - The assumptions: environment restrictions, fairness classes and why, symmetry keys, and 128-bit fingerprints unless
   run `.exact()` (collision chance about `n² / 2¹²⁹` for `n` states).
-- The witnesses and negative controls run, and any behavior the model leaves out.
+- The witnesses (`.cover` goals) and negative controls run, whether `.audit()` passed and on what instance, and any
+  behavior the model leaves out.
