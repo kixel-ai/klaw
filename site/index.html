@@ -42,7 +42,7 @@
 				<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>Model checking for Rust</p>
 				<h1>Prove it holds.<br><span>Or see it break.</span></h1>
 				<div class="prompt">
-					<p id="prompt">Find all implicit invariants in my Rust code. Use klaw to check my production code directly. Choose state exploration or bounded history replay for each rule. Formally prove it within the model or give me a replayable counterexample. Report assumptions, bounds and gaps.</p>
+					<p id="prompt">Use klaw to check the most consequential implicit invariants in my production Rust code, following https://github.com/kixel-ai/klaw/blob/main/skills/klaw/SKILL.md. For each rule, call the shipped code from a state exploration or bounded history model, find a witness that its preconditions are reachable, and confirm a deliberately broken variant fails. Turn each counterexample into a regression test. Report bounds, assumptions, and what the model leaves unchecked.</p>
 					<div class="actions">
 						<button class="primary" type="button" hidden>
 							<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg>
@@ -104,6 +104,7 @@
 		</section>
 		<details class="wrap">
 			<summary>For agents · Choosing a mode</summary>
+			<p>Point your agent at the <a href="https://github.com/kixel-ai/klaw/blob/main/skills/klaw/SKILL.md">klaw skill</a> for the full workflow.</p>
 			<p><strong>Explore states.</strong> Use this when a snapshot tells you what can happen next. Include every field that affects behavior or the rules. The checker can merge paths with the same future.</p>
 			<p><strong>Replay histories.</strong> Use this when live state is hard to copy or earlier events matter. Replay each sequence from a fresh start with <a href="https://github.com/kixel-ai/klaw/blob/main/examples/history.rs"><code>klaw::history</code></a>, which stores no live state and returns a shortest failing sequence. A pass covers only sequences up to the length you chose.</p>
 			<p><strong>Check progress.</strong> Use liveness on the state graph for promises that something eventually happens. State which actions the environment must let run and why.</p>

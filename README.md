@@ -11,10 +11,14 @@
 ## Agent prompt
 
 ```text
-Find all implicit invariants in my Rust code. Use klaw to check my
-production code directly. Choose state exploration or bounded history
-replay for each rule. Formally prove it within the model or give me a
-replayable counterexample. Report assumptions, bounds and gaps.
+Use klaw to check the most consequential implicit invariants in my
+production Rust code, following
+https://github.com/kixel-ai/klaw/blob/main/skills/klaw/SKILL.md.
+For each rule, call the shipped code from a state exploration or
+bounded history model, find a witness that its preconditions are
+reachable, and confirm a deliberately broken variant fails. Turn each
+counterexample into a regression test. Report bounds, assumptions,
+and what the model leaves unchecked.
 ```
 
 ## Catch bugs your tests miss
@@ -54,6 +58,8 @@ connection to check that the reader accounts for every group it’s owed.
 [session]: https://github.com/moq-dev/moq/blob/c0dfa0d0d4f64f553494a65218b3a376cc679d05/rs/moq-net/src/lite/accounting_model.rs
 
 ## For agents
+
+Point your agent at the [klaw skill](skills/klaw/SKILL.md) for the full workflow.
 
 ### Choose a model
 
