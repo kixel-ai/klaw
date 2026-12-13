@@ -1,0 +1,24 @@
+# One-thread visited set
+
+A one-thread safety search starts its visited states in one hash table. At 16,384 states it moves them into the parallel pass's 1,024-shard `Seen`, then inserts without locking. Before this change, every one-thread search built that `Seen` up front. Building and dropping its locked shards cost more than a tiny search itself, and tripled the time of the differential oracle test, which runs about 250,000 searches over graphs of at most three nodes. Large searches still grow one shard at a time, which [cut one-thread peak memory by 21% / 26%](../state-matching/README.md#parallel-safety-search) at 11 million states.
+
+`quest gate python3 bench/visited/run.py [--base REF]` (POSIX only) checks out `REF` (default `origin/main`) under `.tmp/visited/` and alternates the two trees. It times the debug oracle test through nextest and the release probes in [probe.rs](probe.rs), each probe reporting its fastest of 10 searches.
+
+## Results
+
+These results compare base 75ba752 with this change, using 5 alternating trials on macOS arm64 (a shared host) with Rust 1.100. Each row gives the median and range. Peak RSS is the largest seen over the trials.
+
+| Case | Base | Head | Peak RSS MiB (base / head) |
+| --- | ---: | ---: | ---: |
+| `oracle::safety_verdicts_match_tiny_graphs` (debug) | 9.270 s (8.685-11.420) | 2.761 s (2.673-3.384) | - |
+| 20,000 searches of 8 states | 61.8 ms (56.5-72.2) | 6.4 ms (6.2-8.1) | 2.5 / 2.3 |
+| 1,000,000 states, fingerprint | 64.9 ms (56.0-93.4) | 62.6 ms (60.8-91.3) | 166.3 / 140.2 |
+| 1,000,000 states, exact | 74.7 ms (69.5-126.7) | 75.8 ms (73.9-117.1) | 45.2 / 46.3 |
+| 512,000 states, fingerprint | 31.4 ms (27.4-53.4) | 32.2 ms (29.6-37.4) | 45.0 / 47.8 |
+| 512,000 states, exact | 36.4 ms (34.1-59.2) | 38.9 ms (36.8-51.1) | 23.7 / 25.0 |
+
+Sampling the base oracle test showed most of its time in `Seen::default` and its drop: mutex setup and teardown, and copying the 64 KiB shard array. Large searches run the same sharded set as before, and their times overlap within the shared host's noise.
+
+At these sizes, a single table that never moves peaked lower than the shards did. But at 11 million states the shards cut peak memory, because a growing single table holds its old and new copies at once. Keeping 1,024 lock-free shards in place of `Seen` took 5.3 s on the oracle test, and ran exact matching about 15% slower at 1,000,000 states.
+
+The rest of the oracle test's time goes mostly to the parallel passes. Their threads share the visited set, so each one still builds a sharded `Seen` for every search.
