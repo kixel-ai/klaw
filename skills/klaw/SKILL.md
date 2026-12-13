@@ -46,7 +46,8 @@ For each rule, in order of how much a violation would cost in production:
 - `checker(init).check()` returns `Stats`, `Error::Violation` (with `rule` and a shortest `trace`), or
   `Error::Exceeded` once `max_states`/`max_depth` stops it. Treat `Exceeded` as inconclusive, never a pass; its trace
   and `levels` (states admitted per depth) show what keeps the state space growing and where. A `stats.refused` far
-  above `stats.generated` means `events` offers mostly disabled events; narrow it to cut wasted steps.
+  above `stats.generated` means `events` offers mostly disabled events; it may skip only events `step` always refuses
+  in that state, never one that could be enabled.
 - `checker(init).find(|state, quiet| goal)` returns a shortest trace to a goal state, `None` once every reachable
   state was visited without one, or `Err(Exceeded)` when a bound stopped it first, which proves nothing about the goal.
 

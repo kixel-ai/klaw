@@ -454,7 +454,9 @@ pub struct Exceeded<M: Machine> {
 	/// What the search covered, the states past the bound excluded.
 	pub stats: Stats,
 	/// The states admitted at each depth from the initial state's, through
-	/// [`stats.depth`](Stats::depth), which shows where the search grew.
+	/// [`stats.depth`](Stats::depth), which shows where the search grew. Under a
+	/// [`States`](Bound::States) bound the deepest count stops at the bound, so that level may be
+	/// wider than it shows.
 	pub levels: Vec<usize>,
 	/// A shortest path to the first state past the bound, which shows what keeps the search
 	/// growing.
