@@ -6,8 +6,4 @@ Help Rust developers use their coding agent to check implicit invariants with kl
 
 ## Waiting
 
-- Maintainer (action): Try the [agent prompt](https://klaw.kixel.me/#prompt) on a Rust project and share the site once the results are useful.
-
-## Required
-
-- [Lead site and README with MoQ's 3-step bug and tighten benchmark copy](/quest/m0/launch-demo.md) - launch demo and benchmark copy on the site before promoting it
+- Maintainer (action): Try the [agent prompt](https://klaw.kixel.me/#prompt) on a Rust project and share the site once the results are useful. The MoQ-led site and agent skill are live.

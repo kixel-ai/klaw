@@ -54,11 +54,13 @@ For each rule, in order of how much a violation would cost in production:
 - `History::events(history, out)` offers the events that may extend a history; `replay(history)` rebuilds the
   production object from scratch, applies every event, and returns an `Observation`, or `Err(Disabled)` where the last
   event cannot happen. The empty history must replay.
-- `invariant(observation)` checks the result. `history(model, depth).check()` returns `Stats` or `Broken` (`rule` and
-  `events`); `.find(|model, observation| goal)` returns a shortest witness or `Unreached`.
+- `invariant(observation)` checks the result. `history(model, depth).check()` returns `Stats` or
+  `history::Error::Broken` (`rule` and `events`); `.find(|model, observation| goal)` returns a shortest witness or `Unreached`.
 - `History::quiet(observation)` runs on a history shorter than the depth that no event extends and defaults to
   `Err("Deadlock")`; histories reaching the depth are exempt. Override it only to accept the terminal histories that
   are actually correct, and assert what they may leave undone; never return a blanket `Ok(())`.
+- Use `.cover(name, predicate).check()` to require witnesses while checking rules. A terminal history can witness a
+  goal. A broken rule takes precedence over `history::Error::Uncovered` for missing goals.
 - Pick the smallest depth that reaches every witness, then one or two deeper, and report it.
 
 ## Keep the model sound

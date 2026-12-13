@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use crate::{Disabled, Stats};
+use crate::{Coverage, Disabled, Goals, Stats, Uncovered};
 
 /// A model whose state is the events it accepted, checked by replaying each candidate history
 /// from scratch, such as production code that cannot be cloned, compared, or hashed.
@@ -23,7 +23,7 @@ pub trait History {
 	/// ones once, and clones them to build histories, so equal events must replay alike.
 	type Event: Clone + Eq + fmt::Debug;
 	/// What a replay observed, read by the [invariant](History::invariant), the
-	/// [quiet rule](History::quiet), and a [`find`](Histories::find) goal, then dropped: it need not be `Clone`, `Eq`, or `Hash`.
+	/// [quiet rule](History::quiet), or a goal, then dropped. It need not be `Clone`, `Eq`, or `Hash`.
 	type Observation;
 
 	/// Push every event that may extend `history`, in order; [`replay`](History::replay)
@@ -101,7 +101,7 @@ pub trait History {
 /// assert_eq!(full, [Op::Push, Op::Push]);
 ///
 /// // Three operations overfill it.
-/// let broken = klaw::history(Stack { cap: 2 }, 3).check().unwrap_err();
+/// let Err(klaw::history::Error::Broken(broken)) = klaw::history(Stack { cap: 2 }, 3).check() else { panic!() };
 /// assert_eq!(broken.rule, "WithinCap");
 /// assert_eq!(broken.events, [Op::Push, Op::Push, Op::Push]);
 ///
@@ -112,15 +112,95 @@ pub trait History {
 /// # }
 /// ```
 pub fn history<H: History>(model: H, depth: usize) -> Histories<H> {
-	Histories { model, depth }
+	Histories {
+		model,
+		depth,
+		goals: (),
+	}
 }
 
 /// A bounded history search, configured by [`history`].
 #[must_use = "a history search runs only when checked"]
-pub struct Histories<H> {
+pub struct Histories<H, G = ()> {
+	goals: G,
 	model: H,
 	depth: usize,
 }
+
+type HistoryGoals<'a, H> = Goals<dyn Fn(&H, &<H as History>::Observation) -> bool + 'a>;
+
+impl<H: History, G> Histories<H, G> {
+	/// Require a shortest accepted history whose observation satisfies the predicate.
+	///
+	/// # Panics
+	///
+	/// Registering the same name twice panics.
+	pub fn cover<'a>(
+		self,
+		name: &'static str,
+		pred: impl Fn(&H, &H::Observation) -> bool + 'a,
+	) -> Histories<H, HistoryGoals<'a, H>>
+	where
+		G: Into<HistoryGoals<'a, H>>,
+	{
+		Histories {
+			model: self.model,
+			depth: self.depth,
+			goals: self.goals.into().add(name, Box::new(pred)),
+		}
+	}
+
+	fn run(&self, observe: impl FnMut(&[H::Event], &H::Observation)) -> Result<Stats, Error<H::Event>> {
+		match search(
+			&self.model,
+			self.depth,
+			None::<fn(&H, &H::Observation) -> bool>,
+			observe,
+		) {
+			Outcome::Complete(stats) => Ok(stats),
+			Outcome::Broken(rule, events) => Err(Error::Broken(Broken { rule, events })),
+			Outcome::Found(_) => unreachable!("nothing to find"),
+		}
+	}
+}
+
+impl<H: History> Histories<H, HistoryGoals<'_, H>> {
+	/// As for plain [`check`](Histories::check), capturing each goal's first shortest path in offer order.
+	/// A terminal history can witness a goal. A broken rule, including [quiet](History::quiet),
+	/// takes precedence over any missing goals.
+	///
+	/// # Panics
+	///
+	/// As for plain [`check`](Histories::check).
+	pub fn check(self) -> Result<Coverage<Vec<H::Event>>, Error<H::Event>> {
+		let mut hits = self.goals.hits();
+		let stats = self.run(|path, observation| {
+			self.goals
+				.observe(&mut hits, |pred| pred(&self.model, observation).then(|| path.to_vec()))
+		})?;
+		self.goals.finish(stats, hits).map_err(Error::Uncovered)
+	}
+}
+
+/// Why a bounded history check failed.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error<E> {
+	/// An accepted history broke a rule.
+	Broken(Broken<E>),
+	/// The complete search missed named goals.
+	Uncovered(Uncovered<Vec<E>>),
+}
+
+impl<E: fmt::Debug> fmt::Display for Error<E> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Broken(e) => e.fmt(f),
+			Self::Uncovered(e) => e.fmt(f),
+		}
+	}
+}
+impl<E: fmt::Debug> std::error::Error for Error<E> {}
 
 impl<H: History> Histories<H> {
 	/// Check every accepted history with at most the depth's events, breadth first, and return
@@ -137,12 +217,8 @@ impl<H: History> Histories<H> {
 	///
 	/// If the empty history does not replay, since that model has no history to check, if a
 	/// terminal history refuses its second replay, or past 2^32 histories kept to extend.
-	pub fn check(self) -> Result<Stats, Broken<H::Event>> {
-		match search(&self.model, self.depth, None::<fn(&H, &H::Observation) -> bool>) {
-			Outcome::Complete(stats) => Ok(stats),
-			Outcome::Broken(rule, events) => Err(Broken { rule, events }),
-			Outcome::Found(_) => unreachable!("nothing to find"),
-		}
+	pub fn check(self) -> Result<Stats, Error<H::Event>> {
+		self.run(|_, _| {})
 	}
 
 	/// A shortest accepted history with at most the depth's events whose observation `goal`
@@ -156,7 +232,7 @@ impl<H: History> Histories<H> {
 	///
 	/// As [`check`](Histories::check).
 	pub fn find(self, goal: impl Fn(&H, &H::Observation) -> bool) -> Result<Vec<H::Event>, Unreached> {
-		match search(&self.model, self.depth, Some(goal)) {
+		match search(&self.model, self.depth, Some(goal), |_, _| {}) {
 			Outcome::Complete(stats) => Err(Unreached { stats }),
 			Outcome::Found(events) => Ok(events),
 			Outcome::Broken(..) => unreachable!("rules are not checked"),
@@ -230,14 +306,18 @@ fn search<H: History>(
 	model: &H,
 	depth: usize,
 	goal: Option<impl Fn(&H, &H::Observation) -> bool>,
+	mut observe: impl FnMut(&[H::Event], &H::Observation),
 ) -> Outcome<H::Event> {
 	// Checks one replayed history, which `path` holds, returning a verdict if it ends the search.
-	let judge = |path: &Vec<H::Event>, observation: &H::Observation| match &goal {
+	let mut judge = |path: &Vec<H::Event>, observation: &H::Observation| match &goal {
 		Some(goal) => goal(model, observation).then(|| Outcome::Found(path.clone())),
-		None => model
-			.invariant(observation)
-			.err()
-			.map(|rule| Outcome::Broken(rule, path.clone())),
+		None => match model.invariant(observation) {
+			Err(rule) => Some(Outcome::Broken(rule, path.clone())),
+			Ok(()) => {
+				observe(path, observation);
+				None
+			}
+		},
 	};
 
 	let mut path = Vec::new();
