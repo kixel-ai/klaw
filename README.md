@@ -112,14 +112,16 @@ Point your agent at the [klaw skill](skills/klaw/SKILL.md) for the full workflow
 - **Replay histories.** Use this when live state is hard to copy or earlier events matter. Replay each
   sequence from a fresh start with [`klaw::history`](examples/history.rs), which stores no live
   state and returns a shortest failing sequence. A pass covers only sequences up to the length
-  you chose.
+  you chose. If a sequence can legitimately end early, implement `History::quiet` to check
+  what must be true when no event can extend it. The default reports a deadlock.
 
 ### Check the result
 
 - **Check progress.** Use liveness on the state graph for promises that something eventually happens.
   State which actions the environment must let run and why.
 - **Find a witness.** Confirm that the model can reach the condition each rule depends on.
-  Replay failures against production code.
+  Use `.cover(name, predicate).check()` to require a witness while checking rules. A broken
+  rule takes precedence over missing goals. Replay failures against production code.
 - **Report the limits.** State the bounds you checked. The default 128-bit fingerprints assume
   no collisions. Compare full states to remove that assumption. A search cut short by a resource
   limit is inconclusive.

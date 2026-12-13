@@ -51,6 +51,7 @@ struct Seen {
 	bad: bool,
 	odd: bool,
 	goal: bool,
+	quiet: Result<(), &'static str>,
 }
 
 impl History for Tiny {
@@ -78,6 +79,11 @@ impl History for Tiny {
 			bad: draw(self.seed, history, 31).is_multiple_of(7),
 			odd: draw(self.seed, history, 32).is_multiple_of(11),
 			goal: draw(self.seed, history, 33).is_multiple_of(5),
+			quiet: match draw(self.seed, history, 34) % 3 {
+				0 => Ok(()),
+				1 => Err("Deadlock"),
+				_ => Err("Stuck"),
+			},
 		})
 	}
 
@@ -87,6 +93,10 @@ impl History for Tiny {
 			Seen { odd: true, .. } => Err("Odd"),
 			_ => Ok(()),
 		}
+	}
+
+	fn quiet(&self, seen: &Seen) -> Result<(), &'static str> {
+		seen.quiet
 	}
 }
 
@@ -107,6 +117,8 @@ struct Log {
 	replays: BTreeMap<Vec<u8>, (usize, bool)>,
 	/// `invariant` calls.
 	invariants: usize,
+	/// `quiet` calls.
+	quiets: usize,
 }
 
 /// `model`, logging every replay and invariant check into a log the test keeps.
@@ -147,6 +159,11 @@ impl<P: Probe> History for Recorded<P> {
 		self.log.borrow_mut().invariants += 1;
 		self.model.invariant(observation)
 	}
+
+	fn quiet(&self, observation: &P::Observation) -> Result<(), &'static str> {
+		self.log.borrow_mut().quiets += 1;
+		self.model.quiet(observation)
+	}
 }
 
 impl<P: Probe> Probe for Recorded<P> {
@@ -163,6 +180,7 @@ impl<P: Probe> Probe for Recorded<P> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Judged {
 	invariant: Result<(), &'static str>,
+	quiet: Result<(), &'static str>,
 	goal: bool,
 }
 
@@ -173,8 +191,9 @@ struct Oracle {
 	accepted: BTreeMap<Vec<u8>, Judged>,
 	/// Each history whose last event its prefix offers and the model refuses.
 	refused: BTreeSet<Vec<u8>>,
-	/// Each accepted history shorter than the depth that no event extends.
-	deadlocks: BTreeSet<Vec<u8>>,
+	/// Each accepted history shorter than the depth that no event extends, whose quiet rule
+	/// `check` asks.
+	terminals: BTreeSet<Vec<u8>>,
 }
 
 impl Oracle {
@@ -195,7 +214,7 @@ impl Oracle {
 		let mut oracle = Self {
 			accepted: BTreeMap::new(),
 			refused: BTreeSet::new(),
-			deadlocks: BTreeSet::new(),
+			terminals: BTreeSet::new(),
 		};
 		for sequence in &sequences {
 			// Every shorter prefix offers its next event and replays.
@@ -211,6 +230,7 @@ impl Oracle {
 				Ok(observation) => {
 					let judged = Judged {
 						invariant: model.invariant(&observation),
+						quiet: model.quiet(&observation),
 						goal: model.goal(&observation),
 					};
 					oracle.accepted.insert(sequence.clone(), judged);
@@ -224,7 +244,7 @@ impl Oracle {
 		for history in oracle.accepted.keys() {
 			let extended = (0..ALPHABET).any(|event| oracle.accepted.contains_key(&[&history[..], &[event]].concat()));
 			if history.len() < depth && !extended {
-				oracle.deadlocks.insert(history.clone());
+				oracle.terminals.insert(history.clone());
 			}
 		}
 		oracle
@@ -242,12 +262,12 @@ impl Oracle {
 	}
 
 	/// Whether `check` returned what the sequences say: a pass covering every accepted
-	/// history, or a shortest broken invariant, else a shortest deadlock, whose events a fresh
-	/// replay breaks.
+	/// history, or a shortest broken invariant, else a shortest terminal history breaking its
+	/// quiet rule, whose events a fresh replay breaks.
 	fn expect_check<P: Probe>(&self, model: &P, got: &Result<Stats, Broken<u8>>) -> Result<(), String> {
 		let invariant = self.shortest(|_, judged| judged.invariant.is_err());
-		let deadlock = self.shortest(|history, _| self.deadlocks.contains(history));
-		let want = match (invariant, deadlock) {
+		let quiet = self.shortest(|history, judged| self.terminals.contains(history) && judged.quiet.is_err());
+		let want = match (invariant, quiet) {
 			(None, None) => {
 				let Ok(stats) = got else {
 					return Err(format!("expected a pass, got {got:?}"));
@@ -258,8 +278,8 @@ impl Oracle {
 				}
 				return Ok(());
 			}
-			(Some(invariant), deadlock) if deadlock.is_none_or(|deadlock| invariant <= deadlock) => (invariant, false),
-			(_, Some(deadlock)) => (deadlock, true),
+			(Some(invariant), quiet) if quiet.is_none_or(|quiet| invariant <= quiet) => (invariant, false),
+			(_, Some(quiet)) => (quiet, true),
 			(Some(_), None) => unreachable!("an invariant alone breaks first"),
 		};
 		let Err(broken) = got else {
@@ -269,7 +289,9 @@ impl Oracle {
 			return Err(format!("not a shortest history: {broken:?}, want {want:?}"));
 		}
 		let breaks = match (model.replay(&broken.events), want.1) {
-			(Ok(_), true) => broken.rule == "Deadlock" && self.deadlocks.contains(&broken.events),
+			(Ok(observation), true) => {
+				model.quiet(&observation) == Err(broken.rule) && self.terminals.contains(&broken.events)
+			}
 			(Ok(observation), false) => model.invariant(&observation) == Err(broken.rule),
 			(Err(Disabled), _) => false,
 		};
@@ -301,9 +323,15 @@ impl Oracle {
 		}
 	}
 
+	/// How many times a search replays `history`: once, and again for its quiet rule where it
+	/// is terminal and the search checks `quiet`.
+	fn replays(&self, history: &[u8], quiet: bool) -> usize {
+		1 + usize::from(quiet && self.terminals.contains(history))
+	}
+
 	/// Whether a search that covered every history replayed exactly the accepted and refused
-	/// histories, each once.
-	fn expect_coverage(&self, log: &Log) -> Result<(), String> {
+	/// histories, each once, and the terminal ones once more where it checks `quiet`.
+	fn expect_coverage(&self, log: &Log, quiet: bool) -> Result<(), String> {
 		let mut errors = Vec::new();
 		let accepted: BTreeSet<_> = (log.replays.iter())
 			.filter(|(_, (_, ok))| *ok)
@@ -318,7 +346,11 @@ impl Oracle {
 		let unrefused: Vec<_> = self.refused.iter().filter(|h| !refused.contains(h)).collect();
 		let wrongly: Vec<_> = refused.iter().filter(|h| !self.refused.contains(**h)).collect();
 		let twice: Vec<_> = (log.replays.iter())
-			.filter(|(_, (n, _))| *n > 1)
+			.filter(|(h, (n, _))| *n > self.replays(h, quiet))
+			.map(|(h, _)| h)
+			.collect();
+		let once: Vec<_> = (log.replays.iter())
+			.filter(|(h, (n, _))| *n < self.replays(h, quiet))
 			.map(|(h, _)| h)
 			.collect();
 		for (what, list) in [
@@ -327,6 +359,7 @@ impl Oracle {
 			("refusals not seen", format!("{unrefused:?}")),
 			("refusals not expected", format!("{wrongly:?}")),
 			("replayed twice", format!("{twice:?}")),
+			("terminal not replayed again", format!("{once:?}")),
 		] {
 			if list != "[]" {
 				errors.push(format!("{what}: {list}"));
@@ -359,6 +392,7 @@ struct Graphed<P> {
 	variant: Variant,
 	history: Vec<u8>,
 	invariant: Result<(), &'static str>,
+	quiet: Result<(), &'static str>,
 	goal: bool,
 	key: u64,
 }
@@ -372,6 +406,7 @@ impl<P: Probe> Graphed<P> {
 			variant,
 			history: Vec::new(),
 			invariant: Ok(()),
+			quiet: Ok(()),
 			goal: false,
 			key: 0,
 		};
@@ -383,6 +418,7 @@ impl<P: Probe> Graphed<P> {
 		if self.variant != Variant::Twice {
 			self.invariant = self.model.invariant(observation);
 		}
+		self.quiet = self.model.quiet(observation);
 		self.goal = self.model.goal(observation);
 		self.key = self.model.key(observation);
 	}
@@ -457,7 +493,7 @@ impl<P: Probe> Explore for Graphed<P> {
 
 	fn quiet(&self) -> Result<(), &'static str> {
 		if self.history.len() < self.depth {
-			Err("Deadlock")
+			self.quiet
 		} else {
 			Ok(())
 		}
@@ -525,8 +561,9 @@ fn kind(result: &Result<Stats, Broken<u8>>) -> String {
 }
 
 /// Every small drawn model at every depth up to three: `check` and `find` report what the
-/// enumeration of its sequences says, replay each history at most once and, when they cover
-/// every history, exactly the accepted and refused ones, and agree exactly with the graph
+/// enumeration of its sequences says, replay each history at most once (a terminal one twice
+/// in `check`) and, when they cover every history, exactly the accepted and refused ones, and
+/// agree exactly with the graph
 /// checker on a machine keyed by the full history.
 #[test]
 fn verdicts_match_every_small_history() {
@@ -549,14 +586,20 @@ fn verdicts_match_every_small_history() {
 
 			let (checked, log) = check(Tiny { seed }, depth);
 			tally(&mut seen, kind(&checked));
+			if checked.is_ok() && !oracle.terminals.is_empty() {
+				tally(&mut seen, "quiet terminal".to_string());
+			}
 			let complete = checked.is_ok();
 			let verdict = oracle.expect_check(&Tiny { seed }, &checked).and_then(|()| {
 				if complete {
-					oracle.expect_coverage(&log)?;
+					oracle.expect_coverage(&log, true)?;
 					if log.invariants != oracle.accepted.len() {
 						return Err(format!("{} invariant checks", log.invariants));
 					}
-				} else if log.replays.values().any(|&(n, _)| n > 1) {
+					if log.quiets != oracle.terminals.len() {
+						return Err(format!("{} quiet checks", log.quiets));
+					}
+				} else if (log.replays.iter()).any(|(h, &(n, _))| n > oracle.replays(h, true)) {
 					return Err("replayed twice".to_string());
 				}
 				Ok(())
@@ -580,7 +623,7 @@ fn verdicts_match_every_small_history() {
 			match (&checked, covered) {
 				(Err(want), Err(super::Error::Broken(got))) => assert_eq!(want, &got),
 				(Ok(stats), result) => {
-					oracle.expect_coverage(&calls.borrow()).unwrap();
+					oracle.expect_coverage(&calls.borrow(), true).unwrap();
 					let model = Tiny { seed };
 					let expected = oracle
 						.accepted
@@ -627,14 +670,14 @@ fn verdicts_match_every_small_history() {
 				},
 			);
 			let verdict = oracle.expect_find(&Tiny { seed }, &found).and_then(|()| match &found {
-				Err(_) => oracle.expect_coverage(&log),
+				Err(_) => oracle.expect_coverage(&log, false),
 				Ok(_) if log.replays.values().any(|&(n, _)| n > 1) => Err("replayed twice".to_string()),
 				Ok(_) => Ok(()),
 			});
 			if let Err(error) = verdict {
 				panic!("find: {error}\n{}", context());
 			}
-			assert_eq!(log.invariants, 0, "find checks no rules");
+			assert_eq!((log.invariants, log.quiets), (0, 0), "find checks no rules");
 			assert_eq!(
 				found.ok(),
 				graph_find(Tiny { seed }, depth),
@@ -648,9 +691,12 @@ fn verdicts_match_every_small_history() {
 		"Bad at 0",
 		"Odd at 0",
 		"Deadlock at 0",
+		"Stuck at 0",
 		"Bad",
 		"Odd",
 		"Deadlock",
+		"Stuck",
+		"quiet terminal",
 		"found at 0",
 		"found",
 		"unreached",
@@ -673,7 +719,7 @@ fn comparisons_catch_merged_and_rechecked_histories() {
 			let caught = oracle
 				.expect_check(&Tiny { seed }, &result)
 				.and_then(|()| match result {
-					Ok(_) => oracle.expect_coverage(&log.borrow()),
+					Ok(_) => oracle.expect_coverage(&log.borrow(), false),
 					Err(_) => Ok(()),
 				});
 			merged += usize::from(caught.is_err());
@@ -682,7 +728,7 @@ fn comparisons_catch_merged_and_rechecked_histories() {
 			if result.is_ok() {
 				passes += 1;
 				let caught = oracle
-					.expect_coverage(&log.borrow())
+					.expect_coverage(&log.borrow(), false)
 					.expect_err("a second replay is caught");
 				assert!(caught.contains("replayed twice"), "{caught}");
 			}
@@ -695,7 +741,7 @@ fn comparisons_catch_merged_and_rechecked_histories() {
 	let (result, log) = graph_check(Offers, 1, Variant::Exact);
 	assert!(result.is_ok());
 	let caught = Oracle::new(&Offers, 1)
-		.expect_coverage(&log.borrow())
+		.expect_coverage(&log.borrow(), false)
 		.expect_err("caught");
 	assert_eq!(caught, "replayed twice: [[0], [2]]");
 }
@@ -1007,6 +1053,202 @@ fn find_witnesses_a_broken_rule_and_goes_past_it() {
 	assert_eq!(broken.to_string(), "AtMostLimit broken after 3 events: [(), (), ()]");
 	let error: Box<dyn std::error::Error> = Box::new(broken);
 	assert!(error.to_string().starts_with("AtMostLimit"));
+}
+
+/// Terminal histories `[0]`, `[2]`, and `[1, 2]` under offers `[] -> [0, 1, 2]` and
+/// `[1] -> [2]`, whose quiet rule passes unless a flag breaks it, beside an invariant broken at
+/// `[2]` or `[1, 2]`.
+#[derive(Clone, Copy, Default)]
+struct Ends {
+	/// `[0]` breaks its quiet rule.
+	stuck: bool,
+	/// `[2]` breaks the invariant.
+	bad_two: bool,
+	/// `[1, 2]` breaks the invariant.
+	bad_deep: bool,
+	/// `[2]` breaks its quiet rule.
+	unfinished: bool,
+}
+
+impl History for Ends {
+	type Event = u8;
+	type Observation = Vec<u8>;
+
+	fn events(&self, history: &[u8], out: &mut Vec<u8>) {
+		match history {
+			[] => out.extend([0, 1, 2]),
+			[1] => out.push(2),
+			_ => {}
+		}
+	}
+
+	fn replay(&self, history: &[u8]) -> Result<Vec<u8>, Disabled> {
+		Ok(history.to_vec())
+	}
+
+	fn invariant(&self, history: &Vec<u8>) -> Result<(), &'static str> {
+		match history.as_slice() {
+			[2] if self.bad_two => Err("Bad"),
+			[1, 2] if self.bad_deep => Err("Bad"),
+			_ => Ok(()),
+		}
+	}
+
+	fn quiet(&self, history: &Vec<u8>) -> Result<(), &'static str> {
+		match history.as_slice() {
+			[0] if self.stuck => Err("Stuck"),
+			[2] if self.unfinished => Err("Unfinished"),
+			_ => Ok(()),
+		}
+	}
+}
+
+impl Probe for Ends {
+	fn goal(&self, _: &Vec<u8>) -> bool {
+		false
+	}
+
+	fn key(&self, history: &Vec<u8>) -> u64 {
+		history.iter().fold(1, |key, &event| key * 4 + u64::from(event))
+	}
+}
+
+/// Accepted terminal histories end the search nowhere, each paying one extra replay; a broken
+/// quiet rule names its own rule; and of the shortest, an invariant beats a quiet rule, which
+/// beats any longer broken rule. Each verdict matches the oracle and the graph checker.
+#[test]
+fn quiet_terminal_histories() {
+	let cases = [
+		(Ends::default(), Ok((5, 2))),
+		(
+			Ends {
+				stuck: true,
+				..Ends::default()
+			},
+			Err(("Stuck", vec![0])),
+		),
+		(
+			Ends {
+				unfinished: true,
+				bad_deep: true,
+				..Ends::default()
+			},
+			Err(("Unfinished", vec![2])),
+		),
+		(
+			Ends {
+				stuck: true,
+				bad_two: true,
+				..Ends::default()
+			},
+			Err(("Bad", vec![2])),
+		),
+		(
+			Ends {
+				bad_deep: true,
+				..Ends::default()
+			},
+			Err(("Bad", vec![1, 2])),
+		),
+	];
+	for (index, (model, want)) in cases.into_iter().enumerate() {
+		let oracle = Oracle::new(&model, 2);
+		let (got, log) = check(model, 2);
+		assert_eq!(oracle.expect_check(&model, &got), Ok(()), "case {index}");
+		assert_eq!(
+			summary(&got).map_err(|broken| (broken.rule, broken.events.clone())),
+			want,
+			"case {index}"
+		);
+		assert_eq!(
+			summary(&graph_check(model, 2, Variant::Exact).0),
+			summary(&got),
+			"case {index}"
+		);
+		if got.is_ok() {
+			assert_eq!(oracle.expect_coverage(&log, true), Ok(()));
+			// Only the terminal histories shorter than the depth are replayed again.
+			assert_eq!(log.replays[&vec![0]].0, 2);
+			assert_eq!(log.replays[&vec![1, 2]].0, 1);
+			assert_eq!(log.quiets, 2);
+		}
+	}
+}
+
+/// A terminal witness counts only if the rules pass, even with another goal missing.
+#[test]
+fn covered_terminal_histories() {
+	for stuck in [false, true] {
+		let model = Ends {
+			stuck,
+			..Ends::default()
+		};
+		let oracle = Oracle::new(&model, 2);
+		let terminal = vec![0];
+		assert!(oracle.terminals.contains(&terminal));
+		let search = || history(model, 2).cover("end", |_, path| path == &[0]);
+		let covered = search().check();
+		let missing = search().cover("missing", |_, _| false).check();
+		match oracle.accepted[&terminal].quiet {
+			Ok(()) => {
+				assert_eq!(covered.unwrap().witness("end"), Some(&terminal));
+				let Err(super::Error::Uncovered(report)) = missing else {
+					panic!("{missing:?}")
+				};
+				assert_eq!(report.missing, ["missing"]);
+				assert_eq!(report.reached[0].path, terminal);
+			}
+			Err(rule) => {
+				let broken = super::Error::Broken(Broken { rule, events: terminal });
+				assert_eq!(covered.unwrap_err(), broken);
+				assert_eq!(missing.unwrap_err(), broken);
+			}
+		}
+	}
+}
+
+/// A root no event extends is terminal below any positive depth, and never at depth zero.
+#[test]
+fn quiet_root_history() {
+	struct Root(Result<(), &'static str>);
+	impl History for Root {
+		type Event = u8;
+		type Observation = ();
+
+		fn events(&self, _: &[u8], _: &mut Vec<u8>) {}
+
+		fn replay(&self, _: &[u8]) -> Result<(), Disabled> {
+			Ok(())
+		}
+
+		fn quiet(&self, (): &()) -> Result<(), &'static str> {
+			self.0
+		}
+	}
+	impl Probe for Root {
+		fn goal(&self, (): &()) -> bool {
+			false
+		}
+
+		fn key(&self, (): &()) -> u64 {
+			0
+		}
+	}
+
+	let (got, log) = check(Root(Ok(())), 3);
+	assert_eq!(got.map(|stats| (stats.distinct, stats.depth)), Ok((1, 0)));
+	assert_eq!((log.replays[&vec![]].0, log.quiets), (2, 1));
+	let broken = Err(Broken {
+		rule: "Empty",
+		events: vec![],
+	});
+	assert_eq!(check(Root(Err("Empty")), 1).0, broken);
+	assert_eq!(graph_check(Root(Err("Empty")), 1, Variant::Exact).0, broken);
+
+	let (got, log) = check(Root(Err("Empty")), 0);
+	assert!(got.is_ok());
+	assert_eq!((log.replays[&vec![]].0, log.quiets), (1, 0));
+	assert!(graph_check(Root(Err("Empty")), 0, Variant::Exact).0.is_ok());
 }
 
 #[test]
