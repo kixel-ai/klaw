@@ -130,7 +130,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 
-use matching::{Canonical, Exact, Matching, Seen, Wide};
+use matching::{Canonical, Exact, Matching, Visited, Wide};
 use parallel::{Pass, Stop};
 
 /// A pure state machine: a value advanced one event at a time.
@@ -1224,22 +1224,13 @@ trait Record<M: Machine, Q, K: Matching<Q>> {
 	fn step(&mut self, state: &M, event: &M::Event, next: &M, probe: K::Probe);
 }
 
-/// The visited set of a safety search, keyed by `Q`.
-struct Visited<Q, K: Matching<Q>>(Seen<Q, K>);
-
-impl<Q, K: Matching<Q>> Default for Visited<Q, K> {
-	fn default() -> Self {
-		Self(Seen::default())
-	}
-}
-
 impl<M: Machine, Q, K: Matching<Q>> Record<M, Q, K> for Visited<Q, K> {
 	fn visit(&mut self, key: &Q, probe: K::Probe, _: u32) -> bool {
-		self.0.insert_mut(key, probe)
+		self.insert(key, probe)
 	}
 
 	fn seen(&self, key: &Q, probe: K::Probe) -> bool {
-		self.0.contains(key, probe)
+		self.contains(key, probe)
 	}
 
 	fn expand(&mut self, _: &M) {}

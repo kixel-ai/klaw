@@ -64,6 +64,9 @@ pub(crate) trait Matching<M> {
 
 	/// Where `key` belongs, as a table grows.
 	fn rehash(key: &Self::Key) -> u64;
+
+	/// The probe of the state `key` was kept of, as a table moves into shards.
+	fn reprobe(key: &Self::Key) -> Self::Probe;
 }
 
 /// A 128-bit fingerprint: states with equal fingerprints are taken to be equal.
@@ -101,6 +104,10 @@ impl<M: Hash> Matching<M> for Wide {
 	fn rehash(key: &[u64; 2]) -> u64 {
 		key[0]
 	}
+
+	fn reprobe(key: &[u64; 2]) -> [u64; 2] {
+		*key
+	}
 }
 
 /// Exact matching: a table keeps a clone of each state and compares by `Eq`.
@@ -134,6 +141,10 @@ impl<M: Clone + Eq + Hash> Matching<M> for Exact {
 
 	fn rehash(key: &M) -> u64 {
 		// Recomputed rather than kept, so a state costs only its own size.
+		hash(key)
+	}
+
+	fn reprobe(key: &M) -> u64 {
 		hash(key)
 	}
 }
@@ -215,11 +226,10 @@ impl<M, K: Matching<M>> Seen<M, K> {
 		insert::<M, K>(&mut table, state, probe)
 	}
 
-	/// Mark `state` visited, returning whether it is new, without locking.
-	pub(crate) fn insert_mut(&mut self, state: &M, probe: K::Probe) -> bool {
+	/// The shard `probe` looks in, without locking.
+	fn shard_mut(&mut self, probe: K::Probe) -> &mut HashTable<K::Key> {
 		let index = (K::shard(probe) >> (64 - SHARDS.trailing_zeros())) as usize;
-		let table = self.shards[index].0.get_mut().unwrap_or_else(PoisonError::into_inner);
-		insert::<M, K>(table, state, probe)
+		self.shards[index].0.get_mut().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	/// Whether `state` was visited, marking nothing.
@@ -228,6 +238,58 @@ impl<M, K: Matching<M>> Seen<M, K> {
 		table
 			.find(K::hash(probe), |key| K::matches(key, state, probe))
 			.is_some()
+	}
+}
+
+/// How many states a [`Visited`] keeps in one table before moving them into a [`Seen`].
+pub(crate) const SPLIT: usize = 1 << 14;
+
+/// The visited states of a search on one thread: one table while small, as setting up every
+/// shard of a [`Seen`] costs more than a short search, then a [`Seen`] used without locking,
+/// so a large search grows one shard at a time.
+pub(crate) enum Visited<M, K: Matching<M>> {
+	One(HashTable<K::Key>),
+	Sharded(Seen<M, K>),
+}
+
+impl<M, K: Matching<M>> Default for Visited<M, K> {
+	fn default() -> Self {
+		Self::One(HashTable::new())
+	}
+}
+
+impl<M, K: Matching<M>> Visited<M, K> {
+	/// Mark `state` visited, returning whether it is new.
+	pub(crate) fn insert(&mut self, state: &M, probe: K::Probe) -> bool {
+		match self {
+			Self::One(table) if table.len() == SPLIT => {
+				*self = Self::Sharded(Self::shard(std::mem::take(table)));
+				self.insert(state, probe)
+			}
+			Self::One(table) => insert::<M, K>(table, state, probe),
+			Self::Sharded(seen) => insert::<M, K>(seen.shard_mut(probe), state, probe),
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn shard(table: HashTable<K::Key>) -> Seen<M, K> {
+		let mut seen = Seen::default();
+		for key in table {
+			let probe = K::reprobe(&key);
+			seen.shard_mut(probe).insert_unique(K::hash(probe), key, K::rehash);
+		}
+		seen
+	}
+
+	/// Whether `state` was visited, marking nothing.
+	pub(crate) fn contains(&self, state: &M, probe: K::Probe) -> bool {
+		match self {
+			Self::One(table) => table
+				.find(K::hash(probe), |key| K::matches(key, state, probe))
+				.is_some(),
+			Self::Sharded(seen) => seen.contains(state, probe),
+		}
 	}
 }
 
@@ -240,3 +302,6 @@ fn insert<M, K: Matching<M>>(table: &mut HashTable<K::Key>, state: &M, probe: K:
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;
