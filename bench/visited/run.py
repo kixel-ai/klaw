@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """A/B the one-thread visited set against a base ref: the debug oracle test, and release probes.
 
-Run from the dev shell through `quest gate python3 bench/visited/run.py [--base REF]`.
+Run from the dev shell through `quest gate python3 bench/visited/run.py [--base REF]`; POSIX only.
 """
 
 import argparse
+import json
 import os
 import re
 import statistics
@@ -36,7 +37,7 @@ def probe(side, tree):
 	crate = TMP / f"probe-{side}"
 	(crate / "src").mkdir(parents=True, exist_ok=True)
 	(crate / "Cargo.toml").write_text(
-		f'[package]\nname = "probe"\nedition = "2024"\n\n[dependencies]\nklaw = {{ path = "{tree}" }}\n\n[workspace]\n'
+		f'[package]\nname = "probe"\nedition = "2024"\n\n[dependencies]\nklaw = {{ path = {json.dumps(str(tree))} }}\n\n[workspace]\n'
 	)
 	(crate / "src" / "main.rs").write_text((ROOT / "bench" / "visited" / "probe.rs").read_text())
 	run("cargo", "build", "--release", "--quiet", cwd=crate)
@@ -48,10 +49,16 @@ def main():
 	parser.add_argument("--base", default="origin/main")
 	parser.add_argument("--trials", type=int, default=5)
 	args = parser.parse_args()
+	if os.name != "posix":
+		sys.exit("run.py measures peak RSS with os.wait4, which only POSIX has")
+	# Resolved here, as a relative ref would resolve against the base worktree's own HEAD.
+	rev, _ = run("git", "rev-parse", "--verify", f"{args.base}^{{commit}}", cwd=ROOT)
 	base = TMP / "base"
+	run("git", "worktree", "prune", cwd=ROOT)
 	if not base.exists():
-		run("git", "worktree", "add", "--detach", str(base), args.base, cwd=ROOT)
-	run("git", "checkout", "--detach", "--quiet", args.base, cwd=base)
+		run("git", "worktree", "add", "--detach", str(base), rev.strip(), cwd=ROOT)
+	run("git", "checkout", "--detach", "--quiet", rev.strip(), cwd=base)
+	print(f"base {rev.strip()}")
 	trees = {"base": base, "head": ROOT}
 	binaries = {side: probe(side, tree) for side, tree in trees.items()}
 	for tree in trees.values():
@@ -62,6 +69,8 @@ def main():
 		for side, tree in trees.items():
 			out, _ = run("cargo", "nextest", "run", "--locked", ORACLE, "--", "--exact", cwd=tree)
 			passed = re.search(r"PASS \[\s*([\d.]+)s\]", out)
+			if passed is None:
+				sys.exit(f"no PASS line in nextest's output:\n{out}")
 			samples.setdefault(("oracle (debug)", side), []).append((float(passed[1]), 0))
 			for mode, side_len in PROBES:
 				out, rss = run(str(binaries[side]), mode, str(side_len), cwd=ROOT)

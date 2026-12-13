@@ -157,8 +157,8 @@ for the search to that point twice, and its second search keeps less than the fi
 
 `check` and `find` run on several threads through `.threads(n)` or `.parallel()`. Every thread
 expands states of the same level, claimed in small batches, and marks the states they reach in
-one visited set split into 1,024 shards, each behind its own lock. One thread runs the same
-sharded set, inserting without locking. A shard grows on its own, so a growing set holds two copies of one
+one visited set split into 1,024 shards, each behind its own lock. One thread moves its states
+into the same sharded set once it holds 16,384, then inserts without locking. A shard grows on its own, so a growing set holds two copies of one
 shard rather than of the whole table, which is what cut one thread's peak memory below. A search
 that stops searches again on one thread, as one-thread `check` does, for the trace.
 
