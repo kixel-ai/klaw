@@ -215,13 +215,6 @@ impl<M, K: Matching<M>> Seen<M, K> {
 		insert::<M, K>(&mut table, state, probe)
 	}
 
-	/// Mark `state` visited, returning whether it is new, without locking.
-	pub(crate) fn insert_mut(&mut self, state: &M, probe: K::Probe) -> bool {
-		let index = (K::shard(probe) >> (64 - SHARDS.trailing_zeros())) as usize;
-		let table = self.shards[index].0.get_mut().unwrap_or_else(PoisonError::into_inner);
-		insert::<M, K>(table, state, probe)
-	}
-
 	/// Whether `state` was visited, marking nothing.
 	pub(crate) fn contains(&self, state: &M, probe: K::Probe) -> bool {
 		let table = self.shard(probe).lock().unwrap_or_else(PoisonError::into_inner);
