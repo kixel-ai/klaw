@@ -185,6 +185,7 @@ impl<M: Fair> Checker<M> {
 	/// assert_eq!(violation.cycle.unwrap().len(), 2);
 	/// ```
 	pub fn live(self, properties: &[Property<M>]) -> Result<Stats, Error<M>> {
+		self.validate(|_, _| Vec::new());
 		self.run_live(properties, |_, _, _, _| false).map(|(stats, _)| stats)
 	}
 }

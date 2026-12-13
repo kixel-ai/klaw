@@ -112,6 +112,7 @@
 
 #![doc(test(attr(deny(warnings))))]
 
+mod audit;
 mod coverage;
 pub mod history;
 pub use coverage::{Coverage, Goals, Uncovered, Witness};
@@ -509,6 +510,7 @@ impl<M: Machine + fmt::Debug> std::error::Error for Exceeded<M> {}
 pub fn checker<M: Machine>(init: M) -> Checker<M> {
 	Checker {
 		init,
+		audit: false,
 		exact: false,
 		bounds: Bounds::default(),
 		searches: Full,
@@ -526,6 +528,7 @@ pub fn checker<M: Machine>(init: M) -> Checker<M> {
 pub struct Checker<M, S = Full, C = Identity, G = ()> {
 	goals: G,
 	pub(crate) init: M,
+	audit: bool,
 	pub(crate) exact: bool,
 	pub(crate) bounds: Bounds,
 	searches: S,
@@ -571,6 +574,19 @@ enum ReplayLimit {
 }
 
 impl<M: Machine, S, C, G> Checker<M, S, C, G> {
+	/// Audit model contracts before the search, retaining every concrete state by equality.
+	/// Bounds count canonical keys as usual. Even a bounded audit needs finitely many
+	/// concrete states per admitted key. A witness does not stop this extra traversal.
+	///
+	/// # Panics
+	///
+	/// On unequal keys sharing a fingerprint (unless exact), inconsistent events, steps,
+	/// rules or goals, or differing behavior within a canonical class. Events and outputs
+	/// are compared by Debug. Repeating calls can expose nondeterminism but cannot prove purity.
+	pub fn audit(self) -> Self {
+		Self { audit: true, ..self }
+	}
+
 	/// Tell visited states apart by `Eq`, keeping a clone of each, rather than by a 128-bit
 	/// fingerprint of their `Hash`. Required where unequal states can feed `Hash` the same
 	/// input, which a fingerprint of any width cannot tell apart. A
@@ -611,7 +627,7 @@ impl<M: Machine, S, G> Checker<M, S, Identity, G> {
 	/// [`max_depth`](Checker::max_depth) and [`Stats::depth`] measure the shortest path to any
 	/// state with a key.
 	///
-	/// The keys must name a symmetry of the machine, which the checker cannot check: a state's
+	/// The keys must name a symmetry of the machine, which [audit](Checker::audit) can test: a state's
 	/// [invariant](Machine::invariant), [quiet rule](Explore::quiet), and any
 	/// [`find`](Checker::find) or [`cover`](Checker::cover) goal answer the same for every state sharing its key, and
 	/// renaming a state into another with its key renames its [events](Explore::events), each
@@ -696,6 +712,7 @@ impl<M: Machine, S, G> Checker<M, S, Identity, G> {
 	{
 		Checker {
 			init: self.init,
+			audit: self.audit,
 			exact: self.exact,
 			bounds: self.bounds,
 			searches: self.searches,
@@ -818,6 +835,7 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 	pub fn threads(self, n: NonZeroUsize) -> Checker<M, Safety, C, G> {
 		Checker {
 			init: self.init,
+			audit: self.audit,
 			exact: self.exact,
 			bounds: self.bounds,
 			searches: Safety {
@@ -852,6 +870,7 @@ impl<M: Explore, C: Canonical<M>> Checker<M, Full, C> {
 	/// search or the replay ends somewhere else because [`events`](Explore::events) or `step`
 	/// is not deterministic.
 	pub fn check(self) -> Result<Stats, Error<M>> {
+		self.validate(|_, _| Vec::new());
 		self.run(|_, _, _| {})
 	}
 
@@ -866,6 +885,7 @@ impl<M: Explore, C: Canonical<M>> Checker<M, Full, C> {
 	/// If [`step`](Machine::step) changes a machine it refuses an event in, or if the replay
 	/// ends somewhere else because [`events`](Explore::events) or `step` is not deterministic.
 	pub fn find(self, goal: impl Fn(&M, bool) -> bool) -> Result<Option<Trace<M>>, Exceeded<M>> {
+		self.validate(|s, q| vec![("find", goal(s, q))]);
 		let mut nodes = Vec::new();
 		let found = self.paths(self.bounds, |s, q, _, _| goal(s, q), &mut nodes);
 		witness(&self.init, &nodes, found)
@@ -936,6 +956,7 @@ where
 	/// deterministic or `Hash` skips a field that `Eq` compares. Unlike on one thread, it does
 	/// not check that the second search stops for the same reason as the first.
 	pub fn check(self) -> Result<Stats, Error<M>> {
+		self.validate(|_, _| Vec::new());
 		self.run(|_, _, _| {})
 	}
 
@@ -947,6 +968,7 @@ where
 	///
 	/// As [`check`](Checker::check) on several threads.
 	pub fn find(self, goal: impl Fn(&M, bool) -> bool + Sync) -> Result<Option<Trace<M>>, Exceeded<M>> {
+		self.validate(|s, q| vec![("find", goal(s, q))]);
 		let Safety { threads, spread } = self.searches;
 		let canonical = &self.canonical;
 		if self.exact {
@@ -2147,6 +2169,7 @@ mod tests {
 			for exact in [false, true] {
 				let checker = Checker {
 					init: init.clone(),
+					audit: false,
 					exact,
 					bounds,
 					searches: Full,
@@ -2257,6 +2280,7 @@ mod tests {
 				fn checker<S>(init: &Net, exact: bool, bounds: Bounds, searches: S) -> Checker<Net, S> {
 					Checker {
 						init: init.clone(),
+						audit: false,
 						exact,
 						bounds,
 						searches,
@@ -2422,6 +2446,7 @@ mod tests {
 	fn fan(deadlock: bool) -> Checker<Fan, Safety> {
 		Checker {
 			init: Fan { at: 0, deadlock },
+			audit: false,
 			exact: false,
 			bounds: Bounds::default(),
 			searches: Safety {
@@ -2888,6 +2913,7 @@ mod tests {
 				let one = one(bug);
 				Checker {
 					init: one.init,
+					audit: false,
 					exact: one.exact,
 					bounds: one.bounds,
 					searches: Safety {

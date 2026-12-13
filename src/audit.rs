@@ -1,0 +1,173 @@
+//! A serial preflight. The real search still chooses representatives, counts and traces.
+use std::collections::{HashMap, HashSet};
+
+use super::*;
+
+type Verdict = Result<(), &'static str>;
+type Answers = Vec<(&'static str, bool)>;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Behavior {
+	invariant: Verdict,
+	quiet: Option<Verdict>,
+	goals: Answers,
+	// Key indices let diagnostics name even keys without Debug.
+	successors: HashSet<(usize, Verdict)>,
+}
+
+// Machine and canonical keys need not implement Debug. Identify both by reproducing
+// paths, keeping just one parent link per concrete state until a diagnostic needs them.
+fn path<E: fmt::Debug>(links: &[(usize, E)], mut index: usize) -> String {
+	let mut events = Vec::new();
+	while index != 0 {
+		let (parent, event) = &links[index - 1];
+		events.push(event);
+		index = *parent;
+	}
+	events.reverse();
+	format!("{events:?}")
+}
+
+fn debug_items<T: fmt::Debug>(items: &[T]) -> Vec<String> {
+	items.iter().map(|item| format!("{item:?}")).collect()
+}
+
+fn step<M: Explore>(state: &M, event: &M::Event, here: impl Fn() -> String) -> Option<(M, Verdict)> {
+	let step = || {
+		let mut next = state.clone();
+		let mut out = Vec::new();
+		let enabled = next.step(event.clone(), &mut out);
+		(enabled, next, out)
+	};
+	let (enabled, next, out) = step();
+	let (repeat, other, outputs) = step();
+	assert_eq!(enabled, repeat, "step enabledness for {event:?} after {}", here());
+	assert!(
+		next == other,
+		"step for {event:?} after {} produced unequal states {:?} and {:?}",
+		here(),
+		Wide::probe(&next),
+		Wide::probe(&other)
+	);
+	assert_eq!(
+		debug_items(&out),
+		debug_items(&outputs),
+		"step outputs for {event:?} after {}",
+		here()
+	);
+	if enabled.is_err() {
+		assert!(
+			next == *state && out.is_empty(),
+			"step refused {event:?} but changed the machine or its outputs"
+		);
+		return None;
+	}
+	let verdict = state.transition(event, &next, &out);
+	assert_eq!(
+		verdict,
+		state.transition(event, &other, &outputs),
+		"transition for {event:?} after {}",
+		here()
+	);
+	Some((next, verdict))
+}
+
+impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
+	pub(crate) fn validate(&self, goals: impl Fn(&M, bool) -> Answers) {
+		if !self.audit || self.bounds.states == Some(0) {
+			return;
+		}
+		let key = |state: &M| {
+			let first = self.canonical.key(state).into_owned();
+			let second = self.canonical.key(state);
+			assert!(
+				first == *second,
+				"canonical returned unequal keys {:?} and {:?}",
+				Wide::probe(&first),
+				Wide::probe(&*second)
+			);
+			first
+		};
+		let initial = key(&self.init);
+		let mut admitted = HashSet::from([0]);
+		let mut fingerprints = HashMap::new();
+		if !self.exact {
+			fingerprints.insert(Wide::probe(&initial), (0, 0));
+		}
+		let mut keys = HashMap::from([(initial, 0)]);
+		let mut representatives = HashMap::<usize, (usize, Behavior)>::new();
+		let mut seen = HashSet::from([self.init.clone()]);
+		let mut links = Vec::new();
+		let mut queue = VecDeque::from([(self.init.clone(), 0, 0, 0)]);
+		while let Some((state, index, group, depth)) = queue.pop_front() {
+			let here = || path(&links, index);
+			let invariant = state.invariant();
+			assert_eq!(invariant, state.invariant(), "invariant after {}", here());
+			let mut events = Vec::new();
+			let mut again = Vec::new();
+			state.events(&mut events);
+			state.events(&mut again);
+			assert_eq!(debug_items(&events), debug_items(&again), "events after {}", here());
+			let mut successors = HashSet::new();
+			for event in events {
+				let Some((next, verdict)) = step(&state, &event, || path(&links, index)) else {
+					continue;
+				};
+				let target = key(&next);
+				let fingerprint = (!self.exact).then(|| Wide::probe(&target));
+				let count = keys.len();
+				let id = *keys.entry(target).or_insert(count);
+				successors.insert((id, verdict));
+				if let Some(fingerprint) = fingerprint
+					&& let Some(&(prior, at)) = fingerprints.get(&fingerprint)
+				{
+					assert!(
+						prior == id,
+						"Hash collision {fingerprint:?} for unequal keys {prior} after {} and {id} after {} + {event:?}",
+						path(&links, at),
+						path(&links, index)
+					);
+				}
+				if !admitted.contains(&id) {
+					if self.bounds.states == Some(admitted.len()) || self.bounds.depth.is_some_and(|d| depth >= d) {
+						continue;
+					}
+					admitted.insert(id);
+				}
+				if seen.insert(next.clone()) {
+					links.push((index, event));
+					queue.push_back((next, links.len(), id, depth + 1));
+					if let Some(fingerprint) = fingerprint {
+						fingerprints.entry(fingerprint).or_insert((id, links.len()));
+					}
+				}
+			}
+			let here = || path(&links, index);
+			let terminal = successors.is_empty();
+			let quiet = terminal.then(|| {
+				let rule = state.quiet();
+				assert_eq!(rule, state.quiet(), "quiet after {}", here());
+				rule
+			});
+			let answers = goals(&state, terminal);
+			assert_eq!(answers, goals(&state, terminal), "goal after {}", here());
+			let behavior = Behavior {
+				invariant,
+				quiet,
+				goals: answers,
+				successors,
+			};
+			if let Some((at, first)) = representatives.get(&group) {
+				assert_eq!(
+					first,
+					&behavior,
+					"canonical key {group} disagrees after {} and {}",
+					path(&links, *at),
+					here()
+				);
+			} else {
+				representatives.insert(group, (index, behavior));
+			}
+		}
+	}
+}
