@@ -553,14 +553,18 @@ fn safety_verdicts_match_tiny_graphs() {
 					one.bounds.depth = limits.depth;
 					one
 				};
-				let covered = one().cover("never", |_, _| false).check();
-				match covered {
-					Err(Error::Uncovered(e)) => {
-						assert_eq!(e.missing, ["never"]);
-						compare(&graph, &check, Got::Pass(e.stats), false);
-					}
-					other => compare(&graph, &check, Got::check(other.map(|r| r.stats)), false),
-				}
+				let compare_covered = |result: Result<crate::Coverage<Trace<Walk>>, Error<Walk>>, threaded| {
+					let got = match result {
+						Err(Error::Uncovered(e)) => {
+							assert_eq!(e.missing, ["never"]);
+							Got::Pass(e.stats)
+						}
+						Err(error) => Got::check(Err(error)),
+						Ok(_) => panic!("an impossible goal passed"),
+					};
+					compare(&graph, &check, got, threaded);
+				};
+				compare_covered(one().cover("never", |_, _| false).check(), false);
 				let context = || format!("{:?} {limits:?} exact {exact}", graph_context(&graph));
 				let run = |threads: Option<usize>| {
 					let Some(threads) = threads else {
@@ -575,6 +579,9 @@ fn safety_verdicts_match_tiny_graphs() {
 						},
 						..one().threads(NonZeroUsize::MIN)
 					};
+					if threads > 1 {
+						compare_covered(many().cover("never", |_, _| false).check(), true);
+					}
 					compare(&graph, &check, Got::check(many().check()), true);
 					compare(&graph, &find, Got::find(many().find(goal)), true);
 				};

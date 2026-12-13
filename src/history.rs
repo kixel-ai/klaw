@@ -155,7 +155,11 @@ impl<H: History, G> Histories<H, G> {
 }
 
 impl<H: History> Histories<H, HistoryGoals<'_, H>> {
-	/// Check all histories, capturing each goal's first shortest path in offer order.
+	/// As for plain [`check`](Histories::check), capturing each goal's first shortest path in offer order.
+	///
+	/// # Panics
+	///
+	/// As for plain [`check`](Histories::check).
 	pub fn check(self) -> Result<Coverage<Vec<H::Event>>, Error<H::Event>> {
 		let mut hits = self.goals.hits();
 		let stats = self.run(|path, observation| {

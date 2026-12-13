@@ -50,6 +50,8 @@ impl<W> fmt::Display for Uncovered<W> {
 	}
 }
 
+impl<W: fmt::Debug> std::error::Error for Uncovered<W> {}
+
 /// Named predicates registered by a covered search.
 pub struct Goals<P: ?Sized>(Vec<(&'static str, Box<P>)>);
 
@@ -110,6 +112,7 @@ type StateGoals<'a, M> = Goals<dyn Fn(&M, bool) -> bool + Sync + 'a>;
 impl<M, S, C, G> Checker<M, S, C, G> {
 	/// Require a shortest witness for a state predicate, also told whether the state is quiet.
 	/// Predicates must be deterministic and agree on states sharing a canonical key.
+	/// Predicates require `Sync` even on one thread so [`threads`](Checker::threads) can follow registration.
 	/// A broken rule or exceeded bound takes precedence over missing goals.
 	///
 	/// # Panics
@@ -136,6 +139,11 @@ impl<M, S, C, G> Checker<M, S, C, G> {
 
 impl<M: Explore, C: Canonical<M>> Checker<M, Full, C, StateGoals<'_, M>> {
 	/// Check the rules and require every registered goal.
+	/// After a pass, one serial replay keeps parent records through the deepest first hit.
+	///
+	/// # Panics
+	///
+	/// As for plain [`check`](Checker::check), or if witness replay disagrees with the first pass.
 	pub fn check(self) -> Result<Coverage<Trace<M>>, Error<M>> {
 		self.coverage(|observe| self.run(observe))
 	}
@@ -146,6 +154,11 @@ where
 	C::Key: Send,
 {
 	/// Check the rules on several threads and require every registered goal.
+	/// After a pass, one serial replay keeps parent records through the deepest first hit.
+	///
+	/// # Panics
+	///
+	/// As for plain [`check`](Checker::check), or if witness replay disagrees with the first pass.
 	pub fn check(self) -> Result<Coverage<Trace<M>>, Error<M>> {
 		self.coverage(|observe| self.run(observe))
 	}
@@ -172,7 +185,7 @@ impl<M: Explore, S, C: Canonical<M>> Checker<M, S, C, StateGoals<'_, M>> {
 		let mut nodes = Vec::new();
 		if let Some(last) = depths.iter().filter_map(OnceLock::get).max() {
 			let bounds = Bounds {
-				levels: Some(*last),
+				replay: Some(ReplayLimit::Coverage(*last)),
 				..self.bounds
 			};
 			let collect = |state: &M, quiet, depth, index| {
@@ -189,10 +202,16 @@ impl<M: Explore, S, C: Canonical<M>> Checker<M, S, C, StateGoals<'_, M>> {
 			};
 			let done = self.paths(bounds, collect, &mut nodes);
 			assert!(
-				matches!(done, Search::Done(_))
-					&& depths.iter().zip(&hits).all(|(d, h)| d.get().is_some() == h.is_some()),
-				"coverage changed during replay"
+				matches!(done, Search::Done(_)),
+				"coverage replay exceeded a bound after a complete pass"
 			);
+			for (((name, _), depth), hit) in goals.0.iter().zip(&depths).zip(&hits) {
+				assert_eq!(
+					depth.get().is_some(),
+					hit.is_some(),
+					"coverage changed for {name:?} during replay: check determinism and whether the goal agrees on states sharing a key"
+				);
+			}
 		}
 		goals.traces(&self.init, stats, &nodes, hits)
 	}
@@ -216,6 +235,10 @@ impl<M: Explore> StateGoals<'_, M> {
 
 impl<M: Fair> Checker<M, Full, Identity, StateGoals<'_, M>> {
 	/// Check safety and liveness before reporting coverage from the same graph.
+	///
+	/// # Panics
+	///
+	/// As for plain [`live`](Checker::live).
 	pub fn live(self, properties: &[Property<M>]) -> Result<Coverage<Trace<M>>, Error<M>> {
 		let mut hits = self.goals.hits();
 		let (stats, nodes) = self.run_live(properties, |state, quiet, _, index| {

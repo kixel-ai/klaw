@@ -491,7 +491,7 @@ pub fn checker<M: Machine>(init: M) -> Checker<M> {
 /// [`check`](Checker::check), [`find`](Checker::find), or [`live`](Checker::live), where
 /// `S` says on how many threads, and `C` what it matches visited states by: [`Identity`], or
 /// a [`canonical`](Checker::canonical) closure. Only one thread matching by identity runs
-/// [`live`](Checker::live).
+/// [`live`](Checker::live). `G` holds the predicates registered by [`cover`](Checker::cover).
 #[must_use = "a checker searches only when run"]
 pub struct Checker<M, S = Full, C = Identity, G = ()> {
 	goals: G,
@@ -529,8 +529,15 @@ const SPREAD: usize = 128;
 pub(crate) struct Bounds {
 	states: Option<usize>,
 	depth: Option<usize>,
-	/// For a second search, the deepest level the first one expanded.
-	levels: Option<usize>,
+	replay: Option<ReplayLimit>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayLimit {
+	/// Reproduce the full verdict, including counts for steps past a bound.
+	Verdict(usize),
+	/// Only quietness matters on the deepest witness level.
+	Coverage(usize),
 }
 
 impl<M: Machine, S, C, G> Checker<M, S, C, G> {
@@ -576,7 +583,7 @@ impl<M: Machine, S, G> Checker<M, S, Identity, G> {
 	///
 	/// The keys must name a symmetry of the machine, which the checker cannot check: a state's
 	/// [invariant](Machine::invariant), [quiet rule](Explore::quiet), and any
-	/// [`find`](Checker::find) goal answer the same for every state sharing its key, and
+	/// [`find`](Checker::find) or [`cover`](Checker::cover) goal answer the same for every state sharing its key, and
 	/// renaming a state into another with its key renames its [events](Explore::events), each
 	/// enabled where its original is, into steps reaching states that share keys and keep the
 	/// same [step rule](Explore::transition) verdicts. A key that merges states which are not
@@ -710,7 +717,8 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 	/// visits the same states and reports the same verdict, trace, and counts as one thread
 	/// does, except that a passing search's [`Stats::queue`] counts the largest level. Like a
 	/// [`check`](Checker::check) that stops, it keeps no way into any state, and once it stops
-	/// it searches again to there on one thread to build the trace. The machine must be
+	/// it searches again to there on one thread to build the trace. Covered checks also replay
+	/// on one thread through the deepest first hit to build the witnesses. The machine must be
 	/// `Send + Sync`, a [`find`](Checker::find) goal and a [`canonical`](Checker::canonical)
 	/// closure `Sync`, and its keys `Send`. The threads get Rust's default
 	/// stack size, which `RUST_MIN_STACK` raises for a machine that recurses deeply.
@@ -1010,7 +1018,7 @@ fn replay<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	nodes: &mut Vec<Node>,
 ) -> Search<M> {
 	let bounds = Bounds {
-		levels: Some(stop.level + 1),
+		replay: Some(ReplayLimit::Verdict(stop.level + 1)),
 		..bounds
 	};
 	let visited = &mut Visited::<C::Key, K>::default();
@@ -1057,7 +1065,7 @@ fn check<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 		unreachable!("nothing to find");
 	};
 	let bounds = Bounds {
-		levels: Some(stats.depth),
+		replay: Some(ReplayLimit::Verdict(stats.depth)),
 		..bounds
 	};
 	let mut nodes = Vec::new();
@@ -1241,7 +1249,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			if let Some((rule, end)) = deeper {
 				return Search::Broken(rule, stats, end);
 			}
-			if bounds.levels == Some(stats.depth) {
+			if bounds.replay == Some(ReplayLimit::Verdict(stats.depth)) {
 				// A second search that would go deeper than the first went another way.
 				return Search::Done(stats);
 			}
@@ -1273,7 +1281,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			quiet = false;
 			stats.generated += 1;
 			stale = true;
-			if deeper.is_some() {
+			if deeper.is_some() || bounds.replay == Some(ReplayLimit::Coverage(stats.depth)) {
 				// Only whether `state` is quiet is still open, and this step answered it.
 				break;
 			}
@@ -2071,7 +2079,7 @@ mod tests {
 			let bounds = Bounds {
 				states: (next(3) == 0).then(|| next(nodes + 1) as usize),
 				depth: (next(3) == 0).then(|| next(4) as usize),
-				levels: None,
+				replay: None,
 			};
 			for exact in [false, true] {
 				let checker = Checker {
@@ -2172,7 +2180,7 @@ mod tests {
 			let bounds = Bounds {
 				states: (next(3) == 0).then(|| next(nodes + 1) as usize),
 				depth: (next(3) == 0).then(|| next(6) as usize),
-				levels: None,
+				replay: None,
 			};
 			let goal = next(nodes) as u8;
 			let goal = move |net: &Net, quiet: bool| net.at == goal && (quiet || goal.is_multiple_of(2));
