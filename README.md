@@ -59,7 +59,7 @@ connection to check that the reader accounts for every group it’s owed.
 
 ## For agents
 
-Install or point your agent at the [klaw skill](skills/klaw/SKILL.md) for the full workflow.
+Point your agent at the [klaw skill](skills/klaw/SKILL.md) for the full workflow.
 
 ### Choose a model
 
