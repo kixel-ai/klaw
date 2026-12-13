@@ -7,8 +7,8 @@ Each `step` replays the history plus one call through the real producers to see 
 accept it, and each `invariant` replays the history again to check the rules. This benchmark
 separates the cost of that second replay from the cost of storing and matching histories in
 klaw's graph search, records what every search must find, and measures klaw's
-[history search](/src/history.rs), which replays each candidate once and matches nothing, against
-both.
+[history search](/src/history.rs) against both. It matches nothing and replays each candidate
+once here because neither model has terminal histories below the depth bound.
 
 ## Workloads
 
@@ -49,8 +49,8 @@ checker, then checks every klaw run against that enumeration:
 - Each passing `check`, in every variant and matching, accepts exactly the enumerated
   histories, refuses exactly the enumerated extensions, reaches the same `invariant` and
   `quiet` verdicts, and checks each history once. It compares sets, not counts: counts alone
-  miss a substitution. A history search has no `quiet` rule: a history no accepted call extends
-  is quiet, and passes only at the depth.
+  miss a substitution. These models use the default `History::quiet`, which reports a deadlock
+  if no accepted call extends a history below the depth bound.
 - A passing history `check` replays exactly what the retained one does: each offered call
   once, and the root.
 - The retained variant's own enumeration agrees with the original's.
