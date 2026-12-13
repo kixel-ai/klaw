@@ -18,7 +18,6 @@ struct Behavior {
 // Machine and canonical keys need not implement Debug. Identify both by reproducing
 // paths, keeping just one parent link per concrete state until a diagnostic needs them.
 fn path<E: fmt::Debug>(links: &[(usize, E)], mut index: usize) -> String {
-	let valid = !rules || invariant.is_ok();
 	let mut events = Vec::new();
 	while index != 0 {
 		let (parent, event) = &links[index - 1];
