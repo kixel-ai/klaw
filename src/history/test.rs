@@ -272,9 +272,11 @@ impl Oracle {
 				let Ok(stats) = got else {
 					return Err(format!("expected a pass, got {got:?}"));
 				};
-				let want = (self.accepted.len(), self.deepest());
-				if (stats.distinct, stats.depth) != want {
-					return Err(format!("expected {want:?} histories and depth, got {stats:?}"));
+				let want = (self.accepted.len(), self.deepest(), self.refused.len());
+				if (stats.distinct, stats.depth, stats.refused) != want {
+					return Err(format!(
+						"expected {want:?} histories, depth, and refusals, got {stats:?}"
+					));
 				}
 				return Ok(());
 			}
@@ -306,9 +308,11 @@ impl Oracle {
 	fn expect_find<P: Probe>(&self, model: &P, got: &Result<Vec<u8>, Unreached>) -> Result<(), String> {
 		match (self.shortest(|_, judged| judged.goal), got) {
 			(None, Err(Unreached { stats })) => {
-				let want = (self.accepted.len(), self.deepest());
-				if (stats.distinct, stats.depth) != want {
-					return Err(format!("expected {want:?} histories and depth, got {stats:?}"));
+				let want = (self.accepted.len(), self.deepest(), self.refused.len());
+				if (stats.distinct, stats.depth, stats.refused) != want {
+					return Err(format!(
+						"expected {want:?} histories, depth, and refusals, got {stats:?}"
+					));
 				}
 				Ok(())
 			}
@@ -836,8 +840,8 @@ fn evaluates_a_repeated_offer_once_at_its_first_position() {
 	let (result, log) = check(Offers, 1);
 	let stats = result.unwrap();
 	assert_eq!(
-		(stats.distinct, stats.generated, stats.depth, stats.queue),
-		(3, 2, 1, 1)
+		(stats.distinct, stats.generated, stats.depth, stats.queue, stats.refused),
+		(3, 2, 1, 1, 1)
 	);
 	let replays: Vec<_> = log.replays.into_iter().collect();
 	assert_eq!(

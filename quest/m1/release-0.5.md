@@ -12,5 +12,4 @@ Update `skills/klaw/SKILL.md`, [README.md](/README.md), and crate rustdoc to tea
 
 ## Required
 
-- [Add refusal counts and per-depth frontier breakdown to Stats and Exceeded](/quest/m1/search-diagnostics.md) - included in 0.5.0
 - [Add opt-in .audit() runtime model contract validation](/quest/m1/model-audit.md) - included in 0.5.0
