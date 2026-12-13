@@ -51,7 +51,9 @@ fn main() {
 	let grid = || checker(Grid([0; 3], side));
 	let time = match args[1].as_str() {
 		// 20,000 searches per run.
-		"tiny" => best(20_000 * states, || (0..20_000).map(|_| grid().check().expect("passes").distinct).sum()),
+		"tiny" => best(20_000 * states, || {
+			(0..20_000).map(|_| grid().check().expect("passes").distinct).sum()
+		}),
 		"wide" => best(states, || grid().check().expect("passes").distinct),
 		"exact" => best(states, || grid().exact().check().expect("passes").distinct),
 		mode => panic!("unknown mode {mode}"),
