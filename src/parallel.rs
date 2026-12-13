@@ -74,6 +74,7 @@ where
 		generated: 0,
 		depth: 0,
 		queue: 1,
+		refused: 0,
 	};
 	loop {
 		// At the depth bound, a level admits nothing, so any new state it reaches is past it.
@@ -86,14 +87,15 @@ where
 			})
 		};
 		shared.depth = stats.depth;
-		let (batches, generated) = match shared.level(&level, last, workers) {
+		let (batches, steps) = match shared.level(&level, last, workers) {
 			Ok(expanded) => expanded,
 			Err(panic) => return stop(Some(panic)),
 		};
 		if shared.stop.load(Ordering::Relaxed) {
 			return stop(None);
 		}
-		stats.generated += generated;
+		stats.generated += steps.generated;
+		stats.refused += steps.refused;
 		let next = Level::new(batches);
 		if next.len == 0 {
 			stats.distinct = shared.admitted.load(Ordering::Relaxed);
@@ -153,11 +155,18 @@ impl<M> Level<M> {
 	}
 }
 
+/// The steps one or more threads took and the offered events refused, summed in any order.
+#[derive(Clone, Copy, Default)]
+struct Steps {
+	generated: usize,
+	refused: usize,
+}
+
 /// What one thread reuses from state to state.
 struct Scratch<M: Explore> {
 	/// The new states it reached, for the next level.
 	next: Vec<M>,
-	generated: usize,
+	steps: Steps,
 	events: Vec<M::Event>,
 	out: Vec<M::Output>,
 }
@@ -172,28 +181,29 @@ where
 {
 	/// Expand every state of `level` on `workers` threads, returning the new states each
 	/// reached and the steps taken, or the first thread's panic.
-	fn level(&self, level: &Level<M>, last: bool, workers: usize) -> Result<(Vec<Vec<M>>, usize), Panic> {
+	fn level(&self, level: &Level<M>, last: bool, workers: usize) -> Result<(Vec<Vec<M>>, Steps), Panic> {
 		let cursor = AtomicUsize::new(0);
 		// Small claims balance the threads at the level's end, large ones touch the cursor less.
 		let grain = (level.len / (workers * 16)).clamp(1, 256);
 		if workers == 1 {
 			// The search is left unused once a thread panics, so no broken invariant is observed.
 			let expand = AssertUnwindSafe(|| self.expand(level, &cursor, grain, last));
-			let (next, generated) = std::panic::catch_unwind(expand)?;
-			return Ok((vec![next], generated));
+			let (next, steps) = std::panic::catch_unwind(expand)?;
+			return Ok((vec![next], steps));
 		}
 		thread::scope(|scope| {
 			let handles: Vec<_> = (0..workers)
 				.map(|_| scope.spawn(|| self.expand(level, &cursor, grain, last)))
 				.collect();
 			let mut batches = Vec::with_capacity(workers);
-			let mut generated = 0;
+			let mut total = Steps::default();
 			let mut panic = None;
 			for handle in handles {
 				match handle.join() {
 					Ok((next, steps)) => {
 						batches.push(next);
-						generated += steps;
+						total.generated += steps.generated;
+						total.refused += steps.refused;
 					}
 					Err(payload) => {
 						panic.get_or_insert(payload);
@@ -204,33 +214,33 @@ where
 			// as a one-thread search's would.
 			match panic {
 				Some(payload) => Err(payload),
-				None => Ok((batches, generated)),
+				None => Ok((batches, total)),
 			}
 		})
 	}
 
 	/// Claim states of `level` `grain` at a time from `cursor` and expand them until none are
 	/// left or the pass must stop, returning the new states reached and the steps taken.
-	fn expand(&self, level: &Level<M>, cursor: &AtomicUsize, grain: usize, last: bool) -> (Vec<M>, usize) {
+	fn expand(&self, level: &Level<M>, cursor: &AtomicUsize, grain: usize, last: bool) -> (Vec<M>, Steps) {
 		let _halt = Halt(&self.stop);
 		let mut scratch = Scratch {
 			next: Vec::new(),
-			generated: 0,
+			steps: Steps::default(),
 			events: Vec::new(),
 			out: Vec::new(),
 		};
 		loop {
 			let start = cursor.fetch_add(grain, Ordering::Relaxed);
 			if start >= level.len {
-				return (scratch.next, scratch.generated);
+				return (scratch.next, scratch.steps);
 			}
 			for state in level.range(start, (start + grain).min(level.len)) {
 				if self.stop.load(Ordering::Relaxed) {
-					return (scratch.next, scratch.generated);
+					return (scratch.next, scratch.steps);
 				}
 				if !self.step(state, last, &mut scratch) {
 					self.stop.store(true, Ordering::Relaxed);
-					return (scratch.next, scratch.generated);
+					return (scratch.next, scratch.steps);
 				}
 			}
 		}
@@ -257,10 +267,11 @@ where
 					*next == *state && scratch.out.is_empty(),
 					"`step` refused {event:?} but changed the machine or its outputs"
 				);
+				scratch.steps.refused += 1;
 				continue;
 			}
 			quiet = false;
-			scratch.generated += 1;
+			scratch.steps.generated += 1;
 			stale = true;
 			if self.rules && state.transition(&event, next, &scratch.out).is_err() {
 				return false;

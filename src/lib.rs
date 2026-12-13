@@ -194,6 +194,10 @@ pub struct Stats {
 	/// The most states waiting to be expanded at once; for a search on
 	/// [several threads](Checker::threads) that passes, the most states in one level.
 	pub queue: usize,
+	/// Offered events refused: each [`step`](Machine::step), or for a
+	/// [history search](crate::history) each [`replay`](crate::History::replay), that returned
+	/// [`Disabled`].
+	pub refused: usize,
 }
 
 /// A path from the initial state: the events it takes, from which [`replay`](Trace::replay)
@@ -449,6 +453,9 @@ pub struct Exceeded<M: Machine> {
 	pub bound: Bound,
 	/// What the search covered, the states past the bound excluded.
 	pub stats: Stats,
+	/// The states admitted at each depth from the initial state's, through
+	/// [`stats.depth`](Stats::depth), which shows where the search grew.
+	pub levels: Vec<usize>,
 	/// A shortest path to the first state past the bound, which shows what keeps the search
 	/// growing.
 	pub trace: Trace<M>,
@@ -458,9 +465,30 @@ impl<M: Machine + fmt::Debug> fmt::Debug for Exceeded<M> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(
 			f,
-			"{:?} exceeded after {} distinct states, reaching:\n{}",
-			self.bound, self.stats.distinct, self.trace
-		)
+			"{:?} exceeded after {} distinct states, per depth [",
+			self.bound, self.stats.distinct
+		)?;
+		// The first levels and the last, which show the growth that hit the bound.
+		const HEAD: usize = 4;
+		const TAIL: usize = 6;
+		let elided = self.levels.len() > HEAD + TAIL + 1;
+		for (i, level) in self.levels.iter().enumerate() {
+			if elided && (HEAD..self.levels.len() - TAIL).contains(&i) {
+				if i == HEAD {
+					write!(f, ", ...")?;
+				}
+				continue;
+			}
+			if i > 0 {
+				write!(f, ", ")?;
+			}
+			write!(f, "{level}")?;
+		}
+		write!(f, "]")?;
+		if self.stats.refused > 0 {
+			write!(f, ", {} offered events refused", self.stats.refused)?;
+		}
+		write!(f, ", reaching:\n{}", self.trace)
 	}
 }
 
@@ -931,9 +959,10 @@ where
 fn witness<M: Explore>(init: &M, nodes: &[Node], search: Search<M>) -> Result<Option<Trace<M>>, Exceeded<M>> {
 	match search {
 		Search::Found(end) => Ok(Some(trace(init, nodes, end))),
-		Search::Exceeded(bound, stats, end) => Err(Exceeded {
+		Search::Exceeded(bound, stats, levels, end) => Err(Exceeded {
 			bound,
 			stats,
+			levels,
 			trace: trace(init, nodes, end),
 		}),
 		Search::Done(_) => Ok(None),
@@ -1061,7 +1090,7 @@ fn check<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	}
 	// The search is deterministic, so a second one ends at the same verdict and depth, and
 	// keeping each state's way in costs only the states up to there.
-	let (Search::Broken(_, stats, _) | Search::Exceeded(_, stats, _)) = &first else {
+	let (Search::Broken(_, stats, _) | Search::Exceeded(_, stats, _, _)) = &first else {
 		unreachable!("nothing to find");
 	};
 	let bounds = Bounds {
@@ -1091,7 +1120,8 @@ enum Search<M: Machine> {
 	Done(Stats),
 	/// A rule broken, with what the search covered until then.
 	Broken(&'static str, Stats, End<M>),
-	Exceeded(Bound, Stats, End<M>),
+	/// A bound passed, with the states admitted at each depth.
+	Exceeded(Bound, Stats, Vec<usize>, End<M>),
 	Found(End<M>),
 }
 
@@ -1103,9 +1133,10 @@ impl<M: Machine> Search<M> {
 			(Self::Broken(rule, stats, end), Self::Broken(other_rule, other_stats, other_end)) => {
 				rule == other_rule && stats == other_stats && end.same(other_end)
 			}
-			(Self::Exceeded(bound, stats, end), Self::Exceeded(other_bound, other_stats, other_end)) => {
-				bound == other_bound && stats == other_stats && end.same(other_end)
-			}
+			(
+				Self::Exceeded(bound, stats, levels, end),
+				Self::Exceeded(other_bound, other_stats, other_levels, other_end),
+			) => bound == other_bound && stats == other_stats && levels == other_levels && end.same(other_end),
 			_ => false,
 		}
 	}
@@ -1209,6 +1240,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 		generated: 0,
 		depth: 0,
 		queue: 1,
+		refused: 0,
 	};
 	let root = || End {
 		index: 0,
@@ -1223,7 +1255,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			queue: 0,
 			..stats
 		};
-		return Search::Exceeded(Bound::States(0), empty, root());
+		return Search::Exceeded(Bound::States(0), empty, vec![0], root());
 	}
 	if rules && let Err(rule) = init.invariant() {
 		return Search::Broken(rule, stats, root());
@@ -1237,6 +1269,9 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	let mut out = Vec::new();
 	// The index of the first state a level deeper than the one being expanded.
 	let mut level_end = 1;
+	// The states admitted at each depth up to the one being expanded, each counted once its
+	// level's first state is expanded, so every state of the level above was.
+	let mut levels = vec![1];
 	// A rule broken by a step out of this level, reported once the level's quiet states and
 	// goals, whose traces are a step shorter, are checked.
 	let mut deeper: Option<(&'static str, End<M>)> = None;
@@ -1254,6 +1289,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 				return Search::Done(stats);
 			}
 			stats.depth += 1;
+			levels.push(stats.distinct - level_end);
 			level_end = stats.distinct;
 		}
 		record.expand(&state);
@@ -1276,6 +1312,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 					*next == state && out.is_empty(),
 					"`step` refused {event:?} but changed the machine or its outputs"
 				);
+				stats.refused += 1;
 				continue;
 			}
 			quiet = false;
@@ -1374,7 +1411,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 		return Search::Broken(rule, stats, end);
 	}
 	match passed {
-		Some((bound, _, end)) => Search::Exceeded(bound, stats, end),
+		Some((bound, _, end)) => Search::Exceeded(bound, stats, levels, end),
 		None => Search::Done(stats),
 	}
 }
@@ -1388,9 +1425,10 @@ fn verdict<M: Explore>(init: &M, nodes: &[Node], search: Search<M>) -> Result<St
 			trace: trace(init, nodes, end),
 			cycle: None,
 		})),
-		Search::Exceeded(bound, stats, end) => Err(Error::Exceeded(Exceeded {
+		Search::Exceeded(bound, stats, levels, end) => Err(Error::Exceeded(Exceeded {
 			bound,
 			stats,
+			levels,
 			trace: trace(init, nodes, end),
 		})),
 		Search::Found(_) => unreachable!("nothing to find"),
@@ -1716,6 +1754,8 @@ mod tests {
 				generated: 5,
 				depth: 3,
 				queue: 2,
+				// Each state is offered all 8 nodes and steps to its own edges' alone.
+				refused: 5 * 8 - 5,
 			}
 		);
 	}
@@ -1844,7 +1884,16 @@ mod tests {
 			};
 			assert_eq!(exceeded.bound, bound);
 			assert_eq!(exceeded.stats.distinct, distinct);
+			assert_eq!(exceeded.stats.refused, 4 * 8 - 5);
+			assert_eq!(exceeded.levels, [1, 2, 1]);
 			assert_eq!(path(&exceeded.trace), [1, 3, 4]);
+			let text = exceeded.to_string();
+			assert!(
+				text.starts_with(&format!(
+					"{bound:?} exceeded after 4 distinct states, per depth [1, 2, 1], 27 offered events refused, reaching:\n"
+				)),
+				"{text}"
+			);
 		}
 		let Err(Error::Exceeded(exceeded)) = diamond().max_states(0).check() else {
 			panic!("expected the initial state past the bound");
@@ -1855,8 +1904,14 @@ mod tests {
 			generated: 0,
 			depth: 0,
 			queue: 0,
+			refused: 0,
 		};
-		assert_eq!(exceeded.stats, empty);
+		assert_eq!((exceeded.stats, &exceeded.levels[..]), (empty, &[0][..]));
+		assert!(
+			exceeded
+				.to_string()
+				.starts_with("States(0) exceeded after 0 distinct states, per depth [0], reaching:")
+		);
 		let Err(exceeded) = diamond().max_states(0).find(|_, _| true) else {
 			panic!("expected the initial state past the bound");
 		};
@@ -2031,7 +2086,13 @@ mod tests {
 			Err(Error::Violation(violation)) => format!("{} {:?}", violation.rule, steps(&violation.trace)),
 			Err(Error::Uncovered(_)) => unreachable!(),
 			Err(Error::Exceeded(exceeded)) => {
-				format!("{:?} {:?} {:?}", exceeded.bound, exceeded.stats, steps(&exceeded.trace))
+				format!(
+					"{:?} {:?} {:?} {:?}",
+					exceeded.bound,
+					exceeded.stats,
+					exceeded.levels,
+					steps(&exceeded.trace)
+				)
 			}
 		}
 	}
@@ -2125,7 +2186,10 @@ mod tests {
 	/// the largest level on several threads.
 	fn parity(result: Result<Stats, Error<Net>>) -> String {
 		match result {
-			Ok(stats) => format!("pass {} {} {}", stats.distinct, stats.generated, stats.depth),
+			Ok(stats) => format!(
+				"pass {} {} {} {}",
+				stats.distinct, stats.generated, stats.depth, stats.refused
+			),
 			result => outcome(result),
 		}
 	}
@@ -2292,8 +2356,8 @@ mod tests {
 				};
 				let stats = many(u16::MAX).check().unwrap();
 				assert_eq!(
-					(stats.distinct, stats.generated, stats.depth),
-					(one.distinct, one.generated, one.depth)
+					(stats.distinct, stats.generated, stats.depth, stats.refused),
+					(one.distinct, one.generated, one.depth, one.refused)
 				);
 				assert_eq!(trace(many(40).check()), expected);
 				let found = many(u16::MAX).find(|c, _| c.n == [11, 10, 9, 8]).unwrap().unwrap();
@@ -2310,6 +2374,7 @@ mod tests {
 			panic!("expected the state bound exceeded");
 		};
 		assert_eq!(many.stats, expected.stats);
+		assert_eq!(many.levels, expected.levels);
 		assert_eq!(many.trace.events, expected.trace.events);
 	}
 

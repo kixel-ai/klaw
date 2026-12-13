@@ -192,12 +192,25 @@ impl Order {
 			let admitted = 1 + parents.iter().filter(|&&parent| parent <= expanded).count();
 			admitted.min(count) - (expanded + 1)
 		});
+		let generated = admitted.iter().map(|&node| graph.out(node).count()).sum();
 		Stats {
 			distinct: count,
-			generated: admitted.iter().map(|&node| graph.out(node).count()).sum(),
+			generated,
 			depth: self.depth(admitted[count - 1]),
 			queue: waiting.fold(1, usize::max),
+			// Every admitted node is offered every edge, and refuses those leaving another node.
+			refused: count * graph.edges.len() - generated,
 		}
+	}
+
+	/// The nodes of the first `count` at each distance, through the farthest.
+	fn levels(&self, count: usize) -> Vec<usize> {
+		let admitted = &self.nodes[..count];
+		let mut levels = vec![0; self.depth(admitted[count - 1]) + 1];
+		for &node in admitted {
+			levels[self.depth(node)] += 1;
+		}
+		levels
 	}
 
 	/// The most nodes at one distance, which a passing search on several threads reports as
@@ -271,10 +284,12 @@ enum Expected {
 		len: usize,
 	},
 	Unreachable,
-	/// Exactly this bound, these counts, and this path to the first node past the bound.
+	/// Exactly this bound, these counts and levels, and this path to the first node past the
+	/// bound.
 	Exceeded {
 		bound: Bound,
 		stats: Stats,
+		levels: Vec<usize>,
 		events: Vec<usize>,
 	},
 }
@@ -288,7 +303,9 @@ fn nothing_admitted() -> Expected {
 			generated: 0,
 			depth: 0,
 			queue: 0,
+			refused: 0,
 		},
+		levels: vec![0],
 		events: Vec::new(),
 	}
 }
@@ -297,6 +314,7 @@ fn exceeded(graph: &Graph, order: &Order, count: usize, past: Past) -> Expected 
 	Expected::Exceeded {
 		bound: past.bound,
 		stats: order.stats(graph, count),
+		levels: order.levels(count),
 		events: past.events,
 	}
 }
@@ -406,8 +424,8 @@ impl fmt::Debug for Got {
 			Self::Unreachable => write!(f, "unreachable"),
 			Self::Exceeded(exceeded) => write!(
 				f,
-				"{:?} {:?} {:?}",
-				exceeded.bound, exceeded.stats, exceeded.trace.events
+				"{:?} {:?} {:?} {:?}",
+				exceeded.bound, exceeded.stats, exceeded.levels, exceeded.trace.events
 			),
 		}
 	}
@@ -455,8 +473,19 @@ fn compare(graph: &Graph, expected: &Expected, got: Got, threaded: bool) {
 			assert!(graph.goal(at, graph.stuck(at)), "the goal does not hold at {at}");
 		}
 		(Expected::Unreachable, Got::Unreachable) => {}
-		(Expected::Exceeded { bound, stats, events }, Got::Exceeded(got)) => {
-			assert_eq!((got.bound, got.stats, &got.trace.events), (*bound, *stats, events));
+		(
+			Expected::Exceeded {
+				bound,
+				stats,
+				levels,
+				events,
+			},
+			Got::Exceeded(got),
+		) => {
+			assert_eq!(
+				(got.bound, got.stats, &got.levels, &got.trace.events),
+				(*bound, *stats, levels, events)
+			);
 			walk(graph, &got.trace);
 		}
 		_ => panic!("got {got:?}"),
@@ -570,6 +599,11 @@ fn safety_verdicts_match_tiny_graphs() {
 					let Some(threads) = threads else {
 						compare(&graph, &check, Got::check(one().check()), false);
 						compare(&graph, &find, Got::find(one().find(goal)), false);
+						// Keyed by node alone, as states already are, so a canonical search
+						// reports the same.
+						let canonical = || one().canonical(|walk: &Walk| walk.at);
+						compare(&graph, &check, Got::check(canonical().check()), false);
+						compare(&graph, &find, Got::find(canonical().find(goal)), false);
 						return;
 					};
 					let many = || Checker {
@@ -695,7 +729,11 @@ fn coverage_matches_offer_order() {
 					}
 					Err(e) => panic!("{e}"),
 				};
-				assert_eq!(stats.distinct, order.nodes.len());
+				let want = order.stats(&graph, order.nodes.len());
+				assert_eq!(
+					(stats.distinct, stats.generated, stats.depth, stats.refused),
+					(want.distinct, want.generated, want.depth, want.refused)
+				);
 				assert_eq!(witnesses.len() + missing.len(), expected.len());
 				for (w, (name, node)) in witnesses
 					.iter()

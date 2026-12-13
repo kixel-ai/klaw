@@ -458,6 +458,8 @@ fn live_stops_at_a_bound() {
 	};
 	assert_eq!(exceeded.bound, crate::Bound::States(2));
 	assert_eq!(exceeded.trace.events.len(), 2);
+	// Nodes 0 and 1, each offered all three steps and taking its own alone.
+	assert_eq!((exceeded.stats.refused, &exceeded.levels[..]), (2 * 2, &[1, 1][..]));
 }
 
 /// Random graphs of up to six nodes, every property kind, against [`oracle`].
@@ -545,6 +547,7 @@ fn coverage_uses_the_live_graph_after_checking_properties() {
 	let reached = Prop::Eventually(0b100).property();
 	let report = ring().exact().live(&[reached]).unwrap();
 	assert_eq!(report.witness("two").unwrap().events, [0, 1]);
+	assert_eq!((report.stats.generated, report.stats.refused), (3, 3 * 3 - 3));
 	let missing = || ring().cover("never", |_, _| false);
 	assert!(matches!(
 		missing().live(&[Prop::Eventually(0).property()]),

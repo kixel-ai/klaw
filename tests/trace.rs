@@ -84,6 +84,10 @@ fn bounded(depth: usize, by_states: bool) -> usize {
 	} else {
 		checker.max_depth(depth)
 	};
+	#[expect(
+		clippy::result_large_err,
+		reason = "the error holds the model inline and is matched at once, as a caller's would be"
+	)]
 	let (bytes, result) = peak(|| checker.check());
 	let Err(Error::Exceeded(exceeded)) = result else {
 		panic!("expected the bound exceeded");

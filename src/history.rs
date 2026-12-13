@@ -321,6 +321,7 @@ fn search<H: History>(
 		generated: 0,
 		depth: 0,
 		queue: usize::from(depth > 0),
+		refused: 0,
 	};
 	let mut nodes: Vec<Node<H::Event>> = Vec::new();
 	// The indices of the histories one event shorter than those being built.
@@ -348,7 +349,9 @@ fn search<H: History>(
 					continue;
 				}
 				path.push(event.clone());
-				if let Ok(observation) = model.replay(&path) {
+				let replayed = model.replay(&path);
+				stats.refused += usize::from(replayed.is_err());
+				if let Ok(observation) = replayed {
 					enabled = true;
 					stats.distinct += 1;
 					stats.generated += 1;
