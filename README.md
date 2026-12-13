@@ -21,6 +21,50 @@ counterexample into a regression test. Report bounds, assumptions,
 and what the model leaves unchecked.
 ```
 
+## Three calls break MoQ’s group spans
+
+[Media over QUIC](https://github.com/moq-dev/moq) promises that no group starts inside a finished
+group’s span (`StartOutsideSpans`). klaw replayed histories, shortest first, through MoQ’s
+production `track::Producer` and `group::Producer` until one broke it:
+
+1. `append_group(1)`: group 0 starts at 1 ms.
+2. `append_group(2)`: group 1 starts at 2 ms.
+3. `finish_at(3)` on group 0: its span `[1, 3)` now covers group 1’s start.
+
+The producers accept all three, since they never check a finished span against the other groups’
+starts. klaw found it in 0.8 ms and 215 replays. The model calls the shipped code directly:
+
+```rust
+impl klaw::History for Spans {
+    type Event = Op; // Append(time), Frame(group, time), Finish(group, end), ...
+    type Observation = Vec<Span>;
+
+    fn events(&self, history: &[Op], out: &mut Vec<Op>) { /* every call at 1, 2 and 3 ms */ }
+
+    // Replay on a fresh moq-net track. A call the producer refuses is Disabled.
+    fn replay(&self, history: &[Op]) -> Result<Vec<Span>, klaw::Disabled> { /* ... */ }
+
+    fn invariant(&self, spans: &Vec<Span>) -> Result<(), &'static str> {
+        for a in spans {
+            for b in spans {
+                if a.end.is_some_and(|end| a.start < b.start && b.start < end) {
+                    return Err("StartOutsideSpans");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+let trace = klaw::history(Spans, 3)
+    .find(|model, spans| model.invariant(spans) == Err("StartOutsideSpans"))?;
+// [Append(1), Append(2), Finish(0, 3)]
+```
+
+The bug is still open: MoQ’s [`spans_overlap` test](https://github.com/moq-dev/moq/blob/ae16402742ed6fe9f20861206204f97150efe1da/rs/moq-net/src/model/spans_model.rs#L210-L222) pins this trace until
+[the producers refuse it](https://github.com/moq-dev/moq/blob/ae16402742ed6fe9f20861206204f97150efe1da/quest/0.22.0/group-span-overlap.md).
+[Reproduce the search](bench/history-baseline/README.md#reproduce).
+
 ## Catch bugs your tests miss
 
 Some bugs only show up when events happen in just the wrong order.
@@ -33,7 +77,7 @@ With klaw, you don’t have to guess which order that is.
 - **Reproduce rare bugs.** Get the shortest sequence of events that breaks a safety rule.
   Replay it to see what went wrong and verify your fix.
 
-## 100x faster than TLC, same results
+## 100x faster than TLC, matching state count
 
 Both checkers passed MoQ’s SendCreditStreams safety check and counted **296,373 distinct states**.
 klaw used **under 0.5%** of TLC’s peak memory.
