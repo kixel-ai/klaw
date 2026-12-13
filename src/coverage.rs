@@ -71,6 +71,10 @@ impl<P: ?Sized> Goals<P> {
 		self
 	}
 
+	pub(crate) fn answers(&self, evaluate: impl Fn(&P) -> bool) -> Vec<(&'static str, bool)> {
+		self.0.iter().map(|(name, p)| (*name, evaluate(p))).collect()
+	}
+
 	pub(crate) fn hits<T>(&self) -> Vec<Option<T>> {
 		self.0.iter().map(|_| None).collect()
 	}
@@ -131,6 +135,7 @@ impl<M, S, C, G> Checker<M, S, C, G> {
 			init: self.init,
 			bounds: self.bounds,
 			exact: self.exact,
+			audit: self.audit,
 			searches: self.searches,
 			canonical: self.canonical,
 		}
@@ -171,6 +176,7 @@ impl<M: Explore, S, C: Canonical<M>> Checker<M, S, C, StateGoals<'_, M>> {
 		&self,
 		run: impl FnOnce(&Observer<'_, M>) -> Result<Stats, Error<M>>,
 	) -> Result<Coverage<Trace<M>>, Error<M>> {
+		self.validate(true, |s, q| self.goals.answers(|p| p(s, q)));
 		// Even parallel workers finish a whole level before any deeper state is expanded.
 		let depths: Vec<_> = self.goals.0.iter().map(|_| OnceLock::new()).collect();
 		let goals = &self.goals;
@@ -240,6 +246,7 @@ impl<M: Fair> Checker<M, Full, Identity, StateGoals<'_, M>> {
 	///
 	/// As for plain [`live`](Checker::live).
 	pub fn live(self, properties: &[Property<M>]) -> Result<Coverage<Trace<M>>, Error<M>> {
+		self.validate(true, |s, q| self.goals.answers(|p| p(s, q)));
 		let mut hits = self.goals.hits();
 		let (stats, nodes) = self.run_live(properties, |state, quiet, _, index| {
 			self.goals.observe(&mut hits, |pred| {

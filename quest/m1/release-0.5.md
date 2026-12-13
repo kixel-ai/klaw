@@ -9,7 +9,3 @@ Update `skills/klaw/SKILL.md`, [README.md](/README.md), and crate rustdoc to tea
 - Update `skills/klaw/SKILL.md`, `README.md`, and `src/lib.rs` / `src/history.rs` docs and examples to cover the new 0.5.0 verification workflow (`.cover()` witnesses, `.audit()` during model development, `History::quiet`, and `Exceeded::levels` / `Stats::refused`).
 - Bump `version` in `Cargo.toml` (and `Cargo.lock`) from `0.4.1` to `0.5.0` (semver minor break for pre-1.0 `history::Error` unification and API additions).
 - Verify `just ci` passes and confirm `.github/workflows/release.yml` publishes `0.5.0` after merging to `main` (per [CONTRIBUTING.md](/CONTRIBUTING.md), `release.yml` publishes automatically whenever `main` carries an unpublished version).
-
-## Required
-
-- [Add opt-in .audit() runtime model contract validation](/quest/m1/model-audit.md) - included in 0.5.0

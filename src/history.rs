@@ -1,5 +1,5 @@
 //! Exact bounded history search: every accepted event sequence up to a depth, each replayed
-//! once from scratch (a terminal one twice when checked), in a breadth-first tree with no
+//! by default once from scratch (a terminal one twice when checked), in a breadth-first tree with no
 //! state matching.
 
 use std::fmt;
@@ -16,7 +16,7 @@ use crate::{Coverage, Disabled, Goals, Stats, Uncovered};
 /// where states recur, by shared states or cycles, or for transition rules and liveness.
 ///
 /// The search assumes [`events`](History::events) and [`replay`](History::replay) are
-/// deterministic: it replays each history once, and only replays a history again to check
+/// deterministic. Without [audit](Histories::audit), it replays each history once, and only replays a history again to check
 /// its [quiet rule](History::quiet), panicking if that replay is refused.
 pub trait History {
 	/// What the environment offers. The search compares a history's offers to evaluate equal
@@ -41,7 +41,7 @@ pub trait History {
 
 	/// Check a history shorter than the depth that no event extends, naming the rule it breaks,
 	/// or `Ok(())` where it may legitimately end there. Like
-	/// [`Explore::quiet`](crate::Explore::quiet), it defaults to `"Deadlock"`. Only these terminal
+	/// [`Explore::quiet`](crate::Explore::quiet), it defaults to `"Deadlock"`. Without [audit](Histories::audit), only these terminal
 	/// histories are replayed a second time, to observe them for this rule.
 	fn quiet(&self, _observation: &Self::Observation) -> Result<(), &'static str> {
 		Err("Deadlock")
@@ -114,6 +114,7 @@ pub trait History {
 pub fn history<H: History>(model: H, depth: usize) -> Histories<H> {
 	Histories {
 		model,
+		audit: false,
 		depth,
 		goals: (),
 	}
@@ -124,12 +125,23 @@ pub fn history<H: History>(model: H, depth: usize) -> Histories<H> {
 pub struct Histories<H, G = ()> {
 	goals: G,
 	model: H,
+	audit: bool,
 	depth: usize,
 }
 
 type HistoryGoals<'a, H> = Goals<dyn Fn(&H, &<H as History>::Observation) -> bool + 'a>;
 
 impl<H: History, G> Histories<H, G> {
+	/// Repeat offers and replays, comparing acceptance and observable rule or goal
+	/// results. Differences invisible to those predicates cannot be detected.
+	///
+	/// # Panics
+	///
+	/// If the repeated evaluations disagree.
+	pub fn audit(self) -> Self {
+		Self { audit: true, ..self }
+	}
+
 	/// Require a shortest accepted history whose observation satisfies the predicate.
 	///
 	/// # Panics
@@ -145,15 +157,22 @@ impl<H: History, G> Histories<H, G> {
 	{
 		Histories {
 			model: self.model,
+			audit: self.audit,
 			depth: self.depth,
 			goals: self.goals.into().add(name, Box::new(pred)),
 		}
 	}
 
-	fn run(&self, observe: impl FnMut(&[H::Event], &H::Observation)) -> Result<Stats, Error<H::Event>> {
+	fn run(
+		&self,
+		goals: impl Fn(&H::Observation) -> Vec<(&'static str, bool)>,
+		observe: impl FnMut(&[H::Event], &H::Observation),
+	) -> Result<Stats, Error<H::Event>> {
 		match search(
 			&self.model,
 			self.depth,
+			self.audit,
+			goals,
 			None::<fn(&H, &H::Observation) -> bool>,
 			observe,
 		) {
@@ -174,10 +193,13 @@ impl<H: History> Histories<H, HistoryGoals<'_, H>> {
 	/// As for plain [`check`](Histories::check).
 	pub fn check(self) -> Result<Coverage<Vec<H::Event>>, Error<H::Event>> {
 		let mut hits = self.goals.hits();
-		let stats = self.run(|path, observation| {
-			self.goals
-				.observe(&mut hits, |pred| pred(&self.model, observation).then(|| path.to_vec()))
-		})?;
+		let stats = self.run(
+			|o| self.goals.answers(|p| p(&self.model, o)),
+			|path, observation| {
+				self.goals
+					.observe(&mut hits, |pred| pred(&self.model, observation).then(|| path.to_vec()))
+			},
+		)?;
 		self.goals.finish(stats, hits).map_err(Error::Uncovered)
 	}
 }
@@ -218,7 +240,7 @@ impl<H: History> Histories<H> {
 	/// If the empty history does not replay, since that model has no history to check, if a
 	/// terminal history refuses its second replay, or past 2^32 histories kept to extend.
 	pub fn check(self) -> Result<Stats, Error<H::Event>> {
-		self.run(|_, _| {})
+		self.run(|_| Vec::new(), |_, _| {})
 	}
 
 	/// A shortest accepted history with at most the depth's events whose observation `goal`
@@ -232,7 +254,14 @@ impl<H: History> Histories<H> {
 	///
 	/// As [`check`](Histories::check).
 	pub fn find(self, goal: impl Fn(&H, &H::Observation) -> bool) -> Result<Vec<H::Event>, Unreached> {
-		match search(&self.model, self.depth, Some(goal), |_, _| {}) {
+		match search(
+			&self.model,
+			self.depth,
+			self.audit,
+			|_| Vec::new(),
+			Some(goal),
+			|_, _| {},
+		) {
 			Outcome::Complete(stats) => Err(Unreached { stats }),
 			Outcome::Found(events) => Ok(events),
 			Outcome::Broken(..) => unreachable!("rules are not checked"),
@@ -305,9 +334,43 @@ struct Node<E> {
 fn search<H: History>(
 	model: &H,
 	depth: usize,
+	audit: bool,
+	goals: impl Fn(&H::Observation) -> Vec<(&'static str, bool)>,
 	goal: Option<impl Fn(&H, &H::Observation) -> bool>,
 	mut observe: impl FnMut(&[H::Event], &H::Observation),
 ) -> Outcome<H::Event> {
+	// Drop each observation before replaying again. An observation can own the
+	// production object itself and need not support equality or formatting.
+	let replay = |path: &[H::Event], terminal: bool| {
+		if !audit {
+			return model.replay(path);
+		}
+		let inspect = |o: &H::Observation| {
+			if terminal {
+				(Some(model.quiet(o)), Vec::new())
+			} else if let Some(goal) = &goal {
+				(None, vec![("find", goal(model, o))])
+			} else {
+				let rule = model.invariant(o);
+				(Some(rule), if rule.is_ok() { goals(o) } else { Vec::new() })
+			}
+		};
+		let first = model.replay(path).as_ref().map(inspect).map_err(|_| Disabled);
+		let second = model.replay(path);
+		let operation = if terminal {
+			"quiet"
+		} else if goal.is_some() {
+			"find"
+		} else {
+			"invariant/cover"
+		};
+		assert_eq!(
+			first,
+			second.as_ref().map(inspect).map_err(|_| Disabled),
+			"replay/{operation} after {path:?}"
+		);
+		second
+	};
 	// Checks one replayed history, which `path` holds, returning a verdict if it ends the search.
 	let mut judge = |path: &Vec<H::Event>, observation: &H::Observation| match &goal {
 		Some(goal) => goal(model, observation).then(|| Outcome::Found(path.clone())),
@@ -321,7 +384,7 @@ fn search<H: History>(
 	};
 
 	let mut path = Vec::new();
-	let Ok(observation) = model.replay(&path) else {
+	let Ok(observation) = replay(&path, false) else {
 		panic!("the empty history is disabled: a history model must accept it");
 	};
 	if let Some(outcome) = judge(&path, &observation) {
@@ -356,13 +419,18 @@ fn search<H: History>(
 			path.reverse();
 			events.clear();
 			model.events(&path, &mut events);
+			if audit {
+				let mut again = Vec::new();
+				model.events(&path, &mut again);
+				assert_eq!(events, again, "events after {path:?}");
+			}
 			let mut enabled = false;
 			for (position, event) in events.iter().enumerate() {
 				if events[..position].contains(event) {
 					continue;
 				}
 				path.push(event.clone());
-				let replayed = model.replay(&path);
+				let replayed = replay(&path, false);
 				stats.refused += usize::from(replayed.is_err());
 				if let Ok(observation) = replayed {
 					enabled = true;
@@ -395,7 +463,7 @@ fn search<H: History>(
 			}
 			if !enabled && goal.is_none() {
 				// Only terminal histories pay this second replay, so nothing else is stored.
-				let Ok(observation) = model.replay(&path) else {
+				let Ok(observation) = replay(&path, true) else {
 					panic!("an accepted history no longer replays: replay must be deterministic");
 				};
 				if let Err(rule) = model.quiet(&observation) {
