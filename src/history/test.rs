@@ -1262,3 +1262,27 @@ fn duplicate_goals_fail_at_registration() {
 		.cover("same", |_, _| true)
 		.cover("same", |_, _| false);
 }
+
+#[test]
+fn error_accessors_distinguish_broken_rules_from_uncovered_goals() {
+	// Broken rule: `broken`, `into_broken`, and `rule` return the broken rule and history.
+	let err = history(Fork, 2).check().unwrap_err();
+	assert_eq!(err.rule(), Some("Bad"));
+	assert_ne!(err.rule(), Some("Other"));
+	assert_eq!(err.broken().unwrap().rule, "Bad");
+	assert_eq!(err.broken().unwrap().events, [1, 2]);
+	let owned = err.into_broken().unwrap();
+	assert_eq!(owned.rule, "Bad");
+	assert_eq!(owned.events, [1, 2]);
+
+	// Passing check: negative control sees no broken rule.
+	let ok = history(Fork, 1).check();
+	assert_eq!(ok.as_ref().err().and_then(super::Error::rule), None);
+
+	// Uncovered goals: not a broken rule, so accessors return `None`.
+	let uncovered = history(Fork, 1).cover("never", |_, _| false).check().unwrap_err();
+	assert!(matches!(uncovered, super::Error::Uncovered(_)));
+	assert_eq!(uncovered.rule(), None);
+	assert!(uncovered.broken().is_none());
+	assert!(uncovered.into_broken().is_none());
+}

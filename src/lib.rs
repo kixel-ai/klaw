@@ -420,6 +420,31 @@ pub enum Error<M: Machine> {
 	Uncovered(Uncovered<Trace<M>>),
 }
 
+impl<M: Machine> Error<M> {
+	/// The broken rule or property, or `None` if the search exceeded a bound or missed goals.
+	pub fn violation(&self) -> Option<&Violation<M>> {
+		match self {
+			Self::Violation(violation) => Some(violation),
+			Self::Exceeded(_) | Self::Uncovered(_) => None,
+		}
+	}
+
+	/// Consume the error into its broken rule or property, or `None` if it exceeded a bound or
+	/// missed goals.
+	pub fn into_violation(self) -> Option<Violation<M>> {
+		match self {
+			Self::Violation(violation) => Some(violation),
+			Self::Exceeded(_) | Self::Uncovered(_) => None,
+		}
+	}
+
+	/// The broken rule's or [property's](Property) name, or `None` if the search exceeded a
+	/// bound or missed goals.
+	pub fn rule(&self) -> Option<&'static str> {
+		self.violation().map(|violation| violation.rule)
+	}
+}
+
 impl<M: Machine + fmt::Debug> fmt::Debug for Error<M> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
@@ -2950,5 +2975,81 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn error_accessors_distinguish_violations_from_other_failures() {
+		// Safety violation: `violation`, `into_violation`, and `rule` return the broken rule.
+		let err = checker(Relay::new(Bug::Invariant)).check().unwrap_err();
+		assert_eq!(err.rule(), Some("AtMostTwo"));
+		assert_ne!(err.rule(), Some("NoChurn"));
+		let borrowed_len = err.violation().unwrap().trace.events.len();
+		assert_eq!(err.violation().unwrap().rule, "AtMostTwo");
+		let owned = err.into_violation().unwrap();
+		assert_eq!(owned.rule, "AtMostTwo");
+		assert_eq!(owned.trace.events.len(), borrowed_len);
+
+		// Liveness violation: `rule` and `violation` expose the broken property and its lasso.
+		#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+		struct Stuck(bool);
+		impl Machine for Stuck {
+			type Event = ();
+			type Output = ();
+			fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+				if self.0 { Err(Disabled) } else { Ok(()) }
+			}
+		}
+		impl Explore for Stuck {
+			fn events(&self, out: &mut Vec<()>) {
+				out.push(());
+			}
+			fn quiet(&self) -> Result<(), &'static str> {
+				Ok(())
+			}
+		}
+		impl Fair for Stuck {
+			type Class = ();
+			fn fairness(&self, (): &()) -> Option<()> {
+				None
+			}
+			fn strong((): &()) -> bool {
+				false
+			}
+		}
+		let reaches_done = Property::eventually("ReachesDone", |s: &Stuck| s.0);
+		let live_err = checker(Stuck(false)).live(&[reaches_done]).unwrap_err();
+		assert_eq!(live_err.rule(), Some("ReachesDone"));
+		assert_ne!(live_err.rule(), Some("OtherProperty"));
+		assert!(live_err.violation().unwrap().cycle.is_some());
+		let live_owned = live_err.into_violation().unwrap();
+		assert_eq!(live_owned.rule, "ReachesDone");
+		assert!(live_owned.cycle.is_some());
+
+		// Passing search: negative control fails because there is no error or rule.
+		let ok = checker(Relay::new(Bug::None)).check();
+		assert_eq!(ok.as_ref().err().and_then(Error::rule), None);
+
+		// Exceeded bound: not a violation, so accessors return `None` on both `check` and `live`.
+		let exceeded = checker(Relay::new(Bug::Invariant)).max_states(1).check().unwrap_err();
+		assert!(matches!(exceeded, Error::Exceeded(_)));
+		assert_eq!(exceeded.rule(), None);
+		assert!(exceeded.violation().is_none());
+		assert!(exceeded.into_violation().is_none());
+
+		let live_exceeded = checker(Stuck(false))
+			.max_states(0)
+			.live(&[Property::eventually("ReachesDone", |s: &Stuck| s.0)])
+			.unwrap_err();
+		assert!(matches!(live_exceeded, Error::Exceeded(_)));
+		assert_eq!(live_exceeded.rule(), None);
+		assert!(live_exceeded.violation().is_none());
+		assert!(live_exceeded.into_violation().is_none());
+
+		// Uncovered goals: not a violation, so accessors return `None`.
+		let uncovered = checker(Stuck(true)).cover("never", |_, _| false).check().unwrap_err();
+		assert!(matches!(uncovered, Error::Uncovered(_)));
+		assert_eq!(uncovered.rule(), None);
+		assert!(uncovered.violation().is_none());
+		assert!(uncovered.into_violation().is_none());
 	}
 }

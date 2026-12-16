@@ -256,6 +256,29 @@ pub enum Error<E> {
 	Uncovered(Uncovered<Vec<E>>),
 }
 
+impl<E> Error<E> {
+	/// The broken rule and its history, or `None` if the search missed goals.
+	pub fn broken(&self) -> Option<&Broken<E>> {
+		match self {
+			Self::Broken(broken) => Some(broken),
+			Self::Uncovered(_) => None,
+		}
+	}
+
+	/// Consume the error into its broken rule and history, or `None` if the search missed goals.
+	pub fn into_broken(self) -> Option<Broken<E>> {
+		match self {
+			Self::Broken(broken) => Some(broken),
+			Self::Uncovered(_) => None,
+		}
+	}
+
+	/// The broken rule's name, or `None` if the search missed goals.
+	pub fn rule(&self) -> Option<&'static str> {
+		self.broken().map(|broken| broken.rule)
+	}
+}
+
 impl<E: fmt::Debug> fmt::Display for Error<E> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
