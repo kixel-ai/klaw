@@ -16,16 +16,22 @@ For each rule, in order of how much a violation would cost in production:
 1. **Name the rule** in one sentence against production behavior, such as "the reader is never owed a group the writer
    dropped". Skip rules the type system already enforces; an example-based test covers a few orders, not every one.
 2. **Pick a mode** (below) and build the model in the production crate's tests, calling the shipped functions. Add
-   klaw with `cargo add --dev klaw`. Never reimplement the logic under test in the model.
+   klaw with `cargo add --dev klaw`. Never reimplement the logic under test in the model. For `pub(super)` internals,
+   wire the test via `#[cfg(test)] #[path = "..."] mod ...` inside the module; for a production type that only lacks
+   derives for `Machine`, adding `#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]` is preferable to copying it.
 3. **Prove reachability.** For every precondition the rule depends on, register a named goal with
    `.cover(name, predicate)` and run `.check()`, so the same pass that checks the rules also requires a shortest witness
-   for each goal. A rule whose precondition no state reaches passes vacuously. Use `find` for a one-off witness.
+   for each goal. Inspect each witness trace to confirm it exercises the real interleaving rather than trivial setup. A
+   rule whose precondition no state reaches passes vacuously. Use `find` for a one-off witness.
 4. **Audit the model.** Add `.audit()` to the search while developing (see Keep the model sound), and fix every panic
    before trusting a verdict.
 5. **Run a negative control.** Break the code or the environment on purpose (drop a check, flip a comparison, skip an
-   ack) and confirm the check fails with the expected rule. Revert it afterwards.
-6. **Check.** On a violation, replay the trace against production code, fix the root cause, and keep the trace as a
-   plain `#[test]` regression that steps the same events.
+   ack) and confirm the check fails with the expected rule. A surviving mutant can mean the rule itself is too loose,
+   not only that the model missed the path. Revert it afterwards.
+6. **Check.** On a violation, first check whether an outer layer (protocol, type, or caller contract) makes that
+   sequence impossible; if so, encode it as a named `Disabled`-gated assumption with a negative control removing it.
+   Otherwise replay the trace against production code, fix the root cause, and keep the trace as a plain `#[test]`
+   regression that steps the same events.
 7. **Report** each rule's verdict with its bounds, assumptions, and what stays unchecked (see Report).
 
 ## Pick a mode
@@ -37,6 +43,9 @@ For each rule, in order of how much a violation would cost in production:
   hashed, such as an object owning I/O handles or async state. Each history replays from scratch with no state
   matching, so cost grows exponentially with depth and a pass covers only histories up to `depth`.
   See [`examples/history.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/history.rs).
+- **Poll async futures** (`klaw::history` + `klaw::tasks::Tasks`) when checking real `Future`s and `Waker`s for
+  cancel-safety, poll-order races, or lost wakeups with zero async runtime dependencies (see Async & futures and
+  [`examples/async_tasks.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs)).
 
 ## Explore states
 
@@ -57,23 +66,31 @@ For each rule, in order of how much a violation would cost in production:
   `.check()` then returns `Coverage` (`stats` and a shortest `Trace` per goal, read with `.witness(name)`) or
   `Error::Uncovered` (`missing` and `reached`) when a complete pass missed one. A `Violation` or `Exceeded` takes
   precedence over missing goals, so a goal missed only because a bound stopped the search is never reported as
-  unreachable.
+  unreachable. Avoid storing extra ghost booleans in the `Machine` state just for `.cover` goals — they multiply the
+  reachable state space.
 
 ## Replay histories
 
 - `History::events(history, observation, out)` receives what `replay(history)` observed and offers the events that may
   extend it; `replay(history)` rebuilds the production object from scratch, applies every event, and returns an
-  `Observation`, or `Err(Disabled)` where the last event cannot happen. The empty history must replay.
+  `Observation`, or `Err(Disabled)` where the last event cannot happen. The empty history must replay. Use
+  `observation` to filter out disabled events up front: unlike state exploration, every refused history replay pays a
+  full prefix replay.
 - `invariant(observation)` checks the result. `history(model, depth).check()` returns `Stats` or
   `history::Error::Broken` (`rule` and `events`); `.find(|model, observation| goal)` returns a shortest witness or
   `Unreached`. Its `stats.refused` counts the replays that returned `Disabled`.
 - `History::quiet(observation)` runs on a history shorter than the depth that no event extends and defaults to
   `Err("Deadlock")`; histories reaching the depth are exempt. Override it only to accept the terminal histories that
-  are actually correct, and assert what they may leave undone; never return a blanket `Ok(())`.
+  are actually correct, and assert what they may leave undone; never return a blanket `Ok(())`. Watch for vacuous
+  `quiet` checks: if the bound is too shallow or an event (like retransmit) is always enabled, no history is terminal
+  and `quiet` never runs. Express end-state conservation rules in `invariant` guarded by an "everything done" predicate
+  when possible; `stats.depth < depth` confirms every history terminated within the bound.
 - `.cover(name, |model, observation| goal).check()` requires a shortest witness per named goal while checking rules,
   returning `Coverage` (`.witness(name)` gives the events) or `history::Error::Uncovered`. A terminal history can
   witness a goal. A broken rule, including `quiet`, takes precedence over `Uncovered` for missing goals.
-- Pick the smallest depth that reaches every witness, then one or two deeper, and report it.
+- Pick the smallest depth that reaches every witness, then one or two deeper, and report it. For deeper history runs,
+  run `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo test --release` so searches run much faster while keeping
+  production `debug_assert!` checks live without overriding `.cargo/config.toml` rustflags.
 
 ## Async & futures
 
@@ -87,8 +104,11 @@ expose:
    `History::events` (using the `Observation`), and catch cancel-safety bugs, poll-order races, and lost wakeups with
    zero async runtime dependencies. Check `tasks.is_stuck()` in `invariant` whenever no external event can wake a
    parked task — if `Cancel` is offered for parked tasks, checking only `quiet()` hides lost wakeups because cancelling
-   the stuck task keeps the history non-terminal. Always run a negative control. See
-   [`examples/async_tasks.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs).
+   the stuck task keeps the history non-terminal. When persistent background driver tasks stay parked on I/O (such as a
+   connection loop), a foreground task is stuck only when at least one foreground task remains active, `tasks.ready()`
+   is empty (no task in the entire pool, driver included, is ready), and no external event can wake it; also ensure
+   external events touching task-owned state either run inside or wake the owning task. Always run a negative control.
+   See [`examples/async_tasks.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs).
 3. **Runtime-coupled `async fn` code (e.g. Tokio) inside `History::replay`.** Drive a single-threaded runtime with a
    paused clock and deterministic branch selection (`biased;` in `tokio::select!`), feeding high-level operations and
    delivery/time steps as `Event`s, and run `.audit()` to catch nondeterminism. Explicitly report in the final summary
