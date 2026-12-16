@@ -29,7 +29,6 @@
 			<header class="wrap">
 				<a class="brand" href="/" aria-label="klaw home"><img src="klaw.svg" width="760" height="220" alt="klaw"></a>
 				<nav aria-label="Main">
-					<a href="#moq">MoQ bug</a>
 					<a href="#how">Why klaw</a>
 					<a href="#benchmarks">Benchmarks</a>
 					<a href="https://docs.rs/klaw/">Docs <svg aria-hidden="true"><use href="#external"/></svg></a>
@@ -54,42 +53,6 @@
 				</div>
 			</div>
 		</div>
-		<section class="wrap" id="moq">
-			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>Caught in production Rust</p>
-			<h2>Three calls break <span>MoQ’s</span> group spans.</h2>
-			<p class="intro-text"><a href="https://github.com/moq-dev/moq">Media over QUIC</a> promises that no group starts inside a finished group’s span (<code>StartOutsideSpans</code>). klaw replayed histories, shortest first, through MoQ’s production producers until one broke it.</p>
-			<ol class="trace">
-				<li><p class="step">Step 1</p><h3><code>append_group(1)</code></h3><p>Group 0 starts at 1 ms.</p></li>
-				<li><p class="step">Step 2</p><h3><code>append_group(2)</code></h3><p>Group 1 starts at 2 ms.</p></li>
-				<li class="broken"><p class="step">Step 3 · broken</p><h3><code>finish_at(3)</code></h3><p>Group 0’s span <code>[1, 3)</code> now covers group 1’s start. No producer checks it.</p></li>
-			</ol>
-			<pre><code>impl klaw::History for Spans {
-    type Event = Op; // Append(time), Frame(group, time), Finish(group, end), ...
-    type Observation = Vec&lt;Span&gt;;
-
-    fn events(&amp;self, history: &amp;[Op], spans: &amp;Vec&lt;Span&gt;, out: &amp;mut Vec&lt;Op&gt;) { /* every call at 1, 2 and 3 ms */ }
-
-    // Replay on a fresh moq-net track. A call the producer refuses is Disabled.
-    fn replay(&amp;self, history: &amp;[Op]) -&gt; Result&lt;Vec&lt;Span&gt;, klaw::Disabled&gt; { /* ... */ }
-
-    fn invariant(&amp;self, spans: &amp;Vec&lt;Span&gt;) -&gt; Result&lt;(), &amp;'static str&gt; {
-        for a in spans {
-            for b in spans {
-                if a.end.is_some_and(|end| a.start &lt; b.start &amp;&amp; b.start &lt; end) {
-                    return Err("StartOutsideSpans");
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-let trace = klaw::history(Spans, 3)
-    .find(|model, spans| model.invariant(spans) == Err("StartOutsideSpans"))?;
-// [Append(1), Append(2), Finish(0, 3)] in 0.8 ms and 215 replays</code></pre>
-			<p class="method">The bug is still open: MoQ’s <a href="https://github.com/moq-dev/moq/blob/ae16402742ed6fe9f20861206204f97150efe1da/rs/moq-net/src/model/spans_model.rs#L210-L222"><code>spans_overlap</code> test</a> pins this trace until <a href="https://github.com/moq-dev/moq/blob/ae16402742ed6fe9f20861206204f97150efe1da/quest/0.22.0/group-span-overlap.md">the producers refuse it</a>.</p>
-			<a class="text-link" href="https://github.com/kixel-ai/klaw/tree/main/bench/history-baseline#reproduce">Reproduce the search <svg aria-hidden="true"><use href="#external"/></svg></a>
-		</section>
 		<section class="wrap" id="how">
 			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>Why klaw</p>
 			<h2>Catch bugs your tests miss.</h2>
@@ -139,16 +102,9 @@ let trace = klaw::history(Spans, 3)
 			<p class="method">Medians of three single-worker safety checks on Linux. klaw 0.4.0 (then named kla) timed the in-process search with 128-bit fingerprints. Timing for TLC 1.7.4, the TLA+ model checker, includes JVM startup. Memory is peak RSS.</p>
 			<a class="text-link" href="https://github.com/kixel-ai/klaw/tree/main/bench/compare#methodology">See the measurements <svg aria-hidden="true"><use href="#external"/></svg></a>
 		</section>
-		<details class="wrap">
-			<summary>For agents · Choosing a mode</summary>
-			<p>Point your agent at the <a href="https://github.com/kixel-ai/klaw/blob/main/skills/klaw/SKILL.md">klaw skill</a> for the full workflow.</p>
-			<p><strong>Explore states.</strong> Use this when a snapshot tells you what can happen next. Include every field that affects behavior or the rules. The checker can merge paths with the same future.</p>
-			<p><strong>Replay histories.</strong> Use this when live state is hard to copy or earlier events matter. Replay each sequence from a fresh start with <a href="https://github.com/kixel-ai/klaw/blob/main/examples/history.rs"><code>klaw::history</code></a>, which stores no live state and returns a shortest failing sequence. A pass covers only sequences up to the length you chose.</p>
-			<p><strong>Check async futures.</strong> Pair <code>klaw::history</code> with <a href="https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs"><code>klaw::tasks::Tasks</code></a> to poll and cancel real <code>Future</code>s with coalescing <code>Waker</code>s, catching cancel-safety and lost-wakeup bugs with zero async runtime dependencies.</p>
-			<p><strong>Check progress.</strong> Use liveness on the state graph for promises that something eventually happens. State which actions the environment must let run and why.</p>
-			<p><strong>Find a witness.</strong> Confirm that the model can reach the condition each rule depends on. Replay failures against production code.</p>
-			<p><strong>Report the limits.</strong> State the bounds you checked. The default 128-bit fingerprints assume no collisions. Compare full states to remove that assumption. A search cut short by a resource limit is inconclusive.</p>
-		</details>
+		<div class="wrap skill-link">
+			<p>For coding agents: <a class="text-link" href="https://github.com/kixel-ai/klaw/blob/main/skills/klaw/SKILL.md">read SKILL.md <svg aria-hidden="true"><use href="#external"/></svg></a></p>
+		</div>
 	</main>
 	<footer class="wrap">
 		<a class="brand" href="/" aria-label="Back to top"><img src="klaw.svg" width="760" height="220" alt="klaw"></a>
