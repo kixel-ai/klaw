@@ -67,7 +67,7 @@
     type Event = Op; // Append(time), Frame(group, time), Finish(group, end), ...
     type Observation = Vec&lt;Span&gt;;
 
-    fn events(&amp;self, history: &amp;[Op], out: &amp;mut Vec&lt;Op&gt;) { /* every call at 1, 2 and 3 ms */ }
+    fn events(&amp;self, history: &amp;[Op], spans: &amp;Vec&lt;Span&gt;, out: &amp;mut Vec&lt;Op&gt;) { /* every call at 1, 2 and 3 ms */ }
 
     // Replay on a fresh moq-net track. A call the producer refuses is Disabled.
     fn replay(&amp;self, history: &amp;[Op]) -&gt; Result&lt;Vec&lt;Span&gt;, klaw::Disabled&gt; { /* ... */ }
@@ -144,6 +144,7 @@ let trace = klaw::history(Spans, 3)
 			<p>Point your agent at the <a href="https://github.com/kixel-ai/klaw/blob/main/skills/klaw/SKILL.md">klaw skill</a> for the full workflow.</p>
 			<p><strong>Explore states.</strong> Use this when a snapshot tells you what can happen next. Include every field that affects behavior or the rules. The checker can merge paths with the same future.</p>
 			<p><strong>Replay histories.</strong> Use this when live state is hard to copy or earlier events matter. Replay each sequence from a fresh start with <a href="https://github.com/kixel-ai/klaw/blob/main/examples/history.rs"><code>klaw::history</code></a>, which stores no live state and returns a shortest failing sequence. A pass covers only sequences up to the length you chose.</p>
+			<p><strong>Check async futures.</strong> Pair <code>klaw::history</code> with <a href="https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs"><code>klaw::tasks::Tasks</code></a> to poll and cancel real <code>Future</code>s with coalescing <code>Waker</code>s, catching cancel-safety and lost-wakeup bugs with zero async runtime dependencies.</p>
 			<p><strong>Check progress.</strong> Use liveness on the state graph for promises that something eventually happens. State which actions the environment must let run and why.</p>
 			<p><strong>Find a witness.</strong> Confirm that the model can reach the condition each rule depends on. Replay failures against production code.</p>
 			<p><strong>Report the limits.</strong> State the bounds you checked. The default 128-bit fingerprints assume no collisions. Compare full states to remove that assumption. A search cut short by a resource limit is inconclusive.</p>

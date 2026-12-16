@@ -16,7 +16,8 @@ For each rule, in order of how much a violation would cost in production:
 1. **Name the rule** in one sentence against production behavior, such as "the reader is never owed a group the writer
    dropped". Skip rules the type system already enforces; an example-based test covers a few orders, not every one.
 2. **Pick a mode** (below) and build the model in the production crate's tests, calling the shipped functions. Add
-   klaw with `cargo add --dev klaw`. Never reimplement the logic under test in the model.
+   klaw with `cargo add --dev --git https://github.com/kixel-ai/klaw` (or `cargo add --dev klaw` once 0.6.0 is
+   published on crates.io). Never reimplement the logic under test in the model.
 3. **Prove reachability.** For every precondition the rule depends on, register a named goal with
    `.cover(name, predicate)` and run `.check()`, so the same pass that checks the rules also requires a shortest witness
    for each goal. A rule whose precondition no state reaches passes vacuously. Use `find` for a one-off witness.
@@ -61,9 +62,9 @@ For each rule, in order of how much a violation would cost in production:
 
 ## Replay histories
 
-- `History::events(history, out)` offers the events that may extend a history; `replay(history)` rebuilds the
-  production object from scratch, applies every event, and returns an `Observation`, or `Err(Disabled)` where the last
-  event cannot happen. The empty history must replay.
+- `History::events(history, observation, out)` receives what `replay(history)` observed and offers the events that may
+  extend it; `replay(history)` rebuilds the production object from scratch, applies every event, and returns an
+  `Observation`, or `Err(Disabled)` where the last event cannot happen. The empty history must replay.
 - `invariant(observation)` checks the result. `history(model, depth).check()` returns `Stats` or
   `history::Error::Broken` (`rule` and `events`); `.find(|model, observation| goal)` returns a shortest witness or
   `Unreached`. Its `stats.refused` counts the replays that returned `Disabled`.
@@ -75,11 +76,30 @@ For each rule, in order of how much a violation would cost in production:
   witness a goal. A broken rule, including `quiet`, takes precedence over `Uncovered` for missing goals.
 - Pick the smallest depth that reaches every witness, then one or two deeper, and report it.
 
+## Async & futures
+
+klaw has no async runtime dependency and checks async Rust code in three ways, in order of how much interleaving they
+expose:
+
+1. **Pure state / sans-IO core (`Machine` + `Explore` + `Fair`).** If the async code wraps a pure protocol or
+   state-machine layer, check that layer directly for full state merging, cycles, transition rules, and liveness.
+2. **Real `Future`s and `Waker`s (`klaw::history` + `klaw::tasks::Tasks`).** Spawn 2–3 production futures into `Tasks`
+   inside `History::replay`, offer `Poll(id)` for `tasks.ready()` and `Cancel(id)` for `tasks.active()` in
+   `History::events` (using the `Observation`), and catch cancel-safety bugs, poll-order races, and lost wakeups with
+   zero async runtime dependencies. Check `tasks.is_stuck()` in `invariant` whenever no external event can wake a
+   parked task — if `Cancel` is offered for parked tasks, checking only `quiet()` hides lost wakeups because cancelling
+   the stuck task keeps the history non-terminal. Always run a negative control. See
+   [`examples/async_tasks.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs).
+3. **Runtime-coupled `async fn` code (e.g. Tokio) inside `History::replay`.** Drive a single-threaded runtime with a
+   paused clock and deterministic branch selection (`biased;` in `tokio::select!`), feeding high-level operations and
+   delivery/time steps as `Event`s, and run `.audit()` to catch nondeterminism. Explicitly report in the final summary
+   that intra-runtime task interleavings stay unchecked (that belongs to runtime schedulers like `shuttle` or `madsim`).
+
 ## Keep the model sound
 
 - **Audit while developing:** `.audit()` on `checker(..)` or `history(..)` panics on a broken model contract instead of
-  passing silently. A history audit repeats each `events` and `replay` during the search and panics where acceptance or
-  a rule or goal result differs. A state audit is a serial preflight that repeats each `events`, `step`, rule, and goal
+  passing silently. A history audit repeats each `replay` and `events` during the search and panics where acceptance,
+  offered events, or a rule or goal result differs. A state audit is a serial preflight that repeats each `events`, `step`, rule, and goal
   call and panics where they disagree, where a refused `step` changed the state or outputs, where unequal states share
   a fingerprint (unless `.exact()`), and, with `.canonical`, where states sharing a key behave differently; it names
   the events leading to the fault and keeps every concrete state it visits, so run it on a small instance. `Event` and

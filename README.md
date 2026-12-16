@@ -39,7 +39,7 @@ impl klaw::History for Spans {
     type Event = Op; // Append(time), Frame(group, time), Finish(group, end), ...
     type Observation = Vec<Span>;
 
-    fn events(&self, history: &[Op], out: &mut Vec<Op>) { /* every call at 1, 2 and 3 ms */ }
+    fn events(&self, history: &[Op], spans: &Vec<Span>, out: &mut Vec<Op>) { /* every call at 1, 2 and 3 ms */ }
 
     // Replay on a fresh moq-net track. A call the producer refuses is Disabled.
     fn replay(&self, history: &[Op]) -> Result<Vec<Span>, klaw::Disabled> { /* ... */ }
@@ -114,6 +114,13 @@ Point your agent at the [klaw skill](skills/klaw/SKILL.md) for the full workflow
   state and returns a shortest failing sequence. A pass covers only sequences up to the length
   you chose. If a sequence can legitimately end early, implement `History::quiet` to check
   what must be true when no event can extend it. The default reports a deadlock.
+- **Check async futures.** Pair `klaw::history` with [`klaw::tasks::Tasks`](examples/async_tasks.rs)
+  to poll and cancel real `Future`s with coalescing `Waker`s — catching cancel-safety and
+  lost-wakeup bugs with zero async runtime dependencies. For Tokio-coupled code, drive a
+  single-threaded deterministic runtime inside `History::replay` (with `biased;` selects and
+  `.audit()`). klaw is complementary to runtime schedulers like `loom`, `shuttle`, and `turmoil`:
+  it explores your model's event and poll/cancel interleavings exhaustively rather than replacing
+  your async runtime.
 
 ### Check the result
 

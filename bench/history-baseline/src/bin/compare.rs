@@ -303,8 +303,8 @@ impl<H: Replayed> History for RecordedHistory<H> {
 	type Event = H::Event;
 	type Observation = H::Observation;
 
-	fn events(&self, history: &[H::Event], out: &mut Vec<H::Event>) {
-		self.model.events(history, out);
+	fn events(&self, history: &[H::Event], observation: &H::Observation, out: &mut Vec<H::Event>) {
+		self.model.events(history, observation, out);
 	}
 
 	fn replay(&self, history: &[H::Event]) -> Result<H::Observation, Disabled> {

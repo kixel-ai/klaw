@@ -38,7 +38,7 @@ impl History for Channel {
 	type Event = Op;
 	type Observation = Seen;
 
-	fn events(&self, _: &[Op], out: &mut Vec<Op>) {
+	fn events(&self, _: &[Op], _: &Seen, out: &mut Vec<Op>) {
 		out.extend([Op::Send(1), Op::Send(2), Op::Recv]);
 	}
 

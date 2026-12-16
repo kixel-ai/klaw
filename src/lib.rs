@@ -21,7 +21,8 @@
 //! scratch that cannot be cloned or hashed, implements [`History`] instead, and
 //! [`history()`] checks every such history up to a depth, exactly, with no state matching. A history
 //! shorter than the depth that no event extends is a deadlock unless [`History::quiet`] accepts it, and
-//! [`Histories::cover`] requires named witnesses as [`Checker::cover`] does.
+//! [`Histories::cover`] requires named witnesses as [`Checker::cover`] does. Pair [`history()`] with
+//! [`Tasks`] to poll and cancel real Rust futures with coalescing wakers and no async runtime.
 //!
 //! The checker needs only `Clone + Eq + Hash` state, so the machine production runs, with
 //! `Vec`, `BTreeMap`, and `u64` fields, checks as it is. The environment bounds the
@@ -136,9 +137,11 @@ mod matching;
 #[cfg(test)]
 mod oracle;
 mod parallel;
+pub mod tasks;
 
 pub use history::{Broken, Histories, History, Unreached, history};
 pub use liveness::{Fair, Property};
+pub use tasks::{TaskId, TaskState, Tasks};
 
 use std::collections::VecDeque;
 use std::fmt;

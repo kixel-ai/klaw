@@ -61,6 +61,7 @@ run = """
 cargo nextest run --locked
 cargo test --locked --doc
 cargo run --locked --example history
+cargo run --locked --example async_tasks
 """
 
 [tests.site]

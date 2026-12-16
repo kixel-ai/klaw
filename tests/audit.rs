@@ -224,7 +224,7 @@ struct Opaque(bool);
 impl History for Fault {
 	type Event = bool;
 	type Observation = Opaque;
-	fn events(&self, path: &[bool], out: &mut Vec<bool>) {
+	fn events(&self, path: &[bool], _: &Opaque, out: &mut Vec<bool>) {
 		if path.is_empty() && (*self != Fault::Events || flip()) {
 			out.extend([false, true]);
 		}
@@ -273,4 +273,20 @@ fn opaque_histories() {
 	let run = || history(Fault::None, 2).cover("nonempty", |_, o| o.0);
 	assert_eq!(run().check(), run().audit().check());
 	assert_eq!(history(Fault::None, 2).audit().find(|_, o| o.0), Ok(vec![true]));
+
+	// A nondeterministic replay whose observation changes only the offered events is caught too.
+	struct Drift;
+	impl History for Drift {
+		type Event = bool;
+		type Observation = bool;
+		fn events(&self, _: &[bool], obs: &bool, out: &mut Vec<bool>) {
+			out.push(*obs);
+		}
+		fn replay(&self, path: &[bool]) -> Result<bool, Disabled> {
+			Ok(if path.is_empty() { flip() } else { true })
+		}
+	}
+	rejects("events", || {
+		let _ = history(Drift, 1).audit().check();
+	});
 }

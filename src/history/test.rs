@@ -48,6 +48,8 @@ struct Tiny {
 struct Seen {
 	/// Few classes, so many histories observe the same.
 	class: u64,
+	/// Events offered from this observation so every differential test exercises reading it.
+	offers: Vec<u8>,
 	bad: bool,
 	odd: bool,
 	goal: bool,
@@ -58,24 +60,28 @@ impl History for Tiny {
 	type Event = u8;
 	type Observation = Seen;
 
-	fn events(&self, history: &[u8], out: &mut Vec<u8>) {
-		out.extend((0..ALPHABET).filter(|&event| !draw(self.seed, history, event).is_multiple_of(4)));
-		if draw(self.seed, history, 10).is_multiple_of(2) {
-			out.reverse();
-		}
-		if let Some(&first) = out.first()
-			&& draw(self.seed, history, 11).is_multiple_of(3)
-		{
-			out.push(first);
-		}
+	fn events(&self, _: &[u8], seen: &Seen, out: &mut Vec<u8>) {
+		out.extend_from_slice(&seen.offers);
 	}
 
 	fn replay(&self, history: &[u8]) -> Result<Seen, Disabled> {
 		if !history.is_empty() && draw(self.seed, history, 20).is_multiple_of(3) {
 			return Err(Disabled);
 		}
+		let mut offers: Vec<u8> = (0..ALPHABET)
+			.filter(|&event| !draw(self.seed, history, event).is_multiple_of(4))
+			.collect();
+		if draw(self.seed, history, 10).is_multiple_of(2) {
+			offers.reverse();
+		}
+		if let Some(&first) = offers.first()
+			&& draw(self.seed, history, 11).is_multiple_of(3)
+		{
+			offers.push(first);
+		}
 		Ok(Seen {
 			class: draw(self.seed, history, 30) % 3,
+			offers,
 			bad: draw(self.seed, history, 31).is_multiple_of(7),
 			odd: draw(self.seed, history, 32).is_multiple_of(11),
 			goal: draw(self.seed, history, 33).is_multiple_of(5),
@@ -144,8 +150,8 @@ impl<P: Probe> History for Recorded<P> {
 	type Event = u8;
 	type Observation = P::Observation;
 
-	fn events(&self, history: &[u8], out: &mut Vec<u8>) {
-		self.model.events(history, out);
+	fn events(&self, history: &[u8], observation: &P::Observation, out: &mut Vec<u8>) {
+		self.model.events(history, observation, out);
 	}
 
 	fn replay(&self, history: &[u8]) -> Result<P::Observation, Disabled> {
@@ -206,24 +212,18 @@ impl Oracle {
 				.collect();
 			sequences.extend(last.iter().cloned());
 		}
-		let offered = |history: &[u8], event: u8| {
-			let mut out = Vec::new();
-			model.events(history, &mut out);
-			out.contains(&event)
-		};
+		let mut offers: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 		let mut oracle = Self {
 			accepted: BTreeMap::new(),
 			refused: BTreeSet::new(),
 			terminals: BTreeSet::new(),
 		};
 		for sequence in &sequences {
-			// Every shorter prefix offers its next event and replays.
-			let reaches = (1..sequence.len())
-				.all(|n| offered(&sequence[..n - 1], sequence[n - 1]) && model.replay(&sequence[..n]).is_ok());
-			let last_offered = sequence
+			// Sequences are enumerated shortest first, so every prefix is already checked.
+			let offered = sequence
 				.split_last()
-				.is_none_or(|(&event, prefix)| offered(prefix, event));
-			if !reaches || !last_offered {
+				.is_none_or(|(&event, prefix)| offers.get(prefix).is_some_and(|list| list.contains(&event)));
+			if !offered {
 				continue;
 			}
 			match model.replay(sequence) {
@@ -233,6 +233,11 @@ impl Oracle {
 						quiet: model.quiet(&observation),
 						goal: model.goal(&observation),
 					};
+					if sequence.len() < depth {
+						let mut out = Vec::new();
+						model.events(sequence, &observation, &mut out);
+						offers.insert(sequence.clone(), out);
+					}
 					oracle.accepted.insert(sequence.clone(), judged);
 				}
 				Err(Disabled) => {
@@ -399,6 +404,7 @@ struct Graphed<P> {
 	quiet: Result<(), &'static str>,
 	goal: bool,
 	key: u64,
+	offers: Vec<u8>,
 }
 
 impl<P: Probe> Graphed<P> {
@@ -413,6 +419,7 @@ impl<P: Probe> Graphed<P> {
 			quiet: Ok(()),
 			goal: false,
 			key: 0,
+			offers: Vec::new(),
 		};
 		root.observe(&observation);
 		root
@@ -425,6 +432,10 @@ impl<P: Probe> Graphed<P> {
 		self.quiet = self.model.quiet(observation);
 		self.goal = self.model.goal(observation);
 		self.key = self.model.key(observation);
+		self.offers.clear();
+		if self.history.len() < self.depth {
+			self.model.events(&self.history, observation, &mut self.offers);
+		}
 	}
 
 	fn identity(&self) -> (Option<&[u8]>, u64) {
@@ -440,6 +451,7 @@ impl<P> Clone for Graphed<P> {
 		Self {
 			model: Rc::clone(&self.model),
 			history: self.history.clone(),
+			offers: self.offers.clone(),
 			..*self
 		}
 	}
@@ -490,9 +502,7 @@ impl<P: Probe> Machine for Graphed<P> {
 
 impl<P: Probe> Explore for Graphed<P> {
 	fn events(&self, out: &mut Vec<u8>) {
-		if self.history.len() < self.depth {
-			self.model.events(&self.history, out);
-		}
+		out.extend_from_slice(&self.offers);
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -579,7 +589,8 @@ fn verdicts_match_every_small_history() {
 			let tally = |seen: &mut BTreeMap<_, _>, kind: String| *seen.entry(kind).or_insert(0) += 1;
 			if oracle.accepted.keys().any(|history| {
 				let mut out = Vec::new();
-				Tiny { seed }.events(history, &mut out);
+				let obs = Tiny { seed }.replay(history).unwrap();
+				Tiny { seed }.events(history, &obs, &mut out);
 				history.len() < depth && out.iter().enumerate().any(|(i, e)| out[..i].contains(e))
 			}) {
 				tally(&mut seen, "repeated offer".to_string());
@@ -640,7 +651,8 @@ fn verdicts_match_every_small_history() {
 								.enumerate()
 								.map(|(i, e)| {
 									let mut events = Vec::new();
-									model.events(&path[..i], &mut events);
+									let obs = model.replay(&path[..i]).unwrap();
+									model.events(&path[..i], &obs, &mut events);
 									events.iter().position(|offered| offered == e).unwrap()
 								})
 								.collect();
@@ -764,7 +776,7 @@ impl History for Fork {
 	type Event = u8;
 	type Observation = Forked;
 
-	fn events(&self, history: &[u8], out: &mut Vec<u8>) {
+	fn events(&self, history: &[u8], _: &Forked, out: &mut Vec<u8>) {
 		match history {
 			[] => out.extend([0, 1]),
 			[0] => out.push(0),
@@ -816,7 +828,7 @@ impl History for Offers {
 	type Event = u8;
 	type Observation = ();
 
-	fn events(&self, _: &[u8], out: &mut Vec<u8>) {
+	fn events(&self, _: &[u8], (): &(), out: &mut Vec<u8>) {
 		out.extend([2, 0, 2, 1, 0]);
 	}
 
@@ -861,8 +873,8 @@ fn evaluates_a_repeated_offer_once_at_its_first_position() {
 		type Event = u8;
 		type Observation = usize;
 
-		fn events(&self, history: &[u8], out: &mut Vec<u8>) {
-			self.0.events(history, out);
+		fn events(&self, history: &[u8], _: &usize, out: &mut Vec<u8>) {
+			self.0.events(history, &(), out);
 		}
 
 		fn replay(&self, history: &[u8]) -> Result<usize, Disabled> {
@@ -882,7 +894,7 @@ impl History for Level {
 	type Event = u8;
 	type Observation = bool;
 
-	fn events(&self, history: &[u8], out: &mut Vec<u8>) {
+	fn events(&self, history: &[u8], _: &bool, out: &mut Vec<u8>) {
 		match history {
 			[] => out.extend([0, 1, 2]),
 			[0] => out.extend([5, 6]),
@@ -963,7 +975,7 @@ fn checks_the_empty_history_at_depth_zero() {
 		type Event = u8;
 		type Observation = ();
 
-		fn events(&self, _: &[u8], _: &mut Vec<u8>) {
+		fn events(&self, _: &[u8], (): &(), _: &mut Vec<u8>) {
 			unreachable!("nothing is extended at depth zero");
 		}
 
@@ -994,7 +1006,7 @@ fn panics_where_the_empty_history_is_disabled() {
 		type Event = u8;
 		type Observation = ();
 
-		fn events(&self, _: &[u8], _: &mut Vec<u8>) {}
+		fn events(&self, _: &[u8], (): &(), _: &mut Vec<u8>) {}
 
 		fn replay(&self, _: &[u8]) -> Result<(), Disabled> {
 			Err(Disabled)
@@ -1012,7 +1024,7 @@ impl History for Counter {
 	type Event = ();
 	type Observation = usize;
 
-	fn events(&self, _: &[()], out: &mut Vec<()>) {
+	fn events(&self, _: &[()], _: &usize, out: &mut Vec<()>) {
 		out.push(());
 	}
 
@@ -1078,7 +1090,7 @@ impl History for Ends {
 	type Event = u8;
 	type Observation = Vec<u8>;
 
-	fn events(&self, history: &[u8], out: &mut Vec<u8>) {
+	fn events(&self, history: &[u8], _: &Vec<u8>, out: &mut Vec<u8>) {
 		match history {
 			[] => out.extend([0, 1, 2]),
 			[1] => out.push(2),
@@ -1219,7 +1231,7 @@ fn quiet_root_history() {
 		type Event = u8;
 		type Observation = ();
 
-		fn events(&self, _: &[u8], _: &mut Vec<u8>) {}
+		fn events(&self, _: &[u8], (): &(), _: &mut Vec<u8>) {}
 
 		fn replay(&self, _: &[u8]) -> Result<(), Disabled> {
 			Ok(())
@@ -1285,4 +1297,35 @@ fn error_accessors_distinguish_broken_rules_from_uncovered_goals() {
 	assert_eq!(uncovered.rule(), None);
 	assert!(uncovered.broken().is_none());
 	assert!(uncovered.into_broken().is_none());
+}
+
+/// Each `History::events` call receives an empty buffer isolated from sibling histories: sorting
+/// or mutating `out` in place must not reorder or corrupt earlier siblings' offers.
+#[test]
+fn events_buffer_is_isolated_between_siblings() {
+	struct Sorting;
+	impl History for Sorting {
+		type Event = u8;
+		type Observation = Vec<u8>;
+
+		fn events(&self, _: &[u8], _: &Vec<u8>, out: &mut Vec<u8>) {
+			assert!(out.is_empty(), "events buffer must start empty");
+			out.extend([2, 1]);
+			out.sort_unstable();
+		}
+
+		fn replay(&self, history: &[u8]) -> Result<Vec<u8>, Disabled> {
+			Ok(history.to_vec())
+		}
+
+		fn invariant(&self, path: &Vec<u8>) -> Result<(), &'static str> {
+			if path == &[1, 2] { Err("Crossed") } else { Ok(()) }
+		}
+	}
+
+	let plain = history(Sorting, 2).check().unwrap_err();
+	let audited = history(Sorting, 2).audit().check().unwrap_err();
+	assert_eq!(plain, audited);
+	assert_eq!(plain.rule(), Some("Crossed"));
+	assert_eq!(plain.broken().unwrap().events, [1, 2]);
 }

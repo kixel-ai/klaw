@@ -26,7 +26,7 @@ impl kla::History for Replayed {
 	type Event = Op;
 	type Observation = Observation;
 
-	fn events(&self, history: &[Op], out: &mut Vec<Op>) {
+	fn events(&self, history: &[Op], _: &Observation, out: &mut Vec<Op>) {
 		self.at(history).events(out);
 	}
 
