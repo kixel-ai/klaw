@@ -64,7 +64,7 @@
 //! purity.
 //!
 //! ```
-//! use klaw::{Disabled, Explore, Machine};
+//! use klaw::{Checker, Disabled, Explore, Full, Identity, Machine, StateGoals};
 //!
 //! /// A counter that a reset sends back to zero.
 //! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -110,11 +110,14 @@
 //! // While developing the model, panic on a broken contract rather than pass.
 //! klaw::checker(Counter { n: 0, cap: 3 }).audit().check()?;
 //!
-//! let covered = klaw::checker(Counter { n: 0, cap: 3 })
-//!     .cover("full", |s, _| s.n == s.cap)
+//! fn search(target: &u8) -> Checker<Counter, Full, Identity, StateGoals<'_, Counter>> {
+//!     klaw::checker(Counter { n: 0, cap: 3 }).cover("target", move |s, _| s.n == *target)
+//! }
+//! let target = 3;
+//! let covered = search(&target)
 //!     .cover("empty", |s, _| s.n == 0)
 //!     .check()?;
-//! assert_eq!(covered.witness("full").unwrap().events.len(), 3);
+//! assert_eq!(covered.witness("target").unwrap().events.len(), 3);
 //!
 //! let Err(klaw::Error::Violation(violation)) = klaw::checker(Counter { n: 0, cap: 5 }).check() else {
 //!     panic!("expected a broken invariant");
@@ -131,7 +134,7 @@
 mod audit;
 mod coverage;
 pub mod history;
-pub use coverage::{Coverage, Goals, Uncovered, Witness};
+pub use coverage::{Coverage, Goals, StateGoals, Uncovered, Witness};
 mod liveness;
 mod matching;
 #[cfg(test)]
@@ -139,7 +142,7 @@ mod oracle;
 mod parallel;
 pub mod tasks;
 
-pub use history::{Broken, Histories, History, Unreached, history};
+pub use history::{Broken, Histories, History, HistoryGoals, Unreached, history};
 pub use liveness::{Fair, Property};
 pub use tasks::{TaskId, TaskState, Tasks};
 

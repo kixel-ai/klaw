@@ -173,7 +173,8 @@ pub struct Histories<H, G = ()> {
 	depth: usize,
 }
 
-type HistoryGoals<'a, H> = Goals<dyn Fn(&H, &<H as History>::Observation) -> bool + 'a>;
+/// Use as the goal type in a helper returning [`Histories`] configured with [`Histories::cover`].
+pub type HistoryGoals<'a, H> = Goals<dyn Fn(&H, &<H as History>::Observation) -> bool + 'a>;
 
 impl<H: History, G> Histories<H, G> {
 	/// Repeat replays and offers, comparing acceptance, offered events, and observable rule or goal

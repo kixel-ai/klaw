@@ -1194,6 +1194,10 @@ fn quiet_terminal_histories() {
 /// A terminal witness counts only if the rules pass, even with another goal missing.
 #[test]
 fn covered_terminal_histories() {
+	fn search(model: Ends, terminal: &[u8]) -> Histories<Ends, crate::HistoryGoals<'_, Ends>> {
+		history(model, 2).cover("end", move |_, path| path == terminal)
+	}
+
 	for stuck in [false, true] {
 		let model = Ends {
 			stuck,
@@ -1202,9 +1206,8 @@ fn covered_terminal_histories() {
 		let oracle = Oracle::new(&model, 2);
 		let terminal = vec![0];
 		assert!(oracle.terminals.contains(&terminal));
-		let search = || history(model, 2).cover("end", |_, path| path == &[0]);
-		let covered = search().check();
-		let missing = search().cover("missing", |_, _| false).check();
+		let covered = search(model, &terminal).check();
+		let missing = search(model, &terminal).cover("missing", |_, _| false).check();
 		match oracle.accepted[&terminal].quiet {
 			Ok(()) => {
 				assert_eq!(covered.unwrap().witness("end"), Some(&terminal));

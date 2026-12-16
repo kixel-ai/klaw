@@ -111,7 +111,8 @@ impl<P: ?Sized> Goals<P> {
 	}
 }
 
-type StateGoals<'a, M> = Goals<dyn Fn(&M, bool) -> bool + Sync + 'a>;
+/// Use as the goal type in a helper returning a [`Checker`] configured with [`Checker::cover`].
+pub type StateGoals<'a, M> = Goals<dyn Fn(&M, bool) -> bool + Sync + 'a>;
 
 impl<M, S, C, G> Checker<M, S, C, G> {
 	/// Require a shortest witness for a state predicate, also told whether the state is quiet.
