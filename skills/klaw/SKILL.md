@@ -16,8 +16,7 @@ For each rule, in order of how much a violation would cost in production:
 1. **Name the rule** in one sentence against production behavior, such as "the reader is never owed a group the writer
    dropped". Skip rules the type system already enforces; an example-based test covers a few orders, not every one.
 2. **Pick a mode** (below) and build the model in the production crate's tests, calling the shipped functions. Add
-   klaw with `cargo add --dev --git https://github.com/kixel-ai/klaw` (or `cargo add --dev klaw` once 0.6.0 is
-   published on crates.io). Never reimplement the logic under test in the model.
+   klaw with `cargo add --dev klaw`. Never reimplement the logic under test in the model.
 3. **Prove reachability.** For every precondition the rule depends on, register a named goal with
    `.cover(name, predicate)` and run `.check()`, so the same pass that checks the rules also requires a shortest witness
    for each goal. A rule whose precondition no state reaches passes vacuously. Use `find` for a one-off witness.
