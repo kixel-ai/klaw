@@ -8,10 +8,6 @@ Let async models using `klaw::tasks::Tasks` detect lost wakeups among foreground
 
 Dogfooding `klaw::tasks` on `hyperium/h2` showed that real protocol models spawn background connection-driver tasks alongside foreground request tasks. Those drivers remain parked waiting on I/O, so `Tasks::is_stuck()` returns `true` whenever no task is ready — including after every foreground request has finished — and cannot be asserted directly in `invariant`.
 
-Implement the API chosen in `## Waiting` in `src/tasks.rs`, ensuring a foreground task is considered stuck only when no task in the entire pool (foreground or background) is `Ready`, since a ready driver task may still wake the parked foreground task. Add unit tests covering ready driver + parked foreground (not stuck), parked driver + parked foreground (stuck), and parked driver + settled foreground (not stuck), and update `skills/klaw/SKILL.md`.
+Add `Tasks::spawn_background(fut)` in `src/tasks.rs` so driver tasks are marked at spawn time: `ready()` and `poll()` still drive them when woken (and `cancel()` can still cancel them), while `is_settled()` checks whether all foreground tasks are `Done` or `Cancelled`, `all_done()` checks whether all foreground tasks are `Done` (so models with parked background drivers can assert `tasks.all_done()` cleanly), and `is_stuck()` returns `true` iff at least one foreground task is active and NO task in the entire pool (foreground or background) is `Ready`. Add unit tests covering ready driver + parked foreground (not stuck), parked driver + parked foreground (stuck), parked driver + settled/done foreground (not stuck, settled), and update `skills/klaw/SKILL.md`.
 
-## Waiting
-
-- Maintainer: Choose the public API for distinguishing background driver tasks from foreground tasks in `klaw::tasks::Tasks`:
-  - Add `Tasks::spawn_background(fut)` (Recommended) - marks driver tasks at spawn time so `is_stuck()` and `is_settled()` automatically ignore parked background tasks while `ready()`/`poll()` still drive them
-  - Add `Tasks::is_stuck_among(ids: impl IntoIterator<Item = TaskId>) -> bool` - keeps `Tasks` stateless about task roles with one additive query method, requiring callers to track foreground IDs
+Decided 2026-12-16 (maintainer, `/quest-run`): ✅ add `Tasks::spawn_background(fut)` (rejected: `Tasks::is_stuck_among(ids)`).
