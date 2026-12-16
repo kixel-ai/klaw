@@ -104,10 +104,11 @@ expose:
    `History::events` (using the `Observation`), and catch cancel-safety bugs, poll-order races, and lost wakeups with
    zero async runtime dependencies. Check `tasks.is_stuck()` in `invariant` whenever no external event can wake a
    parked task — if `Cancel` is offered for parked tasks, checking only `quiet()` hides lost wakeups because cancelling
-   the stuck task keeps the history non-terminal. When persistent background driver tasks stay parked on I/O (such as a
-   connection loop), a foreground task is stuck only when at least one foreground task remains active, `tasks.ready()`
-   is empty (no task in the entire pool, driver included, is ready), and no external event can wake it; also ensure
-   external events touching task-owned state either run inside or wake the owning task. Always run a negative control.
+   the stuck task keeps the history non-terminal. Spawn persistent driver tasks that stay parked on I/O (such as a
+   connection loop) with `tasks.spawn_background`, so `is_stuck`, `is_settled`, and `all_done` judge only foreground
+   tasks while a ready driver still counts as progress; `is_stuck` still flags a lost wakeup only when no external
+   event (such as I/O delivery) can wake the driver; also ensure external events touching task-owned state either run
+   inside or wake the owning task. Always run a negative control.
    See [`examples/async_tasks.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs).
 3. **Runtime-coupled `async fn` code (e.g. Tokio) inside `History::replay`.** Drive a single-threaded runtime with a
    paused clock and deterministic branch selection (`biased;` in `tokio::select!`), feeding high-level operations and
