@@ -154,6 +154,10 @@ replays and 5 to 7% of its time. The history search asks its goal right after ea
 rather than when it takes a history from the queue, so it stops on the replay that reaches the
 witness, the 145th and 137th call accepted, without first offering every call of the shorter
 histories: 87 to 88% fewer replays and 89% less time than the retained variant.
+Since [#49](https://github.com/kixel-ai/klaw/pull/49), a goal may require a terminal history,
+so `find` first settles whether every shorter history is terminal: past these witnesses at the
+depth it replays one accepted call of each remaining two-call history, 471 and 463 replays in
+all. The figures here predate that change.
 
 **A failing check searches twice.** `check` finds `FramesBeforeSuccessor`
 on the 44th three-call history it admits, then searches again from the root keeping each

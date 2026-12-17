@@ -81,8 +81,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 	// A shortest history that received a value and then filled the channel again, against the
 	// model's own capacity.
-	let refilled = klaw::history(Channel { capacity: 2 }, 6)
-		.find(|channel, seen| !seen.received.is_empty() && seen.sent.len() - seen.received.len() == channel.capacity)?;
+	let refilled = klaw::history(Channel { capacity: 2 }, 6).find(|channel, seen, _| {
+		!seen.received.is_empty() && seen.sent.len() - seen.received.len() == channel.capacity
+	})?;
 	println!("refilled after {refilled:?}");
 	assert_eq!(refilled.len(), 4);
 	Ok(())

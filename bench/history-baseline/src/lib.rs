@@ -301,7 +301,7 @@ pub fn search_history<H: Replayed>(root: H, depth: usize, search: Search) -> Ver
 			Err(klaw::history::Error::Broken(broken)) => Verdict::Broken(broken.rule, calls(&broken.events)),
 			Err(error) => panic!("{error}"),
 		},
-		Search::Find(rule) => match histories.find(|model, observation| model.invariant(observation) == Err(rule)) {
+		Search::Find(rule) => match histories.find(|model, observation, _| model.invariant(observation) == Err(rule)) {
 			Ok(events) => Verdict::Found(calls(&events)),
 			Err(unreached) => panic!("no history breaks {rule}: {unreached}"),
 		},

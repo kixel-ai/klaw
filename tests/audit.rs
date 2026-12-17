@@ -265,14 +265,24 @@ fn opaque_histories() {
 		});
 	}
 	rejects("find", || {
-		let _ = history(Fault::None, 2).audit().find(|_, _| flip());
+		let _ = history(Fault::None, 2).audit().find(|_, _, _| flip());
 	});
 	rejects("unstable", || {
-		let _ = history(Fault::None, 2).audit().cover("unstable", |_, _| flip()).check();
+		let _ = history(Fault::None, 2)
+			.audit()
+			.cover("unstable", |_, _, _| flip())
+			.check();
 	});
-	let run = || history(Fault::None, 2).cover("nonempty", |_, o| o.0);
+	// A goal is compared on every replay, even after its witness.
+	rejects("witnessed", || {
+		let _ = history(Fault::None, 2)
+			.audit()
+			.cover("witnessed", |_, o, quiet| !o.0 || (quiet && flip()))
+			.check();
+	});
+	let run = || history(Fault::None, 2).cover("nonempty", |_, o, _| o.0);
 	assert_eq!(run().check(), run().audit().check());
-	assert_eq!(history(Fault::None, 2).audit().find(|_, o| o.0), Ok(vec![true]));
+	assert_eq!(history(Fault::None, 2).audit().find(|_, o, _| o.0), Ok(vec![true]));
 
 	// A nondeterministic replay whose observation changes only the offered events is caught too.
 	struct Drift;

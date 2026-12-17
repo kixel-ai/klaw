@@ -320,8 +320,8 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 	// Fixed implementation: every poll/cancel interleaving settles with zero lost wakeups.
 	let covered = history(LockModel { wake_on_drop: true }, 6)
 		.audit()
-		.cover("both_done", |_, t| t.all_done())
-		.cover("cancel_wakes_peer", |_, t| {
+		.cover("both_done", |_, t, _| t.all_done())
+		.cover("cancel_wakes_peer", |_, t, _| {
 			t.state(TaskId(0)) == Some(TaskState::Cancelled) && t.state(TaskId(1)) == Some(TaskState::Done)
 		})
 		.check()

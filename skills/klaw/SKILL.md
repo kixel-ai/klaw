@@ -37,7 +37,8 @@ Work in order of production impact:
 ## Bounded histories (`history`)
 
 - Filter `History::events(history, obs, out)` using `obs`: every `Disabled` refusal pays a full prefix replay. The empty history must replay.
-- `History::quiet(obs)` runs only on terminal histories strictly shorter than `depth` (never at `len == depth`). If `depth` is too shallow or an event (like retransmit) stays enabled, `quiet` never runs — put end-state conservation checks in `invariant` guarded by an "everything done" predicate when possible; `stats.depth < depth` proves every history terminated.
+- `History::quiet(obs)` runs only on terminal histories strictly shorter than `depth` (never at `len == depth`). If `depth` is too shallow or an event (like retransmit) stays enabled, `quiet` never runs (`stats.quiet == 0` shows it) — put end-state conservation checks in `invariant` guarded by an "everything done" predicate when possible; `stats.depth < depth` proves every history terminated.
+- `.cover(name, |model, obs, quiet| goal)` and `.find(...)` get `quiet = true` only on terminal histories shorter than `depth`. A `.cover(...).check()` goal requiring `quiet` proves `History::quiet` ran and passed there; `find` checks no rules, so its witness proves only reachability.
 - Pick the smallest `depth` reaching every witness, then 1–2 deeper. For deeper runs, use `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo test --release` so production `debug_assert!`s stay live at release speed.
 
 ## Async & futures

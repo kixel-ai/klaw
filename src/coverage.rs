@@ -75,6 +75,10 @@ impl<P: ?Sized> Goals<P> {
 		self.0.iter().map(|(name, p)| (*name, evaluate(p))).collect()
 	}
 
+	pub(crate) fn named(&self) -> impl Iterator<Item = (&'static str, &P)> {
+		self.0.iter().map(|(name, p)| (*name, &**p))
+	}
+
 	pub(crate) fn hits<T>(&self) -> Vec<Option<T>> {
 		self.0.iter().map(|_| None).collect()
 	}

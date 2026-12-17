@@ -200,6 +200,8 @@ impl Order {
 			queue: waiting.fold(1, usize::max),
 			// Every admitted node is offered every edge, and refuses those leaving another node.
 			refused: count * graph.edges.len() - generated,
+			// Every admitted node is expanded, and is quiet where no edge leaves it.
+			quiet: admitted.iter().filter(|&&node| graph.stuck(node)).count(),
 		}
 	}
 
@@ -304,6 +306,7 @@ fn nothing_admitted() -> Expected {
 			depth: 0,
 			queue: 0,
 			refused: 0,
+			quiet: 0,
 		},
 		levels: vec![0],
 		events: Vec::new(),
@@ -731,8 +734,8 @@ fn coverage_matches_offer_order() {
 				};
 				let want = order.stats(&graph, order.nodes.len());
 				assert_eq!(
-					(stats.distinct, stats.generated, stats.depth, stats.refused),
-					(want.distinct, want.generated, want.depth, want.refused)
+					(stats.distinct, stats.generated, stats.depth, stats.refused, stats.quiet),
+					(want.distinct, want.generated, want.depth, want.refused, want.quiet)
 				);
 				assert_eq!(witnesses.len() + missing.len(), expected.len());
 				for (w, (name, node)) in witnesses

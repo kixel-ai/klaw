@@ -220,6 +220,12 @@ pub struct Stats {
 	/// [history search](mod@crate::history) each [`replay`](crate::History::replay), that returned
 	/// [`Disabled`].
 	pub refused: usize,
+	/// Quiet states reached, each with no enabled event, on which a check runs the
+	/// [quiet rule](Explore::quiet); for a [history search](mod@crate::history), the terminal
+	/// histories shorter than the depth, which a check runs [`History::quiet`](crate::History::quiet) on.
+	/// A `find` counts them too, though it checks no rule. Zero where no state is quiet, so the
+	/// quiet rule was never checked.
+	pub quiet: usize,
 }
 
 /// A path from the initial state: the events it takes, from which [`replay`](Trace::replay)
@@ -1303,6 +1309,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 		depth: 0,
 		queue: 1,
 		refused: 0,
+		quiet: 0,
 	};
 	let root = || End {
 		index: 0,
@@ -1454,6 +1461,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			queue.push_back((next, child));
 		}
 		stats.queue = stats.queue.max(queue.len());
+		stats.quiet += usize::from(quiet);
 		let end = |state| End {
 			index,
 			state,
@@ -1818,6 +1826,8 @@ mod tests {
 				queue: 2,
 				// Each state is offered all 8 nodes and steps to its own edges' alone.
 				refused: 5 * 8 - 5,
+				// Only the deepest state, 4, has no edge out.
+				quiet: 1,
 			}
 		);
 	}
@@ -1967,6 +1977,7 @@ mod tests {
 			depth: 0,
 			queue: 0,
 			refused: 0,
+			quiet: 0,
 		};
 		assert_eq!((exceeded.stats, &exceeded.levels[..]), (empty, &[0][..]));
 		assert!(
@@ -2250,8 +2261,8 @@ mod tests {
 	fn parity(result: Result<Stats, Error<Net>>) -> String {
 		match result {
 			Ok(stats) => format!(
-				"pass {} {} {} {}",
-				stats.distinct, stats.generated, stats.depth, stats.refused
+				"pass {} {} {} {} {}",
+				stats.distinct, stats.generated, stats.depth, stats.refused, stats.quiet
 			),
 			result => outcome(result),
 		}
@@ -2420,8 +2431,8 @@ mod tests {
 				};
 				let stats = many(u16::MAX).check().unwrap();
 				assert_eq!(
-					(stats.distinct, stats.generated, stats.depth, stats.refused),
-					(one.distinct, one.generated, one.depth, one.refused)
+					(stats.distinct, stats.generated, stats.depth, stats.refused, stats.quiet),
+					(one.distinct, one.generated, one.depth, one.refused, one.quiet)
 				);
 				assert_eq!(trace(many(40).check()), expected);
 				let found = many(u16::MAX).find(|c, _| c.n == [11, 10, 9, 8]).unwrap().unwrap();

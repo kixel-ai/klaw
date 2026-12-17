@@ -75,6 +75,7 @@ where
 		depth: 0,
 		queue: 1,
 		refused: 0,
+		quiet: 0,
 	};
 	loop {
 		// At the depth bound, a level admits nothing, so any new state it reaches is past it.
@@ -96,6 +97,7 @@ where
 		}
 		stats.generated += steps.generated;
 		stats.refused += steps.refused;
+		stats.quiet += steps.quiet;
 		let next = Level::new(batches);
 		if next.len == 0 {
 			stats.distinct = shared.admitted.load(Ordering::Relaxed);
@@ -155,11 +157,13 @@ impl<M> Level<M> {
 	}
 }
 
-/// The steps one or more threads took and the offered events refused, summed in any order.
+/// The steps one or more threads took, the offered events refused, and the quiet states
+/// expanded, summed in any order.
 #[derive(Clone, Copy, Default)]
 struct Steps {
 	generated: usize,
 	refused: usize,
+	quiet: usize,
 }
 
 /// What one thread reuses from state to state.
@@ -204,6 +208,7 @@ where
 						batches.push(next);
 						total.generated += steps.generated;
 						total.refused += steps.refused;
+						total.quiet += steps.quiet;
 					}
 					Err(payload) => {
 						panic.get_or_insert(payload);
@@ -299,6 +304,7 @@ where
 			}
 			scratch.next.push(next);
 		}
+		scratch.steps.quiet += usize::from(quiet);
 		!((self.goal)(state, quiet, self.depth) || self.rules && quiet && state.quiet().is_err())
 	}
 }
