@@ -2,6 +2,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
+use crate::panic::{blame, context};
+
+/// Run `f`, the model's `what`, naming the events to here, and `event` if stepping, if it panics.
+fn guard<T>(what: &str, here: impl FnOnce() -> String, event: Option<&dyn fmt::Debug>, f: impl FnOnce() -> T) -> T {
+	blame(f, || context(what, &format_args!("{}", here()), event))
+}
 
 type Verdict = Result<(), &'static str>;
 type Answers = Vec<(&'static str, bool)>;
@@ -36,7 +42,7 @@ fn step<M: Explore>(state: &M, event: &M::Event, here: impl Fn() -> String) -> O
 	let step = || {
 		let mut next = state.clone();
 		let mut out = Vec::new();
-		let enabled = next.step(event.clone(), &mut out);
+		let enabled = guard("`step`", &here, Some(event), || next.step(event.clone(), &mut out));
 		(enabled, next, out)
 	};
 	let (enabled, next, out) = step();
@@ -63,10 +69,15 @@ fn step<M: Explore>(state: &M, event: &M::Event, here: impl Fn() -> String) -> O
 		);
 		return None;
 	}
-	let verdict = state.transition(event, &next, &out);
+	let transition = |next, out| {
+		guard("`transition`", &here, Some(event), || {
+			state.transition(event, next, out)
+		})
+	};
+	let verdict = transition(&next, &out);
 	assert_eq!(
 		verdict,
-		state.transition(event, &other, &outputs),
+		transition(&other, &outputs),
 		"transition for {event:?} after {}",
 		here()
 	);
@@ -89,7 +100,7 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 			);
 			first
 		};
-		let initial = key(&self.init);
+		let initial = guard("the canonical key", || "[]".to_owned(), None, || key(&self.init));
 		let mut admitted = HashSet::from([0]);
 		let mut fingerprints = HashMap::new();
 		if !self.exact {
@@ -105,14 +116,15 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 		let mut queue = VecDeque::from([(self.init.clone(), 0, 0, 0)]);
 		while let Some((state, index, group, depth)) = queue.pop_front() {
 			let here = || path(&links, index);
-			let invariant = state.invariant();
-			assert_eq!(invariant, state.invariant(), "invariant after {}", here());
+			let check = || guard("`invariant`", here, None, || state.invariant());
+			let invariant = check();
+			assert_eq!(invariant, check(), "invariant after {}", here());
 			let valid = !rules || invariant.is_ok();
 			let mut events = Vec::new();
 			let mut again = Vec::new();
 			if valid {
-				state.events(&mut events);
-				state.events(&mut again);
+				guard("`events`", here, None, || state.events(&mut events));
+				guard("`events`", here, None, || state.events(&mut again));
 				assert_eq!(debug_items(&events), debug_items(&again), "events after {}", here());
 			}
 			let mut terminal = true;
@@ -125,7 +137,7 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 				if rules && verdict.is_err() && !C::REDUCED {
 					continue;
 				}
-				let target = key(&next);
+				let target = guard("the canonical key", || path(&links, index), Some(&event), || key(&next));
 				let fingerprint = (!self.exact).then(|| Wide::probe(&target));
 				if let Some(fingerprint) = fingerprint
 					&& let Some((prior, at)) = fingerprints.get(&fingerprint)
@@ -171,14 +183,16 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 			let here = || path(&links, index);
 
 			let quiet = (valid && terminal).then(|| {
-				let rule = state.quiet();
-				assert_eq!(rule, state.quiet(), "quiet after {}", here());
+				let quiet = || guard("`quiet`", here, None, || state.quiet());
+				let rule = quiet();
+				assert_eq!(rule, quiet(), "quiet after {}", here());
 				rule
 			});
 			let answers = if valid {
-				let answers = goals(&state, terminal);
-				assert_eq!(answers, goals(&state, terminal), "goal after {}", here());
-				answers
+				let answers = || guard("a goal", here, None, || goals(&state, terminal));
+				let first = answers();
+				assert_eq!(first, answers(), "goal after {}", here());
+				first
 			} else {
 				Vec::new()
 			};

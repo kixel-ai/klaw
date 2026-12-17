@@ -51,13 +51,29 @@ where
 	K: Matching<C::Key>,
 	K::Key: Send,
 {
-	if bounds.states == Some(0) || rules && init.invariant().is_err() {
+	if bounds.states == Some(0) {
 		return Pass::Stopped(Stop { level: 0, panic: None });
 	}
 	let seen = Seen::<C::Key, K>::default();
-	let key = canonical.key(init);
-	seen.insert(&key, K::probe(&key));
-	drop(key);
+	// A panic here stops the pass, as a thread's does, for the search on one thread to name.
+	let admit = std::panic::catch_unwind(AssertUnwindSafe(|| {
+		if rules && init.invariant().is_err() {
+			return false;
+		}
+		let key = canonical.key(init);
+		seen.insert(&key, K::probe(&key));
+		true
+	}));
+	match admit {
+		Ok(true) => {}
+		Ok(false) => return Pass::Stopped(Stop { level: 0, panic: None }),
+		Err(panic) => {
+			return Pass::Stopped(Stop {
+				level: 0,
+				panic: Some(panic),
+			});
+		}
+	}
 	let mut shared = Shared {
 		depth: 0,
 		seen: &seen,

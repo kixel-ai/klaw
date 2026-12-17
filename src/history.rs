@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use crate::panic::{blame, context};
 use crate::{Coverage, Disabled, Goals, Stats, Uncovered};
 
 /// A model whose state is the events it accepted, checked by replaying each candidate history
@@ -302,6 +303,13 @@ impl<H: History> Histories<H> {
 	///
 	/// If the empty history does not replay, since that model has no history to check, if a
 	/// terminal history refuses its second replay, or past 2^32 histories kept to extend.
+	///
+	/// If the model panics, such as by a production `debug_assert!`, again with a `String` naming
+	/// the history it was evaluating before the original message. A payload that is not a string
+	/// is resumed after printing it. Histories are evaluated breadth first, so it is a shortest
+	/// one panicking in [`replay`](History::replay), [`events`](History::events), or the
+	/// [invariant](History::invariant). [`find`](Histories::find) names the history it was
+	/// evaluating, which may be a child it probed to confirm a witness.
 	pub fn check(self) -> Result<Stats, Error<H::Event>> {
 		self.run(&().into()).map(|covered| covered.stats)
 	}
@@ -507,12 +515,19 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 ) -> Outcome<H::Event> {
 	// The goals holding of `observation`, told whether it is quiet. Witnessed goals are skipped
 	// unless auditing, so an audit compares every goal on every replay.
-	let holding = |observation: &H::Observation, quiet: bool, hits: &[Option<Vec<H::Event>>]| -> Vec<usize> {
-		(goals.iter().zip(hits).enumerate())
-			.filter(|(_, ((_, goal), hit))| (audit || hit.is_none()) && goal(model, observation, quiet))
-			.map(|(index, _)| index)
-			.collect()
-	};
+	let holding =
+		|path: &[H::Event], observation: &H::Observation, quiet: bool, hits: &[Option<Vec<H::Event>>]| -> Vec<usize> {
+			(goals.iter().zip(hits).enumerate())
+				.filter(|(_, ((name, goal), hit))| {
+					(audit || hit.is_none())
+						&& blame(
+							|| goal(model, observation, quiet),
+							|| context(&format!("goal {name:?}"), &path, None),
+						)
+				})
+				.map(|(index, _)| index)
+				.collect()
+		};
 	// The names of goals two evaluations disagree on.
 	let differ = |a: &[usize], b: &[usize]| -> Vec<&'static str> {
 		(goals.iter().enumerate())
@@ -520,6 +535,8 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 			.map(|(_, (name, _))| *name)
 			.collect()
 	};
+	// Every replay, naming its history if it panics.
+	let replay = |path: &[H::Event]| blame(|| model.replay(path), || context("`replay`", &path, None));
 	// Drop each observation before replaying again. An observation can own the
 	// production object itself and need not support equality or formatting.
 	let evaluate_once = |path: &[H::Event],
@@ -528,16 +545,19 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 	                     offered: &mut Vec<H::Event>|
 	 -> Verdict {
 		offered.clear();
-		let Ok(observation) = model.replay(path) else {
+		let Ok(observation) = replay(path) else {
 			return Verdict::Disabled;
 		};
-		if rules && let Err(rule) = model.invariant(&observation) {
+		if rules && let Err(rule) = blame(|| model.invariant(&observation), || context("`invariant`", &path, None)) {
 			return Verdict::Broken(rule);
 		}
 		if want_events {
-			model.events(path, &observation, offered);
+			blame(
+				|| model.events(path, &observation, offered),
+				|| context("`events`", &path, None),
+			);
 		}
-		Verdict::Accepted(holding(&observation, false, hits))
+		Verdict::Accepted(holding(path, &observation, false, hits))
 	};
 
 	let mut scratch = Vec::new();
@@ -584,9 +604,13 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 	// of it as quiet.
 	let settle_quiet = |path: &[H::Event], hits: &[Option<Vec<H::Event>>]| -> (Result<(), &'static str>, Vec<usize>) {
 		let once = || {
-			let observation = model.replay(path).ok()?;
-			let verdict = if rules { model.quiet(&observation) } else { Ok(()) };
-			Some((verdict, holding(&observation, true, hits)))
+			let observation = replay(path).ok()?;
+			let verdict = if rules {
+				blame(|| model.quiet(&observation), || context("`quiet`", &path, None))
+			} else {
+				Ok(())
+			};
+			Some((verdict, holding(path, &observation, true, hits)))
 		};
 		let settled = once();
 		if audit {
@@ -599,13 +623,15 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 				assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
 			}
 		}
-		settled.unwrap_or_else(|| panic!("an accepted history no longer replays: replay must be deterministic"))
+		settled.unwrap_or_else(|| {
+			panic!("an accepted history no longer replays after {path:?}: replay must be deterministic")
+		})
 	};
 
 	let replay_accepted = |path: &[H::Event]| -> bool {
-		let first = model.replay(path).is_ok();
+		let first = replay(path).is_ok();
 		if audit {
-			let second = model.replay(path).is_ok();
+			let second = replay(path).is_ok();
 			assert_eq!(first, second, "replay after {path:?}");
 		}
 		first

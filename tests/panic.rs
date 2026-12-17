@@ -1,0 +1,275 @@
+//! A model that panics, such as by a production `debug_assert!`, re-panics naming the shortest
+//! events reaching the panic, before the original message.
+
+use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+use klaw::{Disabled, Explore, Fair, History, Machine, Property, checker, history};
+
+/// What a model panicked with, which must be a string.
+fn message(run: impl FnOnce()) -> String {
+	let payload = catch_unwind(AssertUnwindSafe(run)).expect_err("the model did not panic");
+	match payload.downcast::<String>() {
+		Ok(message) => *message,
+		Err(payload) => payload.downcast_ref::<&str>().expect("a string payload").to_string(),
+	}
+}
+
+/// A payload that is not a string, which must reach the caller unchanged.
+#[derive(Debug, PartialEq)]
+struct Boom(u8);
+
+/// Which callback panics, and where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Fault {
+	Step,
+	Transition,
+	Invariant,
+	Quiet,
+	Events,
+	Goal,
+	Payload,
+}
+
+/// Counts to 3 by one or two, so 2 is reached first by `[Two]`, and quiet 3 by `[One, Two]`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Counter(u8, Fault);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Add {
+	One,
+	Two,
+}
+
+impl Machine for Counter {
+	type Event = Add;
+	type Output = ();
+
+	fn step(&mut self, event: Add, _: &mut Vec<()>) -> Result<(), Disabled> {
+		let next = self.0
+			+ match event {
+				Add::One => 1,
+				Add::Two => 2,
+			};
+		if next > 3 {
+			return Err(Disabled);
+		}
+		match self.1 {
+			Fault::Step if self.0 == 2 => panic!("step boom"),
+			Fault::Payload if self.0 == 2 => panic_any(Boom(self.0)),
+			_ => {}
+		}
+		self.0 = next;
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		assert!(!(self.1 == Fault::Invariant && self.0 == 2), "invariant boom");
+		Ok(())
+	}
+}
+
+impl Explore for Counter {
+	fn events(&self, out: &mut Vec<Add>) {
+		assert!(!(self.1 == Fault::Events && self.0 == 2), "events boom");
+		out.extend([Add::One, Add::Two]);
+	}
+
+	fn transition(&self, _: &Add, next: &Self, _: &[()]) -> Result<(), &'static str> {
+		assert!(!(self.1 == Fault::Transition && next.0 == 3), "transition boom");
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		assert!(self.1 != Fault::Quiet, "quiet boom");
+		Ok(())
+	}
+}
+
+impl Fair for Counter {
+	type Class = ();
+
+	fn fairness(&self, _: &Add) -> Option<()> {
+		None
+	}
+
+	fn strong((): &()) -> bool {
+		false
+	}
+}
+
+/// A named checker run.
+type Run<'a> = (&'static str, Box<dyn Fn() + 'a>);
+
+/// The message each fault panics with in every kind of checker run.
+const CHECKER: [(Fault, &str); 5] = [
+	(
+		Fault::Step,
+		"klaw: `step` panicked on One after events [Two]: step boom",
+	),
+	(
+		Fault::Transition,
+		"klaw: `transition` panicked on Two after events [One]: transition boom",
+	),
+	(
+		Fault::Invariant,
+		"klaw: `invariant` panicked after events [Two]: invariant boom",
+	),
+	(
+		Fault::Quiet,
+		"klaw: `quiet` panicked after events [One, Two]: quiet boom",
+	),
+	(Fault::Events, "klaw: `events` panicked after events [Two]: events boom"),
+];
+
+#[test]
+fn checker_names_the_shortest_panicking_trace() {
+	let two = NonZeroUsize::new(2).unwrap();
+	for (fault, expected) in CHECKER {
+		let init = || Counter(0, fault);
+		let runs: [Run<'_>; 7] = [
+			("check", Box::new(|| drop(checker(init()).check()))),
+			("audit", Box::new(|| drop(checker(init()).audit().check()))),
+			("find", Box::new(|| drop(checker(init()).find(|_, _| false)))),
+			("parallel", Box::new(|| drop(checker(init()).threads(two).check()))),
+			(
+				"parallel find",
+				Box::new(|| drop(checker(init()).threads(two).find(|_, _| false))),
+			),
+			(
+				"live",
+				Box::new(|| drop(checker(init()).live(&[Property::eventually("three", |c: &Counter| c.0 == 3)]))),
+			),
+			(
+				"cover",
+				Box::new(|| drop(checker(init()).cover("three", |c, _| c.0 == 3).check())),
+			),
+		];
+		for (run, check) in runs {
+			if run.contains("find") && !matches!(fault, Fault::Step | Fault::Events) {
+				// A search for a goal checks no rules.
+				continue;
+			}
+			assert!(
+				catch_unwind(AssertUnwindSafe(&check)).is_err(),
+				"{fault:?} in {run} passed"
+			);
+			assert_eq!(message(check), expected, "{fault:?} in {run}");
+		}
+	}
+}
+
+#[test]
+fn checker_names_a_panicking_goal() {
+	let goal = |c: &Counter, _: bool| {
+		assert!(c.0 != 2, "goal boom");
+		false
+	};
+	let expected = "klaw: a goal panicked after events [Two]: goal boom";
+	let init = || Counter(0, Fault::Goal);
+	assert_eq!(message(|| drop(checker(init()).find(goal))), expected);
+	assert_eq!(message(|| drop(checker(init()).audit().find(goal))), expected);
+	assert_eq!(message(|| drop(checker(init()).cover("two", goal).check())), expected);
+	let two = NonZeroUsize::new(2).unwrap();
+	assert_eq!(message(|| drop(checker(init()).threads(two).find(goal))), expected);
+	assert_eq!(
+		message(|| drop(checker(init()).threads(two).cover("two", goal).check())),
+		expected
+	);
+}
+
+#[test]
+fn checker_resumes_a_payload_that_is_not_a_string() {
+	for audit in [false, true] {
+		let mut run = checker(Counter(0, Fault::Payload));
+		if audit {
+			run = run.audit();
+		}
+		let payload = catch_unwind(AssertUnwindSafe(|| drop(run.check()))).unwrap_err();
+		assert_eq!(payload.downcast_ref::<Boom>(), Some(&Boom(2)), "audit {audit}");
+	}
+}
+
+/// Offers `A` and `B` up to two events; histories of two events are quiet.
+struct Pair(Fault);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ev {
+	A,
+	B,
+}
+
+/// Whether `history` is the one every fault panics at: the shortest ending `[B, B]`.
+fn doomed(history: &[Ev]) -> bool {
+	history.ends_with(&[Ev::B, Ev::B])
+}
+
+impl History for Pair {
+	type Event = Ev;
+	type Observation = Vec<Ev>;
+
+	fn events(&self, history: &[Ev], _: &Vec<Ev>, out: &mut Vec<Ev>) {
+		assert!(!(self.0 == Fault::Events && doomed(history)), "events boom");
+		if history.len() < 2 {
+			out.extend([Ev::A, Ev::B]);
+		}
+	}
+
+	fn replay(&self, history: &[Ev]) -> Result<Vec<Ev>, Disabled> {
+		match self.0 {
+			Fault::Step if doomed(history) => panic!("replay boom"),
+			Fault::Payload if doomed(history) => panic_any(Boom(7)),
+			_ => Ok(history.to_vec()),
+		}
+	}
+
+	fn invariant(&self, history: &Vec<Ev>) -> Result<(), &'static str> {
+		assert!(!(self.0 == Fault::Invariant && doomed(history)), "invariant boom");
+		Ok(())
+	}
+
+	fn quiet(&self, history: &Vec<Ev>) -> Result<(), &'static str> {
+		assert!(!(self.0 == Fault::Quiet && doomed(history)), "quiet boom");
+		Ok(())
+	}
+}
+
+#[test]
+fn history_names_the_shortest_panicking_history() {
+	let cases = [
+		(Fault::Step, "`replay`", "replay boom"),
+		(Fault::Invariant, "`invariant`", "invariant boom"),
+		(Fault::Quiet, "`quiet`", "quiet boom"),
+		(Fault::Events, "`events`", "events boom"),
+	];
+	let goal = |pair: &Pair, history: &Vec<Ev>, _: bool| {
+		assert!(!(pair.0 == Fault::Goal && doomed(history)), "goal boom");
+		false
+	};
+	for (fault, what, boom) in cases {
+		let expected = format!("klaw: {what} panicked after events [B, B]: {boom}");
+		// At depth 3, `[B, B]` is extended, and quiet because nothing extends it.
+		let depth = 3;
+		assert_eq!(message(|| drop(history(Pair(fault), depth).check())), expected);
+		assert_eq!(message(|| drop(history(Pair(fault), depth).audit().check())), expected);
+		if matches!(fault, Fault::Step | Fault::Events) {
+			// A search for a goal checks no rules.
+			assert_eq!(message(|| drop(history(Pair(fault), depth).find(goal))), expected);
+		}
+	}
+	let expected = "klaw: goal \"find\" panicked after events [B, B]: goal boom";
+	assert_eq!(message(|| drop(history(Pair(Fault::Goal), 2).find(goal))), expected);
+	assert_eq!(
+		message(|| drop(history(Pair(Fault::Goal), 2).audit().find(goal))),
+		expected
+	);
+	let expected = "klaw: goal \"bb\" panicked after events [B, B]: goal boom";
+	let covered = || drop(history(Pair(Fault::Goal), 2).cover("bb", goal).check());
+	assert_eq!(message(covered), expected);
+}
+
+#[test]
+fn history_resumes_a_payload_that_is_not_a_string() {
+	let payload = catch_unwind(|| drop(history(Pair(Fault::Payload), 2).check())).unwrap_err();
+	assert_eq!(payload.downcast_ref::<Boom>(), Some(&Boom(7)));
+}

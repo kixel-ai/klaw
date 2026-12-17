@@ -139,6 +139,7 @@ mod liveness;
 mod matching;
 #[cfg(test)]
 mod oracle;
+mod panic;
 mod parallel;
 pub mod tasks;
 
@@ -146,10 +147,12 @@ pub use history::{Broken, Histories, History, HistoryGoals, Unreached, history};
 pub use liveness::{Fair, Property};
 pub use tasks::{TaskId, TaskState, Tasks};
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
 
 use matching::{Canonical, Exact, Matching, Visited, Wide};
 use parallel::{Pass, Stop};
@@ -922,6 +925,11 @@ impl<M: Explore, C: Canonical<M>> Checker<M, Full, C> {
 	/// If [`step`](Machine::step) changes a machine it refuses an event in, or if the second
 	/// search or the replay ends somewhere else because [`events`](Explore::events) or `step`
 	/// is not deterministic.
+	///
+	/// If the model panics, such as by a `debug_assert!`, again with a `String` naming the events
+	/// reaching the panic, breadth first, before the original message. A payload that is not a
+	/// string is resumed after printing them. The model must be deterministic for the events to
+	/// be named, since only a second search keeps them.
 	pub fn check(self) -> Result<Stats, Error<M>> {
 		self.validate(true, |_, _| Vec::new());
 		self.run(|_, _, _| {})
@@ -937,6 +945,7 @@ impl<M: Explore, C: Canonical<M>> Checker<M, Full, C> {
 	///
 	/// If [`step`](Machine::step) changes a machine it refuses an event in, or if the replay
 	/// ends somewhere else because [`events`](Explore::events) or `step` is not deterministic.
+	/// If the model or `goal` panics, as for [`check`](Checker::check).
 	pub fn find(self, goal: impl Fn(&M, bool) -> bool) -> Result<Option<Trace<M>>, Exceeded<M>> {
 		self.validate(false, |s, q| vec![("find", goal(s, q))]);
 		let mut nodes = Vec::new();
@@ -1063,24 +1072,26 @@ where
 	K: Matching<C::Key>,
 	K::Key: Send,
 {
-	let no_goal = |_: &M, _| false;
-	let stop = match parallel::pass::<M, C, K>(
-		init,
-		bounds,
-		true,
-		&|s, q, d| {
-			observe(s, q, d);
-			false
-		},
-		canonical,
-		threads,
-		spread,
-	) {
+	let goal = |s: &M, q, d| {
+		observe(s, q, d);
+		false
+	};
+	let stop = match parallel::pass::<M, C, K>(init, bounds, true, &goal, canonical, threads, spread) {
 		Pass::Done(stats) => return Ok(stats),
 		Pass::Stopped(stop) => stop,
 	};
+	// Observe again only to name the events where an observer, such as a coverage goal, panicked.
+	let panicked = stop.panic.is_some();
 	let mut nodes = Vec::new();
-	let replay = replay::<M, C, K>(init, bounds, stop, true, no_goal, canonical, &mut nodes);
+	let replay = replay::<M, C, K>(
+		init,
+		bounds,
+		stop,
+		true,
+		|s, q, d| panicked && goal(s, q, d),
+		canonical,
+		&mut nodes,
+	);
 	verdict(init, &nodes, replay)
 }
 
@@ -1104,7 +1115,7 @@ where
 		Pass::Stopped(stop) => stop,
 	};
 	let mut nodes = Vec::new();
-	let replay = replay::<M, C, K>(init, bounds, stop, false, goal, canonical, &mut nodes);
+	let replay = replay::<M, C, K>(init, bounds, stop, false, |s, q, _| goal(s, q), canonical, &mut nodes);
 	witness(init, &nodes, replay)
 }
 
@@ -1119,7 +1130,7 @@ fn replay<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	bounds: Bounds,
 	stop: Stop,
 	rules: bool,
-	goal: impl Fn(&M, bool) -> bool,
+	goal: impl Fn(&M, bool, usize) -> bool,
 	canonical: &C,
 	nodes: &mut Vec<Node>,
 ) -> Search<M> {
@@ -1128,7 +1139,15 @@ fn replay<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 		..bounds
 	};
 	let visited = &mut Visited::<C::Key, K>::default();
-	let replay = search(init, bounds, rules, |s, q, _, _| goal(s, q), canonical, visited, nodes);
+	let replay = search(
+		init,
+		bounds,
+		rules,
+		|s, q, d, _| goal(s, q, d),
+		canonical,
+		visited,
+		nodes,
+	);
 	if let Search::Done(_) = replay {
 		if let Some(panic) = stop.panic {
 			std::panic::resume_unwind(panic);
@@ -1148,20 +1167,30 @@ fn check<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	canonical: &C,
 	observe: impl Fn(&M, bool, usize),
 ) -> Result<Stats, Error<M>> {
+	let goal = |s: &M, q, d, _| {
+		observe(s, q, d);
+		false
+	};
 	// The visited set is a temporary, so it and the frontier are freed before a replay
 	// allocates its own.
-	let first = search(
-		init,
-		bounds,
-		true,
-		|s, q, d, _| {
-			observe(s, q, d);
-			false
-		},
-		canonical,
-		&mut Visited::<C::Key, K>::default(),
-		&mut (),
-	);
+	let first = std::panic::catch_unwind(AssertUnwindSafe(|| {
+		search(
+			init,
+			bounds,
+			true,
+			goal,
+			canonical,
+			&mut Visited::<C::Key, K>::default(),
+			&mut (),
+		)
+	}));
+	let first = first.unwrap_or_else(|payload| {
+		// The model panicked, so search again keeping each state's way in, to name the events
+		// to where it does. A search that now passes the panic is not deterministic.
+		let visited = &mut Visited::<C::Key, K>::default();
+		search(init, bounds, true, goal, canonical, visited, &mut Vec::new());
+		std::panic::resume_unwind(payload)
+	});
 	if let Search::Done(stats) = first {
 		return Ok(stats);
 	}
@@ -1244,17 +1273,44 @@ struct Node {
 trait Tree {
 	/// The next state visited was reached from state `parent` by its `event`th event.
 	fn add(&mut self, parent: u32, event: u32);
+
+	/// Panic again with `payload`, which the model panicked with evaluating `at`, naming the
+	/// events to there if kept.
+	fn blame<M: Explore>(&self, init: &M, at: &At, payload: panic::Payload) -> !;
 }
 
 /// Nothing, for a search that builds no trace unless it stops.
 impl Tree for () {
 	fn add(&mut self, _: u32, _: u32) {}
+
+	fn blame<M: Explore>(&self, _: &M, _: &At, payload: panic::Payload) -> ! {
+		std::panic::resume_unwind(payload)
+	}
 }
 
 /// Each state's [`Node`], indexed in visiting order; the initial state is its own parent.
 impl Tree for Vec<Node> {
 	fn add(&mut self, parent: u32, event: u32) {
 		self.push(Node { parent, event });
+	}
+
+	fn blame<M: Explore>(&self, init: &M, at: &At, payload: panic::Payload) -> ! {
+		// Replaying steps the model already took; one that now panics is not deterministic, so
+		// only the first panic is resumed.
+		let replayed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+			let (events, state) = path(init, self, at.index.get());
+			let event = at.event.get().map(|position| {
+				let mut offered = Vec::new();
+				state.events(&mut offered);
+				offered.swap_remove(position as usize)
+			});
+			let event = event.as_ref().map(|event| event as &dyn fmt::Debug);
+			panic::context(at.what.get().name(), &events, event)
+		}));
+		match replayed {
+			Ok(context) => panic::repanic(payload, context),
+			Err(_) => std::panic::resume_unwind(payload),
+		}
 	}
 }
 
@@ -1293,7 +1349,78 @@ impl<M: Machine, Q, K: Matching<Q>> Record<M, Q, K> for Visited<Q, K> {
 /// Visit every state reachable from `init` until `goal` holds in one, checking the rules if
 /// `rules`, matching states by their `canonical` keys, and keeping each state's way in in
 /// `tree`.
+///
+/// If the model panics, panic again naming the events to where it did, if `tree` keeps them.
 fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
+	init: &M,
+	bounds: Bounds,
+	rules: bool,
+	goal: impl FnMut(&M, bool, usize, u32) -> bool,
+	canonical: &C,
+	record: &mut impl Record<M, C::Key, K>,
+	tree: &mut impl Tree,
+) -> Search<M> {
+	let at = At {
+		what: Cell::new(What::Invariant),
+		index: Cell::new(0),
+		event: Cell::new(None),
+	};
+	// The search is abandoned once the model panics, so nothing half-updated is observed.
+	let explore = AssertUnwindSafe(|| explore(init, bounds, rules, goal, canonical, record, tree, &at));
+	match std::panic::catch_unwind(explore) {
+		Ok(search) => search,
+		Err(payload) => tree.blame(init, &at, payload),
+	}
+}
+
+/// What a search is evaluating: `what` of state `index`, or of its step by its `event`th event.
+/// Each is set apart, since a search sets them on every step.
+struct At {
+	what: Cell<What>,
+	index: Cell<u32>,
+	event: Cell<Option<u32>>,
+}
+
+impl At {
+	fn state(&self, index: u32, event: Option<u32>) {
+		self.index.set(index);
+		self.event.set(event);
+	}
+}
+
+/// The model's code a search runs.
+#[derive(Clone, Copy)]
+enum What {
+	Invariant,
+	Canonical,
+	Property,
+	Events,
+	Step,
+	Transition,
+	Fairness,
+	Goal,
+	Quiet,
+}
+
+impl What {
+	fn name(self) -> &'static str {
+		match self {
+			Self::Invariant => "`invariant`",
+			Self::Canonical => "the canonical key",
+			Self::Property => "a property",
+			Self::Events => "`events`",
+			Self::Step => "`step`",
+			Self::Transition => "`transition`",
+			Self::Fairness => "`fairness` or a property",
+			Self::Goal => "a goal",
+			Self::Quiet => "`quiet`",
+		}
+	}
+}
+
+/// As [`search`], recording in `at` what it evaluates.
+#[expect(clippy::too_many_arguments, reason = "the private body of `search`")]
+fn explore<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	init: &M,
 	bounds: Bounds,
 	rules: bool,
@@ -1301,7 +1428,9 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	canonical: &C,
 	record: &mut impl Record<M, C::Key, K>,
 	tree: &mut impl Tree,
+	at: &At,
 ) -> Search<M> {
+	let mark = |what| at.what.set(what);
 	let mut queue: VecDeque<(M, u32)> = VecDeque::new();
 	let mut stats = Stats {
 		distinct: 1,
@@ -1329,6 +1458,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	if rules && let Err(rule) = init.invariant() {
 		return Search::Broken(rule, stats, root());
 	}
+	mark(What::Canonical);
 	let key = canonical.key(init);
 	record.visit(&key, K::probe(&key), 0);
 	tree.add(0, 0);
@@ -1361,7 +1491,10 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			levels.push(stats.distinct - level_end);
 			level_end = stats.distinct;
 		}
+		at.state(index, None);
+		mark(What::Property);
 		record.expand(&state);
+		mark(What::Events);
 		events.clear();
 		state.events(&mut events);
 		let mut quiet = true;
@@ -1374,6 +1507,10 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 				spare.as_mut().expect("a stale copy").clone_from(&state);
 				stale = false;
 			}
+			// Positions past 2^32 are reported once admitted, so none is marked.
+			let step = u32::try_from(position).ok();
+			at.state(index, step);
+			mark(What::Step);
 			let next = spare.get_or_insert_with(|| state.clone());
 			out.clear();
 			if next.step(event.clone(), &mut out).is_err() {
@@ -1391,6 +1528,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 				// Only whether `state` is quiet is still open, and this step answered it.
 				break;
 			}
+			mark(What::Transition);
 			if rules
 				&& passed.as_ref().is_none_or(|(_, depth, _)| *depth == stats.depth)
 				&& let Err(rule) = state.transition(&event, next, &out)
@@ -1409,6 +1547,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			}
 			// `None` once 2^32 states are indexed, so only a new state past them stops the search.
 			let child = u32::try_from(stats.distinct).ok();
+			mark(What::Canonical);
 			let key = canonical.key(next);
 			let probe = K::probe(&key);
 			let bound = match bounds {
@@ -1424,6 +1563,7 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			};
 			drop(key);
 			if !new {
+				mark(What::Fairness);
 				record.step(&state, &event, next, probe);
 				continue;
 			}
@@ -1446,6 +1586,8 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			};
 			tree.add(index, position);
 			stats.distinct += 1;
+			at.state(child, None);
+			mark(What::Invariant);
 			if rules && let Err(rule) = next.invariant() {
 				let end = End {
 					index: child,
@@ -1457,6 +1599,8 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			}
 			// Recorded once the invariant holds, so a property's step predicate never sees a
 			// state that breaks it.
+			at.state(index, step);
+			mark(What::Fairness);
 			record.step(&state, &event, &next, probe);
 			queue.push_back((next, child));
 		}
@@ -1467,9 +1611,12 @@ fn search<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			state,
 			last: None,
 		};
+		at.state(index, None);
+		mark(What::Goal);
 		if goal(&state, quiet, stats.depth, index) {
 			return Search::Found(end(state));
 		}
+		mark(What::Quiet);
 		if rules
 			&& quiet
 			&& let Err(rule) = state.quiet()
@@ -2522,7 +2669,7 @@ mod tests {
 			panic: Some(Box::new("a thread's panic")),
 		};
 		let init = Fan { at: 0, deadlock: true };
-		let no_goal = |_: &Fan, _| false;
+		let no_goal = |_: &Fan, _, _| false;
 		let replay = replay::<Fan, _, Wide>(
 			&init,
 			Bounds::default(),
