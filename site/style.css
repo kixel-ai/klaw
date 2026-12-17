@@ -32,7 +32,6 @@ a { text-decoration: none }
 button { padding: 0; border: none; background: none }
 :focus-visible { outline: 3px solid var(--mint); outline-offset: 5px }
 a:hover, button:hover { color: var(--mint) }
-button[hidden] { display: none }
 svg { width: 1.1em; height: 1.1em; flex: none }
 svg:not([fill]) { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round }
 .symbols { display: none }
@@ -94,21 +93,7 @@ h1 { font-size: clamp(3.6rem, 5.55vw, 5.14rem); line-height: 1.04; margin: .24em
 h1 span { color: var(--orange) }
 h2 span { color: var(--mint) }
 p { color: var(--dim); font-size: 1.14rem; text-wrap: pretty }
-.prompt {
-	width: min(49%, 35.5rem);
-	padding: 1.3rem 1.5rem;
-	border: 1px solid #42425e;
-	border-radius: 1rem;
-	background: linear-gradient(110deg, #161a30f5, #111426ed);
-	box-shadow: 0 10px 40px #090c1922;
-}
-#prompt {
-	color: #eeedf5;
-	font-size: clamp(1rem, 1.3vw, 1.14rem);
-	line-height: 1.55;
-	user-select: all;
-}
-.actions { margin-top: 1.2rem; gap: 1rem }
+.actions { margin-top: 1.8rem; gap: 1rem }
 .primary {
 	flex-shrink: 0;
 	border: 1px solid #ffa059;
@@ -149,7 +134,6 @@ footer img { max-width: 5.5rem }
 	.wrap { width: 88% }
 	.actions { font-size: .9rem; gap: .7em }
 	.scene { left: 52% }
-	.prompt { width: 53% }
 	ol { gap: 2.5rem }
 }
 @media (max-width: 900px) {
@@ -162,7 +146,6 @@ footer img { max-width: 5.5rem }
 	.intro { padding-top: 3.2rem; text-align: center }
 	h1 { font-size: clamp(2.5rem, 9.9vw, 4.4rem); margin-block: .35em }
 	.intro .label, .actions { justify-content: center }
-	.prompt { width: min(100%, 34rem); margin: auto; text-align: left }
 	.actions { margin-top: 1.55rem }
 	#benchmarks { display: block }
 	table { margin-top: 1.5rem }
@@ -178,10 +161,9 @@ footer img { max-width: 5.5rem }
 	.github { padding: .43em .8em }
 	.label { font-size: .75rem }
 	.intro { padding-top: 2.7rem }
-	.prompt { padding: 1.1rem }
-	.actions { margin-top: 1rem; flex-direction: column; gap: 0 }
+	.actions { margin-top: 1.4rem; flex-direction: column; gap: 0 }
 	.actions > span:not(:empty) { margin-top: .7rem }
-	.primary { justify-content: center; width: 100%; min-height: 3rem }
+	.primary { justify-content: center; min-height: 3rem; padding-inline: 1.4em }
 	.actions > span { font-size: .85rem }
 	p, li p { font-size: 1.025rem }
 	li { display: block }
