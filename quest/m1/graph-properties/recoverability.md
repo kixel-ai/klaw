@@ -1,0 +1,34 @@
+# [M] Add Fair-free graph properties and branching-time recoverability
+
+## Goal
+
+Let any `Explore` machine check branching-time recoverability (`AG EF P`, `AG(Q => EF P)`, and their step-bounded `within(k)` forms) on its state graph without implementing `Fair`, returning a shortest finite trace (`cycle: None`) to the earliest wedged or out-of-budget state, while letting `Fair` machines mix them into `Checker::live` in one graph pass. First consumers in `moq-dev/moq`: `rs/moq-net/src/reconnect/model/tests.rs` (`Explore`-only model that currently replays one hardcoded 7-step probe-retry sequence from a single found `Probing::Signing` state instead of proving recovery from every reachable failed-probe state), plus `rs/moq-archive/src/consumer/index/model.rs` (`Reader::caught_up`) and `rs/kuic/src/tests/recovery_model.rs` (`Recovery::acknowledged`) to check recovery remains reachable from every state without assuming the outage ends. Full nested CTL and `possibly_fair` are out of scope (finite `Fair` machines in `klaw` are machine-closed, so `EF_fair P` is identical to `EF P`).
+
+## Plan
+
+Settled design choices:
+
+- **API shape**: ✅ Single `Property<M, F = Liveness>` with a `Graph` scope marker and `Checker::properties(&[Property<M, Graph>])` + single-pass `Checker::live(&[Property<M>])` interop (rejected: builder methods on `Checker`, separate `GraphProperty` type, or restricting to `Checker::live` with `M: Fair`).
+  - Keep `Property<M>` defaulting to `Property<M, Liveness>` so all `0.6.0` callers and `Vec<Property<M>>` signatures keep compiling unchanged. Use type parameter `F` (not `S`) so it does not collide with `Checker<M, S, C, G>`.
+  - Give Fair-free constructors a generic scope `F` (`pub fn recoverable<F>(...) -> Property<M, F>`, etc.) so Rust infers `Graph` in `.properties(&[...])` and `Liveness` in `.live(&[...])` with zero `.into()` or turbofish, plus `impl<M> From<Property<M, Graph>> for Property<M, Liveness>` for shared helpers.
+  - Passing `Fair`-only constructors (`eventually`, `settles`, `leads_to`, `steps_settle`) to `.properties(&[...])`, or calling `.parallel()` / `.canonical()` before `.properties(&[...])`, must fail to compile (mirroring `.live()`).
+- **Recoverability scope**: ✅ `AG EF P`, `AG(Q => EF P)`, and step-bounded `within(k)` variants (`recoverable`, `can_reach`, `recoverable_within`, `can_reach_within`) (rejected: unbounded only).
+
+Implementation:
+
+1. **Decouple the internal state graph from `Fair`**: Refactor `src/liveness.rs` (renaming the private `struct Graph` to `StateGraph`, or splitting a shared graph module, so it does not shadow the public `Graph` scope marker) so graph construction, `nodes`, `depth`, and finite-trace replay work for any `M: Explore` without `Fair`. Parameterize edge storage by fairness strategy (`NoFair` storing `u32` targets at 4 bytes/edge; `WithFair` storing `Edge { to, class }` at 8 bytes/edge).
+2. **Add `Checker::properties`**: Implement on `Checker<M, Full, Identity>` (returning `Result<Stats, Error<M>>`) and `Checker<M, Full, Identity, StateGoals<'_, M>>` (returning `Result<Coverage<Trace<M>>, Error<M>>`), supporting `.exact()`, `.audit()`, `.max_states()`, and `.max_depth()`. Keep rule checking (`invariant`, `transition`, `quiet`) before property evaluation, matching `live`. Check property predicate determinism during `.audit()` (or document/match `live` consistently; prefer auditing property predicates too so nondeterministic predicates fail loud).
+3. **Implement recoverability constructors on `Property<M, F>`**:
+   - `Property::recoverable(name, target)` (`AG EF target`, shorthand for `can_reach` with `|_| true`)
+   - `Property::can_reach(name, from, target)` (`AG(from => EF target)`)
+   - `Property::recoverable_within(name, steps, target)` (`AG EF_{<=steps} target`)
+   - `Property::can_reach_within(name, steps, from, target)` (`AG(from => EF_{<=steps} target)`)
+   - Evaluate via one reverse-BFS over non-stuttering edges from all reachable `target` states (`rev_dist[s] = 0`), computing exact minimum non-stuttering steps to `target`. Violators are states with `from(s)` and `rev_dist[s].is_none()` (unbounded) or `rev_dist[s].is_none_or(|d| d as usize > steps)` (bounded; `steps == 0` requires `target(s)` directly).
+   - Because `nodes` are in BFS visiting order, the first violating index `s` in `0..n` gives a shortest trace from `init` deterministically; replay `path(init, &nodes, s)` into `Violation { rule, trace, cycle: None }`.
+   - Evaluate recoverability properties in `.live(&[...])` as well (in slice order alongside fair liveness properties on the same `Graph`).
+4. **Verify**:
+   - Exhaustive differential oracle tests over tiny graphs (all edge subsets, self-loops, disconnected/wedged components, `from`/`target` masks, `steps` 0..=4) comparing verdicts, exact trace lengths, and replayed traces against an independent brute-force all-pairs shortest-path oracle.
+   - Tests covering `live` interop (mixed fair + recoverability properties in one pass), `.cover()`, `.exact()`, `.audit()`, `Exceeded` bounds, empty `from`/`target` sets, and `compile_fail` doctests for passing `eventually` to `.properties()` and combining `.parallel()`/`.canonical()` with `.properties()`.
+5. **Docs**: Document `Checker::properties`, `Graph`, `Liveness`, and the recoverability constructors in `src/lib.rs` and `skills/klaw/SKILL.md`.
+
+Public API: additive (`Graph`, `Liveness`, `Property<M, F = Liveness>` with default preserving `Property<M>`, `From<Property<M, Graph>> for Property<M, Liveness>`, `Checker::properties`, and four `Property` constructors). Wire: none.
