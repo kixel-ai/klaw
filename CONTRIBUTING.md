@@ -18,7 +18,7 @@ Have at least these sections:
 
 # Landing
 
-CI runs no checks on pull requests; `check.yml` reruns `just ci` after each push to `main`.
+CI runs no checks on pull requests; `queue.yml` runs `just ci` on each merge candidate before landing to `main`.
 `just ci` runs `quest.toml`'s gate tests, reusing a test's cached pass when the files it reads are unchanged; `just ci --no-cache` reruns them all.
 Dependabot runs nothing locally, so run `just ci` on its PR's head before landing it.
 The admin bypass of `main`'s rulesets is for emergencies.

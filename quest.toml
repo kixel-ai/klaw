@@ -1,4 +1,4 @@
-# `just ci` runs the gate tier, which check.yml reruns after each push to main; `just check` and `just test` run its
+# `just ci` runs the gate tier, which `queue.yml` runs on each merge candidate before landing; `just check` and `just test` run its
 # lint and test halves. Each test's `paths` are the files it reads, so `quest test` skips a test no change reaches and
 # reuses its pass for the same files. A test without `paths` reads every file.
 
