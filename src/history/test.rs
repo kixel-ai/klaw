@@ -611,7 +611,7 @@ impl<P: Probe> Explore for Graphed<P> {
 /// A graph check of `model` as a [`Graphed`] machine, as `check` returns it.
 fn graph_check<P: Probe>(model: P, depth: usize, variant: Variant) -> (Result<Stats, Broken<u8>>, Arc<Mutex<Log>>) {
 	let (model, log) = Recorded::new(model);
-	let result = match checker(Graphed::new(Rc::new(model), depth, variant)).exact().check() {
+	let result = match checker(Graphed::new(Rc::new(model), depth, variant)).check() {
 		Ok(stats) => Ok(stats),
 		Err(crate::Error::Violation(violation)) => Err(Broken {
 			rule: violation.rule,
@@ -626,7 +626,7 @@ fn graph_find<P: Probe>(model: P, depth: usize) -> Option<Vec<u8>> {
 	let root = Graphed::new(Rc::new(model), depth, Variant::Exact);
 	// The graph checker calls a history at the depth quiet, where the history search does not.
 	let goal = |state: &Graphed<P>, quiet: bool| state.goal[usize::from(quiet && state.history.len() < depth)];
-	match checker(root).exact().find(goal) {
+	match checker(root).find(goal) {
 		Ok(found) => found.map(|trace| trace.events),
 		Err(_) => unreachable!("unbounded"),
 	}

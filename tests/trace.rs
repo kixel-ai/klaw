@@ -78,7 +78,8 @@ impl Explore for Log {
 
 /// The bytes a bounded check of the log holds at its peak, checking the trace it returns.
 fn bounded(depth: usize, by_states: bool) -> usize {
-	let checker = klaw::checker(Log(Vec::new()));
+	// Matching exactly keeps every state by design, so only a fingerprint shows the trace's bytes.
+	let checker = klaw::checker(Log(Vec::new())).fingerprint();
 	let checker = if by_states {
 		checker.max_states(depth + 1)
 	} else {

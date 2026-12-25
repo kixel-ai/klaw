@@ -1,4 +1,4 @@
-//! How a search tells visited states apart: by a 128-bit fingerprint, or exactly by `Eq`.
+//! How a search tells visited states apart: exactly by `Eq`, or by a 128-bit fingerprint.
 
 use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -8,13 +8,17 @@ use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 use siphasher::sip128::{Hasher128, SipHasher13};
 
-use crate::Identity;
+use crate::{Identity, Quotient, Symmetry};
 
-/// What a safety search matches a state by: the state itself, or the key a
-/// [`canonical`](crate::Checker::canonical) closure maps it to.
+/// What a search matches a state by: the state itself, or the key a
+/// [`canonical`](crate::Checker::canonical) or [`quotient`](crate::Checker::quotient) closure
+/// maps it to.
 pub trait Canonical<M> {
 	/// Whether distinct concrete states can share a key.
 	const REDUCED: bool;
+	/// Whether states sharing a key promise to take the same steps under the same fairness
+	/// classes, rather than ones a symmetry may rename.
+	const BISIMILAR: bool;
 	/// What visited states are told apart by.
 	type Key: Clone + Eq + Hash;
 
@@ -22,8 +26,16 @@ pub trait Canonical<M> {
 	fn key<'a>(&self, state: &'a M) -> Cow<'a, Self::Key>;
 }
 
+/// What a liveness search may match a state by: a key that renames no fairness class.
+pub trait LiveCanonical<M>: Canonical<M> {}
+
+impl<M: Clone + Eq + Hash> LiveCanonical<M> for Identity {}
+
+impl<M, K: Clone + Eq + Hash, F: Fn(&M) -> K> LiveCanonical<M> for Quotient<F> {}
+
 impl<M: Clone + Eq + Hash> Canonical<M> for Identity {
 	const REDUCED: bool = false;
+	const BISIMILAR: bool = true;
 	type Key = M;
 
 	fn key<'a>(&self, state: &'a M) -> Cow<'a, M> {
@@ -31,12 +43,23 @@ impl<M: Clone + Eq + Hash> Canonical<M> for Identity {
 	}
 }
 
-impl<M, K: Clone + Eq + Hash, F: Fn(&M) -> K> Canonical<M> for F {
+impl<M, K: Clone + Eq + Hash, F: Fn(&M) -> K> Canonical<M> for Symmetry<F> {
 	const REDUCED: bool = true;
+	const BISIMILAR: bool = false;
 	type Key = K;
 
 	fn key<'a>(&self, state: &'a M) -> Cow<'a, K> {
-		Cow::Owned(self(state))
+		Cow::Owned((self.0)(state))
+	}
+}
+
+impl<M, K: Clone + Eq + Hash, F: Fn(&M) -> K> Canonical<M> for Quotient<F> {
+	const REDUCED: bool = true;
+	const BISIMILAR: bool = true;
+	type Key = K;
+
+	fn key<'a>(&self, state: &'a M) -> Cow<'a, K> {
+		Cow::Owned((self.0)(state))
 	}
 }
 

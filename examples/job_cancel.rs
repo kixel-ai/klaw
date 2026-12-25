@@ -71,7 +71,7 @@ impl<const FIXED: bool> Explore for Job<FIXED> {
 }
 
 fn check<const FIXED: bool>() -> Result<Stats, Error<Job<FIXED>>> {
-	checker(Job::default()).audit().exact().check()
+	checker(Job::default()).audit().check()
 }
 // site:end
 
@@ -242,7 +242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	assert_eq!(events, violation.trace.events);
 	assert_eq!((broken.nodes.len(), broken.depth()), (9, 4));
 	// A violation carries no counts, so bound the search: klaw needs all 9 states to find it.
-	let bounded = |states| checker(Job::<false>::default()).exact().max_states(states).check();
+	let bounded = |states| checker(Job::<false>::default()).max_states(states).check();
 	assert_eq!(bounded(9).unwrap_err().rule(), Some(rule));
 	let Err(Error::Exceeded(exceeded)) = bounded(8) else {
 		panic!("klaw found the violation within 8 states");

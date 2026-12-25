@@ -355,7 +355,7 @@ def make_scaling(parallel, t):
 		f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{t["muted"]}">'
 		f"Level-synchronous BFS over a 1,024-shard visited set (medians of 3 runs; bench/state-matching/parallel.csv).</text>",
 		f'<circle cx="672" cy="27" r="5" fill="{t["klaw"]}"/>',
-		f'<text x="684" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">128-bit (default)</text>',
+		f'<text x="684" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">128-bit</text>',
 		f'<circle cx="804" cy="27" r="5" fill="{t["exact"]}"/>',
 		f'<text x="816" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">Exact (Eq)</text>',
 	]

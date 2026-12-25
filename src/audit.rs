@@ -17,25 +17,45 @@ struct Behavior {
 	invariant: Verdict,
 	quiet: Option<Verdict>,
 	goals: Answers,
+	/// What each liveness property marks the state.
+	marks: Vec<u32>,
 	// Key indices let diagnostics name even keys without Debug.
-	successors: HashSet<(usize, Verdict)>,
+	successors: HashSet<(usize, Verdict, Option<Taken>)>,
+}
+
+/// What a liveness search reads of a step into another state.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Taken {
+	/// The class it takes, if fair, numbered as first seen, since `Debug` need not tell two apart.
+	class: Option<(usize, String)>,
+	/// What each property's step predicate, if it has one, says of it.
+	holds: Vec<Option<bool>>,
 }
 
 /// What [`Checker::live`] asks of a model beyond what every search does.
 pub(crate) trait Temporal<M: Explore> {
-	/// Audit `state`, which keeps the invariant, reached by the events `here` names.
-	fn state(&self, state: &M, here: &dyn Fn() -> String);
+	/// Audit `state`, which keeps the invariant, reached by the events `here` names, returning
+	/// what each property marks it.
+	fn state(&self, state: &M, here: &dyn Fn() -> String) -> Vec<u32>;
 
 	/// Audit the step of `state`, reached by the events `here` names, by `event` into `next`,
-	/// a different state reached by those `there` names.
-	fn step(&mut self, state: &M, event: &M::Event, next: &M, here: &dyn Fn() -> String, there: &dyn Fn() -> String);
+	/// a different state reached by those `there` names, returning what a search reads of it:
+	/// nothing if `next` breaks the invariant.
+	fn step(
+		&mut self,
+		state: &M,
+		event: &M::Event,
+		next: &M,
+		here: &dyn Fn() -> String,
+		there: &dyn Fn() -> String,
+	) -> Option<Taken>;
 }
 
 /// The fairness and properties a liveness search reads.
 pub(crate) struct Promises<'p, M: Fair> {
 	properties: &'p [Property<'p, M>],
-	/// Whether each class is strongly fair, and the step that first said so.
-	classes: HashMap<M::Class, (bool, String)>,
+	/// Each class's number, whether it is strongly fair, and the step that first said so.
+	classes: HashMap<M::Class, (usize, bool, String)>,
 }
 
 impl<'p, M: Fair> Promises<'p, M> {
@@ -48,43 +68,56 @@ impl<'p, M: Fair> Promises<'p, M> {
 }
 
 impl<M: Fair> Temporal<M> for Promises<'_, M> {
-	fn state(&self, state: &M, here: &dyn Fn() -> String) {
-		for property in self.properties {
+	fn state(&self, state: &M, here: &dyn Fn() -> String) -> Vec<u32> {
+		let mark = |property: &Property<'_, M>| {
 			let what = format!("property {:?}", property.name);
 			let mark = || guard(&what, here, None, || property.mark(state));
-			assert_eq!(mark(), mark(), "{what} after {}", here());
-		}
+			let first = mark();
+			assert_eq!(first, mark(), "{what} after {}", here());
+			first
+		};
+		self.properties.iter().map(mark).collect()
 	}
 
-	fn step(&mut self, state: &M, event: &M::Event, next: &M, here: &dyn Fn() -> String, there: &dyn Fn() -> String) {
+	fn step(
+		&mut self,
+		state: &M,
+		event: &M::Event,
+		next: &M,
+		here: &dyn Fn() -> String,
+		there: &dyn Fn() -> String,
+	) -> Option<Taken> {
 		// The search reads nothing of a step into a state breaking the invariant.
 		if guard("`invariant`", there, None, || next.invariant()).is_err() {
-			return;
+			return None;
 		}
 		let fairness = || guard("`fairness`", here, Some(event), || state.fairness(event));
 		let first = fairness();
 		assert_eq!(first, fairness(), "fairness for {event:?} after {}", here());
-		if let Some((class, strong)) = first.promise() {
-			match self.classes.get(&class) {
-				Some((prior, at)) => assert!(
-					*prior == strong,
-					"fairness promises class {class:?} both weak and strong fairness, by the steps to {at} and {}",
-					there()
-				),
-				None => {
-					self.classes.insert(class, (strong, there()));
-				}
-			}
-		}
-		for property in self.properties {
+		let class = first.promise().map(|(class, strong)| {
+			let name = format!("{class:?}");
+			let number = self.classes.len();
+			let (number, prior, at) = self.classes.entry(class).or_insert_with(|| (number, strong, there()));
+			assert!(
+				*prior == strong,
+				"fairness promises class {name} both weak and strong fairness, by the steps to {at} and {}",
+				there()
+			);
+			(*number, name)
+		});
+		let holds = |property: &Property<'_, M>| {
 			let what = format!("property {:?}", property.name);
 			let holds = || guard(&what, here, Some(event), || property.holds(state, next));
-			assert_eq!(holds(), holds(), "{what} for {event:?} after {}", here());
-		}
+			let first = holds();
+			assert_eq!(first, holds(), "{what} for {event:?} after {}", here());
+			first
+		};
+		let holds = self.properties.iter().map(holds).collect();
+		Some(Taken { class, holds })
 	}
 }
 
-// Machine and canonical keys need not implement Debug. Identify both by reproducing
+// Machine and matching keys need not implement Debug. Identify both by reproducing
 // paths, keeping just one parent link per concrete state until a diagnostic needs them.
 fn path<E: fmt::Debug>(links: &[(usize, E)], mut index: usize, last: Option<&E>) -> String {
 	let mut events = Vec::from_iter(last);
@@ -163,21 +196,27 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 		if limit == Some(0) || self.bounds.states == Some(0) {
 			return;
 		}
+		let kind = if C::REDUCED && C::BISIMILAR {
+			"quotient"
+		} else {
+			"canonical"
+		};
+		let keying = format!("the {kind} key");
 		let key = |state: &M| {
 			let first = self.canonical.key(state).into_owned();
 			let second = self.canonical.key(state);
 			assert!(
 				first == *second,
-				"canonical returned unequal keys {:?} and {:?}",
+				"{kind} returned unequal keys {:?} and {:?}",
 				Wide::probe(&first),
 				Wide::probe(&*second)
 			);
 			first
 		};
-		let initial = guard("the canonical key", || "[]".to_owned(), None, || key(&self.init));
+		let initial = guard(&keying, || "[]".to_owned(), None, || key(&self.init));
 		let mut admitted = HashSet::from([0]);
 		let mut fingerprints = HashMap::new();
-		if !self.exact {
+		if self.fingerprint {
 			fingerprints.insert(Wide::probe(&initial), (initial.clone(), 0));
 		}
 		let mut keys = HashMap::new();
@@ -211,13 +250,8 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 				if rules && verdict.is_err() && !C::REDUCED {
 					continue;
 				}
-				let target = guard(
-					"the canonical key",
-					|| path(&links, index, None),
-					Some(&event),
-					|| key(&next),
-				);
-				let fingerprint = (!self.exact).then(|| Wide::probe(&target));
+				let target = guard(&keying, || path(&links, index, None), Some(&event), || key(&next));
+				let fingerprint = self.fingerprint.then(|| Wide::probe(&target));
 				if let Some(fingerprint) = fingerprint
 					&& let Some((prior, at)) = fingerprints.get(&fingerprint)
 				{
@@ -232,31 +266,36 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 				// `max_states` instead counts keys, so it never cuts a class short.
 				let past = self.bounds.depth.is_some_and(|d| depth >= d) || limit == Some(seen.len());
 				let full = |count| self.bounds.states == Some(count);
-				// Only symmetry needs successor keys past the frontier. Identity
-				// matching discards excluded machines immediately.
-				let id = if C::REDUCED {
+				let kept = !rules || verdict.is_ok();
+				let (id, within) = if C::REDUCED {
 					let count = keys.len();
 					let id = *keys.entry(target.clone()).or_insert(count);
-					successors.insert((id, verdict));
-					if rules && verdict.is_err() {
-						continue;
+					let within = kept && !past && (admitted.contains(&id) || !full(admitted.len()));
+					if within {
+						admitted.insert(id);
 					}
-					if past || !admitted.contains(&id) && full(admitted.len()) {
-						continue;
-					}
-					admitted.insert(id);
-					id
+					(id, within)
 				} else {
-					if (past || full(seen.len())) && !seen.contains(&next) {
-						continue;
-					}
-					links.len() + 1
+					(links.len() + 1, !(past || full(seen.len())) || seen.contains(&next))
 				};
-				if let Some(live) = &mut live
-					&& next != state
-				{
-					let there = || path(&links, index, Some(&event));
-					live.step(&state, &event, &next, &|| path(&links, index, None), &there);
+				let stutter = next == state;
+				// A key's states are compared by every step they take, even past the frontier,
+				// which another of them may be nearer. Identity matching compares none, so it
+				// discards excluded machines immediately.
+				let taken = match &mut live {
+					Some(live) if kept && !stutter && (within || C::REDUCED) => {
+						let there = || path(&links, index, Some(&event));
+						live.step(&state, &event, &next, &|| path(&links, index, None), &there)
+					}
+					_ => None,
+				};
+				// A bisimulation lets one state stutter where another refuses, so long as no rule
+				// breaks, but not where another steps within the key.
+				if C::REDUCED && !(C::BISIMILAR && stutter && verdict.is_ok()) {
+					successors.insert((id, verdict, taken));
+				}
+				if !within {
+					continue;
 				}
 				if seen.insert(next.clone()) {
 					links.push((index, event));
@@ -268,9 +307,10 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 			}
 			let here = || path(&links, index, None);
 
-			if valid && let Some(live) = &live {
-				live.state(&state, &here);
-			}
+			let marks = match &live {
+				Some(live) if valid => live.state(&state, &here),
+				_ => Vec::new(),
+			};
 			let quiet = (valid && terminal).then(|| {
 				let quiet = || guard("`quiet`", here, None, || state.quiet());
 				let rule = quiet();
@@ -292,13 +332,14 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 				invariant,
 				quiet,
 				goals: answers,
+				marks,
 				successors,
 			};
 			if let Some((at, first)) = representatives.get(&group) {
 				assert_eq!(
 					first,
 					&behavior,
-					"canonical key {group} disagrees after {} and {}",
+					"{kind} key {group} disagrees after {} and {}",
 					path(&links, *at, None),
 					here()
 				);

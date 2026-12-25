@@ -59,18 +59,18 @@ where
 fn measure_klaw<M: Fair + Debug + Send + Sync>(mode: &str, model: M, property: Property<'_, M>) {
 	let start = Instant::now();
 	let stats = match mode {
-		"klaw-check-1" => klaw::checker(model).check().unwrap(),
+		"klaw-check-1" => klaw::checker(model).fingerprint().check().unwrap(),
 		"klaw-check-8" => klaw::checker(model)
+			.fingerprint()
 			.threads(NonZeroUsize::new(8).unwrap())
 			.check()
 			.unwrap(),
-		"klaw-exact-1" => klaw::checker(model).exact().check().unwrap(),
+		"klaw-exact-1" => klaw::checker(model).check().unwrap(),
 		"klaw-exact-8" => klaw::checker(model)
-			.exact()
 			.threads(NonZeroUsize::new(8).unwrap())
 			.check()
 			.unwrap(),
-		"klaw-live-1" => klaw::checker(model).live(&[property]).unwrap(),
+		"klaw-live-1" => klaw::checker(model).fingerprint().live(&[property]).unwrap(),
 		_ => panic!("unknown klaw mode {mode}"),
 	};
 	let seconds = start.elapsed().as_secs_f64();

@@ -45,7 +45,7 @@ impl<const TAG: usize> Fair for Grid<TAG> {
 
 /// The states `mode` visits.
 fn search<const TAG: usize>(mode: &str) -> usize {
-	let grid = checker(Grid::<TAG>([0; 3]));
+	let grid = checker(Grid::<TAG>([0; 3])).fingerprint();
 	let stats = match mode {
 		"check" => grid.check(),
 		"threads" => grid.threads(NonZeroUsize::new(2).expect("nonzero")).check(),

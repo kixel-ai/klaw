@@ -120,7 +120,7 @@ pub type StateGoals<'a, M> = Goals<dyn Fn(&M, bool) -> bool + Sync + 'a>;
 
 impl<M, S, C, G> Checker<M, S, C, G> {
 	/// Require a shortest witness for a state predicate, also told whether the state is quiet.
-	/// Predicates must be deterministic and agree on states sharing a canonical key.
+	/// Predicates must be deterministic and agree on states sharing a key.
 	/// Predicates require `Sync` even on one thread so [`threads`](Checker::threads) can follow registration.
 	/// A broken rule or exceeded bound takes precedence over missing goals.
 	///
@@ -139,7 +139,7 @@ impl<M, S, C, G> Checker<M, S, C, G> {
 			goals: self.goals.into().add(name, Box::new(pred)),
 			init: self.init,
 			bounds: self.bounds,
-			exact: self.exact,
+			fingerprint: self.fingerprint,
 			audit: self.audit,
 			searches: self.searches,
 			canonical: self.canonical,
@@ -244,7 +244,7 @@ impl<M: Explore> StateGoals<'_, M> {
 	}
 }
 
-impl<M: Fair> Checker<M, Full, Identity, StateGoals<'_, M>> {
+impl<M: Fair, C: LiveCanonical<M>> Checker<M, Full, C, StateGoals<'_, M>> {
 	/// Check safety and liveness before reporting coverage from the same graph.
 	///
 	/// # Panics

@@ -67,9 +67,9 @@ enum Search {
 fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, properties: &[Property<'_, M>]) {
 	let start = Instant::now();
 	let checker = if run.exact {
-		klaw::checker(model).exact()
-	} else {
 		klaw::checker(model)
+	} else {
+		klaw::checker(model).fingerprint()
 	};
 	let stats = match run.search {
 		Search::Check => checker.check().unwrap(),

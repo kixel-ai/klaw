@@ -97,7 +97,7 @@ impl Split<'_> {
 		Id::new(self.last)
 	}
 
-	/// Settle a component of one state, which takes no step inside, so it is fair where it
+	/// Settle a component of one state that no step leads back into, so it is fair where it
 	/// enables no class.
 	fn alone(&mut self, state: u32) {
 		let fair = self.graph.out(state).all(|e| self.graph.class(e).is_none());
@@ -106,11 +106,13 @@ impl Split<'_> {
 
 	/// Settle a component, or return what remains of it to split again.
 	fn settle(&mut self, component: &[u32]) -> Option<Vec<u32>> {
-		if let &[state] = component {
+		let graph = self.graph;
+		if let &[state] = component
+			&& graph.out(state).all(|e| graph.to(e) != state)
+		{
 			self.alone(state);
 			return None;
 		}
-		let graph = self.graph;
 		let group = self.fresh();
 		for &s in component {
 			self.groups[s as usize] = Some(group);

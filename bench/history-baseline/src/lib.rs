@@ -270,9 +270,9 @@ pub struct Outcome {
 /// Search from `root`, as a case does.
 pub fn search<M: Model>(root: M, search: Search, exact: bool) -> Verdict {
 	let checker = if exact {
-		klaw::checker(root).exact()
-	} else {
 		klaw::checker(root)
+	} else {
+		klaw::checker(root).fingerprint()
 	};
 	let calls = |events: &[M::Event]| events.iter().map(|event| format!("{event:?}")).collect();
 	match search {

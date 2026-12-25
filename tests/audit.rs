@@ -140,11 +140,12 @@ fn machine_contracts() {
 		(Fault::Quiet, "quiet"),
 	] {
 		rejects(operation, || {
-			let _ = checker(Model(0, fault)).audit().check();
+			let _ = checker(Model(0, fault)).fingerprint().audit().check();
 		});
 	}
 	rejects("Hash collision", || {
 		let _ = checker(Model(0, Fault::None))
+			.fingerprint()
 			.audit()
 			.canonical(|s| Model(group(s), Fault::Hash))
 			.parallel()
@@ -243,7 +244,7 @@ fn every_concrete_member_matters() {
 	] {
 		assert!(checker(Model(0, fault)).canonical(group).check().is_ok());
 		rejects("canonical key", || {
-			let _ = checker(Model(0, fault)).canonical(group).exact().audit().check();
+			let _ = checker(Model(0, fault)).canonical(group).audit().check();
 		});
 	}
 	let run = || checker(Model(0, Fault::None)).audit().canonical(group);
@@ -267,7 +268,7 @@ fn safety_stops_before_invalid_states() {
 
 #[test]
 fn preserves_results() {
-	let run = || checker(Model(0, Fault::Hash)).exact();
+	let run = || checker(Model(0, Fault::Hash));
 	assert_eq!(run().check().unwrap(), run().audit().check().unwrap());
 	let covered = || run().cover("leaf", |_, q| q).canonical(group).parallel();
 	let plain = covered().check().unwrap();
@@ -467,6 +468,13 @@ impl Explore for Clock {
 	}
 }
 
+impl Fair for Clock {
+	type Class = ();
+	fn fairness(&self, (): &()) -> Fairness {
+		Fairness::Weak(())
+	}
+}
+
 fn horizon(clock: &Clock) -> u64 {
 	clock.now.min(2)
 }
@@ -490,7 +498,7 @@ fn bounds_infinite_fibers() {
 			let _ = bound(checker(Clock::new(Fault::Next))).canonical(horizon).check();
 		});
 		rejects("Hash collision", || {
-			let _ = bound(checker(Clock::new(Fault::None)))
+			let _ = bound(checker(Clock::new(Fault::None)).fingerprint())
 				.canonical(|c| Model(horizon(c) as u8, Fault::Hash))
 				.check();
 		});
@@ -614,4 +622,131 @@ fn limit_never_changes_the_search() {
 			);
 		}
 	}
+}
+
+/// 0 forks into twins 1 and 2, which step to each other by 0 and on to 3 by 1, and 3 to 4 by 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Twins(u8, Split);
+
+/// How twin 2 differs from twin 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Split {
+	None,
+	/// Its step to its twin takes another class.
+	Inner,
+	/// Its step on takes another class.
+	Outer,
+	/// Its step to its twin is no step.
+	Stutter,
+	/// It steps on to 4.
+	Next,
+}
+
+impl Machine for Twins {
+	type Event = u8;
+	type Output = ();
+	fn step(&mut self, event: u8, _: &mut Vec<()>) -> Result<(), Disabled> {
+		self.0 = match (self.0, event) {
+			(0, _) => 1 + event,
+			(2, 0) if self.1 == Split::Stutter => 2,
+			(1 | 2, 0) => 3 - self.0,
+			(2, 1) if self.1 == Split::Next => 4,
+			(1 | 2, 1) => 3,
+			(3, 1) => 4,
+			_ => return Err(Disabled),
+		};
+		Ok(())
+	}
+}
+
+impl Explore for Twins {
+	fn events(&self, out: &mut Vec<u8>) {
+		out.extend([0, 1]);
+	}
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+impl Fair for Twins {
+	type Class = &'static str;
+	fn fairness(&self, event: &u8) -> Fairness<&'static str> {
+		match (self.0, event) {
+			(2, 0) if self.1 == Split::Inner => Fairness::Weak("other"),
+			(2, 1) if self.1 == Split::Outer => Fairness::Weak("other"),
+			(_, 0) => Fairness::Weak("inner"),
+			_ => Fairness::Weak("outer"),
+		}
+	}
+}
+
+/// Every member of a quotient key must behave alike in what a liveness search reads.
+#[test]
+fn quotients_must_be_fair_bisimulations() {
+	let run = |split| checker(Twins(0, split)).quotient(|t: &Twins| t.0 - u8::from(t.0 == 2));
+	let settles = || Property::settles("Settles", |t: &Twins| t.0 == 4);
+	let sound = [
+		settles(),
+		Property::leads_to("Leaves", |t: &Twins| t.0 == 1 || t.0 == 2, |t: &Twins| t.0 == 3),
+		Property::steps_settle("Stops", |a: &Twins, b: &Twins| a.0 == b.0),
+	];
+	assert_eq!(run(Split::None).audit().live(&sound).unwrap().distinct, 4);
+
+	for split in [Split::Inner, Split::Outer, Split::Stutter, Split::Next] {
+		// Unaudited, the search visits one twin alone.
+		assert!(run(split).live(&[settles()]).is_ok(), "{split:?}");
+		rejects("quotient key 1 disagrees after [0] and [1]", || {
+			drop(run(split).audit().live(&[settles()]));
+		});
+	}
+	// No rule reads fairness, but one may read which keys a state steps to.
+	for split in [Split::Inner, Split::Outer] {
+		assert!(run(split).audit().check().is_ok(), "{split:?}");
+	}
+	for split in [Split::Stutter, Split::Next] {
+		rejects("quotient key 1", || drop(run(split).audit().check()));
+	}
+
+	for property in [
+		Property::eventually("P", |t: &Twins| t.0 == 2),
+		Property::settles("P", |t: &Twins| t.0 != 2),
+		Property::leads_to("P", |t: &Twins| t.0 == 2, |t: &Twins| t.0 == 4),
+		Property::leads_to("P", |t: &Twins| t.0 == 1, |t: &Twins| t.0 == 2),
+		// Between the twins, then on from them.
+		Property::steps_settle("P", |a: &Twins, b: &Twins| (a.0, b.0) != (2, 1)),
+		Property::steps_settle("P", |a: &Twins, b: &Twins| (a.0, b.0) != (2, 3)),
+	] {
+		rejects("quotient key 1", || {
+			drop(run(Split::None).audit().live(&[settles(), property]));
+		});
+	}
+	rejects("quotient key 1", || {
+		let covered = run(Split::None).cover("two", |t, _| t.0 == 2);
+		drop(covered.audit().live(&[settles()]));
+	});
+}
+
+/// Where a bound cuts a key's states off, those it keeps still compare as they step past it.
+#[test]
+fn bounds_never_fail_a_sound_quotient() {
+	let run = || checker(Clock::new(Fault::None)).quotient(horizon);
+	let ticks = || {
+		[
+			Property::leads_to("Late", |c: &Clock| c.now > 0, |c: &Clock| c.now > 1),
+			Property::steps_settle("Ticks", |a: &Clock, b: &Clock| a.now < b.now),
+		]
+	};
+	let plain = run().live(&ticks()).unwrap();
+	assert_eq!(plain.distinct, 3);
+	for bound in 0..10 {
+		assert_eq!(run().audit_limit(bound).live(&ticks()).unwrap(), plain);
+		let deep = |run: klaw::Checker<Clock, _, _>| format!("{:?}", run.max_depth(bound).live(&ticks()));
+		assert_eq!(deep(run()), deep(run().audit()));
+	}
+	// The clock ticks forever, though its key settles.
+	let stops = [Property::steps_settle("Stops", |a: &Clock, b: &Clock| a.now == b.now)];
+	let Err(klaw::Error::Violation(violation)) = run().live(&stops) else {
+		panic!("a step within a key was dropped");
+	};
+	assert_eq!((violation.trace.events.len(), violation.cycle.unwrap().len()), (2, 1));
 }

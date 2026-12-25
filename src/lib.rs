@@ -36,31 +36,33 @@
 //! [`Histories::threads`] runs a history `check` on several where each replay takes milliseconds.
 //! [`canonical`](Checker::canonical) matches states by a key, visiting one state of each set
 //! sharing it, so a machine with interchangeable parts checks one arrangement of each.
+//! [`quotient`](Checker::quotient) matches by a key that drops what no behavior reads, such as
+//! how far a clock is past its last deadline, and [`live`](Checker::live) takes it too.
 //!
-//! Like TLC, it keeps a fingerprint of every visited state rather than the state itself,
-//! here 128 bits, so a state [`check`](Checker::check) has expanded costs only its
-//! fingerprint, and it expands states level by level, so the first trace it finds to a broken
-//! rule is a shortest one. A check that stops searches again to where it stopped, keeping each
+//! It keeps a clone of every visited state, or its key, and tells them apart by `Eq`, so it never
+//! mistakes a new state for a visited one, even where `Hash` skips a field `Eq` compares.
+//! It expands states level by level, so the first trace it finds to a broken rule is a shortest
+//! one. A check that stops searches again to where it stopped, keeping each
 //! state's parent and which of its events led there, and replays the trace from the initial
 //! state, as TLC re-explores.
-//! "Every reachable state" holds up to fingerprint collisions, because the checker expands
+//!
+//! A model too large for that asks for [`fingerprint`](Checker::fingerprint) matching: like TLC,
+//! the checker then keeps a fingerprint of each visited state, here 128 bits, which on moq's
+//! largest model took 1.4 to 2.8 times less memory and 1.4 to 1.9 times less time.
+//! "Every reachable state" then holds up to collisions, because the checker expands
 //! only the first state with a given fingerprint. For `n` states the chance of any collision
 //! is about `n² / 2¹²⁹`, about 10⁻²³ at 100 M states, where TLC's 64 bits give about 1 in
 //! 3,700. Fingerprints use fixed-key SipHash, so a run is reproducible.
 //!
-//! **`Hash` must feed the fingerprint every field that steps or rules read**, as the
-//! estimate assumes.
-//! States that differ only in a field it skips feed it the same input and share a
-//! fingerprint however wide, so all but the first go unchecked. A machine whose `Hash` skips
-//! such a field, or a run that wants no collision risk at all, asks for
-//! [`exact`](Checker::exact) matching: the checker then keeps a clone of every visited state
-//! and tells states apart by `Eq`, which on moq's largest model took 1.4 to 2.8 times the
-//! memory and 1.4 to 1.9 times as long.
+//! **Under `fingerprint`, `Hash` must feed the hasher every field that `Eq` compares**, as the
+//! estimate assumes. States that differ only in a field it skips share a fingerprint however
+//! wide, so all but the first go unchecked. In either mode `Eq` must compare every field that
+//! steps or rules read: neither can tell apart states the machine calls equal.
 //!
 //! [`audit`](Checker::audit) checks the model's side of the bargain before the
 //! search: it repeats `events`, `step`, rules, goals, fairness and properties, and panics where
 //! they disagree, where a refused step changed the machine, where unequal states share a fingerprint, or where states sharing a
-//! [`canonical`](Checker::canonical) key behave differently. It keeps every concrete state, so run it on a
+//! [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key behave differently. It keeps every concrete state, so run it on a
 //! small instance while developing the model, or cap it with [`audit_limit`](Checker::audit_limit).
 //! [`Histories::audit`] instead repeats `events` and `replay`
 //! during the search and panics where acceptance or a rule or goal result differs. Neither can prove
@@ -157,14 +159,14 @@ use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 
-use matching::{Canonical, Exact, Matching, Visited, Wide};
+use matching::{Canonical, Exact, LiveCanonical, Matching, Visited, Wide};
 use parallel::{Pass, Stop};
 
 /// A pure state machine: a value advanced one event at a time.
 ///
-/// Its `Hash` must feed the hasher every field that `Eq` compares, so that unequal states
-/// hash unequal input; the checker takes states with equal fingerprints to be equal unless
-/// run [`exact`](Checker::exact).
+/// Its `Eq` must compare every field that steps or rules read. Its `Hash` may skip some, at the
+/// cost of slower lookups, unless the checker matches by [`fingerprint`](Checker::fingerprint),
+/// which takes states that hash the same input to be equal.
 pub trait Machine: Clone + Eq + Hash {
 	/// What the environment tells the machine.
 	type Event: Clone + fmt::Debug;
@@ -380,8 +382,8 @@ pub struct Violation<M: Machine> {
 	/// The path; for a step rule its last step is the one that breaks it, and for a property
 	/// the stem of a lasso, ending where its cycle starts.
 	pub trace: Trace<M>,
-	/// For a property, the events from the trace's last state back to it, which the behavior
-	/// repeats forever; empty where it stops stepping (stutters) there. `None` for a rule.
+	/// For a property, the events from the trace's last state back to it, or under
+	/// [`quotient`](Checker::quotient) to one sharing its key, which the behavior repeats forever; empty where it stops stepping (stutters) there. `None` for a rule.
 	pub cycle: Option<Vec<M::Event>>,
 }
 
@@ -570,14 +572,14 @@ impl<M: Machine + fmt::Debug> fmt::Display for Exceeded<M> {
 
 impl<M: Machine + fmt::Debug> std::error::Error for Exceeded<M> {}
 
-/// A search from `init`, matching visited states by a 128-bit fingerprint until told
-/// [`exact`](Checker::exact), and unbounded until told [`max_states`](Checker::max_states) or
+/// A search from `init`, matching visited states exactly, by `Eq`, until told
+/// [`fingerprint`](Checker::fingerprint), and unbounded until told [`max_states`](Checker::max_states) or
 /// [`max_depth`](Checker::max_depth).
 pub fn checker<M: Machine>(init: M) -> Checker<M> {
 	Checker {
 		init,
 		audit: Audit::Off,
-		exact: false,
+		fingerprint: false,
 		bounds: Bounds::default(),
 		searches: Full,
 		goals: (),
@@ -587,15 +589,15 @@ pub fn checker<M: Machine>(init: M) -> Checker<M> {
 
 /// A search from an initial state, configured and then run by
 /// [`check`](Checker::check), [`find`](Checker::find), or [`live`](Checker::live), where
-/// `S` says on how many threads, and `C` what it matches visited states by: [`Identity`], or
-/// a [`canonical`](Checker::canonical) closure. Only one thread matching by identity runs
-/// [`live`](Checker::live). `G` holds the predicates registered by [`cover`](Checker::cover).
+/// `S` says on how many threads, and `C` what it matches visited states by: [`Identity`],
+/// [`Symmetry`], or [`Quotient`]. Only one thread runs [`live`](Checker::live), and not by
+/// symmetry. `G` holds the predicates registered by [`cover`](Checker::cover).
 #[must_use = "a checker searches only when run"]
 pub struct Checker<M, S = Full, C = Identity, G = ()> {
 	goals: G,
 	pub(crate) init: M,
 	audit: Audit,
-	pub(crate) exact: bool,
+	pub(crate) fingerprint: bool,
 	pub(crate) bounds: Bounds,
 	searches: S,
 	canonical: C,
@@ -607,9 +609,17 @@ pub struct Checker<M, S = Full, C = Identity, G = ()> {
 pub struct Full;
 
 /// A [`Checker`] that matches visited states by the states themselves, rather than by a
-/// [`canonical`](Checker::canonical) key.
+/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key.
 #[derive(Clone, Copy, Debug)]
 pub struct Identity;
+
+/// A [`Checker`] that matches visited states by a [`canonical`](Checker::canonical) key.
+#[derive(Clone, Copy, Debug)]
+pub struct Symmetry<F>(F);
+
+/// A [`Checker`] that matches visited states by a [`quotient`](Checker::quotient) key.
+#[derive(Clone, Copy, Debug)]
+pub struct Quotient<F>(F);
 
 /// A [`Checker`] that runs only safety searches, [`check`](Checker::check) and
 /// [`find`](Checker::find), on [several threads](Checker::threads).
@@ -654,14 +664,14 @@ impl<M: Machine, S, C, G> Checker<M, S, C, G> {
 	/// A witness does not stop this extra traversal.
 	///
 	/// [`max_depth`](Checker::max_depth) bounds every concrete state audited, but
-	/// [`max_states`](Checker::max_states) counts [`canonical`](Checker::canonical) keys, so
-	/// that every state sharing an admitted key is audited. Where infinitely many share one,
+	/// [`max_states`](Checker::max_states) counts [`canonical`](Checker::canonical) or
+	/// [`quotient`](Checker::quotient) keys, so that every state sharing an admitted key is audited. Where infinitely many share one,
 	/// the audit ends only under `max_depth` or [`audit_limit`](Checker::audit_limit).
 	///
 	/// # Panics
 	///
-	/// On unequal keys sharing a fingerprint (unless exact), inconsistent events, steps,
-	/// rules or goals, or differing behavior within a canonical class. Under
+	/// On inconsistent events, steps, rules or goals, differing behavior among states sharing a
+	/// key, or, under [`fingerprint`](Checker::fingerprint), unequal states sharing one. Under
 	/// [`live`](Checker::live), also on inconsistent fairness or property predicates, or a
 	/// class promised both weak and strong fairness. Events and outputs
 	/// need stable Debug output for comparison. Repeating calls can expose nondeterminism
@@ -674,7 +684,7 @@ impl<M: Machine, S, C, G> Checker<M, S, C, G> {
 	}
 
 	/// [`audit`](Checker::audit) only the first `max_concrete_states` states breadth-first,
-	/// counting each concrete state rather than its [`canonical`](Checker::canonical) key,
+	/// counting each concrete state rather than its key,
 	/// and leave the search that follows unbounded. This keeps a large model's audit cheap
 	/// enough to leave on, but says nothing of the states past the limit. With zero, nothing
 	/// is audited. The later of this and `audit` wins.
@@ -689,12 +699,20 @@ impl<M: Machine, S, C, G> Checker<M, S, C, G> {
 		}
 	}
 
-	/// Tell visited states apart by `Eq`, keeping a clone of each, rather than by a 128-bit
-	/// fingerprint of their `Hash`. Required where unequal states can feed `Hash` the same
-	/// input, which a fingerprint of any width cannot tell apart. A
-	/// [`canonical`](Checker::canonical) search keeps and compares each state's key instead.
-	pub fn exact(self) -> Self {
-		Self { exact: true, ..self }
+	/// Tell visited states apart by a 128-bit fingerprint of their `Hash`, rather than by `Eq`,
+	/// keeping a clone of each: 1.4 to 2.8 times less memory on moq's largest model. A
+	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) search fingerprints
+	/// each state's key.
+	///
+	/// `Hash` must feed the hasher every field that `Eq` compares: a fingerprint of any width
+	/// merges unequal states that hash the same input, leaving all but the first unchecked.
+	/// [`audit`](Checker::audit) panics where two do. Otherwise a collision among `n` states has
+	/// a chance of about `n² / 2¹²⁹`.
+	pub fn fingerprint(self) -> Self {
+		Self {
+			fingerprint: true,
+			..self
+		}
 	}
 
 	/// Admit at most `n` distinct states, ending with [`Error::Exceeded`] once a step reaches
@@ -723,9 +741,9 @@ impl<M: Machine, S, G> Checker<M, S, Identity, G> {
 	/// symmetry reduction. The search still steps the states themselves, so every trace is one
 	/// the machine takes, and [`Stats::distinct`] counts keys.
 	///
-	/// The key stands in for the state everywhere a search tells states apart: its `Hash` feeds
-	/// the fingerprint, so it must feed every field its `Eq` compares, or the search must be
-	/// [`exact`](Checker::exact); [`max_states`](Checker::max_states) counts keys; and
+	/// The key stands in for the state everywhere a search tells states apart: keys are compared
+	/// by `Eq`, or by [`fingerprint`](Checker::fingerprint), for which its `Hash` must feed every
+	/// field its `Eq` compares; [`max_states`](Checker::max_states) counts keys; and
 	/// [`max_depth`](Checker::max_depth) and [`Stats::depth`] measure the shortest path to any
 	/// state with a key.
 	///
@@ -779,8 +797,9 @@ impl<M: Machine, S, G> Checker<M, S, Identity, G> {
 	/// assert_eq!(stats.distinct, 10);
 	/// ```
 	///
-	/// Liveness over symmetric states is not supported, so [`live`](Checker::live) is not
-	/// offered:
+	/// A symmetry may rename a state's fairness classes along with its parts, so
+	/// [`live`](Checker::live) is not offered. A key that renames nothing is a
+	/// [`quotient`](Checker::quotient), which it is offered for:
 	///
 	/// ```compile_fail,E0599
 	/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine};
@@ -804,7 +823,7 @@ impl<M: Machine, S, G> Checker<M, S, Identity, G> {
 	/// # }
 	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).live(&[]);
 	/// ```
-	pub fn canonical<F, K>(self, f: F) -> Checker<M, S, F, G>
+	pub fn canonical<F, K>(self, f: F) -> Checker<M, S, Symmetry<F>, G>
 	where
 		F: Fn(&M) -> K,
 		K: Clone + Eq + Hash,
@@ -812,11 +831,107 @@ impl<M: Machine, S, G> Checker<M, S, Identity, G> {
 		Checker {
 			init: self.init,
 			audit: self.audit,
-			exact: self.exact,
+			fingerprint: self.fingerprint,
 			bounds: self.bounds,
 			searches: self.searches,
 			goals: self.goals,
-			canonical: f,
+			canonical: Symmetry(f),
+		}
+	}
+
+	/// Match visited states by the key `f` maps each to, dropping what no behavior reads, such as
+	/// how far a clock is past its last deadline, so a search visits one state of each set sharing
+	/// a key. Unlike [`canonical`](Checker::canonical), [`live`](Checker::live) takes it too. The
+	/// key stands in for the state as it does there, and every trace is one the machine takes.
+	///
+	/// The keys must be a bisimulation, which [audit](Checker::audit) can test: states sharing
+	/// one answer the same for the [invariant](Machine::invariant), the
+	/// [quiet rule](Explore::quiet), every goal, and every [`Property`], and step into states
+	/// sharing keys with the same [step rule](Explore::transition) verdicts, the same
+	/// [fairness](Fair::fairness), classes included, and the same
+	/// [`steps_settle`](Property::steps_settle) answers. A step between two states sharing a key
+	/// is still a step, which every state sharing it must take, not a stutter: only a step back
+	/// into an equal state is. A key that merges states which behave differently leaves some
+	/// behaviors unchecked.
+	///
+	/// A lasso's [cycle](Violation::cycle) returns to the key it left, not always to an equal
+	/// state. From there the machine can take steps between the same keys and classes again,
+	/// forever, though by events that may differ.
+	///
+	/// ```
+	/// use klaw::{Disabled, Explore, Fair, Fairness, Machine, Property};
+	///
+	/// /// A clock that never stops, and a timer it fires at 3.
+	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// struct Timer {
+	///     now: u64,
+	///     fired: bool,
+	/// }
+	///
+	/// #[derive(Clone, Debug)]
+	/// enum Event {
+	///     Tick,
+	///     Fire,
+	/// }
+	///
+	/// impl Machine for Timer {
+	///     type Event = Event;
+	///     type Output = ();
+	///
+	///     fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	///         match event {
+	///             Event::Tick => self.now += 1,
+	///             Event::Fire if self.now >= 3 && !self.fired => self.fired = true,
+	///             Event::Fire => return Err(Disabled),
+	///         }
+	///         Ok(())
+	///     }
+	/// }
+	///
+	/// impl Explore for Timer {
+	///     fn events(&self, out: &mut Vec<Event>) {
+	///         out.extend([Event::Tick, Event::Fire]);
+	///     }
+	/// }
+	///
+	/// impl Fair for Timer {
+	///     type Class = &'static str;
+	///
+	///     fn fairness(&self, event: &Event) -> Fairness<&'static str> {
+	///         match event {
+	///             Event::Tick => Fairness::Weak("tick"),
+	///             Event::Fire => Fairness::Weak("fire"),
+	///         }
+	///     }
+	/// }
+	///
+	/// // Past the deadline, no step or rule reads how late it is.
+	/// let timer = || {
+	///     let init = Timer { now: 0, fired: false };
+	///     klaw::checker(init).quotient(|t: &Timer| (t.now.min(3), t.fired))
+	/// };
+	/// let fires = Property::eventually("Fires", |t: &Timer| t.fired);
+	/// // The clock's states never end, so bound the audit, which visits every one.
+	/// let stats = timer().audit_limit(100).live(&[fires]).unwrap();
+	/// assert_eq!(stats.distinct, 5);
+	///
+	/// // The clock ticks on past the deadline, though the key stays the same.
+	/// let stops = Property::steps_settle("Stops", |a: &Timer, b| a.now == b.now);
+	/// assert!(timer().live(&[stops]).is_err());
+	/// ```
+	pub fn quotient<F, K>(self, f: F) -> Checker<M, S, Quotient<F>, G>
+	where
+		F: Fn(&M) -> K,
+		K: Clone + Eq + Hash,
+	{
+		Checker {
+			init: self.init,
+			audit: self.audit,
+			fingerprint: self.fingerprint,
+			bounds: self.bounds,
+			searches: self.searches,
+			goals: self.goals,
+			canonical: Quotient(f),
 		}
 	}
 }
@@ -863,7 +978,7 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 	/// it searches again to there on one thread to build the trace. Covered checks also replay
 	/// on one thread through the deepest first hit to build the witnesses. The machine must be
 	/// `Send + Sync`, a [`find`](Checker::find) goal and a [`canonical`](Checker::canonical)
-	/// closure `Sync`, and its keys `Send`. The threads get Rust's default
+	/// or [`quotient`](Checker::quotient) closure `Sync`, and its keys `Send`. The threads get Rust's default
 	/// stack size, which `RUST_MIN_STACK` raises for a machine that recurses deeply.
 	///
 	/// [`live`](Checker::live) runs on one thread only, so it is not offered here:
@@ -927,7 +1042,7 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 		Checker {
 			init: self.init,
 			audit: self.audit,
-			exact: self.exact,
+			fingerprint: self.fingerprint,
 			bounds: self.bounds,
 			searches: Safety {
 				threads: n,
@@ -941,10 +1056,10 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 
 impl<M: Explore, C: Canonical<M>, G> Checker<M, Full, C, G> {
 	fn run(&self, observe: impl Fn(&M, bool, usize)) -> Result<Stats, Error<M>> {
-		if self.exact {
-			check::<M, C, Exact>(&self.init, self.bounds, &self.canonical, observe)
-		} else {
+		if self.fingerprint {
 			check::<M, C, Wide>(&self.init, self.bounds, &self.canonical, observe)
+		} else {
+			check::<M, C, Exact>(&self.init, self.bounds, &self.canonical, observe)
 		}
 	}
 }
@@ -973,8 +1088,9 @@ impl<M: Explore, C: Canonical<M>> Checker<M, Full, C> {
 	/// A shortest path to a state `goal` holds in, told whether no event is enabled there;
 	/// `None` once every reachable state is visited without one, or [`Exceeded`] once a set
 	/// bound stops the search first. A witness: TLC's expected-to-fail invariant. Rules broken
-	/// on the way are ignored. A [`canonical`](Checker::canonical) search needs a goal that
-	/// answers the same for every state sharing a key.
+	/// on the way are ignored. A [`canonical`](Checker::canonical) or
+	/// [`quotient`](Checker::quotient) search needs a goal that answers the same for every state
+	/// sharing a key.
 	///
 	/// # Panics
 	///
@@ -997,14 +1113,14 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 		nodes: &mut Vec<Node>,
 	) -> Search<M> {
 		let canonical = &self.canonical;
-		if self.exact {
+		if self.fingerprint {
 			search(
 				&self.init,
 				bounds,
 				false,
 				goal,
 				canonical,
-				&mut Visited::<C::Key, Exact>::default(),
+				&mut Visited::<C::Key, Wide>::default(),
 				nodes,
 			)
 		} else {
@@ -1014,7 +1130,7 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 				false,
 				goal,
 				canonical,
-				&mut Visited::<C::Key, Wide>::default(),
+				&mut Visited::<C::Key, Exact>::default(),
 				nodes,
 			)
 		}
@@ -1030,10 +1146,10 @@ where
 	fn run(&self, observe: impl Fn(&M, bool, usize) + Sync) -> Result<Stats, Error<M>> {
 		let Safety { threads, spread } = self.searches;
 		let canonical = &self.canonical;
-		if self.exact {
-			check_parallel::<M, C, Exact>(&self.init, self.bounds, canonical, threads, spread, observe)
-		} else {
+		if self.fingerprint {
 			check_parallel::<M, C, Wide>(&self.init, self.bounds, canonical, threads, spread, observe)
+		} else {
+			check_parallel::<M, C, Exact>(&self.init, self.bounds, canonical, threads, spread, observe)
 		}
 	}
 }
@@ -1050,7 +1166,8 @@ where
 	///
 	/// As on one thread, or if the search on one thread finds no verdict where the one on
 	/// several stopped, because [`events`](Explore::events) or [`step`](Machine::step) is not
-	/// deterministic or `Hash` skips a field that `Eq` compares. Unlike on one thread, it does
+	/// deterministic, or `Hash` skips a field that `Eq` compares under
+	/// [`fingerprint`](Checker::fingerprint). Unlike on one thread, it does
 	/// not check that the second search stops for the same reason as the first.
 	pub fn check(self) -> Result<Stats, Error<M>> {
 		self.validate(true, |_, _| Vec::new(), None);
@@ -1068,10 +1185,10 @@ where
 		self.validate(false, |s, q| vec![("find", goal(s, q))], None);
 		let Safety { threads, spread } = self.searches;
 		let canonical = &self.canonical;
-		if self.exact {
-			find_parallel::<M, C, Exact>(&self.init, self.bounds, goal, canonical, threads, spread)
-		} else {
+		if self.fingerprint {
 			find_parallel::<M, C, Wide>(&self.init, self.bounds, goal, canonical, threads, spread)
+		} else {
+			find_parallel::<M, C, Exact>(&self.init, self.bounds, goal, canonical, threads, spread)
 		}
 	}
 }
@@ -1189,8 +1306,8 @@ fn replay<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 		}
 		panic!(
 			"a search on one thread found no verdict where the one on several stopped: `events`, \
-			 `step`, or the goal is not deterministic, `Hash` skips a field `Eq` compares, or the \
-			 canonical keys are not a symmetry"
+			 `step`, or the goal is not deterministic, `Hash` skips a field `Eq` compares under `fingerprint`, or \
+			 states sharing a key behave differently"
 		);
 	}
 	replay
@@ -1433,6 +1550,7 @@ impl At {
 enum What {
 	Invariant,
 	Canonical,
+	Quotient,
 	Property,
 	Events,
 	Step,
@@ -1447,6 +1565,7 @@ impl What {
 		match self {
 			Self::Invariant => "`invariant`",
 			Self::Canonical => "the canonical key",
+			Self::Quotient => "the quotient key",
 			Self::Property => "a property",
 			Self::Events => "`events`",
 			Self::Step => "`step`",
@@ -1471,6 +1590,11 @@ fn explore<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	at: &At,
 ) -> Search<M> {
 	let mark = |what| at.what.set(what);
+	let keying = if C::REDUCED && C::BISIMILAR {
+		What::Quotient
+	} else {
+		What::Canonical
+	};
 	let mut queue: VecDeque<(M, u32)> = VecDeque::new();
 	let mut stats = Stats {
 		distinct: 1,
@@ -1498,7 +1622,7 @@ fn explore<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	if rules && let Err(rule) = init.invariant() {
 		return Search::Broken(rule, stats, root());
 	}
-	mark(What::Canonical);
+	mark(keying);
 	let key = canonical.key(init);
 	let _ = record.visit(&key, K::probe(&key), 0);
 	tree.add(0, 0);
@@ -1587,7 +1711,7 @@ fn explore<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			}
 			// `None` once 2^32 states are indexed, so only a new state past them stops the search.
 			let child = u32::try_from(stats.distinct).ok();
-			mark(What::Canonical);
+			mark(keying);
 			let key = canonical.key(next);
 			let probe = K::probe(&key);
 			let bound = match bounds {
@@ -1881,18 +2005,30 @@ mod tests {
 	}
 
 	#[test]
-	fn exact_matching_tells_states_with_equal_hash_input_apart() {
+	fn matches_exactly_unless_told_to_fingerprint() {
 		let exit = Colliding { at: 0, exit: true };
 		let back = Colliding { at: 0, exit: false };
-		let violation = violation(checker(exit.clone()).exact().check());
+		let violation = violation(checker(exit.clone()).check());
 		assert_eq!(violation.rule, "NoThree");
 		assert_eq!(violation.trace.events, [2, 3]);
-		assert!(checker(back.clone()).exact().find(|c, _| c.at == 2).unwrap().is_some());
+		assert!(checker(back.clone()).find(|c, _| c.at == 2).unwrap().is_some());
 
 		// A fingerprint, however wide, merges 2 into 1, never expanding it.
-		let stats = checker(exit).check().unwrap();
+		let stats = checker(exit).fingerprint().check().unwrap();
 		assert_eq!((stats.distinct, stats.generated), (2, 2));
-		assert!(checker(back).find(|c, _| c.at == 2).unwrap().is_none());
+		assert!(
+			checker(back.clone())
+				.fingerprint()
+				.find(|c, _| c.at == 2)
+				.unwrap()
+				.is_none()
+		);
+
+		// Which an audit of the same search refuses.
+		let audit = || drop(checker(back).fingerprint().audit().check());
+		let panic = std::panic::catch_unwind(audit).unwrap_err();
+		let message = panic.downcast_ref::<String>().unwrap();
+		assert!(message.contains("Hash collision"), "{message}");
 	}
 
 	fn path(trace: &Trace<Graph>) -> Vec<u8> {
@@ -2409,7 +2545,7 @@ mod tests {
 				let checker = Checker {
 					init: init.clone(),
 					audit: Audit::Off,
-					exact,
+					fingerprint: !exact,
 					bounds,
 					searches: Full,
 					goals: (),
@@ -2520,7 +2656,7 @@ mod tests {
 					Checker {
 						init: init.clone(),
 						audit: Audit::Off,
-						exact,
+						fingerprint: !exact,
 						bounds,
 						searches,
 						goals: (),
@@ -2617,7 +2753,7 @@ mod tests {
 			for exact in [false, true] {
 				let many = |broken| {
 					let checker = checker(counters(broken)).threads(threads);
-					if exact { checker.exact() } else { checker }
+					if exact { checker } else { checker.fingerprint() }
 				};
 				let stats = many(u16::MAX).check().unwrap();
 				assert_eq!(
@@ -2686,7 +2822,7 @@ mod tests {
 		Checker {
 			init: Fan { at: 0, deadlock },
 			audit: Audit::Off,
-			exact: false,
+			fingerprint: false,
 			bounds: Bounds::default(),
 			searches: Safety {
 				threads: NonZeroUsize::new(4).unwrap(),
@@ -2801,7 +2937,7 @@ mod tests {
 
 	// A canonical search on one thread asks nothing of the machine's threads, so an `Rc`
 	// machine runs it.
-	type CheckRc = fn(Checker<Fickle, Full, fn(&Fickle) -> u8>) -> Result<Stats, Error<Fickle>>;
+	type CheckRc = fn(Checker<Fickle, Full, Symmetry<fn(&Fickle) -> u8>>) -> Result<Stats, Error<Fickle>>;
 	const _: CheckRc = Checker::<_, Full, _>::check;
 
 	/// Three interchangeable subscribers to a relay that deduplicates them into one upstream
@@ -3068,7 +3204,7 @@ mod tests {
 		assert_eq!(full.distinct, states.len());
 		for exact in [false, true] {
 			let reduced = checker(init.clone()).canonical(Relay::canonical);
-			let reduced = if exact { reduced.exact() } else { reduced };
+			let reduced = if exact { reduced } else { reduced.fingerprint() };
 			let stats = reduced.check().unwrap();
 			assert_eq!(stats.distinct, classes.len());
 			assert_eq!(stats.depth, full.depth);
@@ -3098,7 +3234,7 @@ mod tests {
 			let full = violation(checker(Relay::new(bug)).check());
 			for exact in [false, true] {
 				let reduced = checker(Relay::new(bug)).canonical(Relay::canonical);
-				let reduced = violation(if exact { reduced.exact() } else { reduced }.check());
+				let reduced = violation(if exact { reduced } else { reduced.fingerprint() }.check());
 				assert_eq!((reduced.rule, full.rule), (rule, rule));
 				assert_eq!(reduced.trace.events.len(), full.trace.events.len());
 				let last = replays(&reduced.trace);
@@ -3146,14 +3282,14 @@ mod tests {
 		for exact in [false, true] {
 			let one = |bug| {
 				let checker = checker(Relay::new(bug)).canonical(Relay::canonical);
-				if exact { checker.exact() } else { checker }
+				if exact { checker } else { checker.fingerprint() }
 			};
 			let many = |bug, threads| {
 				let one = one(bug);
 				Checker {
 					init: one.init,
 					audit: Audit::Off,
-					exact: one.exact,
+					fingerprint: one.fingerprint,
 					bounds: one.bounds,
 					searches: Safety {
 						threads: NonZeroUsize::new(threads).unwrap(),

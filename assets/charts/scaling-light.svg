@@ -3,7 +3,7 @@
 <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328">Multi-core Scaling on 10.97M States (SendCreditStreams, 4 groups)</text>
 <text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#59636e">Level-synchronous BFS over a 1,024-shard visited set (medians of 3 runs; bench/state-matching/parallel.csv).</text>
 <circle cx="672" cy="27" r="5" fill="#ea580c"/>
-<text x="684" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1f2328">128-bit (default)</text>
+<text x="684" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1f2328">128-bit</text>
 <circle cx="804" cy="27" r="5" fill="#0284c7"/>
 <text x="816" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1f2328">Exact (Eq)</text>
 <rect x="20" y="72" width="620" height="234" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>

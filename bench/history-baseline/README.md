@@ -22,7 +22,7 @@ quiet rules, and the depths and options their MoQ tests check:
 | `overlap` | group spans, three calls, with the span rules today's producers break | 948 | `find` each span rule's witness; `check` stops at the first broken rule |
 
 Each search runs in three variants, in the same event order. klaw's graph checker runs the first
-two, each with its default 128-bit fingerprints and with `.exact()` matching:
+two, each with 128-bit `.fingerprint()` and with exact matching, the default:
 
 - **original**: the model as MoQ wrote it, replaying in both `step` and `invariant`.
 - **retained**: the same model keeping the rule verdict from the replay in `step` beside the

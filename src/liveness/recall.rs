@@ -3,63 +3,77 @@
 //! deterministic.
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::Hash;
 
 use super::store::{Chunks, Index, Tag};
-use crate::matching::{Exact, Matching, Visited, Wide};
-use crate::{Bounds, Explore, Identity, Record, Search, search};
+use crate::matching::{Canonical, Exact, Matching, Visited, Wide};
+use crate::{Bounds, Explore, Record, Search, search};
 
-pub(super) trait Recall<M: Explore>: Matching<M> {
+/// Matching by keys, `Q`s, each naming one state of the graph.
+pub(super) trait Recall<Q>: Matching<Q> {
 	/// What its index keeps of each hash.
 	type Tag: Tag;
 	/// What is kept of the visited states while the graph is analyzed.
 	type Kept;
 
-	/// Number `state` as the next, or else return, as `Err`, its number.
-	fn number(index: &mut Index<Self::Key, Self::Tag>, state: &M, probe: Self::Probe) -> Result<u32, u32>;
+	/// Number `key` as the next, or else return, as `Err`, its number.
+	fn number(index: &mut Index<Self::Key, Self::Tag>, key: &Q, probe: Self::Probe) -> Result<u32, u32>;
 
-	fn find(index: &Index<Self::Key, Self::Tag>, state: &M, probe: Self::Probe) -> Option<u32>;
+	fn find(index: &Index<Self::Key, Self::Tag>, key: &Q, probe: Self::Probe) -> Option<u32>;
 
 	/// Free the tables.
 	fn keep(index: Index<Self::Key, Self::Tag>) -> Self::Kept;
 
-	/// The key kept of each of the visited `states` as it was first visited.
-	fn recall(kept: Self::Kept, init: &M, bounds: Bounds, states: impl Iterator<Item = u32>)
-	-> HashMap<u32, Self::Key>;
+	/// What was kept of the key of each of the visited `states`, which a search from `init`
+	/// matched by `canonical` keys.
+	fn recall<M: Explore, C: Canonical<M, Key = Q>>(
+		kept: Self::Kept,
+		init: &M,
+		bounds: Bounds,
+		canonical: &C,
+		states: impl Iterator<Item = u32>,
+	) -> HashMap<u32, Self::Key>;
 }
 
-/// The states themselves, compared by `Eq`.
-impl<M: Explore> Recall<M> for Exact {
+/// The keys themselves, compared by `Eq`.
+impl<Q: Clone + Eq + Hash> Recall<Q> for Exact {
 	type Tag = u32;
-	type Kept = Chunks<M>;
+	type Kept = Chunks<Q>;
 
-	fn number(index: &mut Index<M, u32>, state: &M, probe: u64) -> Result<u32, u32> {
-		insert::<M, Self, _>(index, state, probe)
+	fn number(index: &mut Index<Q, u32>, key: &Q, probe: u64) -> Result<u32, u32> {
+		insert::<Q, Self, _>(index, key, probe)
 	}
 
-	fn find(index: &Index<M, u32>, state: &M, probe: u64) -> Option<u32> {
-		find::<M, Self, _>(index, state, probe)
+	fn find(index: &Index<Q, u32>, key: &Q, probe: u64) -> Option<u32> {
+		find::<Q, Self, _>(index, key, probe)
 	}
 
-	fn keep(index: Index<M, u32>) -> Chunks<M> {
+	fn keep(index: Index<Q, u32>) -> Chunks<Q> {
 		index.keys
 	}
 
-	fn recall(kept: Chunks<M>, _: &M, _: Bounds, states: impl Iterator<Item = u32>) -> HashMap<u32, M> {
+	fn recall<M: Explore, C: Canonical<M, Key = Q>>(
+		kept: Chunks<Q>,
+		_: &M,
+		_: Bounds,
+		_: &C,
+		states: impl Iterator<Item = u32>,
+	) -> HashMap<u32, Q> {
 		states.map(|s| (s, kept.get(s as usize).clone())).collect()
 	}
 }
 
 /// A digest of every fingerprint in the order visited. Recalling any searches again, which must
 /// visit the same.
-impl<M: Explore> Recall<M> for Wide {
+impl<Q: Hash> Recall<Q> for Wide {
 	type Tag = ();
 	type Kept = Digest;
 
-	fn number(index: &mut Index<[u64; 2], ()>, _: &M, probe: [u64; 2]) -> Result<u32, u32> {
+	fn number(index: &mut Index<[u64; 2], ()>, _: &Q, probe: [u64; 2]) -> Result<u32, u32> {
 		insert_wide(index, probe)
 	}
 
-	fn find(index: &Index<[u64; 2], ()>, _: &M, probe: [u64; 2]) -> Option<u32> {
+	fn find(index: &Index<[u64; 2], ()>, _: &Q, probe: [u64; 2]) -> Option<u32> {
 		find_wide(index, probe)
 	}
 
@@ -67,15 +81,21 @@ impl<M: Explore> Recall<M> for Wide {
 		digest(index.keys)
 	}
 
-	fn recall(kept: Digest, init: &M, bounds: Bounds, states: impl Iterator<Item = u32>) -> HashMap<u32, [u64; 2]> {
+	fn recall<M: Explore, C: Canonical<M, Key = Q>>(
+		kept: Digest,
+		init: &M,
+		bounds: Bounds,
+		canonical: &C,
+		states: impl Iterator<Item = u32>,
+	) -> HashMap<u32, [u64; 2]> {
 		let mut again = Again {
-			seen: Visited::<M, Self>::default(),
+			seen: Visited::<Q, Self>::default(),
 			digest: Digest::default(),
 			wanted: states.collect(),
 			found: HashMap::new(),
 		};
 		// Every rule held of these states already.
-		let done = search(init, bounds, false, |_, _, _, _| false, &Identity, &mut again, &mut ());
+		let done = search(init, bounds, false, |_, _, _, _| false, canonical, &mut again, &mut ());
 		assert!(
 			matches!(done, Search::Done(_)) && again.digest == kept,
 			"a second search visited different states: `events` or `step` is not deterministic"
@@ -140,18 +160,18 @@ impl Digest {
 }
 
 /// The record of a second search, keeping the fingerprints wanted.
-struct Again<M: Explore> {
-	seen: Visited<M, Wide>,
+struct Again<Q: Hash> {
+	seen: Visited<Q, Wide>,
 	digest: Digest,
 	wanted: BTreeSet<u32>,
 	found: HashMap<u32, [u64; 2]>,
 }
 
-impl<M: Explore> Record<M, M, Wide> for Again<M> {
+impl<M: Explore, Q: Hash> Record<M, Q, Wide> for Again<Q> {
 	type Id = ();
 
-	fn visit(&mut self, state: &M, probe: [u64; 2], index: u32) -> Result<(), ()> {
-		if !self.seen.insert(state, probe) {
+	fn visit(&mut self, key: &Q, probe: [u64; 2], index: u32) -> Result<(), ()> {
+		if !self.seen.insert(key, probe) {
 			return Err(());
 		}
 		self.digest.add(probe);
@@ -161,8 +181,8 @@ impl<M: Explore> Record<M, M, Wide> for Again<M> {
 		Ok(())
 	}
 
-	fn seen(&self, state: &M, probe: [u64; 2]) -> Option<()> {
-		self.seen.contains(state, probe).then_some(())
+	fn seen(&self, key: &Q, probe: [u64; 2]) -> Option<()> {
+		self.seen.contains(key, probe).then_some(())
 	}
 
 	fn expand(&mut self, _: &M) {}

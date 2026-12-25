@@ -3,7 +3,9 @@
 //! A behavior is an infinite path from the initial state. As in TLA+, it may stop stepping
 //! (stutter) in any state forever, and fairness is what rules that out: a [`Fair`] machine
 //! promises classes of its events weak or strong fairness, as `WF` and `SF` do. A step back
-//! into the same state is a stutter too, so it neither takes a class nor enables one.
+//! into the same state is a stutter too, so it neither takes a class nor enables one. A step into
+//! another state that a [`quotient`](Checker::quotient) merges with the one it leaves is no
+//! stutter: the graph records it, leading back where it began.
 //!
 //! [`Checker::live`] records the state graph while it searches, then finds the strongly connected
 //! components (Tarjan) of the states a counterexample may stay in, after peeling off those on no
@@ -28,8 +30,8 @@ use recall::Recall;
 use store::Index;
 
 use crate::audit::{Answers, Promises};
-use crate::matching::{Exact, Wide};
-use crate::{Bounds, Checker, Error, Explore, Identity, Node, Record, Stats, Trace, Violation, path, search, verdict};
+use crate::matching::{Exact, LiveCanonical, Wide};
+use crate::{Bounds, Checker, Error, Explore, Node, Record, Stats, Trace, Violation, path, search, verdict};
 
 /// A machine whose environment promises some of its events fairness.
 pub trait Fair: Explore {
@@ -181,7 +183,7 @@ impl<'a, M> Property<'a, M> {
 	}
 }
 
-impl<M: Fair> Checker<M> {
+impl<M: Fair, C: LiveCanonical<M>> Checker<M, crate::Full, C> {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property over every behavior the machine's fairness allows, and stop
 	/// at the first broken one with a lasso: a shortest stem and a cycle it repeats forever.
@@ -189,7 +191,7 @@ impl<M: Fair> Checker<M> {
 	/// It keeps the state graph, which a safety check does not: a step costs 4 bytes and the
 	/// few bits naming its class, and a state about 20 bytes more than in
 	/// [`check`](Checker::check). Like a [`check`](Checker::check) that stops, a broken property
-	/// takes a second search to replay, unless the search is [`exact`](Checker::exact).
+	/// under [`fingerprint`](Checker::fingerprint) takes a second search to replay.
 	///
 	/// # Panics
 	///
@@ -278,7 +280,7 @@ impl<M: Fair> Checker<M> {
 	}
 }
 
-impl<M: Fair, G> Checker<M, crate::Full, Identity, G> {
+impl<M: Fair, C: LiveCanonical<M>, G> Checker<M, crate::Full, C, G> {
 	/// Audit the model if asked, before a [`run_live`](Self::run_live) of `properties`.
 	pub(crate) fn validate_live(&self, properties: &[Property<'_, M>], goals: impl Fn(&M, bool) -> Answers) {
 		assert!(
@@ -293,23 +295,24 @@ impl<M: Fair, G> Checker<M, crate::Full, Identity, G> {
 		properties: &[Property<'_, M>],
 		observe: impl FnMut(&M, bool, usize, u32) -> bool,
 	) -> Result<(Stats, Vec<Node>), Error<M>> {
-		if self.exact {
-			live::<M, Exact>(&self.init, self.bounds, properties, observe)
+		if self.fingerprint {
+			live::<M, C, Wide>(&self.init, self.bounds, &self.canonical, properties, observe)
 		} else {
-			live::<M, Wide>(&self.init, self.bounds, properties, observe)
+			live::<M, C, Exact>(&self.init, self.bounds, &self.canonical, properties, observe)
 		}
 	}
 }
 
-fn live<M: Fair, K: Recall<M>>(
+fn live<M: Fair, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	init: &M,
 	bounds: Bounds,
+	canonical: &C,
 	properties: &[Property<'_, M>],
 	observe: impl FnMut(&M, bool, usize, u32) -> bool,
 ) -> Result<(Stats, Vec<Node>), Error<M>> {
-	let mut recorder = Recorder::<M, K>::new(properties);
+	let mut recorder = Recorder::<M, C::Key, K>::new(properties);
 	let mut nodes = Vec::new();
-	let done = search(init, bounds, true, observe, &Identity, &mut recorder, &mut nodes);
+	let done = search(init, bounds, true, observe, canonical, &mut recorder, &mut nodes);
 	let stats = verdict(init, &nodes, done)?;
 
 	let Recorder {
@@ -340,6 +343,7 @@ fn live<M: Fair, K: Recall<M>>(
 					.map(|e| Hop {
 						to: graph.to(e),
 						class: graph.class(e),
+						holds: (property.form() == Form::StepsSettle).then(|| graph.holds(i, e)),
 					})
 					.collect()
 			};
@@ -351,13 +355,16 @@ fn live<M: Fair, K: Recall<M>>(
 			// Free the graph too before recalling the states may search again.
 			let strong = std::mem::take(&mut graph.strong);
 			drop((graph, shared, levels));
-			let states = K::recall(states, init, bounds, replay.states());
-			return Err(Error::Violation(replay.run::<M, K>(
+			let states = K::recall(states, init, bounds, canonical, replay.states());
+			return Err(Error::Violation(replay.run(
 				init,
 				&nodes,
-				&states,
+				|state, index| {
+					let key = canonical.key(state);
+					K::matches(&states[&index], &key, K::probe(&key))
+				},
 				|class, promised| classes.known(class, promised, &strong),
-				property.name,
+				property,
 			)));
 		}
 	}
@@ -365,9 +372,9 @@ fn live<M: Fair, K: Recall<M>>(
 }
 
 /// What a liveness search records of each state visited and step taken.
-struct Recorder<'p, M: Fair, K: Recall<M>> {
+struct Recorder<'p, M: Fair, Q, K: Recall<Q>> {
 	properties: &'p [Property<'p, M>],
-	/// Each visited state's index.
+	/// Each visited state's index, by its key.
 	index: Index<K::Key, K::Tag>,
 	graph: Graph,
 	classes: Classes<M::Class>,
@@ -399,7 +406,7 @@ impl<C: fmt::Debug + Eq + Hash> Classes<C> {
 	}
 }
 
-impl<'p, M: Fair, K: Recall<M>> Recorder<'p, M, K> {
+impl<'p, M: Fair, Q, K: Recall<Q>> Recorder<'p, M, Q, K> {
 	fn new(properties: &'p [Property<'p, M>]) -> Self {
 		Self {
 			properties,
@@ -427,11 +434,11 @@ impl<'p, M: Fair, K: Recall<M>> Recorder<'p, M, K> {
 	}
 }
 
-impl<M: Fair, K: Recall<M>> Record<M, M, K> for Recorder<'_, M, K> {
+impl<M: Fair, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, M, Q, K> {
 	type Id = u32;
 
-	fn visit(&mut self, state: &M, probe: K::Probe, index: u32) -> Result<u32, u32> {
-		let visited = K::number(&mut self.index, state, probe);
+	fn visit(&mut self, key: &Q, probe: K::Probe, index: u32) -> Result<u32, u32> {
+		let visited = K::number(&mut self.index, key, probe);
 		if let Ok(new) = visited {
 			graph::admit(new as usize);
 			debug_assert_eq!(new, index, "states are numbered as visited");
@@ -439,8 +446,8 @@ impl<M: Fair, K: Recall<M>> Record<M, M, K> for Recorder<'_, M, K> {
 		visited
 	}
 
-	fn seen(&self, state: &M, probe: K::Probe) -> Option<u32> {
-		K::find(&self.index, state, probe)
+	fn seen(&self, key: &Q, probe: K::Probe) -> Option<u32> {
+		K::find(&self.index, key, probe)
 	}
 
 	fn expand(&mut self, state: &M) {
@@ -451,7 +458,9 @@ impl<M: Fair, K: Recall<M>> Record<M, M, K> for Recorder<'_, M, K> {
 	}
 
 	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: u32) {
-		if to as usize + 1 == self.graph.begun() {
+		// A step into another state sharing this one's key is no stutter: it may take a class or
+		// break a step predicate forever.
+		if to as usize + 1 == self.graph.begun() && next == state {
 			return;
 		}
 		let class = state
@@ -467,10 +476,12 @@ impl<M: Fair, K: Recall<M>> Record<M, M, K> for Recorder<'_, M, K> {
 	}
 }
 
-/// A recorded step to replay: the state it reaches, and the class it takes, if fair.
+/// A recorded step to replay: the state it reaches, the class it takes, if fair, and what the
+/// property's step predicate, if it has one, says of it.
 struct Hop {
 	to: u32,
 	class: Option<usize>,
+	holds: Option<bool>,
 }
 
 /// A lasso, apart from the graph.
@@ -489,18 +500,18 @@ impl Replay {
 			.chain(self.stem.iter().chain(&self.cycle).map(|hop| hop.to))
 	}
 
-	/// Replay from `init`, finding each hop's event by stepping into its state, whose key
-	/// `states` recalls, with its class, so the violation holds the events alone and replays
-	/// without the graph. `known` numbers a class the search saw, given whether it is strong.
-	fn run<M: Fair, K: Recall<M>>(
+	/// Replay from `init`, finding each hop's event by stepping into another state that `is` its
+	/// own, with its class and step predicate, so the violation holds the events alone and
+	/// replays without the graph. `known` numbers a class the search saw, given whether it is
+	/// strong.
+	fn run<M: Fair>(
 		self,
 		init: &M,
 		nodes: &[Node],
-		states: &HashMap<u32, K::Key>,
+		is: impl Fn(&M, u32) -> bool,
 		known: impl Fn(&M::Class, bool) -> Option<usize>,
-		rule: &'static str,
+		property: &Property<'_, M>,
 	) -> Violation<M> {
-		let is = |state: &M, index: u32| K::matches(&states[&index], state, K::probe(state));
 		let (mut events, mut state) = path(init, nodes, self.start);
 		assert!(
 			is(&state, self.start),
@@ -514,7 +525,7 @@ impl Replay {
 			for event in offered.drain(..) {
 				let mut next = state.clone();
 				outputs.clear();
-				if next.step(event.clone(), &mut outputs).is_err() || !is(&next, hop.to) {
+				if next.step(event.clone(), &mut outputs).is_err() || next == state || !is(&next, hop.to) {
 					continue;
 				}
 				let class = state.fairness(&event).promise().map(|(class, strong)| {
@@ -524,17 +535,19 @@ impl Replay {
 						)
 					})
 				});
-				if class == hop.class {
+				if class == hop.class && property.holds(&state, &next) == hop.holds {
 					state = next;
 					return event;
 				}
 			}
-			panic!("a recorded step did not replay: `events`, `step`, or `fairness` is not deterministic");
+			panic!(
+				"a recorded step did not replay: `events`, `step`, `fairness`, or a step predicate is not deterministic, or a quotient key merges states that behave differently"
+			);
 		};
 		events.extend(self.stem.into_iter().map(&mut hop));
 		let cycle = self.cycle.into_iter().map(hop).collect();
 		Violation {
-			rule,
+			rule: property.name,
 			trace: Trace {
 				init: init.clone(),
 				events,

@@ -1,3 +1,5 @@
+mod quotient;
+
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -274,10 +276,14 @@ fn validate(init: &Walk, prop: Prop, violation: &Violation<Walk>) {
 /// Check `prop` on `init` with both fingerprint and exact matching, which must agree,
 /// validating any lasso, and return its stem and cycle as nodes.
 fn run(init: &Walk, prop: Prop) -> Option<(Vec<u8>, Vec<u8>)> {
-	let fingerprint = lasso(checker(init.clone()), init, prop);
-	let exact = lasso(checker(init.clone()).exact(), init, prop);
+	let fingerprint = lasso(checker(init.clone()).fingerprint(), init, prop);
+	let exact = lasso(checker(init.clone()), init, prop);
 	assert_eq!(exact, fingerprint, "exact matching disagrees on {prop:?}");
-	for audited in [checker(init.clone()).audit(), checker(init.clone()).audit_limit(2)] {
+	for audited in [
+		checker(init.clone()).audit(),
+		checker(init.clone()).fingerprint().audit(),
+		checker(init.clone()).audit_limit(2),
+	] {
 		assert_eq!(
 			lasso(audited, init, prop),
 			fingerprint,
@@ -478,7 +484,7 @@ fn replay_names_fairness_that_changed() {
 fn exact_matching_finds_a_cycle_through_a_hash_collision() {
 	let init = Colliding { at: 0, exit: false };
 	let at_one = [Property::eventually("AtOne", |c: &Colliding| c.at == 1)];
-	let violation = violation(checker(init.clone()).exact().live(&at_one));
+	let violation = violation(checker(init.clone()).live(&at_one));
 	assert_eq!(violation.rule, "AtOne");
 	assert!(violation.trace.events.is_empty());
 	let states = violation
@@ -490,7 +496,7 @@ fn exact_matching_finds_a_cycle_through_a_hash_collision() {
 	assert_eq!(states, [2, 0]);
 
 	// A fingerprint merges 2 into 1, so the cycle through 2 goes unseen.
-	let stats = checker(init).live(&at_one).unwrap();
+	let stats = checker(init).fingerprint().live(&at_one).unwrap();
 	assert_eq!(stats.distinct, 2);
 }
 
@@ -560,7 +566,7 @@ fn matches_oracle_together(init: &Walk, props: &[Prop]) -> Option<usize> {
 	for exact in [false, true] {
 		let properties: Vec<_> = props.iter().zip(NAMES).map(|(prop, name)| prop.named(name)).collect();
 		let mut checker = checker(init.clone());
-		checker.exact = exact;
+		checker.fingerprint = !exact;
 		let result = checker.live(&properties);
 		let Some((i, stem)) = expected else {
 			assert!(result.is_ok(), "{props:?} on {:?}", init.spec.steps);
@@ -809,7 +815,7 @@ impl Fair for Line {
 fn finds_a_ring_past_a_long_line() {
 	for exact in [false, true] {
 		let mut checker = checker(Line(0));
-		checker.exact = exact;
+		checker.fingerprint = !exact;
 		let violation = violation(checker.live(&[
 			Property::eventually("Ring", |l: &Line| l.0 == Line::RING),
 			Property::settles("Last", |l: &Line| l.0 + 1 == Line::LEN),
@@ -890,7 +896,7 @@ fn detects_a_machine_that_drifts_before_the_replay() {
 				calls: Rc::new(Cell::new(calls)),
 			});
 			// No audit, whose own steps would count.
-			checker.exact = exact;
+			checker.fingerprint = !exact;
 			let never = [Property::eventually("Never", |_: &Drifting| false)];
 			violation(checker.live(&never)).cycle.map(|cycle| cycle.len())
 		});
@@ -1019,7 +1025,7 @@ fn numbers_keys_as_a_map_does() {
 fn coverage_uses_the_live_graph_after_checking_properties() {
 	let ring = || checker(walk(3, &[(0, 1, W), (1, 2, W), (2, 0, W)])).cover("two", |s, _| s.at == 2);
 	let reached = || Prop::Eventually(0b100).property();
-	let report = ring().exact().live(&[reached()]).unwrap();
+	let report = ring().live(&[reached()]).unwrap();
 	assert_eq!(report.witness("two").unwrap().events, [0, 1]);
 	assert_eq!((report.stats.generated, report.stats.refused), (3, 3 * 3 - 3));
 	let missing = || ring().cover("never", |_, _| false);

@@ -30,8 +30,9 @@ Work in order of production impact:
 - `Explore::quiet` runs where no event is enabled and defaults to `Err("Deadlock")`; override only to accept legitimate terminal states and assert nothing is left undone.
 - Treat `Error::Exceeded` as inconclusive (`levels` and `stats.refused` show what grows the graph). `Explore::events` may skip only events `step` always refuses.
 - Avoid storing ghost witness booleans in `Machine` state — they multiply reachable states.
-- Default 128-bit fingerprints assume no collisions (`~n² / 2¹²⁹`); use `.exact()` to compare by `Eq`.
-- `.canonical(|s| key)` collapses interchangeable parts (workers, peers, streams): every state sharing `key` must agree on invariants, `quiet`, goals, and renamed enabled transitions (`.audit()` checks concrete states; `max_states` counts keys, so a key covering infinitely many needs `max_depth` or `.audit_limit(n)`).
+- States are matched exactly, by `Eq`. Where a large model runs out of memory, `.fingerprint()` keeps 128-bit hashes instead: it needs `Hash` to cover every field `Eq` compares, and assumes no collisions (`~n² / 2¹²⁹`).
+- `.canonical(|s| key)` collapses interchangeable parts (workers, peers, streams): every state sharing `key` must agree on invariants, `quiet`, goals, and renamed enabled transitions (`.audit()` checks concrete states; `max_states` counts keys, so a key covering infinitely many needs `max_depth` or `.audit_limit(n)`). Not offered under `.live()`, since symmetry may rename fairness classes.
+- `.quotient(|s| key)` drops what no behavior reads (time past the last deadline, finished tasks) without a manual `Eq`/`Hash`, which would hide it from `.audit()`. It works under `.live()` too: states sharing `key` must agree on rules, goals, properties, and each non-stuttering step's target key, fairness class, and `steps_settle` answer.
 
 ## Bounded histories (`history`)
 
@@ -50,11 +51,11 @@ Work in order of production impact:
 ## Soundness, differential checks & liveness
 
 - **Pure & deterministic**: no clocks, sleeps, OS RNG, threads, or I/O in `step`/`events`/`replay`; inject time/randomness as events; iterate `BTreeMap`/`Vec`, never `HashMap`/`HashSet`. `.audit()` checks repeated calls (fairness and property predicates too under `.live()`), refusal purity, fingerprints, and canonical keys (comparing `Debug` output for `Event`/`Output`, which must be stable), but cannot prove purity.
-- **`Eq`/`Hash` completeness**: both must cover every field read by steps or rules; prefer derives (neither `.audit()` nor `.exact()` catches a field both skip).
+- **`Eq`/`Hash` completeness**: `Eq` must cover every field read by steps or rules, and under `.fingerprint()` `Hash` too; prefer derives (nothing catches a field both skip).
 - **Small finite domains**: 2–3 peers/ids/messages, capped arrivals/retries, saturating counters; use `max_states`/`max_depth` only as a backstop.
 - **Differential checking**: wrap both implementations in one `Machine`/`History` and record divergences (including accept/refuse mismatches) in state rather than returning `Disabled`.
 - **Liveness**: implement `Fair::fairness` returning `Fairness::{Unfair, Weak(class), Strong(class)}` (weak = taken if enabled continuously, strong = if enabled infinitely often; a class keeps one strength) and run `.live(&[Property::eventually("name", |s| ...)])` (also `settles`, `leads_to`, `steps_settle`), returning a stem+cycle lasso on violation. Justify every fairness class from the real environment and verify dropping a needed class breaks the property.
 
 ## Report
 
-For each rule: verdict (proved in model, counterexample + regression test, or inconclusive), bounds (`distinct`, `depth`, history depth, `Exceeded` levels), assumptions (environment, fairness, symmetry, 128-bit vs `.exact()`), witnesses, any committed negative tests, `.audit()` scope, and unchecked behavior.
+For each rule: verdict (proved in model, counterexample + regression test, or inconclusive), bounds (`distinct`, `depth`, history depth, `Exceeded` levels), assumptions (environment, fairness, symmetry, exact vs `.fingerprint()`), witnesses, any committed negative tests, `.audit()` scope, and unchecked behavior.

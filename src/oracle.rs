@@ -580,7 +580,7 @@ fn safety_verdicts_match_tiny_graphs() {
 						at: 0,
 						graph: graph.clone(),
 					});
-					one.exact = exact;
+					one.fingerprint = !exact;
 					one.bounds.states = limits.states;
 					one.bounds.depth = limits.depth;
 					one
@@ -700,8 +700,8 @@ fn coverage_matches_offer_order() {
 				.max_states(3)
 				.cover("quiet", |_, q| q)
 				.cover("away", |s, _| s.at != 0);
-			if exact {
-				one = one.exact();
+			if !exact {
+				one = one.fingerprint();
 			}
 			let mut many = checker(Walk {
 				at: 0,
@@ -714,8 +714,8 @@ fn coverage_matches_offer_order() {
 			.cover("quiet", |_, q| q)
 			.cover("away", |s, _| s.at != 0);
 			many.searches.spread = 1;
-			if exact {
-				many = many.exact();
+			if !exact {
+				many = many.fingerprint();
 			}
 			for result in [one.check(), many.check()] {
 				let (stats, witnesses) = match result {

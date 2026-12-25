@@ -115,7 +115,7 @@ impl Search<'_> {
 
 	/// Whether `edge` keeps the property's step predicate.
 	fn keeps(&self, edge: usize) -> bool {
-		self.graph.steps[self.property].get(edge) == 1
+		self.graph.holds(self.property, edge)
 	}
 
 	/// Whether a counterexample, once started, may pass `state`.

@@ -52,10 +52,12 @@ fn main() {
 	let time = match args[1].as_str() {
 		// 20,000 searches per run.
 		"tiny" => best(20_000 * states, || {
-			(0..20_000).map(|_| grid().check().expect("passes").distinct).sum()
+			(0..20_000)
+				.map(|_| grid().fingerprint().check().expect("passes").distinct)
+				.sum()
 		}),
-		"wide" => best(states, || grid().check().expect("passes").distinct),
-		"exact" => best(states, || grid().exact().check().expect("passes").distinct),
+		"wide" => best(states, || grid().fingerprint().check().expect("passes").distinct),
+		"exact" => best(states, || grid().check().expect("passes").distinct),
 		mode => panic!("unknown mode {mode}"),
 	};
 	println!("{}", time.as_secs_f64());

@@ -16,7 +16,8 @@ pub(super) fn admit(index: usize) {
 	assert!(index < MOST, "more than 2^32 - 2 states in a liveness check");
 }
 
-/// States by index, in visiting order, and their steps to other states, in event order.
+/// States by index, in visiting order, and their steps to other states, in event order. A
+/// step leads back to its own state where a quotient merges the two it is between.
 pub(super) struct Graph {
 	/// Each state's first edge, then the end of the last state's.
 	offsets: Offsets,
@@ -93,6 +94,11 @@ impl Graph {
 	#[inline]
 	pub(super) fn class(&self, edge: usize) -> Option<usize> {
 		self.classes.get(edge).checked_sub(1).map(|c| c as usize)
+	}
+
+	/// Whether the step predicate of `property`, which has one, holds on `edge`.
+	pub(super) fn holds(&self, property: usize, edge: usize) -> bool {
+		self.steps[property].get(edge) == 1
 	}
 
 	pub(super) fn enables(&self, state: u32, class: usize) -> bool {

@@ -1,13 +1,13 @@
 # State matching in klaw
 
 This benchmark compares klaw's two ways to identify visited states on moq's models, running
-`klaw::checker(init).check()` and `.live()` with and without `.exact()`. Both modes run the
+`klaw::checker(init).check()` and `.live()` with and without `.fingerprint()`. Both modes run the
 same breadth-first search, rules, and liveness analysis.
 
 | Mode | Search key | States kept after expansion |
 | --- | --- | --- |
-| 128-bit (default) | One fixed-key SipHash-1-3 128-bit digest, with both words compared | None |
-| Exact | A 64-bit SipHash probe and an `Eq` comparison | One clone per distinct state |
+| 128-bit | One fixed-key SipHash-1-3 128-bit digest, with both words compared | None |
+| Exact (default) | A 64-bit SipHash probe and an `Eq` comparison | One clone per distinct state |
 
 The exact table clones only on insertion. On growth it recomputes every stored state's hash,
 trading extra work for an entry that omits the cached hash. Liveness keeps its own index of
@@ -77,9 +77,13 @@ merges unequal states with identical `Hash` input.
 
 ## Decision
 
-The maintainer chose 128-bit fingerprints as the default, with exact `Eq` matching requested per
-run through the checker builder. Exact matching by default was rejected for its memory and
-throughput cost. Keeping the 64-bit default was rejected because it leaves a higher accidental
+Exact `Eq` matching is the default since 0.7, so that a `Hash` skipping a field `Eq` compares can
+never silently drop states, with 128-bit fingerprints requested per run through
+`.fingerprint()` where memory or time runs short.
+
+The maintainer had earlier chosen 128-bit fingerprints as the default, with exact matching
+requested per run, rejecting exact matching by default for its memory and throughput cost.
+Keeping the 64-bit default was rejected because it leaves a higher accidental
 collision risk. [Choice of default](https://github.com/kixel-ai/rust2/pull/1234#issuecomment-7353716093)
 · [Choice of builder](https://github.com/kixel-ai/rust2/pull/1301#issuecomment-7395664897)
 · [64-bit baseline measurement](https://github.com/kixel-ai/rust2/tree/12c8a87e670439699c08c7e3f141cbf9755c1bdc/kla/bench/state-matching)
