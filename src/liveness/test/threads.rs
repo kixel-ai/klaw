@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use super::super::recall::{Digest, Share};
 use super::super::threads;
 use super::*;
-use crate::matching::{Exact, Wide};
+use crate::matching::{Exact, LiveCanonical, Wide};
 use crate::tests::spread;
-use crate::{Bounds, Checker, Full, Identity, Report};
+use crate::{Bounds, Checker, Full, Identity, Quotient, Report};
 
 /// A walk along a random graph, told apart by node alone.
 #[derive(Clone, Debug)]
@@ -231,6 +231,29 @@ fn properties(seed: u32) -> Vec<Property<'static, Maze>> {
 		.collect()
 }
 
+/// As [`properties`], of each kind that [`Checker::properties`] checks.
+fn graph_properties(seed: u32) -> Vec<Property<'static, Maze, Graph>> {
+	let mark = move |by: u32| {
+		move |maze: &Maze| {
+			maze.panics(Fault::InMark);
+			!(maze.at.wrapping_mul(0x9e37_79b9).wrapping_add(seed).rotate_left(9)).is_multiple_of(by)
+		}
+	};
+	let mut all = [
+		Property::recoverable("recovers", mark(5)),
+		Property::can_reach_within("reaches", 3, mark(4), mark(2)),
+		Property::eventually_within("eventually within", 6, mark(2)),
+		Property::leads_to_within("within", 4, mark(6), mark(2)),
+		Property::once("once", mark(4), mark(3)),
+		Property::historically("historically", mark(3), mark(7)),
+		Property::since("since", mark(4), mark(5), mark(2)),
+	];
+	let first = seed as usize % all.len();
+	all.rotate_left(first);
+	let count = 1 + seed.rotate_right(9) as usize % 3;
+	all.into_iter().take(count).collect()
+}
+
 /// What `run` returned, or panicked with.
 fn caught(run: impl FnOnce() -> String) -> String {
 	match catch_unwind(AssertUnwindSafe(run)) {
@@ -272,9 +295,9 @@ fn ended(result: Result<Report<'_, Maze>, Error<Trace<Maze>>>) -> String {
 	}
 }
 
-/// `live` with goals of every kind, which the one-thread and threaded kinds share no trait for.
+/// `$run`, `live` or `properties`, with goals of every kind, which the one-thread and threaded kinds share no trait for.
 macro_rules! covered {
-	($checker:expr, $goal:expr, $properties:expr) => {{
+	($checker:expr, $goal:expr, $run:ident, $properties:expr) => {{
 		let goal = $goal;
 		let at = move |maze: &Maze| {
 			maze.panics(Fault::InGoal);
@@ -286,14 +309,42 @@ macro_rules! covered {
 			.cover_step("into", into)
 			.cover_step("any", |_, _, _| true)
 			.cover_quiet("quiet", |_| true)
-			.live($properties)
+			.$run($properties)
 	}};
 }
 
-/// Random graphs under random bounds, with several faults: on 1 to 8 threads `live` ends as on
-/// one, by the same verdict, lasso, counts, witnesses, or panic, naming the same events.
+/// How `$run` ends on one thread and on `$threads`, without goals and with them, on what `$one` makes.
+macro_rules! ends {
+	($one:expr, $threads:expr, $goal:expr, $run:ident, $properties:expr) => {{
+		let one = $one;
+		let many = || spread(one(), $threads);
+		let expected = [
+			caught(|| ended(one().$run($properties))),
+			caught(|| ended(covered!(one(), $goal, $run, $properties))),
+		];
+		let got = [
+			caught(|| ended(many().$run($properties))),
+			caught(|| ended(covered!(many(), $goal, $run, $properties))),
+		];
+		(got, expected)
+	}};
+}
+
 #[test]
 fn every_end_is_one_threads() {
+	every_end(false);
+}
+
+#[test]
+fn every_end_by_a_quotient_key_is_one_threads() {
+	every_end(true);
+}
+
+/// Random graphs under random bounds, with several faults: on 1 to 8 threads `live` and
+/// `properties` end as on one, by the same verdict, lasso, counts, witnesses, or panic, naming the
+/// same events. So they do by a quotient key, whether or not it is a bisimulation, or tells a
+/// state from its equal: the least step into a key is what picks its state on any threads.
+fn every_end(quotient: bool) {
 	let rounds = if cfg!(miri) { 4 } else { 4_000 };
 	let mut seen = HashMap::<String, usize>::new();
 	let mut next = random(0x9e37_79b9_7f4a_7c15);
@@ -322,34 +373,49 @@ fn every_end_is_one_threads() {
 			one
 		};
 		let threads = 1 + round % 8;
-		let many = || spread(one(), threads);
-		let expected = [
-			caught(|| ended(one().live(&properties))),
-			caught(|| ended(covered!(one(), goal, &properties))),
-		];
-		let got = [
-			caught(|| ended(many().live(&properties))),
-			caught(|| ended(covered!(many(), goal, &properties))),
-		];
-		assert_eq!(
-			got, expected,
-			"{threads} threads, exact {exact}, goal {goal}, {bounds:?}, {:?}",
-			init.spec
-		);
-		for end in &expected {
+		let graph = graph_properties(next(1 << 32) as u32);
+		let by = 1 + next(4) as u32;
+		// One key in four reads what `Eq` skips.
+		let key = move |maze: &Maze| match by {
+			1 => (maze.at, maze.from),
+			by => (maze.at / by, 0),
+		};
+		let quotiented = || one().quotient(key);
+		let ends = if quotient {
+			[
+				("live", ends!(quotiented, threads, goal, live, &properties)),
+				("properties", ends!(quotiented, threads, goal, properties, &graph)),
+			]
+		} else {
+			[
+				("live", ends!(one, threads, goal, live, &properties)),
+				("properties", ends!(one, threads, goal, properties, &graph)),
+			]
+		};
+		for (way, (got, expected)) in &ends {
+			assert_eq!(
+				got, expected,
+				"{way} by {by}, {threads} threads, exact {exact}, goal {goal}, {bounds:?}, {:?}",
+				init.spec
+			);
+		}
+		let expected = ends
+			.iter()
+			.flat_map(|(way, (_, ends))| ends.iter().map(move |end| (way, end)));
+		for (way, end) in expected {
 			let mut kind: Vec<_> = end.split([' ', '(']).take(3).collect();
 			if !matches!(kind[0], "panic" | "lasso" | "trace") {
 				kind.truncate(1);
 			} else if kind[0] != "panic" {
 				kind.truncate(2);
 			}
-			*seen.entry(kind.join(" ")).or_default() += 1;
+			*seen.entry(format!("{way}: {}", kind.join(" "))).or_default() += 1;
 		}
 	}
 	if cfg!(miri) {
 		return;
 	}
-	for kind in [
+	let both = [
 		"pass",
 		"uncovered",
 		"States",
@@ -357,31 +423,54 @@ fn every_end_is_one_threads() {
 		"trace invariant",
 		"trace transition",
 		"trace quiet",
-		"trace recovers",
 		"trace within",
 		"trace once",
-		"lasso leads",
-		"lasso steps",
-		"lasso settles",
-		"lasso eventually",
 		"panic klaw: `invariant`",
 		"panic klaw: `events`",
 		"panic klaw: `step`",
 		"panic klaw: `quiet`",
-		"panic klaw: `fairness`",
 		"panic klaw: a",
-	] {
-		assert!(seen.get(kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
+	];
+	let live = [
+		"trace recovers",
+		"lasso leads",
+		"lasso steps",
+		"lasso settles",
+		"lasso eventually",
+		"panic klaw: `fairness`",
+	];
+	let graph = [
+		"trace recovers",
+		"trace reaches",
+		"trace eventually",
+		"trace historically",
+		"trace since",
+	];
+	// From a state told apart from its equal, and a key of states that behave differently.
+	let unsound: &[_] = match quotient {
+		true => &["panic klaw: `Hash`", "panic a recorded"],
+		false => &[],
+	};
+	for (way, own) in [("live", &live[..]), ("properties", &graph)] {
+		for kind in both.iter().chain(own).chain(unsound) {
+			let kind = format!("{way}: {kind}");
+			assert!(seen.get(&kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
+		}
 	}
 }
 
 /// Every array of the graph recorded on each number of `threads` is one thread's.
 /// How many edges and sets of classes it has.
-fn same_graph<K: Share<Maze>>(init: &Maze, properties: &[Property<'_, Maze>], threads: &[usize]) -> (usize, usize) {
+fn same_graph<K, C>(init: &Maze, canonical: &C, properties: &[Property<'_, Maze>], threads: &[usize]) -> (usize, usize)
+where
+	C: LiveCanonical<Maze> + Sync,
+	C::Key: Send,
+	K: Share<C::Key>,
+{
 	let run = Run {
 		init,
 		bounds: Bounds::default(),
-		canonical: &Identity,
+		canonical,
 		mode: Check,
 	};
 	let one = record::<_, _, _, K>(run, properties, |_, _, _| false)
@@ -446,8 +535,13 @@ fn small_graphs_are_one_threads() {
 		let overlaps = OVERLAPS[next(4) as usize];
 		let init = maze(&mut next, nodes, 5, classes, overlaps, Vec::new());
 		let properties = properties(next(3) as u32 * 0x1234_5677);
-		let (_, sets) = same_graph::<Exact>(&init, &properties, &[1, 1 + round % 8]);
-		same_graph::<Wide>(&init, &properties, &[1, 1 + round % 8]);
+		let threads = [1, 1 + round % 8];
+		let (_, sets) = same_graph::<Exact, _>(&init, &Identity, &properties, &threads);
+		same_graph::<Wide, _>(&init, &Identity, &properties, &threads);
+		// Of the states sharing a key, the threads expand the one that one thread does.
+		let halves = Quotient(|maze: &Maze| maze.at / 2);
+		same_graph::<Exact, _>(&init, &halves, &properties, &threads);
+		same_graph::<Wide, _>(&init, &halves, &properties, &threads);
 		overlapping += usize::from(sets > 0);
 	}
 	assert!(cfg!(miri) || (100..400).contains(&overlapping), "{overlapping} overlap");
@@ -468,9 +562,65 @@ fn a_large_graph_is_one_threads_by_fingerprint() {
 fn a_large_graph_is_one_threads<K: Share<Maze>>() {
 	let nodes = if cfg!(miri) { 200 } else { 90_000 };
 	let init = maze(&mut random(0xbb67_ae85_84ca_a73b), nodes, 12, 300, 40, Vec::new());
-	let (edges, sets) = same_graph::<K>(&init, &properties(0), &[2, 16]);
+	let (edges, sets) = same_graph::<K, _>(&init, &Identity, &properties(0), &[2, 16]);
 	assert!(cfg!(miri) || edges > 1 << 18, "{edges} edges fill no chunk");
 	assert!(cfg!(miri) || sets > 1 << 12, "{sets} sets");
+}
+
+/// A step back into an equal state whose `Hash` differs is a stutter where a quotient key matches
+/// the two, as only the key's `Hash` is read, and is refused where the states match by themselves.
+#[test]
+fn a_stutter_is_told_by_its_key() {
+	#[derive(Clone, Debug)]
+	struct Turning(bool);
+
+	impl PartialEq for Turning {
+		fn eq(&self, _: &Self) -> bool {
+			true
+		}
+	}
+
+	impl Eq for Turning {}
+
+	impl Hash for Turning {
+		fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+			self.0.hash(hasher);
+		}
+	}
+
+	impl Machine for Turning {
+		type Event = ();
+
+		fn events(&self, out: &mut Vec<()>) {
+			out.push(());
+		}
+
+		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().0 ^= true;
+			Ok(())
+		}
+	}
+
+	let recovers = [Property::recoverable("recovers", |_: &Turning| true)];
+	for fingerprint in [false, true] {
+		let one = || {
+			let mut one = checker(Turning(false));
+			one.fingerprint = fingerprint;
+			one
+		};
+		let expected = one().quotient(|_| ()).properties(&recovers).unwrap().stats;
+		for threads in 1..=4 {
+			let report = spread(one().quotient(|_| ()), threads).properties(&recovers).unwrap();
+			assert_eq!((report.stats, report.stats.distinct), (expected, 1));
+			let end = caught(|| format!("{:?}", spread(one(), threads).properties(&recovers).is_ok()));
+			assert!(end.contains(TOLD_APART), "{end}");
+			let end = caught(|| {
+				let apart = one().quotient(|turning: &Turning| turning.0);
+				format!("{:?}", spread(apart, threads).properties(&recovers).is_ok())
+			});
+			assert!(end.contains(TOLD_APART), "{end}");
+		}
+	}
 }
 
 /// Neither fairness nor a predicate is ever asked of a step into a state that breaks the

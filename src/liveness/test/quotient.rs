@@ -4,7 +4,7 @@ use super::deadline::Deadline;
 use super::past::Rule;
 use super::recover::Reach;
 use super::*;
-use crate::{Quotient, Report};
+use crate::{Graph, Quotient, Report, Stats};
 
 /// A walk whose nodes are copies of a smaller graph's, `key` mapping each to the one it copies.
 struct Copies {
@@ -358,59 +358,79 @@ enum Mixed {
 	Recover(Reach),
 }
 
+const NAMES: [&str; 4] = ["0", "1", "2", "3"];
+
+impl Mixed {
+	/// The property as either scope takes it, unless it needs fairness.
+	fn graph<F>(self, name: &'static str, nodes: u8) -> Option<Property<'static, Walk, F>> {
+		match self {
+			Self::Fair => None,
+			Self::Past(rule) => Some(rule.property(name)),
+			Self::Deadline(deadline) => Some(deadline.named(name)),
+			Self::Recover(reach) => Some(reach.property(name, nodes)),
+		}
+	}
+}
+
+/// A random lift, with a property of each kind over it in any order.
+fn mixed(next: &mut impl FnMut(u64) -> u64) -> (Copies, [Mixed; 4]) {
+	let (nodes, copies) = [(1, 2), (2, 2), (2, 3), (3, 2), (4, 2)][next(5) as usize];
+	let total = nodes * copies;
+	let edges = edges(next, nodes, copies);
+	let prop = match next(2) {
+		0 => Prop::random(next, nodes),
+		_ => Prop::Settles(u64::MAX),
+	};
+	let lifted = lift(nodes, copies, &edges, prop);
+	let over = |set| spread(set, total, &lifted.key);
+
+	let small = Deadline::random(next, nodes);
+	let reach = recover::reach(next, nodes);
+	let mut mixed = [
+		Mixed::Fair,
+		Mixed::Past(Rule::random(next, nodes).map(over)),
+		Mixed::Deadline(Deadline {
+			from: small.from.map(over),
+			target: over(small.target),
+			..small
+		}),
+		Mixed::Recover(Reach {
+			from: over(reach.from),
+			target: over(reach.target),
+			..reach
+		}),
+	];
+	for i in (1..mixed.len()).rev() {
+		mixed.swap(i, next(i as u64 + 1) as usize);
+	}
+	(lifted, mixed)
+}
+
+/// Each of `mixed`, for a `live` search of `lifted`.
+fn named(lifted: &Copies, mixed: &[Mixed; 4]) -> Vec<Property<'static, Walk>> {
+	(mixed.iter().zip(NAMES))
+		.map(|(kind, name)| {
+			let nodes = lifted.init.spec.nodes;
+			kind.graph(name, nodes).unwrap_or_else(|| lifted.prop.named(name))
+		})
+		.collect()
+}
+
 /// A fair, a past, a deadline and a recoverability property in one search of a random lift, in
 /// any order: the first the whole graph breaks is reported, by a counterexample as short as the
 /// whole graph's, which replays there.
 #[test]
 fn mixed_properties_match_the_whole_graph() {
-	const NAMES: [&str; 4] = ["0", "1", "2", "3"];
 	let mut next = random(0x1f83_d9ab_fb41_bd6b);
 	// How often each kind is the first broken, then how often none is.
 	let mut first = [0; 5];
 	// How often a property after the first is the first broken.
 	let mut later = 0;
 	for _ in 0..4_000 {
-		let (nodes, copies) = [(1, 2), (2, 2), (2, 3), (3, 2), (4, 2)][next(5) as usize];
-		let total = nodes * copies;
-		let edges = edges(&mut next, nodes, copies);
-		let prop = match next(2) {
-			0 => Prop::random(&mut next, nodes),
-			_ => Prop::Settles(u64::MAX),
-		};
-		let lifted = lift(nodes, copies, &edges, prop);
+		let (lifted, mixed) = mixed(&mut next);
 		let init = &lifted.init;
 		let paths = recover::all_pairs(&init.spec);
-		let over = |set| spread(set, total, &lifted.key);
-
-		let small = Deadline::random(&mut next, nodes);
-		let reach = recover::reach(&mut next, nodes);
-		let mut mixed = [
-			Mixed::Fair,
-			Mixed::Past(Rule::random(&mut next, nodes).map(over)),
-			Mixed::Deadline(Deadline {
-				from: small.from.map(over),
-				target: over(small.target),
-				..small
-			}),
-			Mixed::Recover(Reach {
-				from: over(reach.from),
-				target: over(reach.target),
-				..reach
-			}),
-		];
-		for i in (1..mixed.len()).rev() {
-			mixed.swap(i, next(i as u64 + 1) as usize);
-		}
-		let properties: Vec<Property<'_, Walk>> = mixed
-			.iter()
-			.zip(NAMES)
-			.map(|(kind, name)| match kind {
-				Mixed::Fair => lifted.prop.named(name),
-				Mixed::Past(rule) => rule.property(name),
-				Mixed::Deadline(deadline) => deadline.named(name),
-				Mixed::Recover(reach) => reach.property(name, total),
-			})
-			.collect();
+		let properties = named(&lifted, &mixed);
 		let fair = oracle(&init.spec, lifted.prop);
 		let expected = mixed.iter().position(|kind| match kind {
 			Mixed::Fair => fair.is_some(),
@@ -455,6 +475,82 @@ fn mixed_properties_match_the_whole_graph() {
 	}
 	assert!(first.iter().all(|&n| n >= 200), "{first:?}");
 	assert!(later >= 1_000, "{later}");
+}
+
+/// A verdict with each trace, cycle, and witness, and the counts every quotient fixes.
+fn ended(result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> String {
+	match result {
+		Ok(report) => {
+			let witnesses = report.witnesses().iter().map(|witness| witness.path.events.clone());
+			let Stats {
+				distinct, depth, quiet, ..
+			} = report.stats;
+			format!("pass {distinct} {depth} {quiet} {:?}", witnesses.collect::<Vec<_>>())
+		}
+		Err(Error::Violation(violation)) => {
+			let (events, cycle) = (&violation.trace().events, violation.cycle());
+			format!("broken {} {events:?} {cycle:?}", violation.rule)
+		}
+		Err(Error::Uncovered(uncovered)) => format!("uncovered {uncovered:?}"),
+		Err(Error::Exceeded(exceeded)) => panic!("unbounded, yet {exceeded:?}"),
+	}
+}
+
+/// `live` by a quotient key, and `properties` by one and by the states alone, end on 1 to 4
+/// threads as on one, which [`mixed_properties_match_the_whole_graph`] checks against brute force:
+/// by the same verdict, trace, cycle, witnesses, and counts.
+#[test]
+fn threads_end_as_one_does() {
+	let mut next = random(0x428a_2f98_d728_ae22);
+	let mut seen = std::collections::BTreeMap::<_, usize>::new();
+	for _ in 0..if cfg!(miri) { 2 } else { 600 } {
+		let (lifted, mixed) = mixed(&mut next);
+		let live = named(&lifted, &mixed);
+		let graph: Vec<Property<'_, Walk, Graph>> = (mixed.iter().zip(NAMES))
+			.filter_map(|(kind, name)| kind.graph(name, lifted.init.spec.nodes))
+			.collect();
+		let at = next(4) as u8;
+		let key = lifted.key;
+		let within = move |a: &Walk, _: &usize, b: &Walk| a.at != b.at && key[a.at as usize] == key[b.at as usize];
+		let at = move |w: &Walk| key[w.at as usize] == at;
+		macro_rules! same {
+			($way:literal, $one:expr, $run:ident, $properties:expr) => {
+				for fingerprint in [false, true] {
+					let one = || {
+						let mut one = $one;
+						one.fingerprint = fingerprint;
+						one
+					};
+					let expected = [
+						ended(one().$run($properties)),
+						ended(one().cover("at", at).$run($properties)),
+						ended(one().cover_step("within", within).$run($properties)),
+					];
+					for threads in 1..=4 {
+						let many = || crate::tests::spread(one(), threads);
+						let got = [
+							ended(many().$run($properties)),
+							ended(many().cover("at", at).$run($properties)),
+							ended(many().cover_step("within", within).$run($properties)),
+						];
+						let steps = &lifted.init.spec.steps;
+						assert_eq!(got, expected, "{} on {threads}: {mixed:?} on {steps:?}", $way);
+					}
+					for end in expected {
+						let kind = end.split(' ').next().expect("a kind").to_owned();
+						*seen.entry(($way, kind)).or_default() += 1;
+					}
+				}
+			};
+		}
+		same!("quotient live", lifted.checker(), live, &live);
+		same!("quotient properties", lifted.checker(), properties, &graph);
+		same!("properties", checker(lifted.init.clone()), properties, &graph);
+	}
+	assert!(
+		cfg!(miri) || seen.len() == 9 && seen.values().all(|&n| n >= 100),
+		"{seen:?}"
+	);
 }
 
 #[test]

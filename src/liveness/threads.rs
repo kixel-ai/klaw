@@ -23,7 +23,7 @@ use super::store::Chunks;
 use super::{Classes, Fairness, Property, Recorded, Scope, TOLD_APART, broken, canonical, same_strength};
 use crate::coverage::Offer;
 use crate::hash::Engine;
-use crate::matching::{LiveCanonical, Matching, Wide};
+use crate::matching::LiveCanonical;
 use crate::parallel::record::{Ledger, Scribe, Watch, order};
 use crate::step::Taken;
 use crate::{Check, Error, Machine, Node, Parallel, Run, Stats, Trace};
@@ -80,8 +80,14 @@ where
 	C::Key: Send,
 	K: Share<C::Key>,
 {
+	let engine = Engine::detect();
+	let matched = |state: &M, next: &M| {
+		let (from, to) = (run.canonical.key(state), run.canonical.key(next));
+		K::same((&from, K::probe(engine, &from)), (&to, K::probe(engine, &to)))
+	};
 	let ledger = Recording::<M, F, K::Stamp> {
 		properties,
+		matched: &matched,
 		judges: (0..properties.len()).filter(|&i| properties[i].judges()).collect(),
 		classes: Mutex::default(),
 		stamp: PhantomData,
@@ -121,9 +127,13 @@ where
 	}))
 }
 
+/// Whether a search matches one state as another.
+type Matched<'p, M> = &'p (dyn Fn(&M, &M) -> bool + Sync);
+
 /// What the threads share.
 struct Recording<'p, M: Machine, F: Scope<M>, S> {
 	properties: &'p [Property<'p, M, F>],
+	matched: Matched<'p, M>,
 	/// Which properties have a step predicate.
 	judges: Vec<usize>,
 	classes: Mutex<Known<F::Class>>,
@@ -205,6 +215,7 @@ where
 	fn scribe(&self) -> Writer<'_, M, F> {
 		Writer {
 			properties: self.properties,
+			matched: self.matched,
 			judges: &self.judges,
 			known: &self.classes,
 			graph: StateGraph::new(self.properties.len()),
@@ -226,6 +237,7 @@ where
 		let before = known.0.iter().filter(|(_, met)| met.first.0 < order(first, 0));
 		Watcher {
 			properties: self.properties,
+			matched: self.matched,
 			classes: before.map(|(class, met)| (class.clone(), met.strong)).collect(),
 			promised: Vec::new(),
 		}
@@ -235,6 +247,7 @@ where
 /// One thread's states and steps.
 struct Writer<'l, M: Machine, F: Scope<M>> {
 	properties: &'l [Property<'l, M, F>],
+	matched: Matched<'l, M>,
 	judges: &'l [usize],
 	known: &'l Mutex<Known<F::Class>>,
 	/// Its states and steps in the order it took them, but for what is yet to be settled.
@@ -325,7 +338,7 @@ impl<M: Machine, F: Scope<M>> Scribe<M, u32> for Writer<'_, M, F> {
 	}
 
 	fn step(&mut self, state: &M, position: u32, next: &M) -> Option<NonZeroUsize> {
-		if stutters(state, next) {
+		if stutters(state, next, self.matched) {
 			return None;
 		}
 		self.graph.to.push(u32::MAX);
@@ -391,24 +404,22 @@ impl<M: Machine, F: Scope<M>> Scribe<M, u32> for Writer<'_, M, F> {
 	}
 }
 
-/// Whether a step from `state` into `next` leads back to an equal state.
+/// Whether a step from `state` into `next` leads back to an equal state. One into another state
+/// that shares its key is no stutter, as in a [`Recorder`](super::Recorder).
 ///
 /// # Panics
 ///
-/// If the states are equal but `Hash` tells them apart, as a [`Recorder`](super::Recorder) does.
-/// They are matched by themselves alone here, so only their hashes can.
-fn stutters<M: Machine>(state: &M, next: &M) -> bool {
+/// If the states are equal but not `matched`, as a `Recorder` does.
+fn stutters<M: Machine>(state: &M, next: &M, matched: Matched<'_, M>) -> bool {
 	let equal = next == state;
-	if equal {
-		let engine = Engine::detect();
-		assert!(Wide::probe(engine, state) == Wide::probe(engine, next), "{TOLD_APART}");
-	}
+	assert!(!equal || matched(state, next), "{TOLD_APART}");
 	equal
 }
 
 /// Asks what a [`Recorder`](super::Recorder) does, recording nothing.
 struct Watcher<'l, M: Machine, F: Scope<M>> {
 	properties: &'l [Property<'l, M, F>],
+	matched: Matched<'l, M>,
 	/// Whether each class met so far is strong.
 	classes: HashMap<F::Class, bool>,
 	/// The last step's promises, kept to reuse.
@@ -423,7 +434,7 @@ impl<M: Machine, F: Scope<M>> Watch<M> for Watcher<'_, M, F> {
 	}
 
 	fn stutters(&self, state: &M, next: &M) -> bool {
-		stutters(state, next)
+		stutters(state, next, self.matched)
 	}
 
 	fn step(&mut self, state: &M, event: &M::Event, next: &M) {

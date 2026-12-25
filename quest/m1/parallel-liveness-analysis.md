@@ -24,7 +24,7 @@ Settled design choices:
      - **Backward sink pass & Tarjan on survivors**: if any `SEARCHED` states remain after parallel in-degree peeling, run the existing backward sink pass (`src/liveness/fair.rs`) over the remaining `SEARCHED` states (settling acyclic tails downstream of cycles via `split.alone(s)`), then run iterative `Tarjan` on the surviving cyclic core using the same `Split` (`last` continuing seamlessly).
 2. **Parallel multi-property evaluation (`src/liveness.rs`, `src/liveness/lasso.rs`, `src/liveness/threads.rs`)**:
    - Pass `workers` into `lasso::everywhere` and the property-checking loop.
-   - When checking `properties.len() > 1` with `workers > 1`, run each property's `Search::run` (plus `recover`/`past`/`deadline` graph checks once `/quest/m1/parallel-quotient-and-properties.md` lands) in parallel across `min(workers, properties.len())` scoped threads, and return the violation for the lowest property index that failed (matching exact 1-thread precedence).
+   - When checking `properties.len() > 1` with `workers > 1`, run each property's `Search::run` (plus `recover`/`past`/`deadline` graph checks) in parallel across `min(workers, properties.len())` scoped threads, and return the violation for the lowest property index that failed (matching exact 1-thread precedence).
    - Keep `stems`/`cycle` tie-breaking inside each property deterministic so every counterexample matches 1 thread bit-for-bit.
 
 ### Verification
@@ -41,5 +41,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Offer parallel quotient live() and properties()](/quest/m1/parallel-quotient-and-properties.md) - enables parallel graph analysis on `.quotient().live()` and `.properties()` too
 - [Refresh 0.7.0 head-to-head benchmarks and embed charts](/quest/m1/benchmark-refresh-v07.md) - benefits from faster multi-thread `.live()` timings

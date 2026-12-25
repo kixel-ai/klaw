@@ -720,12 +720,16 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	}
 }
 
-impl<'a, M: Fair + Send + Sync + 'a> Checker<'a, M, Parallel>
+impl<'a, M, C> Checker<'a, M, Parallel, C>
 where
+	M: Fair + Send + Sync + 'a,
 	M::Class: Send,
+	C: LiveCanonical<M> + Sync,
+	C::Key: Send,
 {
 	/// As [`live`](Checker::live) on one thread, on the [threads](Checker::threads) set, with the
-	/// same verdict, [`Stats`], lasso, and witnesses.
+	/// same verdict, lasso, witnesses, and [`Stats`], but for the counts that a
+	/// [`quotient`](Checker::quotient) lets vary.
 	///
 	/// The threads visit the states and record the graph, which one then analyzes. Holding a level's
 	/// new states and each thread's part of the graph takes two to three times the memory one
@@ -740,6 +744,35 @@ where
 			!properties.is_empty(),
 			"`live` was given no properties: use `check` to check the rules alone"
 		);
+		self.temporal(properties)
+	}
+}
+
+impl<'a, M, C> Checker<'a, M, Parallel, C>
+where
+	M: Machine + Send + Sync + 'a,
+	C: LiveCanonical<M> + Sync,
+	C::Key: Send,
+{
+	/// As [`properties`](Checker::properties) on one thread, on the [threads](Checker::threads)
+	/// set, as [`live`](Checker::live) runs on them.
+	///
+	/// # Panics
+	///
+	/// As on one thread.
+	pub fn properties(self, properties: &[Property<'_, M, Graph>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
+		assert!(
+			!properties.is_empty(),
+			"`properties` was given no properties: use `check` to check the rules alone"
+		);
+		self.temporal(properties)
+	}
+
+	fn temporal<F>(self, properties: &[Property<'_, M, F>]) -> Result<Report<'a, M>, Error<Trace<M>>>
+	where
+		F: Scope<M> + Sync,
+		F::Class: Send,
+	{
 		self.validate(true, &self.shared.0, Some(&mut Promises::new(properties)));
 		let seen = Seen::new(&self.shared);
 		let goal = |offer: &Offer<'_, M>, depth, index| {
@@ -840,9 +873,9 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// let _ = klaw::checker(Idle).properties(&[Property::eventually("Idle", |_: &Idle| true)]);
 	/// ```
 	///
-	/// and it runs on one thread, matching by no [`canonical`](Checker::canonical) key:
+	/// It runs on several threads too, given a `Send + Sync` machine:
 	///
-	/// ```compile_fail,E0599
+	/// ```
 	/// # use klaw::{Disabled, Machine, Property, Step};
 	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
@@ -852,9 +885,15 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
 	/// #         Err(Disabled)
 	/// #     }
+	/// #     fn quiet(&self) -> Result<(), &'static str> {
+	/// #         Ok(())
+	/// #     }
 	/// # }
-	/// let _ = klaw::checker(Idle).parallel().properties(&[Property::recoverable("Idle", |_: &Idle| true)]);
+	/// let idle = Property::recoverable("Idle", |_: &Idle| true);
+	/// klaw::checker(Idle).parallel().properties(&[idle]).unwrap();
 	/// ```
+	///
+	/// but on any number of them matches by no [`canonical`](Checker::canonical) key:
 	///
 	/// ```compile_fail,E0599
 	/// # use klaw::{Disabled, Machine, Property, Step};
@@ -868,6 +907,20 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// #     }
 	/// # }
 	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).properties(&[Property::recoverable("Idle", |_: &Idle| true)]);
+	/// ```
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Disabled, Machine, Property, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct Idle;
+	/// # impl Machine for Idle {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	/// #         Err(Disabled)
+	/// #     }
+	/// # }
+	/// let _ = klaw::checker(Idle).parallel().canonical(|_: &Idle| ()).properties(&[Property::recoverable("Idle", |_: &Idle| true)]);
 	/// ```
 	///
 	/// # Panics

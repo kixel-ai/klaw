@@ -46,8 +46,8 @@
 //! arrivals, or the search never ends. [`max_states`](Checker::max_states) and
 //! [`max_depth`](Checker::max_depth) stop a search that outgrows what it was meant to cover
 //! with a trace into the excess and the states admitted at each depth, rather than letting it exhaust memory.
-//! [`parallel`](Checker::parallel) and [`threads`](Checker::threads) run `check`, `find`, and
-//! `live` on several threads for the same verdict and trace, given a `Send + Sync` machine, and
+//! [`parallel`](Checker::parallel) and [`threads`](Checker::threads) run `check`, `find`,
+//! `live`, and `properties` on several threads for the same verdict and trace, given a `Send + Sync` machine, and
 //! [`Histories::threads`] runs a history `check` on several where each replay takes milliseconds.
 //! [`canonical`](Checker::canonical) matches states by a key, visiting one state of each set
 //! sharing it, so a machine with interchangeable parts checks one arrangement of each.
@@ -711,7 +711,7 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 /// [`check`](Checker::check), [`find`](Checker::find), [`live`](Checker::live), or
 /// [`properties`](Checker::properties), where `S` says on how many threads, and `C` what it matches visited states by: [`Identity`],
 /// [`Symmetry`], or [`Quotient`]. Neither `live` nor `properties` runs by
-/// symmetry, and on several threads `live` runs by [`Identity`] alone and `properties` not at all. `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
+/// symmetry. `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
 #[must_use = "a checker searches only when run"]
 pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
 	/// The goals of a search on one thread.
@@ -728,8 +728,7 @@ pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
 	canonical: C,
 }
 
-/// A [`Checker`] that searches on one thread, and so may run [`properties`](Checker::properties),
-/// as well as [`live`](Checker::live), unless [`canonical`](Checker::canonical).
+/// A [`Checker`] that searches on one thread.
 #[derive(Clone, Copy, Debug)]
 pub struct Full;
 
@@ -746,8 +745,7 @@ pub struct Symmetry<F>(F);
 #[derive(Clone, Copy, Debug)]
 pub struct Quotient<F>(F);
 
-/// A [`Checker`] that searches on [several threads](Checker::threads), offering
-/// [`check`](Checker::check), [`find`](Checker::find), and [`live`](Checker::live) only.
+/// A [`Checker`] that searches on [several threads](Checker::threads).
 #[derive(Clone, Copy, Debug)]
 pub struct Parallel {
 	threads: NonZeroUsize,
@@ -969,6 +967,26 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// # }
 	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).live(&[]);
 	/// ```
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
+	/// # #[derive(Clone, PartialEq, Eq, Hash)]
+	/// # struct Idle;
+	/// # impl Machine for Idle {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	/// #         Err(Disabled)
+	/// #     }
+	/// # }
+	/// # impl Fair for Idle {
+	/// #     type Class = ();
+	/// #     fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness>) {
+	/// #         out.push(Fairness::Unfair);
+	/// #     }
+	/// # }
+	/// let _ = klaw::checker(Idle).parallel().canonical(|_: &Idle| ()).live(&[]);
+	/// ```
 	pub fn canonical<F, K>(self, f: F) -> Checker<'a, M, S, Symmetry<F>>
 	where
 		F: Fn(&M) -> K,
@@ -1126,7 +1144,8 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	}
 
 	/// Search on `n` threads, running [`check`](Checker::check), [`find`](Checker::find), and,
-	/// unless matching by a key, [`live`](Checker::live), but not [`properties`](Checker::properties).
+	/// unless [`canonical`](Checker::canonical), [`live`](Checker::live) and
+	/// [`properties`](Checker::properties).
 	///
 	/// The search expands each level of states on every thread at once, then the next. It
 	/// visits the same states and reports the same verdict, trace, and counts as one thread
