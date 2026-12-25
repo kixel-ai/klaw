@@ -14,7 +14,8 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
@@ -69,8 +70,15 @@ where
 {
 	/// Visit every reachable state level by level on up to the threads of `workers`, a level
 	/// getting a thread for each `spread` states, matching states by their canonical keys, until
-	/// a broken rule or a bound stops the search.
-	pub(crate) fn pass<K>(self, workers: Parallel, goal: &(impl Fn(&Offer<'_, M>, usize) + Sync)) -> Pass
+	/// a broken rule or a bound stops the search. `goal` is given a level's steps only if `steps`
+	/// says so before it is expanded, each once the state it reaches is admitted and keeps the
+	/// invariant.
+	pub(crate) fn pass<K>(
+		self,
+		workers: Parallel,
+		goal: &(impl Fn(&Offer<'_, M>, usize) + Sync),
+		steps: impl Fn() -> bool,
+	) -> Pass
 	where
 		K: Matching<C::Key>,
 		K::Small: Send,
@@ -133,7 +141,7 @@ where
 					let (shared, index) = (&shared, handles.len() + 1);
 					handles.push(scope.spawn(move || Worker::new(shared, index).run()));
 				}
-				shared.start(stats.depth, len, active);
+				shared.start(stats.depth, len, active, steps());
 				own.level();
 				if shared.crew.stopped() {
 					return false;
@@ -194,42 +202,59 @@ const AHEAD: usize = 2;
 const SPARES: usize = 4 * BIN;
 
 /// Successors to look up in one part of the visited set together.
-struct Bin<M, C: Canonical<M>, K: Matching<C::Key>> {
+struct Bin<M: Machine, C: Canonical<M>, K: Matching<C::Key>> {
 	/// The part their probes belong to.
 	part: usize,
 	probes: Vec<K::Probe>,
 	states: Vec<M>,
 	/// The key of each state, unless the state is its own.
 	keys: Vec<C::Key>,
+	/// The state and event of the step into each, if steps are offered, or else empty.
+	from: Vec<(Rc<M>, M::Event)>,
 	/// A bit for each state, set if it was not visited before.
 	new: u64,
 }
 
-impl<M, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
+impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 	fn empty(part: usize) -> Self {
 		Self {
 			part,
 			probes: Vec::with_capacity(BIN),
 			states: Vec::with_capacity(BIN),
 			keys: Vec::new(),
+			from: Vec::new(),
 			new: 0,
 		}
 	}
 
 	/// Look every state up in `visited`, marking it visited unless `last`; `Err` if a state is
 	/// new though `last`.
-	fn look_up(&mut self, visited: &mut Visited<C::Key, K>, canonical: &C, last: bool) -> Result<(), Stopped> {
+	///
+	/// Where steps are offered, a new state is admitted and its invariant checked before it is
+	/// marked, so that a thread finding it visited may offer its own step into it.
+	fn look_up<G>(
+		&mut self,
+		visited: &mut Visited<C::Key, K>,
+		shared: &Shared<'_, M, C, K, G>,
+		last: bool,
+	) -> Result<(), Stopped> {
+		let steps = !self.from.is_empty();
 		for (i, &probe) in self.probes.iter().enumerate() {
 			let key = match self.keys.get(i) {
 				Some(key) => Cow::Borrowed(key),
-				None => canonical.key(&self.states[i]),
+				None => shared.run.canonical.key(&self.states[i]),
 			};
 			if last {
 				if !visited.contains(&key, probe) {
 					return Err(Stopped);
 				}
-			} else {
+			} else if !steps {
 				self.new |= u64::from(visited.insert(&key, probe)) << i;
+			} else if !visited.contains(&key, probe) {
+				shared.admit(1)?;
+				shared.keeps(&self.states[i])?;
+				visited.insert(&key, probe);
+				self.new |= 1 << i;
 			}
 		}
 		Ok(())
@@ -267,6 +292,8 @@ struct Level {
 	len: AtomicUsize,
 	/// How many threads expand it, from the first.
 	active: AtomicUsize,
+	/// Whether its steps are offered to the goal.
+	steps: AtomicBool,
 }
 
 /// One thread's side of what it shares with the others.
@@ -289,7 +316,7 @@ impl<M, C: Canonical<M>, K: Matching<C::Key>> Default for Station<M, C, K> {
 	}
 }
 
-impl<M, C: Canonical<M>, K: Matching<C::Key>, G> Shared<'_, M, C, K, G> {
+impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>, G> Shared<'_, M, C, K, G> {
 	/// Split the visited set, in `from` parts, into `to`, between two levels.
 	fn deal(&self, from: usize, to: usize) {
 		let whole = Visited::join(
@@ -302,12 +329,39 @@ impl<M, C: Canonical<M>, K: Matching<C::Key>, G> Shared<'_, M, C, K, G> {
 		}
 	}
 
-	/// Tell the first `active` threads to expand the level at `depth`, of `len` states.
-	fn start(&self, depth: usize, len: usize, active: usize) {
+	/// Tell the first `active` threads to expand the level at `depth`, of `len` states, offering
+	/// its steps to the goal if `steps`.
+	fn start(&self, depth: usize, len: usize, active: usize, steps: bool) {
 		self.level.depth.store(depth, Ordering::Relaxed);
 		self.level.len.store(len, Ordering::Relaxed);
 		self.level.active.store(active, Ordering::Relaxed);
+		self.level.steps.store(steps, Ordering::Relaxed);
 		self.crew.start(active);
+	}
+
+	/// Count `new` states towards the state bound; `Err` once past it.
+	fn admit(&self, new: usize) -> Result<(), Stopped> {
+		let Self { run, admitted, .. } = self;
+		if new == 0 || run.bounds.states.is_none() {
+			return Ok(());
+		}
+		// The last of them is past the bound if those before it already fill it.
+		if run
+			.bounds
+			.full(admitted.fetch_add(new, Ordering::Relaxed) + new - 1)
+			.is_some()
+		{
+			return Err(Stopped);
+		}
+		Ok(())
+	}
+
+	/// `Err` if the new `state` breaks the invariant.
+	fn keeps(&self, state: &M) -> Result<(), Stopped> {
+		match self.run.mode.rule(|| state.invariant()) {
+			Some(_) => Err(Stopped),
+			None => Ok(()),
+		}
 	}
 }
 
@@ -350,6 +404,8 @@ struct Turn<'v, M, K: Matching<M>> {
 	active: usize,
 	/// Whether it is at the depth bound, so admits nothing, and any new state is past the bound.
 	last: bool,
+	/// Whether its steps are offered to the goal.
+	steps: bool,
 	/// The visited set, held for the whole level by a thread expanding it alone.
 	visited: Option<&'v mut Visited<M, K>>,
 }
@@ -414,6 +470,7 @@ where
 			depth,
 			active,
 			last: shared.run.bounds.deepest(depth).is_some(),
+			steps: shared.level.steps.load(Ordering::Relaxed),
 			visited: visited.as_deref_mut(),
 		};
 		while self.bins.len() < active {
@@ -428,8 +485,15 @@ where
 				if shared.crew.stopped() {
 					return Err(Stopped);
 				}
-				self.step(&state, turn)?;
-				self.reuse(state);
+				if turn.steps {
+					// Kept until the bins its steps are in are looked up.
+					let state = Rc::new(state);
+					self.step::<true>(&state, Some(&state), turn)?;
+					self.release(state);
+				} else {
+					self.step::<false>(&state, None, turn)?;
+					self.reuse(state);
+				}
 			}
 		}
 		for i in 0..active {
@@ -462,10 +526,25 @@ where
 		false
 	}
 
-	/// Expand `state`, adding each successor to its part's bin; `Err` once a rule breaks.
-	fn step(&mut self, state: &M, turn: &mut Turn<'_, C::Key, K>) -> Result<(), Stopped> {
+	/// Expand `state`, adding each successor to its part's bin; `Err` once a rule breaks. If its
+	/// `STEPS` are offered, `from` is `state` again, for the bins to keep until they are. Compiled
+	/// apart for each, so a check with no step goal open pays nothing for them.
+	fn step<const STEPS: bool>(
+		&mut self,
+		state: &M,
+		from: Option<&Rc<M>>,
+		turn: &mut Turn<'_, C::Key, K>,
+	) -> Result<(), Stopped> {
 		let shared = self.shared;
 		let mode = shared.run.mode;
+		// Offers a step whose next state is admitted and keeps the invariant.
+		let offer = |observing: &mut bool, event: &M::Event, next: &M| {
+			if STEPS {
+				*observing = true;
+				(shared.goal)(&Offer::step(state, event, next), turn.depth + 1);
+				*observing = false;
+			}
+		};
 		let mut events = std::mem::take(&mut self.events);
 		events.clear();
 		state.events(&mut events);
@@ -481,14 +560,9 @@ where
 			if mode.rule(|| taken.check(state, &event)).is_some() {
 				return Err(Stopped);
 			}
-			// Asked before the next state is looked up, so it may yet turn out to break the
-			// invariant, which the goals of a check must not see: they look themselves.
-			let offer = Offer::step(state, &event, taken.next.unwrap_or(state));
-			self.observing = true;
-			(shared.goal)(&offer, turn.depth + 1);
-			self.observing = false;
 			let Some(next) = taken.next else {
 				// Still in `state`, which is visited.
+				offer(&mut self.observing, &event, state);
 				continue;
 			};
 			let key = shared.run.canonical.key(next);
@@ -500,10 +574,14 @@ where
 					}
 				} else if visited.insert(&key, probe) {
 					drop(key);
-					self.admit(1)?;
-					let next = self.spare.take().expect("stepped");
-					self.enqueue(next)?;
+					shared.admit(1)?;
+					shared.keeps(next)?;
+					offer(&mut self.observing, &event, next);
+					self.next.push(self.spare.take().expect("stepped"));
+					continue;
 				}
+				// Checked when first reached, as no other thread marks any.
+				offer(&mut self.observing, &event, next);
 				continue;
 			}
 			let key = match key {
@@ -515,6 +593,9 @@ where
 			bin.probes.push(probe);
 			bin.states.push(self.spare.take().expect("stepped"));
 			bin.keys.extend(key);
+			if let Some(from) = from {
+				bin.from.push((Rc::clone(from), event));
+			}
 			if bin.states.len() == BIN {
 				self.fill(part);
 				self.look_up(AHEAD * turn.active, turn)?;
@@ -538,6 +619,13 @@ where
 		}
 	}
 
+	/// Let go of an expanded state, reusing it once no bin holds it.
+	fn release(&mut self, state: Rc<M>) {
+		if let Ok(state) = Rc::try_unwrap(state) {
+			self.reuse(state);
+		}
+	}
+
 	/// Set the bin for `part` aside to look up, starting another.
 	fn fill(&mut self, part: usize) {
 		let mut empty = self.idle.pop().unwrap_or_else(|| Bin::empty(part));
@@ -552,9 +640,9 @@ where
 		for i in (0..self.full.len()).rev() {
 			if let Some(mut visited) = try_lock(&shared.stations[self.full[i].part].visited) {
 				let mut bin = self.full.swap_remove(i);
-				bin.look_up(&mut visited, shared.run.canonical, turn.last)?;
+				bin.look_up(&mut visited, shared, turn.last)?;
 				drop(visited);
-				self.keep(bin)?;
+				self.keep(bin, turn.depth)?;
 			}
 		}
 		while self.full.len() > ahead {
@@ -562,57 +650,41 @@ where
 				return Err(Stopped);
 			}
 			let mut bin = self.full.pop().expect("more than `ahead`");
-			bin.look_up(
-				&mut lock(&shared.stations[bin.part].visited),
-				shared.run.canonical,
-				turn.last,
-			)?;
-			self.keep(bin)?;
+			bin.look_up(&mut lock(&shared.stations[bin.part].visited), shared, turn.last)?;
+			self.keep(bin, turn.depth)?;
 		}
 		Ok(())
 	}
 
-	/// Keep the new states of a bin looked up for the next level; `Err` if they pass the state
-	/// bound or one breaks the invariant.
-	fn keep(&mut self, mut bin: Bin<M, C, K>) -> Result<(), Stopped> {
+	/// Keep the new states of a bin looked up for the next level, offering the steps into all of
+	/// them if they are to be; `Err` if they pass the state bound or one breaks the invariant.
+	fn keep(&mut self, mut bin: Bin<M, C, K>, depth: usize) -> Result<(), Stopped> {
+		let shared = self.shared;
 		let new = std::mem::take(&mut bin.new);
-		self.admit(new.count_ones() as usize)?;
+		// Looking them up checked them if their steps are offered.
+		let checked = !bin.from.is_empty();
+		if !checked {
+			shared.admit(new.count_ones() as usize)?;
+		}
+		for ((before, event), after) in bin.from.drain(..).zip(&bin.states) {
+			self.observing = true;
+			(shared.goal)(&Offer::step(&before, &event, after), depth + 1);
+			self.observing = false;
+			self.release(before);
+		}
 		for (i, state) in bin.states.drain(..).enumerate() {
 			if new >> i & 1 == 0 {
 				self.reuse(state);
 				continue;
 			}
-			self.enqueue(state)?;
+			if !checked {
+				shared.keeps(&state)?;
+			}
+			self.next.push(state);
 		}
 		bin.probes.clear();
 		bin.keys.clear();
 		self.idle.push(bin);
-		Ok(())
-	}
-
-	/// Count `new` states towards the state bound; `Err` once past it.
-	fn admit(&self, new: usize) -> Result<(), Stopped> {
-		let Shared { run, admitted, .. } = self.shared;
-		if new == 0 || run.bounds.states.is_none() {
-			return Ok(());
-		}
-		// The last of them is past the bound if those before it already fill it.
-		if run
-			.bounds
-			.full(admitted.fetch_add(new, Ordering::Relaxed) + new - 1)
-			.is_some()
-		{
-			return Err(Stopped);
-		}
-		Ok(())
-	}
-
-	/// Keep the new `state` for the next level; `Err` if it breaks the invariant.
-	fn enqueue(&mut self, state: M) -> Result<(), Stopped> {
-		if self.shared.run.mode.rule(|| state.invariant()).is_some() {
-			return Err(Stopped);
-		}
-		self.next.push(state);
 		Ok(())
 	}
 

@@ -1265,8 +1265,12 @@ where
 	C: Canonical<M> + Sync,
 	C::Key: Send,
 {
-	fn safety(&self, observe: impl Fn(&Offer<'_, M>, usize, Option<u32>) + Sync) -> Result<Stats, Error<Trace<M>>> {
-		matching!(self.fingerprint, K => self.run(Check).check_parallel::<K>(self.searches, observe))
+	fn safety(
+		&self,
+		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>) + Sync,
+		steps: impl Fn(bool) -> bool,
+	) -> Result<Stats, Error<Trace<M>>> {
+		matching!(self.fingerprint, K => self.run(Check).check_parallel::<K>(self.searches, observe, steps))
 	}
 
 	/// As [`find`](Checker::find) on one thread, on the [threads](Checker::threads) set.
@@ -1297,7 +1301,7 @@ where
 		let mut nodes = Vec::new();
 		let run = self.run(Find);
 		let goal = |offer: &Offer<'_, M>, _, _| goal(offer);
-		let found = matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, &mut nodes));
+		let found = matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, |_| false, &mut nodes));
 		run.witness(&nodes, found)
 	}
 }
@@ -1454,18 +1458,20 @@ where
 {
 	/// Search keeping no way into any state, then, if that stops, again keeping them, to where
 	/// one thread reaches the verdict. `observe` is given each state or step offered, the events
-	/// to there, and in the second the index of the state it is in or leaves.
+	/// to there, and in the second the index of the state it is in or leaves. `steps` says, before
+	/// each level, whether it must be given that level's steps, in the second search if `true`.
 	fn check_parallel<K>(
 		self,
 		workers: Parallel,
 		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>) + Sync,
+		steps: impl Fn(bool) -> bool,
 	) -> Result<Stats, Error<Trace<M>>>
 	where
 		K: Matching<C::Key>,
 		K::Small: Send,
 		K::Shard: Send,
 	{
-		let stop = match self.pass::<K>(workers, &|offer, depth| observe(offer, depth, None)) {
+		let stop = match self.pass::<K>(workers, &|offer, depth| observe(offer, depth, None), || steps(false)) {
 			Pass::Done(stats) => return Ok(stats),
 			Pass::Stopped(stop) => stop,
 		};
@@ -1482,7 +1488,10 @@ where
 			true => self,
 			false => self.until(ReplayLimit::Verdict(stop.level + 1)),
 		};
-		let replay = run.record::<K>(workers, &goal, &mut nodes);
+		// The first search finished every level before the one it stopped in, so each state a step
+		// out of them reaches is within the bounds and keeps the invariant.
+		let unchecked = |depth| depth >= stop.level && steps(true);
+		let replay = run.record::<K>(workers, &goal, unchecked, &mut nodes);
 		if let Search::Done(stats) = replay {
 			if stop.observing {
 				return Ok(stats);

@@ -13,6 +13,10 @@
 //! 3. [Place](Turn::Place): put each share in order, which numbers its states as one thread
 //!    would, and check their invariant.
 //!
+//! A check whose goals ask about steps [offers](Turn::Offer) them those of a level the first pass
+//! did not finish in a fourth turn, stepping it again up to where it stops, since only then is it
+//! known which steps reach states within the bounds that keep the invariant.
+//!
 //! What stops a search is resolved by order too. A quiet rule broken, or a goal met, ends it at
 //! once, so only states before the first matter. A step that breaks a rule has a trace a step
 //! longer, so one thread still looks for the former in the rest of the level, and so do these.
@@ -56,6 +60,12 @@ fn step(order: u64) -> (u32, u32) {
 	((order >> 32) as u32, order as u32)
 }
 
+/// How many states of the level a thread claims at once: few balance the threads at the level's
+/// end, many contend less.
+fn grain<M>(plan: &Plan<M>) -> usize {
+	(plan.len / (plan.active * 16)).clamp(1, 256)
+}
+
 impl<M, C, D> Run<'_, M, C, D>
 where
 	M: Machine + Send + Sync,
@@ -64,11 +74,13 @@ where
 	D: Mode + Sync,
 {
 	/// As [`search`](Run::search), on up to the threads of `workers`, except that `goal` is
-	/// asked of any states and steps of a level, in any order.
+	/// asked of any states and steps of a level, in any order. A check asks it of the steps out of
+	/// a level at a depth `unchecked` accepts only once the states they reach are checked.
 	pub(crate) fn record<K>(
 		self,
 		workers: Parallel,
 		goal: &(impl Fn(&Offer<'_, M>, usize, u32) -> bool + Sync),
+		unchecked: impl Fn(usize) -> bool,
 		nodes: &mut Vec<Node>,
 	) -> Search<M, D::Hit>
 	where
@@ -86,7 +98,7 @@ where
 			mut record,
 			panic,
 			observing,
-		} = match self.levels(workers, goal, nodes, level, visited) {
+		} = match self.levels(workers, goal, unchecked, nodes, level, visited) {
 			Ok(search) => return search,
 			Err(resume) => *resume,
 		};
@@ -107,6 +119,7 @@ where
 		self,
 		workers: Parallel,
 		goal: &(impl Fn(&Offer<'_, M>, usize, u32) -> bool + Sync),
+		unchecked: impl Fn(usize) -> bool,
 		nodes: &mut Vec<Node>,
 		start: Level<M>,
 		visited: Visited<C::Key, K>,
@@ -140,6 +153,8 @@ where
 				last: false,
 				passed: false,
 				quiet: false,
+				unchecked: false,
+				limit: u64::MAX,
 				room: usize::MAX,
 			}),
 			posts: (0..threads).map(|_| Post::default()).collect(),
@@ -169,10 +184,11 @@ where
 					plan.last = self.bounds.deepest(depth).is_some();
 					plan.passed = passed.is_some();
 					plan.quiet = self.bounds.replay == Some(ReplayLimit::Coverage(depth));
+					plan.unchecked = self.mode.found().is_none() && unchecked(depth);
 					plan.room = self.bounds.states.map_or(usize::MAX, |n| n - stats.distinct);
-					(plan.active, plan.first, plan.len)
+					(plan.active, plan.first, plan.len, plan.unchecked && !plan.passed)
 				};
-				let (active, first, len) = plan;
+				let (active, first, len, offers) = plan;
 				if active != parts {
 					shared.split(parts, active);
 					parts = active;
@@ -223,6 +239,21 @@ where
 						(found.next, found.nodes, found.beyond) = (placed.next, placed.nodes, placed.beyond);
 						found.widest = placed.widest;
 					}
+					if shared.panicked() {
+						return resume(stats, levels, passed, found);
+					}
+				}
+
+				if offers {
+					// One thread asks of each step before the first that stops it, whose next state
+					// was thus visited, or placed and found to keep the invariant.
+					let stops = found.iter().flat_map(|found| {
+						let hit = found.hit.map(|stop| stop.at);
+						let broken = found.broken.map(|stop| stop.at);
+						[hit, broken, found.past]
+					});
+					shared.offer(stops.flatten().min().unwrap_or(u64::MAX), active);
+					own.turns(active);
 					if shared.panicked() {
 						return resume(stats, levels, passed, found);
 					}
@@ -329,6 +360,7 @@ enum Turn {
 	Expand,
 	Deal,
 	Place,
+	Offer,
 }
 
 /// The turn, set before any thread starts it and left alone until all are done.
@@ -350,6 +382,10 @@ struct Plan<M> {
 	passed: bool,
 	/// Whether only which states are quiet matters, not their steps.
 	quiet: bool,
+	/// Whether a check offers the level's steps in a turn of their own.
+	unchecked: bool,
+	/// The order before which that turn offers them.
+	limit: u64,
 	/// How many states the state bound still admits.
 	room: usize,
 }
@@ -550,6 +586,13 @@ where
 		(plan.turn, plan.crew) = (turn, crew);
 	}
 
+	/// Set the turn offering the level's steps before `limit`.
+	fn offer(&self, limit: u64, crew: usize) {
+		self.plan(Turn::Offer, crew);
+		self.plan.write().unwrap_or_else(PoisonError::into_inner).limit = limit;
+		self.claimed.store(0, Ordering::Relaxed);
+	}
+
 	/// Forget the last level, before one starts.
 	fn reset(&self) {
 		self.claimed.store(0, Ordering::Relaxed);
@@ -705,6 +748,7 @@ where
 				Turn::Expand => self.expand(plan),
 				Turn::Deal => self.deal(plan),
 				Turn::Place => self.place(plan),
+				Turn::Offer => self.offer(plan),
 			}
 		}));
 		if let Err(panic) = done {
@@ -731,8 +775,7 @@ where
 				steps: Vec::with_capacity(BIN),
 			});
 		}
-		// Small claims balance the threads at the level's end, large ones contend less.
-		let grain = (plan.len / (plan.active * 16)).clamp(1, 256);
+		let grain = grain(plan);
 		loop {
 			// Released to whoever counts the new states these reach, in `count`.
 			let from = shared.claimed.fetch_add(grain, Ordering::AcqRel);
@@ -811,9 +854,8 @@ where
 				// An earlier step passed a bound, so whether the next state is new does not matter.
 				continue;
 			}
-			if mode.found().is_none() {
-				// Before the next state is looked up, so it may yet turn out to break the
-				// invariant, which the goals of a check must not see: they look themselves.
+			if mode.found().is_none() && !plan.unchecked {
+				// The first pass checked the next state, or no goal is open to steps.
 				ask(&mut self.observing, &offer, plan.depth + 1);
 			}
 			let Some(next) = taken.next else {
@@ -862,6 +904,39 @@ where
 			self.hit(last, hit);
 		} else if quiet && let Some(hit) = mode.rule(|| state.quiet()) {
 			self.hit(last, hit);
+		}
+	}
+
+	/// Step the level again, asking the goal of each step before the plan's limit.
+	fn offer(&mut self, plan: &Plan<M>) {
+		let shared = self.shared;
+		let grain = grain(plan);
+		loop {
+			let from = shared.claimed.fetch_add(grain, Ordering::Relaxed);
+			if from >= plan.len {
+				return;
+			}
+			let to = plan.len.min(from + grain);
+			for (at, state) in (from..to).zip(plan.states(from, to)) {
+				let index = plan.first + at as u32;
+				if shared.panicked() || order(index, 0) >= plan.limit {
+					return;
+				}
+				self.events.clear();
+				state.events(&mut self.events);
+				// Stepping them all once found their positions to fit.
+				for (event, position) in self.events.iter().zip(0..) {
+					if order(index, position) >= plan.limit {
+						return;
+					}
+					if let Ok(taken) = Taken::new(state, event, &mut self.spare, None) {
+						self.observing = true;
+						let offer = Offer::step(state, event, taken.next.unwrap_or(state));
+						(shared.goal)(&offer, plan.depth + 1, index);
+						self.observing = false;
+					}
+				}
+			}
 		}
 	}
 

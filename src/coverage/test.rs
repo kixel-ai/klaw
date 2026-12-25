@@ -396,3 +396,236 @@ fn a_replay_that_strays_panics() {
 		assert!(message.contains("coverage changed for \"two\""), "{message}");
 	}
 }
+
+/// A walk along a fixed graph, noting which nodes the invariant and a step goal are asked about.
+#[derive(Clone, Debug)]
+struct Noted {
+	at: usize,
+	spec: Arc<Spec>,
+}
+
+#[derive(Debug)]
+struct Spec {
+	edges: Vec<Vec<usize>>,
+	/// Whether each node breaks the invariant.
+	broken: Vec<bool>,
+	/// How often each node's invariant was checked.
+	checked: Vec<AtomicUsize>,
+	/// How often the goal was asked of a step into each node.
+	asked: Vec<AtomicUsize>,
+}
+
+impl Noted {
+	fn new(edges: Vec<Vec<usize>>, broken: &[usize]) -> Self {
+		let zeros = || edges.iter().map(|_| AtomicUsize::new(0)).collect();
+		let spec = Spec {
+			broken: (0..edges.len()).map(|node| broken.contains(&node)).collect(),
+			checked: zeros(),
+			asked: zeros(),
+			edges,
+		};
+		Self {
+			at: 0,
+			spec: Arc::new(spec),
+		}
+	}
+
+	/// The invariant checks and goal calls for each node since last taken.
+	fn take(&self) -> (Vec<usize>, Vec<usize>) {
+		let take = |counts: &[AtomicUsize]| counts.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+		(take(&self.spec.checked), take(&self.spec.asked))
+	}
+
+	/// A step goal that never holds.
+	fn never(_: &Self, _: &usize, after: &Self) -> bool {
+		after.spec.asked[after.at].fetch_add(1, Ordering::Relaxed);
+		false
+	}
+}
+
+impl PartialEq for Noted {
+	fn eq(&self, other: &Self) -> bool {
+		self.at == other.at
+	}
+}
+
+impl Eq for Noted {}
+
+impl Hash for Noted {
+	fn hash<H: Hasher>(&self, hasher: &mut H) {
+		self.at.hash(hasher);
+	}
+}
+
+impl Machine for Noted {
+	type Event = usize;
+
+	fn step(&self, to: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		if to != self.at {
+			cx.mutate().at = to;
+		}
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		self.spec.checked[self.at].fetch_add(1, Ordering::Relaxed);
+		if self.spec.broken[self.at] {
+			Err("broken")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn events(&self, out: &mut Vec<usize>) {
+		out.extend(&self.spec.edges[self.at]);
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+/// How a check ended, leaving out a complete search's queue, which several threads count by level.
+fn ended(result: Result<Report<'_, Noted>, Error<Trace<Noted>>>) -> String {
+	match result {
+		Ok(_) => "pass".to_string(),
+		Err(Error::Violation(violation)) => format!("{} {:?}", violation.rule, violation.trace().events),
+		Err(Error::Exceeded(exceeded)) => format!(
+			"{:?} {:?} {:?} {:?}",
+			exceeded.bound, exceeded.stats, exceeded.levels, exceeded.trace.events
+		),
+		Err(Error::Uncovered(uncovered)) => {
+			let stats = Stats {
+				queue: 0,
+				..uncovered.stats
+			};
+			format!("{:?} {stats:?}", uncovered.missing)
+		}
+	}
+}
+
+/// A state past a bound is asked nothing, neither its invariant nor a goal on the step into it,
+/// though a stutter before it is.
+#[test]
+fn steps_past_a_bound_ask_nothing() {
+	for threads in 0..=4 {
+		for by_depth in [true, false] {
+			let init = Noted::new(vec![vec![0, 1], vec![]], &[]);
+			let (depth, states) = if by_depth { (0, 9) } else { (9, 1) };
+			let one = checker(init.clone()).max_depth(depth).max_states(states);
+			let result = match threads {
+				0 => one.cover_step("never", Noted::never).check(),
+				n => spread(one, n).cover_step("never", Noted::never).check(),
+			};
+			assert!(matches!(result, Err(Error::Exceeded(_))), "{threads} threads");
+			let (checked, asked) = init.take();
+			assert_eq!(checked[1], 0, "{threads} threads checked a state past the bound");
+			assert!(asked[0] > 0, "{threads} threads missed the stutter");
+			assert_eq!(asked[1], 0, "{threads} threads asked of a state past the bound");
+		}
+	}
+}
+
+/// Siblings all stepping to one new state, which breaks the invariant or passes the state bound:
+/// none finds it visited before that is known, so no goal is asked of it.
+#[test]
+fn converging_steps_ask_nothing_of_a_bad_state() {
+	let siblings = 200;
+	let bad = siblings + 1;
+	let mut edges = vec![(1..=siblings).collect::<Vec<_>>()];
+	edges.extend((1..=siblings).map(|_| vec![bad]));
+	edges.push(vec![]);
+	for round in 0..if cfg!(miri) { 4 } else { 200 } {
+		let threads = 1 + round % 4;
+		for broken in [true, false] {
+			let breaks = [bad];
+			let init = Noted::new(edges.clone(), if broken { &breaks } else { &[] });
+			let bound = if broken { bad + 1 } else { bad };
+			let one = || checker(init.clone()).max_states(bound);
+			let expected = ended(one().cover_step("never", Noted::never).check());
+			assert_eq!(init.take().1[bad], 0);
+			let got = ended(spread(one(), threads).cover_step("never", Noted::never).check());
+			assert_eq!(got, expected, "{threads} threads");
+			assert!(got.starts_with(if broken { "broken" } else { "States" }), "{got}");
+			assert_eq!(init.take().1[bad], 0, "{threads} threads asked of the bad state");
+		}
+	}
+}
+
+/// A passing check with a step goal checks each state's invariant once, however many steps reach
+/// it, and replaying the witnesses checks none.
+#[test]
+fn a_step_goal_checks_no_invariant_again() {
+	let nodes = 100;
+	let edges = vec![(0..nodes).collect::<Vec<_>>(); nodes];
+	for threads in 1..=4 {
+		let init = Noted::new(edges.clone(), &[]);
+		let report = spread(checker(init.clone()), threads)
+			.cover_step("last", |before, _, after| before.at == nodes - 1 && after.at == 1)
+			.check()
+			.unwrap();
+		assert_eq!(init.take().0, vec![1; nodes], "{threads} threads");
+		assert_eq!(report.witness("last").unwrap().events, [nodes - 1, 1]);
+		assert_eq!(init.take().0, vec![0; nodes], "{threads} threads");
+	}
+}
+
+/// On random graphs, breaking the invariant and bounded in depth, several threads end as one does
+/// and never ask a goal of a step into a state that is too deep or breaks the invariant, nor the
+/// invariant of one too deep. Where no rule breaks and no bound is passed, they ask exactly what one
+/// thread does.
+#[test]
+fn random_step_goals_see_only_admitted_states() {
+	let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+	let mut next = move |bound: usize| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		(seed >> 11) as usize % bound
+	};
+	let mut kinds = [0; 3];
+	for round in 0..if cfg!(miri) { 4 } else { 1_500 } {
+		let nodes = 1 + next(60);
+		let edges: Vec<Vec<usize>> = (0..nodes)
+			.map(|_| (0..next(6)).map(|_| next(nodes)).collect())
+			.collect();
+		let broken: Vec<_> = (0..next(3)).map(|_| next(nodes)).collect();
+		let bound = if next(2) == 0 { next(5) } else { nodes };
+		let mut depths = vec![usize::MAX; nodes];
+		depths[0] = 0;
+		let mut queue = std::collections::VecDeque::from([0]);
+		while let Some(node) = queue.pop_front() {
+			for &to in &edges[node] {
+				if depths[to] == usize::MAX {
+					depths[to] = depths[node] + 1;
+					queue.push_back(to);
+				}
+			}
+		}
+
+		let init = Noted::new(edges, &broken);
+		let threads = 1 + round % 4;
+		let one = || checker(init.clone()).max_depth(bound);
+		let expected = ended(one().cover_step("never", Noted::never).check());
+		let single = init.take();
+		let got = ended(spread(one(), threads).cover_step("never", Noted::never).check());
+		let (checked, asked) = init.take();
+		assert_eq!(got, expected, "{threads} threads, {:?}", init.spec);
+		if got.starts_with('[') {
+			kinds[0] += 1;
+			assert_eq!((checked, asked), single, "{threads} threads, {:?}", init.spec);
+			continue;
+		}
+		kinds[if got.starts_with("broken") { 1 } else { 2 }] += 1;
+		for node in 0..nodes {
+			let deep = depths[node] > bound;
+			assert!(!deep || checked[node] == 0, "{node} in {:?}", init.spec);
+			assert!(
+				!(deep || init.spec.broken[node]) || asked[node] == 0,
+				"{node} in {:?}",
+				init.spec
+			);
+		}
+	}
+	assert!(cfg!(miri) || kinds.iter().all(|&n| n > 50), "{kinds:?}");
+}

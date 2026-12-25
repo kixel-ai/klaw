@@ -216,12 +216,13 @@ pub(crate) type Local<'a, M> = dyn Fn(&Offer<'_, M>) -> bool + 'a;
 /// The goals of a search on several.
 pub(crate) type Shared<'a, M> = dyn Fn(&Offer<'_, M>) -> bool + Sync + 'a;
 
-/// Named predicates in registration order.
-pub(crate) struct Goals<P: ?Sized>(pub(crate) Vec<(&'static str, Box<P>)>);
+/// Named predicates in registration order, and the positions of those [added](Goals::add_step) as
+/// asked only of steps.
+pub(crate) struct Goals<P: ?Sized>(pub(crate) Vec<(&'static str, Box<P>)>, Vec<usize>);
 
 impl<P: ?Sized> Default for Goals<P> {
 	fn default() -> Self {
-		Self(Vec::new())
+		Self(Vec::new(), Vec::new())
 	}
 }
 
@@ -232,6 +233,13 @@ impl<P: ?Sized> Goals<P> {
 			"duplicate coverage goal {name:?}"
 		);
 		self.0.push((name, pred));
+	}
+
+	/// As [`add`](Goals::add), for a goal only a step can reach, so a search on several threads
+	/// can tell when no step need be offered.
+	fn add_step(&mut self, name: &'static str, pred: Box<P>) {
+		self.add(name, pred);
+		self.1.push(self.0.len() - 1);
 	}
 
 	pub(crate) fn is_empty(&self) -> bool {
@@ -360,10 +368,7 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Parallel, C> {
 
 	/// As [`cover_step`](Checker::cover_step) on one thread, with a goal the threads can share.
 	pub fn cover_step(mut self, name: &'static str, pred: impl Fn(&M, &M::Event, &M) -> bool + Sync + 'a) -> Self {
-		// The threads ask before they look the state reached up, so before a new one's invariant.
-		let pred =
-			move |before: &M, event: &M::Event, after: &M| after.invariant().is_ok() && pred(before, event, after);
-		self.shared.add(name, Box::new(step(pred)));
+		self.shared.add_step(name, Box::new(step(pred)));
 		self
 	}
 }
@@ -537,6 +542,15 @@ impl<'g, P: ?Sized> Seen<'g, P> {
 		}
 	}
 
+	/// Whether, before a level is expanded, some goal on a step is yet to be reached, so the
+	/// level's steps must be offered: in the second pass if `again`, or else in the first.
+	fn steps(&self, again: bool) -> bool {
+		self.goals.1.iter().any(|&goal| match again {
+			false => self.depths[goal].get().is_none(),
+			true => self.indices[goal].load(Ordering::Relaxed) == UNSEEN,
+		})
+	}
+
 	/// Note each goal reached by `offer`, `depth` events in, and in the second pass in or out of
 	/// state `index`.
 	fn observe<M: Machine>(&self, offer: &Offer<'_, M>, depth: usize, index: Option<u32>)
@@ -579,7 +593,10 @@ where
 		let goals = &self.shared;
 		self.validate(true, &goals.0, None);
 		let seen = Seen::new(goals);
-		let stats = self.safety(|offer, depth, index| seen.observe(offer, depth, index))?;
+		let stats = self.safety(
+			|offer, depth, index| seen.observe(offer, depth, index),
+			|again| seen.steps(again),
+		)?;
 		report(stats, goals.names(), seen.depths, move |depths| self.witnesses(depths))
 	}
 
@@ -589,7 +606,7 @@ where
 		let mut nodes = Vec::new();
 		let run = self.run(Find).until(first.limit());
 		let goal = |offer: &Offer<'_, M>, depth, index| first.observe(offer, depth, index);
-		matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, &mut nodes));
+		matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, |_| false, &mut nodes));
 		first.traces(&self.init, &nodes)
 	}
 }

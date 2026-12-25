@@ -4,7 +4,7 @@
 
 Eliminate silent TCB gaps uncovered by the soundness audit — broken `Eq`/`Hash` consistency slipping past `.audit()` and corrupting `live()`'s `StateGraph`, `.canonical()` audits permitting unequal transition multiplicities/refusals that break `.parallel()` `Stats` parity, big-endian `Buffer` byte-order mismatch in `src/hash.rs`, minor `ReplayCx`/panic-blame/stem-overflow inconsistencies, and missing non-trivial symmetry/quotient tests in `src/oracle.rs` — without breaking `klaw 0.7.0` public APIs.
 
-Non-goals: changing `Fair::fairness` (scoped in `/quest/m1/v0.7/overlapping-fairness.md`), modifying `.parallel().cover_step()` scheduling (scoped in `/quest/m0/parallel-cover-step-bounds.md`), or adding an external TLC runner (scoped in `/quest/m1/tlc-differential-oracle.md`).
+Non-goals: changing `Fair::fairness` (scoped in `/quest/m1/v0.7/overlapping-fairness.md`), modifying `.parallel().cover_step()` scheduling, or adding an external TLC runner (scoped in `/quest/m1/tlc-differential-oracle.md`).
 
 ## Plan
 
@@ -46,5 +46,4 @@ Public API: none (audit tightening for `.canonical()` only rejects models that a
 
 ## Related
 
-- [Stop parallel cover_step from evaluating out-of-bound or unverified states](/quest/m0/parallel-cover-step-bounds.md) - sibling TCB fix in parallel search
 - [Automated TLC differential oracle](/quest/m1/tlc-differential-oracle.md) - external oracle complementing the in-process Rust oracles
