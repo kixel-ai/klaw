@@ -43,6 +43,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Add Fair-free graph properties and branching-time recoverability](/quest/m1/graph-properties/recoverability.md) - refactors `Graph` for Fair-free properties (`NoFair` 4 B edges); coordinate struct naming if both are active
+- [Add Fair-free graph properties and branching-time recoverability](/quest/m2/graph-properties/recoverability.md) - refactors `Graph` for Fair-free properties (`NoFair` 4 B edges); coordinate struct naming if both are active
 - [De-genericize Wide 128-bit visited tables](/quest/m1/wide-visited-tables.md) - keep sharded `Wide` liveness index non-generic over `M`
 - [Unlock .parallel().live() with parallel deterministic CSR construction and Parallel marker rename](/quest/m1/engine-scaling/parallel-live.md) - builds parallel CSR assembly on top of this compact graph

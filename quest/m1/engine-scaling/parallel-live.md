@@ -41,4 +41,4 @@ Public API: breaking (`klaw::Safety` renamed to `klaw::Parallel`; `Property::{ev
 
 ## Related
 
-- [Add Fair-free graph properties and branching-time recoverability](/quest/m1/graph-properties/recoverability.md) - align `Property` closure `+ Sync` bounds across `Graph` and `Liveness` scopes
+- [Add Fair-free graph properties and branching-time recoverability](/quest/m2/graph-properties/recoverability.md) - align `Property` closure `+ Sync` bounds across `Graph` and `Liveness` scopes
