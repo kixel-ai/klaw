@@ -29,6 +29,9 @@
 //! [since another did](Property::since), with no witness of the past in the machine to multiply
 //! its states. `live` checks all of these too, in the same search.
 //!
+//! [`walk()`] takes a machine through events a test chooses instead, under the same rules, such as
+//! to keep a counterexample as a regression test or to assert that a state refuses an event.
+//!
 //! A model whose state is the events it accepted, such as production code replayed from
 //! scratch that cannot be cloned or hashed, implements [`History`] instead, and
 //! [`history()`] checks every such history up to a depth, exactly, with no state matching.
@@ -164,11 +167,13 @@ mod panic;
 mod parallel;
 mod step;
 pub mod tasks;
+mod walk;
 
 pub use history::{Histories, History, ReplayCx, history};
 pub use liveness::{Fair, Fairness, Graph, Liveness, Property};
 pub use step::Step;
 pub use tasks::{TaskId, TaskState, TaskStep, Tasks};
+pub use walk::{NotQuiet, Refusal, Walk, WalkError, walk};
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -206,8 +211,8 @@ pub trait Machine: Clone + Eq + Hash {
 	/// [emitting](Step::emit) an output. Where only taking the event tells whether it can happen,
 	/// take it on a clone and [`replace`](Step::replace) the machine with that.
 	///
-	/// Only klaw makes a [`Step`], so production code and tests that drive the machine themselves
-	/// should share an inherent method that this calls.
+	/// Only klaw makes a [`Step`]. A test takes chosen events with [`walk()`]; production code, or a
+	/// test of typed outputs, should share an inherent method that this calls.
 	fn step(&self, event: Self::Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled>;
 
 	/// Check the rules every reachable state keeps, naming the first one broken.

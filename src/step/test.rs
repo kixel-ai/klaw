@@ -150,7 +150,7 @@ fn find_ignores_a_step_s_broken_rule() {
 	}
 }
 
-/// Outputs are formatted only where a trace is replayed or a model audited.
+/// Outputs are formatted only where a trace is replayed, a machine walked, or a model audited.
 #[test]
 fn a_passing_search_formats_no_output() {
 	let init = count(Act::None);

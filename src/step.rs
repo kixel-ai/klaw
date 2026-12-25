@@ -11,8 +11,9 @@ use crate::{Disabled, Machine, Stats};
 /// [`replace`](Step::replace) stays in the state it left, at the cost of no clone. The event was
 /// still enabled, so the state is not [quiet](Machine::quiet), though no property counts it a step.
 ///
-/// Only klaw makes one, so nothing else can call [`Machine::step`]. Put what a step shares with
-/// production code or a hand-written test in an inherent method that `step` calls.
+/// Only klaw makes one, so nothing else can call [`Machine::step`]. Take chosen events in a test with
+/// [`walk()`](crate::walk()), and put what a step shares with production code, or with a test of
+/// typed outputs, in an inherent method that `step` calls.
 pub struct Step<'a, M> {
 	base: &'a M,
 	/// The next state once `dirty`; until then a leftover to clone into.
@@ -62,7 +63,8 @@ impl<M: Machine> Step<'_, M> {
 	}
 
 	/// Emit what the step asks of its environment, for a trace to show. `output` runs only while a
-	/// trace is replayed or a model [audited](crate::Checker::audit), so it must not affect the step.
+	/// trace is replayed, a machine [walked](crate::walk()), or a model
+	/// [audited](crate::Checker::audit), so it must not affect the step.
 	pub fn emit<T: fmt::Debug>(&mut self, output: impl FnOnce() -> T) {
 		self.emitted = true;
 		if let Some(outputs) = &mut self.outputs {

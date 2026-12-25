@@ -5,7 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use klaw::{Disabled, Error, Machine, Step, Trace};
+use klaw::{Disabled, Error, Machine, Step, Trace, WalkError};
 
 /// The system allocator, counting the bytes the calling thread holds and the most it held.
 struct Counting;
@@ -154,4 +154,5 @@ fn errors_stay_small() {
 	assert!(size_of::<Wide>() > 128);
 	assert!(size_of::<Error<Trace<Wide>>>() <= 16);
 	assert!(size_of::<Error<Vec<[u64; 32]>>>() <= 16);
+	assert!(size_of::<WalkError<Wide>>() <= 16);
 }

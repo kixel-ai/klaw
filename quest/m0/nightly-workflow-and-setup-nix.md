@@ -47,5 +47,4 @@ Public API: none. Wire: none.
 
 - [Check overlapping fairness classes against TLC](/quest/m1/tlc-overlapping-fairness.md) - extends `[tests.tlc-oracle]` executed by `nightly.yml`
 - [Build 5-task cold-start coding-agent eval harness](/quest/m2/cold-start-agent-eval.md) - adds `[tests.eval-check]` to the `nightly` tier executed by `nightly.yml`
-- [Speed up CI queue, remote task cache, release gating, and Dependabot](/quest/m0/ci-queue-and-release-speed.md) - also edits `.github/workflows/release.yml`
 - [Fix crates.io/docs.rs metadata, CHANGELOG, doc CI gate, and GitHub Release tags](/quest/m1/v0.7/registry-and-release-hygiene.md) - also edits `.github/workflows/release.yml`

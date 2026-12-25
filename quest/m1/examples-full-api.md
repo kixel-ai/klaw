@@ -40,4 +40,3 @@ Public API: none. Wire: none.
 ## Required
 
 - [Support overlapping and next-state fairness in Fair::fairness](/quest/m1/v0.7/overlapping-fairness.md) - `examples/liveness_fairness.rs` uses the `0.7.0` sink `Fair::fairness` signature
-- [Walk a Machine through a fixed schedule](/quest/m1/v0.7/fixed-schedule-step.md) - `examples/job_cancel.rs` demonstrates turning a counterexample into a `klaw::walk` regression check
