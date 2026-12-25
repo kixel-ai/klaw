@@ -332,6 +332,50 @@ Group spans, whose 7 MB is mostly the process itself, does not change beyond noi
 
 A broken 128-bit property now takes the time of a second search, as a `check` that stops does.
 
+## Liveness on several threads
+
+`live` used to run on one thread only. Now `.threads(n).live()` and `.parallel().live()` run the
+search that [builds traces](#traces-on-several-threads), in which each thread also records the
+states it expands and the steps out of them. The threads then gather those parts into the graph one
+thread records, array for array, and one thread analyzes it.
+
+Median milliseconds, then peak MB, on Linux aarch64 with Rust 1.101.0 and 64 Neoverse-V3 cores
+shared with other work at a load average of about 20. `live` is one thread through the serial
+search. Four groups ran 3 times in 128-bit mode and once in exact mode, the rest 5 times. Every run
+passed with the same states and steps. See each run in [live-threads.csv](live-threads.csv).
+
+| Workload | Matching | `live` | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Alternating bit | 128-bit | 1,576 | 1,718 | 1,667 | 1,025 | 626 | 402 | 320 | 325 |
+| Alternating bit | Exact | 1,932 | 2,538 | 2,411 | 1,536 | 1,013 | 764 | 667 | 660 |
+| SendCreditStreams | 128-bit | 234 | 256 | 162 | 94 | 62 | 45 | 41 | 47 |
+| SendCreditStreams | Exact | 246 | 286 | 187 | 102 | 67 | 53 | 45 | 49 |
+| SendCreditStreams, four groups | 128-bit | 13,150 | 13,575 | 7,734 | 4,471 | 2,847 | 2,082 | 1,709 | 1,650 |
+| SendCreditStreams, four groups | Exact | 15,631 | 17,395 | 10,446 | 5,800 | 3,502 | 2,376 | 1,894 | 1,743 |
+
+| Workload | Matching | `live` | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Alternating bit | 128-bit | 98 | 152 | 163 | 170 | 167 | 185 | 234 | 325 |
+| Alternating bit | Exact | 271 | 337 | 338 | 342 | 352 | 365 | 390 | 481 |
+| SendCreditStreams | 128-bit | 23 | 34 | 41 | 47 | 44 | 52 | 81 | 109 |
+| SendCreditStreams | Exact | 36 | 46 | 52 | 56 | 63 | 57 | 73 | 104 |
+| SendCreditStreams, four groups | 128-bit | 663 | 972 | 1,145 | 1,211 | 1,239 | 1,261 | 1,196 | 1,341 |
+| SendCreditStreams, four groups | Exact | 1,178 | 1,341 | 1,410 | 1,475 | 1,544 | 1,545 | 1,566 | 1,672 |
+
+At best that is 8.0 times as fast as `live` on four groups, 5.7 on SendCreditStreams, and 4.9 on the
+alternating bit. On 32 threads or more, the analysis on one thread, about a second, is over half of
+what four groups takes. On one thread the parallel search is 3 to 31% slower than the serial one, and
+two threads gain nothing on the alternating bit in 128-bit mode.
+
+Peak memory is up to 2 times one thread's on four groups and 4.7 on the smallest workload, where
+each of 64 threads' first chunks weigh more. The threads hold a level's new states twice, once in the
+order found and once in the order placed, and each keeps its steps until every state is found.
+
+The same change halves what the search holds of a new state, whose unused key it no longer keeps
+beside it. An `exhaust` peaked 16 to 28% lower than on klaw at `92040e2`, on 16 and 64 threads of the
+alternating bit and four groups in 128-bit mode, and took 5 to 18% less time. `check` and one-thread
+`live` did not slow.
+
 ## AES fingerprints
 
 Fingerprints come from the hash in [hash.rs](../../src/hash.rs): four AES rounds per 16-byte block
@@ -428,9 +472,10 @@ The runner builds one release binary against this checkout's klaw, in
 `.tmp/klaw-state-matching`, after pulling the pinned upstream models. It runs each sample in a
 fresh process and rotates the leading mode across sequential repeats. `--case` selects an
 individual workload, `--runs` changes the repeat count, `--matching` selects one mode, and
-`--checker` selects `check`, `live`, `threads-N`, or a search that builds a trace, `cover`, `find`,
+`--checker` selects `check`, `live`, `threads-N` or `live-N` for those on N threads, or a search that builds a trace, `cover`, `find`,
 `exhaust`, or `bounded`, each with `-N` for threads, by default `check` and `live`. `--base REF`
-alternates each sample with a build of klaw at `REF`. The `grid-*` cases, in [grid.rs](grid.rs),
+alternates each sample with a build of klaw at `REF`, which must have the API that
+[main.rs](main.rs) calls, threaded `live` among it. The `grid-*` cases, in [grid.rs](grid.rs),
 step three counters, so nearly all their time is the search's own; they run only when named.
 
 Throughput divides distinct states by in-process time for the full search and verdict. Peak RSS

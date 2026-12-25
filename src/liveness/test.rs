@@ -2,15 +2,18 @@ mod deadline;
 mod past;
 mod quotient;
 mod recover;
+mod threads;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::fair::{self, SEARCHED};
 use super::store::{Chunks, Id, Offsets, Packed, Tag};
 use super::*;
-use crate::tests::{Colliding, violation};
+use crate::tests::{Colliding, spread, violation};
 use crate::{Disabled, Step, checker, step};
 
 /// What a [`Walk`] step is promised, by numbered class.
@@ -28,7 +31,7 @@ struct Spec {
 #[derive(Clone)]
 struct Walk {
 	at: u8,
-	spec: Rc<Spec>,
+	spec: Arc<Spec>,
 }
 
 impl fmt::Debug for Walk {
@@ -95,7 +98,7 @@ impl Fair for Colliding {
 fn walk(nodes: u8, steps: &[WalkStep]) -> Walk {
 	Walk {
 		at: 0,
-		spec: Rc::new(Spec {
+		spec: Arc::new(Spec {
 			nodes,
 			steps: steps.to_vec(),
 		}),
@@ -556,19 +559,23 @@ fn matches_brute_force_on_random_graphs() {
 	);
 }
 
-/// Check `props` together on `init`, both ways to match states, against [`oracle`] of each: the
-/// first broken one is reported, with a lasso as short as when checked alone. Returns its index.
+/// Check `props` together on `init`, both ways to match states, on one thread and several, against
+/// [`oracle`] of each: the first broken one is reported, with a lasso as short as when checked
+/// alone. Returns its index.
 fn matches_oracle_together(init: &Walk, props: &[Prop]) -> Option<usize> {
 	const NAMES: [&str; 5] = ["0", "1", "2", "3", "4"];
 	let expected = props
 		.iter()
 		.enumerate()
 		.find_map(|(i, &prop)| oracle(&init.spec, prop).map(|stem| (i, stem)));
-	for exact in [false, true] {
+	for (exact, threads) in [(false, None), (true, None), (false, Some(2)), (true, Some(3))] {
 		let properties: Vec<_> = props.iter().zip(NAMES).map(|(prop, name)| prop.named(name)).collect();
 		let mut checker = checker(init.clone());
 		checker.fingerprint = !exact;
-		let result = checker.live(&properties);
+		let result = match threads {
+			None => checker.live(&properties),
+			Some(threads) => spread(checker, threads).live(&properties),
+		};
 		let Some((i, stem)) = expected else {
 			assert!(result.is_ok(), "{props:?} on {:?}", init.spec.steps);
 			continue;
@@ -828,7 +835,7 @@ fn finds_a_ring_past_a_long_line() {
 #[derive(Clone)]
 struct Drifting {
 	at: u8,
-	calls: Rc<Cell<usize>>,
+	calls: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for Drifting {
@@ -855,8 +862,8 @@ impl Machine for Drifting {
 	type Event = ();
 
 	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let left = self.calls.get().checked_sub(1);
-		self.calls.set(left.unwrap_or(0));
+		let left = self.calls.load(Ordering::Relaxed).checked_sub(1);
+		self.calls.store(left.unwrap_or(0), Ordering::Relaxed);
 		cx.mutate().at = (self.at + 1) % 3 + if left.is_some() { 0 } else { 3 };
 		Ok(())
 	}
@@ -878,22 +885,28 @@ impl Fair for Drifting {
 fn detects_a_machine_that_drifts_before_the_replay() {
 	// The recording search takes three steps, a second search three more, and the replay the
 	// cycle's three.
-	for (exact, calls, message) in [
+	let cases = [
 		(false, 3, Some("a second search visited different states")),
 		(false, 6, Some("a recorded step did not replay")),
 		(false, 9, None),
 		(true, 3, Some("a recorded step did not replay")),
 		(true, 6, None),
-	] {
+	];
+	for ((exact, calls, message), threaded) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
 		let result = std::panic::catch_unwind(|| {
 			let mut checker = checker(Drifting {
 				at: 0,
-				calls: Rc::new(Cell::new(calls)),
+				calls: Arc::new(AtomicUsize::new(calls)),
 			});
 			// No audit, whose own steps would count.
 			checker.fingerprint = !exact;
 			let never = [Property::eventually("Never", |_: &Drifting| false)];
-			violation(checker.live(&never)).cycle().map(<[_]>::len)
+			let result = if threaded {
+				spread(checker, 2).live(&never)
+			} else {
+				checker.live(&never)
+			};
+			violation(result).cycle().map(<[_]>::len)
 		});
 		match (result, message) {
 			(Ok(cycle), None) => assert_eq!(cycle, Some(3)),
@@ -949,6 +962,34 @@ fn packs_values_as_they_widen() {
 	assert_eq!((packed.width(), packed.get(99)), (0, 5));
 	packed.push(0);
 	assert_eq!((packed.width(), packed.get(99), packed.get(100)), (4, 5, 0));
+}
+
+/// Arrays gathered on several threads hold what pushing each value would, in as few bits, whatever
+/// is left over in the last chunk, block, or word.
+#[test]
+fn gathers_what_pushing_would() {
+	for len in [0, 1, 63, 64, 65, 262_144, 300_001] {
+		let chunks = Chunks::gather(len, 3, |range| range.map(|i| i as u32));
+		assert_eq!(chunks.len(), len);
+		assert!((0..len).all(|i| *chunks.get(i) == i as u32));
+		for most in [1u32, 2, 7, 200, 70_000, u32::MAX] {
+			let value = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9) % most.saturating_add(1).max(2);
+			let value = |i| if i == 0 { most } else { value(i).min(most) };
+			let packed = Packed::gather(len, most, 3, |range| range.map(value));
+			let mut pushed = Packed::new();
+			(0..len).for_each(|i| pushed.push(value(i)));
+			assert_eq!(packed.len(), len);
+			assert!((0..len).all(|i| packed.get(i) == value(i)), "{len} up to {most}");
+			assert!(len < 2 || packed.width() == pushed.width(), "{len} up to {most}");
+		}
+		assert!((0..len).all(|i| Packed::repeat(9, len).get(i) == 9));
+	}
+	#[cfg(target_pointer_width = "64")]
+	for (step, long) in [(1, false), (u32::MAX as usize, true)] {
+		let offsets = Offsets::gather(100, 99 * step, 3, |range| range.map(|i| i * step));
+		assert_eq!((offsets.len(), matches!(offsets, Offsets::Long(_))), (100, long));
+		assert!((0..100).all(|i| offsets.get(i) == i * step));
+	}
 }
 
 #[test]
@@ -1043,10 +1084,10 @@ fn coverage_uses_the_live_graph_after_checking_properties() {
 #[test]
 fn threads_share_a_property_whatever_its_machine() {
 	fn shared(_: &impl Sync) {}
-	// A `Walk` holds an `Rc`, so only the predicates can make these `Sync`.
-	shared(&Property::settles("States", |w: &Walk| w.at == 0));
-	shared(&Property::steps_settle("Steps", |a: &Walk, b| a.at == b.at));
-	shared(&Property::<Walk, Graph>::recoverable("Graph", |w| w.at == 0));
+	// An `Rc` is not, so only the predicates can make these `Sync`.
+	shared(&Property::settles("States", |n: &Rc<u8>| **n == 0));
+	shared(&Property::steps_settle("Steps", |a: &Rc<u8>, b| a == b));
+	shared(&Property::<Rc<u8>, Graph>::recoverable("Graph", |n| **n == 0));
 }
 
 #[test]

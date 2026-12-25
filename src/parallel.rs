@@ -26,7 +26,7 @@ use crate::step::Taken;
 use crate::{Check, Machine, Mode, Parallel, Run, Stats};
 
 mod crew;
-mod record;
+pub(crate) mod record;
 
 use crew::{Crew, Halt, Padded, lock, try_lock};
 

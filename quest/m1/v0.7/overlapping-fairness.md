@@ -48,4 +48,4 @@ Public API: breaking change to `Fair::fairness` (adds `next: &Self` and `out: &m
 
 ## Related
 
-- [Unlock .parallel().live() with parallel deterministic CSR construction](/quest/m1/engine-scaling/parallel-live.md) - parallel CSR edge annotation will consume `Fair::fairness`'s sink (one reusable scratch `Vec` per worker) and multi-class `StateGraph`
+- [Run live() on several threads](https://github.com/kixel-ai/klaw/pull/97) - `Writer` in `src/liveness/threads.rs` asks `fairness` in `settle`, which takes a step again for `next` only where a property has a step predicate, so it is to do so for every step (one reusable scratch `Vec` per worker), and `src/liveness/gather.rs` is to gather a multi-class `StateGraph`

@@ -42,5 +42,4 @@ Public API: none (behavior improvement on existing `Checker::threads` / `Checker
 
 ## Related
 
-- [Unlock .parallel().live() with parallel deterministic CSR construction](/quest/m1/engine-scaling/parallel-live.md) - also uses `workers.spread` in `src/liveness/threads.rs`
 - [Move public-API test suites to tests/*.rs and split src/lib.rs into internal modules](/quest/m1/split-lib-and-integration-tests.md) - moves `SPREAD` from `src/lib.rs` to `src/search.rs`

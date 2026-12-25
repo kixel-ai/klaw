@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use klaw::{Disabled, Fair, Fairness, History, Machine, Property, ReplayCx, Step, checker, history};
@@ -802,7 +803,7 @@ fn bounds_never_fail_a_sound_quotient() {
 	assert_eq!(plain.distinct, 3);
 	for bound in 0..10 {
 		assert_eq!(run().audit_limit(bound).live(&ticks()).unwrap().stats, plain);
-		let deep = |run: klaw::Checker<'_, Clock, _, _>| format!("{:?}", run.max_depth(bound).live(&ticks()));
+		let deep = |run: klaw::Checker<'_, Clock, klaw::Full, _>| format!("{:?}", run.max_depth(bound).live(&ticks()));
 		assert_eq!(deep(run()), deep(run().audit()));
 	}
 	// The clock ticks forever, though its key settles.
@@ -939,6 +940,10 @@ fn live_refuses_a_stutter_told_apart() {
 			if fingerprint { run.fingerprint() } else { run }
 		};
 		rejects(told_apart, || drop(run(false).live(&still())));
+		for threads in [1, 2].map(|n| NonZeroUsize::new(n).unwrap()) {
+			rejects(told_apart, || drop(run(false).threads(threads).live(&still())));
+			run(true).threads(threads).live(&still()).unwrap();
+		}
 		// A key may tell equal states apart too.
 		rejects(told_apart, || drop(run(true).quotient(|t| t.tag).live(&still())));
 		run(true).live(&still()).unwrap();

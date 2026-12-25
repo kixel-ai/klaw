@@ -417,7 +417,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 }
 
 /// A search for where each goal is first reached, given how many events in.
-struct First<'g, P: ?Sized> {
+pub(crate) struct First<'g, P: ?Sized> {
 	goals: &'g Goals<P>,
 	depths: &'g [usize],
 	/// The index of the first state found so far that each goal holds in, or on a step out of;
@@ -435,6 +435,11 @@ impl<'g, P: ?Sized> First<'g, P> {
 			depths,
 			indices: depths.iter().map(|_| AtomicU64::new(UNSEEN)).collect(),
 		}
+	}
+
+	/// Every goal's, already found by a search at `depths` and in or out of the states `indices`.
+	pub(crate) fn found(goals: &'g Goals<P>, depths: &'g [usize], indices: Vec<AtomicU64>) -> Self {
+		Self { goals, depths, indices }
 	}
 
 	/// How far to search.
@@ -465,7 +470,7 @@ impl<'g, P: ?Sized> First<'g, P> {
 	}
 
 	/// Each goal's witness, along `nodes`.
-	fn traces<M: Machine>(self, init: &M, nodes: &[Node]) -> Vec<Trace<M>>
+	pub(crate) fn traces<M: Machine>(self, init: &M, nodes: &[Node]) -> Vec<Trace<M>>
 	where
 		P: Fn(&Offer<'_, M>) -> bool,
 	{
@@ -526,15 +531,35 @@ fn report<'a, M: Machine + 'a>(
 /// stops nothing. Threads reach a level's states in any order, so the first pass asks of the
 /// whole level each goal is reached in, and a panic there starts the second, which knows the
 /// order.
-struct Seen<'g, P: ?Sized> {
+pub(crate) struct Seen<'g, P: ?Sized> {
 	goals: &'g Goals<P>,
 	depths: Depths,
 	/// As [`First::indices`], in the second pass.
 	indices: Vec<AtomicU64>,
 }
 
+/// Where a search first reached every goal.
+pub(crate) struct Reaches {
+	/// The events to each.
+	pub(crate) depths: Vec<usize>,
+	/// As [`First::indices`].
+	pub(crate) indices: Vec<AtomicU64>,
+}
+
 impl<'g, P: ?Sized> Seen<'g, P> {
-	fn new(goals: &'g Goals<P>) -> Self {
+	/// Where the goals were reached in a complete search that covered `stats`, always given
+	/// indices, or `Err` if some were not.
+	pub(crate) fn finish<T>(self, stats: Stats) -> Result<Reaches, Error<T>> {
+		let depths = self.depths.into_iter().map(OnceLock::into_inner);
+		let names = self.goals.names();
+		let depths = require(stats, names.into_iter().zip(depths)).map_err(Error::Uncovered)?;
+		Ok(Reaches {
+			depths,
+			indices: self.indices,
+		})
+	}
+
+	pub(crate) fn new(goals: &'g Goals<P>) -> Self {
 		Self {
 			goals,
 			depths: goals.unreached(),
@@ -544,7 +569,7 @@ impl<'g, P: ?Sized> Seen<'g, P> {
 
 	/// Whether, before a level is expanded, some goal on a step is yet to be reached, so the
 	/// level's steps must be offered: in the second pass if `again`, or else in the first.
-	fn steps(&self, again: bool) -> bool {
+	pub(crate) fn steps(&self, again: bool) -> bool {
 		self.goals.1.iter().any(|&goal| match again {
 			false => self.depths[goal].get().is_none(),
 			true => self.indices[goal].load(Ordering::Relaxed) == UNSEEN,
@@ -553,7 +578,7 @@ impl<'g, P: ?Sized> Seen<'g, P> {
 
 	/// Note each goal reached by `offer`, `depth` events in, and in the second pass in or out of
 	/// state `index`.
-	fn observe<M: Machine>(&self, offer: &Offer<'_, M>, depth: usize, index: Option<u32>)
+	pub(crate) fn observe<M: Machine>(&self, offer: &Offer<'_, M>, depth: usize, index: Option<u32>)
 	where
 		P: Fn(&Offer<'_, M>) -> bool,
 	{

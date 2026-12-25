@@ -41,4 +41,4 @@ Public API: none (all public types, traits, functions, and re-exports remain at 
 
 ## Related
 
-- [Unlock .parallel().live() with parallel deterministic CSR construction](/quest/m1/engine-scaling/parallel-live.md) - touches `src/lib.rs` and `src/liveness/test.rs`
+- [Run live() on several threads](https://github.com/kixel-ai/klaw/pull/97) - touches `src/lib.rs` and `src/liveness/test.rs`

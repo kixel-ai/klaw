@@ -976,6 +976,7 @@ fn coverage_matches_offer_order(shard: usize) {
 					cover!(copies(), names).quotient(|s: &Walk| s.at).live(&passes()),
 				),
 				(&graph, cover!(spread(one(), 1), names).check()),
+				(&graph, cover!(spread(one(), 1), names).live(&passes())),
 			];
 			if turn % 4 == set as u64 {
 				threaded[set] += 1;
@@ -985,6 +986,7 @@ fn coverage_matches_offer_order(shard: usize) {
 					let copies = spread(copies(), 3).canonical(|s: &Walk| s.at);
 					(&mirrored, cover!(copies, names).check())
 				});
+				results.push((&graph, cover!(spread(one(), 3), names).live(&passes())));
 			}
 			for (graph, result) in results {
 				let stats = match result {

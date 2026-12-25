@@ -157,14 +157,14 @@ def main():
 	parser.add_argument("--case", choices=CASES | GRIDS, action="append")
 	parser.add_argument("--matching", choices=STRATEGIES, action="append", help="default: both")
 	parser.add_argument("--base", metavar="REF", help="alternate with a build of klaw at REF, as `before` and `after`")
-	parser.add_argument("--checker", action="append", help="check, live, threads-N, or cover, find, exhaust or bounded, each with -N for threads (default: check and live)")
+	parser.add_argument("--checker", action="append", help="check, live, threads-N, live-N, or cover, find, exhaust or bounded, each with -N for threads (default: check and live)")
 	args = parser.parse_args()
 	if args.runs < 1:
 		parser.error("--runs must be positive")
 	checkers = args.checker or CHECKERS
 	strategies = tuple(args.matching or STRATEGIES)
 	for checker in checkers:
-		if checker not in CHECKERS and not TRACED.fullmatch(checker) and not re.fullmatch(r"threads-[1-9][0-9]*", checker):
+		if checker not in CHECKERS and not TRACED.fullmatch(checker) and not re.fullmatch(r"(threads|live)-[1-9][0-9]*", checker):
 			parser.error(f"unknown checker {checker}")
 	if sys.platform not in ("linux", "win32"):
 		parser.error("peak RSS measurement is supported on Linux and Windows")

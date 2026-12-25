@@ -27,6 +27,9 @@
 //! through the states short of the target finds the longest path left from each, unbounded where
 //! it can reach a cycle, and the nearest such dead end, in time that the deadline does not grow.
 //!
+//! On several threads, `threads` records what each finds as it searches, and `gather` puts those
+//! parts together as the graph one thread records, array for array.
+//!
 //! Everything past the recording is apart from the machine: `store` holds the graph's arrays,
 //! `graph` the graph, `fair` finds its fair components, `lasso` a counterexample among them,
 //! `recover` a state that cannot recover, `deadline` a path that misses a deadline, `past` a state
@@ -47,13 +50,13 @@ use recover::Reverse;
 use store::Index;
 
 use crate::audit::Promises;
-use crate::coverage::{Offer, require};
+use crate::coverage::{First, Offer, Reaches, Seen, require};
 use crate::hash::Engine;
 use crate::matching::{LiveCanonical, matching};
 use crate::step::Taken;
 use crate::{
-	Check, Checker, Counterexample, End, Error, Machine, Node, Record, Report, Run, Stats, Trace, Violation, path,
-	trace,
+	Check, Checker, Counterexample, End, Error, Machine, Node, Parallel, Record, Report, Run, Stats, Trace, Violation,
+	path, trace,
 };
 
 /// A machine whose environment promises some of its events fairness.
@@ -522,6 +525,11 @@ impl<'a, M, F> Property<'a, M, F> {
 		}
 	}
 
+	/// Whether this has a step predicate.
+	fn judges(&self) -> bool {
+		matches!(self.kind, Kind::StepsSettle(_))
+	}
+
 	/// What the step predicate, if this has one, says of the step from `state` to `next`.
 	pub(crate) fn holds(&self, state: &M, next: &M) -> Option<bool> {
 		match &self.kind {
@@ -642,6 +650,42 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	}
 }
 
+impl<'a, M: Fair + Send + Sync + 'a> Checker<'a, M, Parallel>
+where
+	M::Class: Send,
+{
+	/// As [`live`](Checker::live) on one thread, on the [threads](Checker::threads) set, with the
+	/// same verdict, [`Stats`], lasso, and witnesses.
+	///
+	/// The threads visit the states and record the graph, which one then analyzes. Holding a level's
+	/// new states and each thread's part of the graph takes two to three times the memory one
+	/// thread does. Where the model panics, one thread searches that level again to name the events,
+	/// as in [`check`](Checker::check).
+	///
+	/// # Panics
+	///
+	/// As on one thread.
+	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
+		assert!(
+			!properties.is_empty(),
+			"`live` was given no properties: use `check` to check the rules alone"
+		);
+		self.validate(true, &self.shared.0, Some(&mut Promises::new(properties)));
+		let seen = Seen::new(&self.shared);
+		let goal = |offer: &Offer<'_, M>, depth, index| {
+			seen.observe(offer, depth, Some(index));
+			false
+		};
+		let run = self.run(Check);
+		let (stats, nodes) = matching!(self.fingerprint, K => threads::search::<_, _, _, K>(run, self.searches, properties, &goal, || seen.steps(true)))?;
+		let Reaches { depths, indices } = seen.finish(stats)?;
+		let (init, goals) = (self.init, self.shared);
+		Ok(Report::new(stats, goals.names(), move || {
+			First::found(&goals, &depths, indices).traces(&init, &nodes)
+		}))
+	}
+}
+
 impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property of the state graph, such as that every state
@@ -726,7 +770,7 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// let _ = klaw::checker(Idle).properties(&[Property::eventually("Idle", |_: &Idle| true)]);
 	/// ```
 	///
-	/// and like `live` it runs on one thread, matching by no [`canonical`](Checker::canonical) key:
+	/// and it runs on one thread, matching by no [`canonical`](Checker::canonical) key:
 	///
 	/// ```compile_fail,E0599
 	/// # use klaw::{Disabled, Machine, Property, Step};
@@ -798,20 +842,67 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	properties: &[Property<'_, M, F>],
 	observe: impl FnMut(&Offer<'_, M>, usize, u32) -> bool,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
+	let Recorded {
+		stats,
+		nodes,
+		graph,
+		classes,
+		visited,
+	} = record::<M, F, C, K>(run, properties, observe)?;
+	// The analysis reads the graph alone, so free the tables before it allocates.
+	let kept = K::keep(visited);
+	broken::<M, F, C, K>(run, properties, &nodes, graph, &classes, |states| {
+		K::recall(kept, run.init, run.bounds, run.canonical, states.into_iter())
+	})?;
+	Ok((stats, nodes))
+}
+
+/// What a search that visited every state, breaking no rule, recorded.
+struct Recorded<C, V> {
+	stats: Stats,
+	nodes: Vec<Node>,
+	graph: StateGraph,
+	classes: Classes<C>,
+	/// The tables of the visited states.
+	visited: V,
+}
+
+#[expect(clippy::type_complexity, reason = "what was recorded, or a verdict")]
+fn record<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
+	run: Run<'_, M, C, Check>,
+	properties: &[Property<'_, M, F>],
+	observe: impl FnMut(&Offer<'_, M>, usize, u32) -> bool,
+) -> Result<Recorded<F::Class, Index<K::Key, K::Tag>>, Error<Trace<M>>> {
 	let mut recorder = Recorder::<M, F, C::Key, K>::new(properties);
 	let mut nodes = Vec::new();
 	let done = run.search(observe, &mut recorder, &mut nodes);
 	let stats = run.verdict(&nodes, done)?;
-
 	let Recorder {
-		index,
+		index: visited,
 		mut graph,
 		classes,
 		..
 	} = recorder;
 	graph.end();
-	// The analysis reads the graph alone, so free the tables before it allocates.
-	let states = K::keep(index);
+	Ok(Recorded {
+		stats,
+		nodes,
+		graph,
+		classes,
+		visited,
+	})
+}
+
+/// `Err` of the first of `properties` that `graph` breaks. `recall` is what the index kept of the
+/// key of each state given it, once the graph is freed.
+fn broken<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
+	run: Run<'_, M, C, Check>,
+	properties: &[Property<'_, M, F>],
+	nodes: &[Node],
+	mut graph: StateGraph,
+	classes: &Classes<F::Class>,
+	recall: impl FnOnce(Vec<u32>) -> HashMap<u32, K::Key>,
+) -> Result<(), Error<Trace<M>>> {
 	let levels = LazyCell::new(|| Levels::new(nodes.iter().map(|node| node.parent)));
 	let reverse = LazyCell::new(|| Reverse::new(&graph));
 	let shared = properties
@@ -856,11 +947,11 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 			drop((reverse, shared, levels));
 			let strong = std::mem::take(&mut graph.strong);
 			drop(graph);
-			let states = K::recall(states, run.init, run.bounds, run.canonical, replay.states());
+			let states = recall(replay.states().collect());
 			let engine = Engine::detect();
 			let violation = replay.run(
 				run.init,
-				&nodes,
+				nodes,
 				|state, index| {
 					let key = run.canonical.key(state);
 					K::matches(&states[&index], &key, K::probe(engine, &key))
@@ -871,8 +962,11 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 			return Err(Error::Violation(Box::new(violation)));
 		}
 	}
-	Ok((stats, nodes))
+	Ok(())
 }
+
+/// Why a search refuses a step back into an equal state that it matches as another.
+const TOLD_APART: &str = "a step led back to an equal state that was told apart: equal states must feed `Hash` the same input and share a key";
 
 /// What a liveness search records of each state visited and step taken.
 struct Recorder<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> {
@@ -901,12 +995,37 @@ impl<C: fmt::Debug + Eq + Hash> Classes<C> {
 			Some(index) => index,
 			None => *self.index.get(class)?,
 		};
-		assert!(
-			strong[index] == promised,
-			"`fairness` promises class {class:?} both weak and strong fairness"
-		);
+		same_strength(class, strong[index], promised);
 		Some(index)
 	}
+
+	fn new() -> Self {
+		Self {
+			index: HashMap::new(),
+			few: Vec::new(),
+		}
+	}
+
+	/// Add `class`, not seen before, as the next, `index`.
+	fn add(&mut self, class: C, index: usize)
+	where
+		C: Clone,
+	{
+		if index < FEW {
+			self.few.push(class.clone());
+		}
+		self.index.insert(class, index);
+	}
+}
+
+/// # Panics
+///
+/// If `class` was promised strong fairness, or weak, and now is `promised` the other.
+fn same_strength(class: &impl fmt::Debug, strong: bool, promised: bool) {
+	assert!(
+		strong == promised,
+		"`fairness` promises class {class:?} both weak and strong fairness"
+	);
 }
 
 impl<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> Recorder<'p, M, F, Q, K> {
@@ -915,10 +1034,7 @@ impl<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> Recorder<'p, M, F, Q, K> {
 			properties,
 			index: Index::new(),
 			graph: StateGraph::new(properties.len()),
-			classes: Classes {
-				index: HashMap::new(),
-				few: Vec::new(),
-			},
+			classes: Classes::new(),
 		}
 	}
 
@@ -928,11 +1044,8 @@ impl<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> Recorder<'p, M, F, Q, K> {
 			return index;
 		}
 		let index = self.graph.strong.len();
-		if index < FEW {
-			self.classes.few.push(class.clone());
-		}
 		self.graph.strong.push(strong);
-		self.classes.index.insert(class, index);
+		self.classes.add(class, index);
 		index
 	}
 }
@@ -950,7 +1063,7 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 	}
 
 	fn seen(&self, key: &Q, probe: K::Probe) -> Option<u32> {
-		K::find(&self.index, key, probe)
+		K::number_of(&self.index, key, probe)
 	}
 
 	fn expand(&mut self, state: &M) {
@@ -969,10 +1082,7 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 	/// no behavior makes.
 	fn stutters(&self, state: &M, next: &M, to: &u32) -> bool {
 		let equal = next == state;
-		assert!(
-			!equal || *to as usize + 1 == self.graph.begun(),
-			"a step led back to an equal state that was told apart: equal states must feed `Hash` the same input and share a key"
-		);
+		assert!(!equal || *to as usize + 1 == self.graph.begun(), "{TOLD_APART}");
 		equal
 	}
 
@@ -1082,12 +1192,14 @@ impl Replay {
 
 mod deadline;
 mod fair;
+mod gather;
 mod graph;
 mod lasso;
 mod past;
 mod recall;
 mod recover;
 mod store;
+mod threads;
 
 #[cfg(test)]
 mod test;

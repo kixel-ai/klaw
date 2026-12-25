@@ -10,7 +10,7 @@ Non-goals: optimizing `klaw`'s search engine further; building a continuous benc
 
 Settled design choices:
 
-- **Wait for parallel `.live()` and `0.7.0` `Fair::fairness`**: ✅ Require `/quest/m1/engine-scaling/parallel-live.md` and `/quest/m1/v0.7/overlapping-fairness.md` so the comparison harness ports to the final `0.7.0` `Machine` + `Fair` APIs once and includes 8-thread `.live()` results (rejected: benchmarking `0.7` twice before and after parallel liveness).
+- **Wait for parallel `.live()` and `0.7.0` `Fair::fairness`**: ✅ Parallel `.live()` landed in https://github.com/kixel-ai/klaw/pull/97; require `/quest/m1/v0.7/overlapping-fairness.md` so the comparison harness ports to the final `0.7.0` `Machine` + `Fair` APIs once and includes 8-thread `.live()` results (rejected: benchmarking `0.7` twice before and after parallel liveness).
 - **Native `0.7` `Step::mutate()` & self-contained workloads**: ✅ Port `bench/compare/` off `bench/legacy.rs`'s clone-on-refusal wrapper to native `Machine` + `Step::mutate()` (verifying identical distinct state counts against `SendCredit.tla` and `abp.rs`) and vendor the pinned workload sources inside `bench/compare/` so anyone can reproduce offline without runtime `raw.githubusercontent.com` fetches (rejected: keeping `Legacy` clone-on-refusal, which misrepresents `0.7`'s refusal cost, and keeping network fetches inside the benchmark runner).
 - **Transparent TLC timing & exact-by-default presentation**: ✅ Report both TLC wall-clock time (including JVM startup) and TLC's own internal search duration parsed from stdout, lead the `README.md` and `site/index.html` tables with `klaw` Exact default alongside `.fingerprint()` and `WF` liveness (where TLC's 63s run dwarfs JVM startup), and include collision-guarantee labels (`Exact Eq`, `128-bit`, `64-bit`) beside `stateright` (rejected: showing only opt-in `.fingerprint()` against JVM-startup-inclusive wall clock).
 
@@ -43,7 +43,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Unlock .parallel().live() with parallel deterministic CSR construction](/quest/m1/engine-scaling/parallel-live.md) - includes 8-thread `.live()` in the refreshed comparison
 - [Support overlapping and next-state fairness in Fair::fairness](/quest/m1/v0.7/overlapping-fairness.md) - ports `bench/compare/` to the final `0.7.0` `Fair::fairness` signature once
 
 ## Related

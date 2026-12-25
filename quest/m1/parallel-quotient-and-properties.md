@@ -33,10 +33,6 @@ Settled design choices:
 
 Public API: additive (`Checker::parallel().quotient(..).live()`, `Checker::threads(n).quotient(..).live()`, `Checker::parallel().properties()`, `Checker::threads(n).properties()`, with and without `.quotient(..)` and `.cover*()`). Wire: none.
 
-## Required
-
-- [Unlock .parallel().live() with parallel deterministic CSR construction](/quest/m1/engine-scaling/parallel-live.md) - introduces `src/liveness/threads.rs`
-
 ## Closes
 
 - [#100](https://github.com/kixel-ai/klaw/issues/100)

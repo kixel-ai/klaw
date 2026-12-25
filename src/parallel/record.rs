@@ -13,9 +13,13 @@
 //! 3. [Place](Turn::Place): put each share in order, which numbers its states as one thread
 //!    would, and check their invariant.
 //!
-//! A check whose goals ask about steps [offers](Turn::Offer) them those of a level the first pass
-//! did not finish in a fourth turn, stepping it again up to where it stops, since only then is it
-//! known which steps reach states within the bounds that keep the invariant.
+//! Up to two more turns look at the level's steps again, up to where it stops, since only then is
+//! it known which reach states within the bounds that keep the invariant:
+//!
+//! - [Settle](Turn::Settle): a search may keep more of its states and steps, in a [`Ledger`], as
+//!   one for a state graph does, and has each thread go over the steps it took.
+//! - [Offer](Turn::Offer): a check whose goals ask about steps offers them those of a level that
+//!   no search before it finished, stepping it again.
 //!
 //! What stops a search is resolved by order too. A quiet rule broken, or a goal met, ends it at
 //! once, so only states before the first matter. A step that breaks a rule has a trace a step
@@ -36,12 +40,127 @@ use super::crew::{Crew, Halt, Padded, lock, try_lock};
 use super::{AHEAD, BIN, NONE, Panic, SPARES, active};
 use crate::coverage::Offer;
 use crate::hash::Engine;
-use crate::matching::{Canonical, Matching, SHARDS, Visited, part};
+use crate::matching::{Canonical, Matching, Mint, Note, SHARDS, Visited, part};
 use crate::step::Taken;
 use crate::{End, Level, Machine, Mode, Node, Parallel, Record, ReplayLimit, Run, Search, Stats};
 
+/// What a search on several threads keeps of its states and steps beyond each state's way in.
+pub(crate) trait Ledger<M: Machine, P, N>: Sync {
+	/// What is kept of a new state's probe until it is placed.
+	type Stamp: Copy + Send;
+	/// One thread's side.
+	type Scribe<'l>: Scribe<M, N>
+	where
+		Self: 'l;
+	/// What one thread does as it searches a level again.
+	type Watch<'l>: Watch<M>
+	where
+		Self: 'l;
+
+	fn stamp(&self, probe: P) -> Self::Stamp;
+
+	fn scribe(&self) -> Self::Scribe<'_>;
+
+	/// Go on from the level whose first state is `first`, forgetting what was kept of it.
+	fn watch(&self, first: u32) -> Self::Watch<'_>;
+}
+
+/// What one of several threads keeps of the states it expands and the steps out of them. Those
+/// it does within a level have ascending indices and positions, as do the levels.
+pub(crate) trait Scribe<M: Machine, N> {
+	/// Whether it has anything to [`settle`](Scribe::settle).
+	const SETTLES: bool;
+	/// What it knows a step by until its target is looked up.
+	type Slot: Copy;
+	/// What it kept.
+	type Page: Send;
+
+	/// The state at `index` is about to be expanded.
+	fn expand(&mut self, index: u32, state: &M);
+
+	/// The state last expanded steps by its event at `position` into `next`, which may be past a
+	/// bound or break the invariant.
+	fn step(&mut self, state: &M, position: u32, next: &M) -> Self::Slot;
+
+	/// The step of `slot` leads to the state `to` is the note of.
+	fn reach(&mut self, slot: Self::Slot, to: N);
+
+	/// Every state reached by the level's steps before `limit` keeps the invariant and the
+	/// bounds, and no other step matters. `state` is the level's state at an index.
+	fn settle<'m>(&mut self, limit: u64, state: impl Fn(u32) -> &'m M)
+	where
+		M: 'm;
+
+	fn close(self) -> Self::Page;
+}
+
+/// What a search on one thread asks of the states and steps that a [`Ledger`] would keep, so that
+/// it panics where the ledger does.
+pub(crate) trait Watch<M: Machine> {
+	/// As [`Record::expand`].
+	fn expand(&mut self, state: &M);
+
+	/// As [`Record::stutters`].
+	fn stutters(&self, state: &M, next: &M) -> bool;
+
+	/// As [`Record::step`].
+	fn step(&mut self, state: &M, event: &M::Event, next: &M);
+}
+
+/// Nothing.
+impl<M: Machine, P, N> Ledger<M, P, N> for () {
+	type Stamp = ();
+	type Scribe<'l> = ();
+	type Watch<'l> = ();
+
+	fn stamp(&self, _: P) {}
+
+	fn scribe(&self) {}
+
+	fn watch(&self, _: u32) {}
+}
+
+impl<M: Machine, N> Scribe<M, N> for () {
+	const SETTLES: bool = false;
+	type Slot = ();
+	type Page = ();
+
+	fn expand(&mut self, _: u32, _: &M) {}
+
+	fn step(&mut self, _: &M, _: u32, _: &M) {}
+
+	fn reach(&mut self, (): (), _: N) {}
+
+	fn settle<'m>(&mut self, _: u64, _: impl Fn(u32) -> &'m M)
+	where
+		M: 'm,
+	{
+	}
+
+	fn close(self) {}
+}
+
+impl<M: Machine> Watch<M> for () {
+	fn expand(&mut self, _: &M) {}
+
+	fn stutters(&self, _: &M, _: &M) -> bool {
+		true
+	}
+
+	fn step(&mut self, _: &M, _: &M::Event, _: &M) {}
+}
+
+/// What a search that visited every state kept.
+pub(crate) struct Recorded<Q, K: Matching<Q>, P> {
+	pub(crate) visited: Visited<Q, K>,
+	/// Each thread's.
+	pub(crate) pages: Vec<P>,
+	/// A number past every one in `visited`.
+	pub(crate) minted: u64,
+}
+
 /// Where one thread takes the step of state `index` by its event at `position`.
-fn order(index: u32, position: u32) -> u64 {
+pub(crate) fn order(index: u32, position: u32) -> u64 {
 	u64::from(index) << 32 | u64::from(position)
 }
 
@@ -56,7 +175,7 @@ const FEW: usize = 512;
 const FEW_CHECKED: usize = 64;
 
 /// The index of the state, and the position of the event there, of the step at `order`.
-fn step(order: u64) -> (u32, u32) {
+fn step_of(order: u64) -> (u32, u32) {
 	((order >> 32) as u32, order as u32)
 }
 
@@ -88,18 +207,44 @@ where
 		K::Small: Send,
 		K::Shard: Send,
 	{
+		self.record_in::<K, _>(workers, goal, unchecked, nodes, &(), |_, _| {})
+			.0
+	}
+
+	/// As [`record`](Run::record), keeping what `ledger` does, unless the search stops or a
+	/// thread panics: then one thread searches from that level on, keeping nothing. `placed` is
+	/// given the notes and stamps of the new states, but for the initial one, in order.
+	#[expect(clippy::type_complexity, reason = "a search and what it kept")]
+	pub(crate) fn record_in<'l, K, L>(
+		self,
+		workers: Parallel,
+		goal: &(impl Fn(&Offer<'_, M>, usize, u32) -> bool + Sync),
+		unchecked: impl Fn(usize) -> bool,
+		nodes: &mut Vec<Node>,
+		ledger: &'l L,
+		mut placed: impl FnMut(&[K::Note], &[L::Stamp]),
+	) -> (
+		Search<M, D::Hit>,
+		Option<Recorded<C::Key, K, Page<'l, M, K, C::Key, L>>>,
+	)
+	where
+		K: Matching<C::Key>,
+		K::Small: Send,
+		K::Shard: Send,
+		L: Ledger<M, K::Probe, K::Note>,
+	{
 		let mut visited = Visited::<C::Key, K>::default();
 		let level = match self.blame(nodes, |nodes, at| self.start(&mut visited, nodes, at)) {
 			Ok(level) => level,
-			Err(search) => return search,
+			Err(search) => return (search, None),
 		};
 		let Resume {
 			level,
 			mut record,
 			panic,
 			observing,
-		} = match self.levels(workers, goal, unchecked, nodes, level, visited) {
-			Ok(search) => return search,
+		} = match self.levels(workers, goal, unchecked, nodes, ledger, &mut placed, level, visited) {
+			Ok(ended) => return ended,
 			Err(resume) => *resume,
 		};
 		let search = self.blame(nodes, |nodes, at| self.explore(level, goal, &mut record, nodes, at));
@@ -110,24 +255,34 @@ where
 			// It would have reached any other panic, so the model is not deterministic.
 			std::panic::resume_unwind(panic);
 		}
-		search
+		(search, None)
 	}
 
 	/// Search on from `level`, or `Err` at the start of a level where a thread panicked.
 	#[expect(clippy::type_complexity, reason = "a search or the rest of one")]
-	fn levels<K>(
+	#[expect(clippy::too_many_arguments, reason = "all that a search goes on from")]
+	fn levels<'l, K, L>(
 		self,
 		workers: Parallel,
 		goal: &(impl Fn(&Offer<'_, M>, usize, u32) -> bool + Sync),
 		unchecked: impl Fn(usize) -> bool,
 		nodes: &mut Vec<Node>,
+		ledger: &'l L,
+		placed: &mut impl FnMut(&[K::Note], &[L::Stamp]),
 		start: Level<M>,
 		visited: Visited<C::Key, K>,
-	) -> Result<Search<M, D::Hit>, Box<Resume<M, C::Key, K>>>
+	) -> Result<
+		(
+			Search<M, D::Hit>,
+			Option<Recorded<C::Key, K, Page<'l, M, K, C::Key, L>>>,
+		),
+		Box<Resume<M, C::Key, K, L::Watch<'l>>>,
+	>
 	where
 		K: Matching<C::Key>,
 		K::Small: Send,
 		K::Shard: Send,
+		L: Ledger<M, K::Probe, K::Note>,
 	{
 		let Level {
 			queue,
@@ -141,6 +296,7 @@ where
 			run: self,
 			engine: Engine::detect(),
 			goal,
+			ledger,
 			crew: Crew::new(threads),
 			plan: RwLock::new(Plan {
 				turn: Turn::Expand,
@@ -150,16 +306,18 @@ where
 				first: 0,
 				len: queue.len(),
 				runs: vec![(0, queue.into())],
+				limit: u64::MAX,
 				last: false,
 				passed: false,
 				quiet: false,
 				unchecked: false,
-				limit: u64::MAX,
 				room: usize::MAX,
 			}),
 			posts: (0..threads).map(|_| Post::default()).collect(),
 			claimed: Padded::default(),
 			reached: Padded::default(),
+			// The initial state has the first.
+			minted: Padded(AtomicU64::new(1)),
 			closed: Padded::default(),
 			hit: Padded::default(),
 			broken: Padded::default(),
@@ -169,11 +327,11 @@ where
 		lock(&shared.posts[0].part).visited = visited;
 		thread::scope(|scope| {
 			// Release the other threads however this one leaves, or the scope would wait forever.
-			let _halt = Halt(&shared.crew);
+			let halt = Halt(&shared.crew);
 			let mut own = Worker::new(&shared, 0);
-			let mut spawned = 1;
+			let mut others = Vec::new();
 			let mut parts = 1;
-			loop {
+			let search = loop {
 				let depth = stats.depth;
 				let plan = {
 					let plan = &mut *shared.plan.write().unwrap_or_else(PoisonError::into_inner);
@@ -193,16 +351,15 @@ where
 					shared.split(parts, active);
 					parts = active;
 				}
-				for index in spawned..active {
-					let shared = &shared;
-					scope.spawn(move || Worker::new(shared, index).run());
+				while others.len() + 1 < active {
+					let (shared, index) = (&shared, others.len() + 1);
+					others.push(scope.spawn(move || Worker::new(shared, index).run()));
 				}
-				spawned = spawned.max(active);
 				shared.reset();
 
 				own.turns(active);
 				let mut found = shared.found(active);
-				let resume = |stats, levels, passed, found: Vec<Found<M, D::Hit>>| {
+				let resume = |stats, levels, passed, found: Vec<Found<M, D::Hit, K::Note, L::Stamp>>| {
 					let panic = lock(&shared.panic).take().expect("a thread panicked");
 					let level = Level {
 						queue: VecDeque::new(),
@@ -237,22 +394,28 @@ where
 						found.broken = least(found.broken.into_iter().chain(placed.broken));
 						found.past = found.past.into_iter().chain(placed.past).min();
 						(found.next, found.nodes, found.beyond) = (placed.next, placed.nodes, placed.beyond);
+						(found.notes, found.stamps) = (placed.notes, placed.stamps);
 						found.widest = placed.widest;
 					}
 					if shared.panicked() {
 						return resume(stats, levels, passed, found);
 					}
 				}
-
-				if offers {
-					// One thread asks of each step before the first that stops it, whose next state
-					// was thus visited, or placed and found to keep the invariant.
-					let stops = found.iter().flat_map(|found| {
-						let hit = found.hit.map(|stop| stop.at);
-						let broken = found.broken.map(|stop| stop.at);
-						[hit, broken, found.past]
-					});
-					shared.offer(stops.flatten().min().unwrap_or(u64::MAX), active);
+				// One thread settles and offers each step as it takes it, so also those before the first
+				// that stops it, whose next state was thus visited, or placed and found to keep the
+				// invariant.
+				let stops = found.iter().flat_map(|found| {
+					let hit = found.hit.map(|stop| stop.at);
+					let broken = found.broken.map(|stop| stop.at);
+					[hit, broken, found.past]
+				});
+				let limit = stops.flatten().min().unwrap_or(u64::MAX);
+				let settles = L::Scribe::SETTLES && passed.is_none();
+				for (turn, takes) in [(Turn::Settle, settles), (Turn::Offer, offers)] {
+					if !takes {
+						continue;
+					}
+					shared.again(turn, limit, active);
 					own.turns(active);
 					if shared.panicked() {
 						return resume(stats, levels, passed, found);
@@ -268,7 +431,7 @@ where
 					stats.queue = stats.queue.max(found.widest);
 				}
 				if let Some(Stop { at, hit, .. }) = hit {
-					return Ok(Search::Hit(hit, stats, plan.end(at)));
+					break Search::Hit(hit, stats, plan.end(at));
 				}
 				let end = (first as usize + len) as u32;
 				if let Some(Stop { at, hit, child }) = least(found.iter().filter_map(|found| found.broken)) {
@@ -283,7 +446,7 @@ where
 							last: None,
 						},
 					};
-					return Ok(Search::Hit(hit, stats, end));
+					break Search::Hit(hit, stats, end);
 				}
 				if let Some(at) = found.iter().filter_map(|found| found.past).min() {
 					let bound = self.bounds.passed(stats.distinct + plan.room.min(new), depth);
@@ -292,22 +455,47 @@ where
 				drop(plan);
 				let reached = nodes.len() - stats.distinct;
 				if reached == 0 {
-					return Ok(match passed {
+					break match passed {
 						Some((bound, _, end)) => Search::Exceeded(bound, stats, levels, end),
 						None => Search::Done(stats),
-					});
+					};
 				}
 				if self.bounds.replay == Some(ReplayLimit::Verdict(depth)) {
-					return Ok(Search::Done(stats));
+					break Search::Done(stats);
 				}
 				stats.distinct += reached;
 				stats.depth += 1;
 				levels.push(reached);
+				for found in &found {
+					placed(&found.notes, &found.stamps);
+				}
 				shared.advance(end, found.into_iter().map(|found| found.next));
+			};
+			if !matches!(search, Search::Done(_)) {
+				return Ok((search, None));
 			}
+			drop(halt);
+			let others = others.into_iter().map(|other| match other.join() {
+				Ok(page) => page,
+				Err(panic) => std::panic::resume_unwind(panic),
+			});
+			let pages = [own.scribe.close()].into_iter().chain(others).collect();
+			let recorded = Recorded {
+				visited: shared.join(parts),
+				pages,
+				minted: shared.minted.load(Ordering::Relaxed),
+			};
+			Ok((search, Some(recorded)))
 		})
 	}
 }
+
+/// What each thread of a search with ledger `L` kept.
+type Page<'l, M, K, Q, L> =
+	<<L as Ledger<M, <K as Matching<Q>>::Probe, <K as Matching<Q>>::Note>>::Scribe<'l> as Scribe<
+		M,
+		<K as Matching<Q>>::Note,
+	>>::Page;
 
 /// The earliest of `stops`.
 fn least<H>(stops: impl Iterator<Item = Stop<H>>) -> Option<Stop<H>> {
@@ -315,25 +503,26 @@ fn least<H>(stops: impl Iterator<Item = Stop<H>>) -> Option<Stop<H>> {
 }
 
 /// A search to go on with on one thread, from the start of a level.
-struct Resume<M: Machine, Q, K: Matching<Q>> {
+struct Resume<M: Machine, Q, K: Matching<Q>, W> {
 	level: Level<M>,
-	record: Again<Q, K>,
+	record: Again<Q, K, W>,
 	/// The first panic of a thread, and whether the goal is what panicked.
 	panic: Panic,
 	observing: bool,
 }
 
 /// The visited states at the start of a level that was then partly searched.
-struct Again<Q, K: Matching<Q>> {
+struct Again<Q, K: Matching<Q>, W> {
 	/// Those and some of the next level's.
 	visited: Visited<Q, K>,
 	/// Those of the next level's.
 	new: Visited<Q, K>,
 	/// Of `new`, those visited again since.
 	again: Visited<Q, K>,
+	watch: W,
 }
 
-impl<M: Machine, Q, K: Matching<Q>> Record<M, Q, K> for Again<Q, K> {
+impl<M: Machine, Q, K: Matching<Q>, W: Watch<M>> Record<M, Q, K> for Again<Q, K, W> {
 	type Id = ();
 
 	fn visit(&mut self, key: &Q, probe: K::Probe, _: u32) -> Result<(), ()> {
@@ -349,9 +538,17 @@ impl<M: Machine, Q, K: Matching<Q>> Record<M, Q, K> for Again<Q, K> {
 		(self.visited.contains(key, probe) && !new).then_some(())
 	}
 
-	fn expand(&mut self, _: &M) {}
+	fn expand(&mut self, state: &M) {
+		self.watch.expand(state);
+	}
 
-	fn step(&mut self, _: &M, _: &M::Event, _: &M, (): ()) {}
+	fn stutters(&self, state: &M, next: &M, (): &()) -> bool {
+		self.watch.stutters(state, next)
+	}
+
+	fn step(&mut self, state: &M, event: &M::Event, next: &M, (): ()) {
+		self.watch.step(state, event, next);
+	}
 }
 
 /// What the threads do together before they wait for each other.
@@ -360,6 +557,7 @@ enum Turn {
 	Expand,
 	Deal,
 	Place,
+	Settle,
 	Offer,
 }
 
@@ -384,7 +582,7 @@ struct Plan<M> {
 	quiet: bool,
 	/// Whether a check offers the level's steps in a turn of their own.
 	unchecked: bool,
-	/// The order before which that turn offers them.
+	/// The order before which the level's steps are settled and offered.
 	limit: u64,
 	/// How many states the state bound still admits.
 	room: usize,
@@ -400,11 +598,16 @@ impl<M: Machine> Plan<M> {
 			.take(to - from)
 	}
 
+	/// The state at `index`.
+	fn state(&self, index: u32) -> &M {
+		let at = (index - self.first) as usize;
+		self.states(at, at + 1).next().expect("in the level")
+	}
+
 	/// The trace's end where the search stops at `order`.
 	fn end(&self, order: u64) -> End<M> {
-		let (index, position) = step(order);
-		let at = (index - self.first) as usize;
-		let state = self.states(at, at + 1).next().expect("in the level").clone();
+		let (index, position) = step_of(order);
+		let state = self.state(index).clone();
 		let last = (position != LAST).then(|| {
 			let mut events = Vec::new();
 			state.events(&mut events);
@@ -429,16 +632,16 @@ struct Stop<H> {
 }
 
 /// A new state.
-struct Reached<M, Q> {
+struct Reached<M, N, S> {
 	/// The order of the least step into it so far.
 	order: u64,
 	state: M,
-	/// Its key, unless the state is its own.
-	key: Option<Q>,
+	note: N,
+	stamp: S,
 }
 
-/// A part's new states, for each thread to place.
-type Dealt<M, Q> = Vec<Vec<Reached<M, Q>>>;
+/// A part's new states, for each thread to place, which takes each as its turn comes.
+type Dealt<M, N, S> = Vec<Vec<Option<Reached<M, N, S>>>>;
 
 /// The key of `state`, given it if the state is not its own.
 fn key<'a, M, C: Canonical<M>>(canonical: &C, state: &'a M, key: Option<&'a C::Key>) -> Cow<'a, C::Key> {
@@ -449,50 +652,76 @@ fn key<'a, M, C: Canonical<M>>(canonical: &C, state: &'a M, key: Option<&'a C::K
 }
 
 /// A part of the visited set.
-struct Part<M, C: Canonical<M>, K: Matching<C::Key>> {
+struct Part<M, C: Canonical<M>, K: Matching<C::Key>, S> {
 	visited: Visited<C::Key, K>,
+	/// What it notes of the next new state.
+	mint: Mint,
 	/// Those among them of the next level.
-	reached: Vec<Reached<M, C::Key>>,
+	reached: Vec<Reached<M, K::Note, S>>,
+	/// The key of each, unless the states are their own.
+	keys: Vec<C::Key>,
 	/// Where each is in `reached`, by its probe, where several threads expand the level: one
 	/// finds the least step into each first.
 	places: HashTable<(K::Probe, u32)>,
 }
 
-impl<M, C: Canonical<M>, K: Matching<C::Key>> Default for Part<M, C, K> {
+impl<M, C: Canonical<M>, K: Matching<C::Key>, S> Default for Part<M, C, K, S> {
 	fn default() -> Self {
 		Self {
 			visited: Visited::default(),
+			mint: Mint::default(),
 			reached: Vec::new(),
+			keys: Vec::new(),
 			places: HashTable::new(),
 		}
 	}
 }
 
 /// A successor to look up.
-struct Step<M, Q, P> {
+struct Step<M, P, T> {
 	probe: P,
-	reached: Reached<M, Q>,
+	order: u64,
+	state: M,
+	slot: T,
 }
 
 /// Successors to look up in one part together.
-struct Bin<M, C: Canonical<M>, K: Matching<C::Key>> {
+struct Bin<M, C: Canonical<M>, K: Matching<C::Key>, T> {
 	part: usize,
-	steps: Vec<Step<M, C::Key, K::Probe>>,
+	steps: Vec<Step<M, K::Probe, T>>,
+	/// As [`Part::keys`].
+	keys: Vec<C::Key>,
+}
+
+impl<M, C: Canonical<M>, K: Matching<C::Key>, T> Bin<M, C, K, T> {
+	fn empty(part: usize) -> Self {
+		Self {
+			part,
+			steps: Vec::with_capacity(BIN),
+			keys: Vec::new(),
+		}
+	}
 }
 
 /// What every thread of a search shares.
-struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G> {
+struct Shared<'a, 'l, M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G, L>
+where
+	L: Ledger<M, K::Probe, K::Note>,
+{
 	run: Run<'a, M, C, D>,
 	engine: Engine,
 	goal: &'a G,
+	ledger: &'l L,
 	crew: Crew,
 	plan: RwLock<Plan<M>>,
 	/// One for each thread, the calling one's first.
-	posts: Vec<Post<M, C, K, D::Hit>>,
+	posts: Posts<M, C, K, D::Hit, L::Stamp>,
 	/// How many of the level's states are claimed, from the first; past its end once all are.
 	claimed: Padded<AtomicUsize>,
 	/// How many new states were found, counted only under a state bound.
 	reached: Padded<AtomicUsize>,
+	/// A number past every one given a part to note its new states by.
+	minted: Padded<AtomicU64>,
 	/// A position in the level before which the steps pass the state bound, so that no state
 	/// from it on admits any.
 	closed: Padded<AtomicUsize>,
@@ -507,19 +736,19 @@ struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G> {
 
 /// One thread's side of what it shares with the others.
 #[repr(align(128))]
-struct Post<M, C: Canonical<M>, K: Matching<C::Key>, H> {
+struct Post<M, C: Canonical<M>, K: Matching<C::Key>, H, S> {
 	/// Every probe belongs to one of the parts of the threads expanding the level.
-	part: Padded<Mutex<Part<M, C, K>>>,
+	part: Padded<Mutex<Part<M, C, K, S>>>,
 	/// The new states of its part, dealt to each thread to place.
-	dealt: Mutex<Dealt<M, C::Key>>,
+	dealt: Mutex<Dealt<M, K::Note, S>>,
 	/// How many states it is to place.
 	share: AtomicUsize,
 	/// States of the level above, to clone over.
 	spent: Mutex<Vec<M>>,
-	found: Mutex<Found<M, H>>,
+	found: Mutex<Found<M, H, K::Note, S>>,
 }
 
-impl<M, C: Canonical<M>, K: Matching<C::Key>, H> Default for Post<M, C, K, H> {
+impl<M, C: Canonical<M>, K: Matching<C::Key>, H, S> Default for Post<M, C, K, H, S> {
 	fn default() -> Self {
 		Self {
 			part: Padded::default(),
@@ -532,7 +761,7 @@ impl<M, C: Canonical<M>, K: Matching<C::Key>, H> Default for Post<M, C, K, H> {
 }
 
 /// What a thread found in a turn.
-struct Found<M, H> {
+struct Found<M, H, N, S> {
 	/// The steps it took, the offered events refused, and the quiet states.
 	stats: Stats,
 	/// The first quiet rule broken or goal met.
@@ -541,16 +770,18 @@ struct Found<M, H> {
 	broken: Option<Stop<H>>,
 	/// The first step past a bound.
 	past: Option<u64>,
-	/// The states it placed, and their ways in.
+	/// The states it placed, and their ways in, notes, and stamps.
 	next: Vec<M>,
 	nodes: Vec<Node>,
+	notes: Vec<N>,
+	stamps: Vec<S>,
 	/// The most states waiting at once, on one thread, once each parent is expanded.
 	widest: usize,
 	/// The states of its share past the state bound.
 	beyond: Vec<M>,
 }
 
-impl<M, H> Default for Found<M, H> {
+impl<M, H, N, S> Default for Found<M, H, N, S> {
 	fn default() -> Self {
 		Self {
 			stats: NONE,
@@ -559,18 +790,21 @@ impl<M, H> Default for Found<M, H> {
 			past: None,
 			next: Vec::new(),
 			nodes: Vec::new(),
+			notes: Vec::new(),
+			stamps: Vec::new(),
 			widest: 0,
 			beyond: Vec::new(),
 		}
 	}
 }
 
-impl<M, C, K, D, G> Shared<'_, M, C, K, D, G>
+impl<'l, M, C, K, D, G, L> Shared<'_, 'l, M, C, K, D, G, L>
 where
 	M: Machine,
 	C: Canonical<M>,
 	K: Matching<C::Key>,
 	D: Mode,
+	L: Ledger<M, K::Probe, K::Note>,
 {
 	fn read(&self) -> RwLockReadGuard<'_, Plan<M>> {
 		self.plan.read().unwrap_or_else(PoisonError::into_inner)
@@ -586,9 +820,9 @@ where
 		(plan.turn, plan.crew) = (turn, crew);
 	}
 
-	/// Set the turn offering the level's steps before `limit`.
-	fn offer(&self, limit: u64, crew: usize) {
-		self.plan(Turn::Offer, crew);
+	/// Set the next turn, to look again at the level's steps before `limit`.
+	fn again(&self, turn: Turn, limit: u64, crew: usize) {
+		self.plan(turn, crew);
 		self.plan.write().unwrap_or_else(PoisonError::into_inner).limit = limit;
 		self.claimed.store(0, Ordering::Relaxed);
 	}
@@ -606,7 +840,8 @@ where
 	}
 
 	/// What each of the `active` threads found in the last turn.
-	fn found(&self, active: usize) -> Vec<Found<M, D::Hit>> {
+	#[expect(clippy::type_complexity, reason = "one for each thread")]
+	fn found(&self, active: usize) -> Vec<Found<M, D::Hit, K::Note, L::Stamp>> {
 		(self.posts[..active].iter())
 			.map(|post| std::mem::take(&mut *lock(&post.found)))
 			.collect()
@@ -647,17 +882,19 @@ where
 		&self,
 		mut level: Level<M>,
 		active: usize,
-		found: Vec<Found<M, D::Hit>>,
+		found: Vec<Finding<M, C, K, D, L>>,
 		(panic, observing): (Panic, bool),
-	) -> Box<Resume<M, C::Key, K>> {
+	) -> Box<Resume<M, C::Key, K, L::Watch<'l>>> {
 		let mut new = Visited::<C::Key, K>::default();
 		let mut add = |state: &M, stored: Option<&C::Key>| {
 			let key = key(self.run.canonical, state, stored);
 			new.insert(&key, K::probe(self.engine, &key));
 		};
 		for post in &self.posts[..active] {
-			for reached in lock(&post.part).reached.drain(..) {
-				add(&reached.state, reached.key.as_ref());
+			let part = &mut *lock(&post.part);
+			let mut keys = part.keys.drain(..);
+			for reached in part.reached.drain(..) {
+				add(&reached.state, keys.next().as_ref());
 			}
 		}
 		for found in &found {
@@ -673,6 +910,7 @@ where
 				visited: self.join(active),
 				new,
 				again: Visited::default(),
+				watch: self.ledger.watch(plan.first),
 			},
 			panic,
 			observing,
@@ -681,39 +919,58 @@ where
 }
 
 /// One thread, with what it reuses from state to state and level to level.
-struct Worker<'s, 'a, M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G> {
-	shared: &'s Shared<'a, M, C, K, D, G>,
+struct Worker<'s, 'a, 'l, M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G, L>
+where
+	L: Ledger<M, K::Probe, K::Note>,
+{
+	shared: &'s Shared<'a, 'l, M, C, K, D, G, L>,
 	index: usize,
-	found: Found<M, D::Hit>,
-	/// Whether it is asking the goal.
+	scribe: L::Scribe<'l>,
+	found: Found<M, D::Hit, K::Note, L::Stamp>,
+	/// Whether it is asking the goal, or the scribe, what one thread might not.
 	observing: bool,
 	/// The bin it is filling for each part.
-	bins: Vec<Bin<M, C, K>>,
+	bins: Bins<'l, M, C, K, L>,
 	/// Emptied bins.
-	idle: Vec<Bin<M, C, K>>,
+	idle: Bins<'l, M, C, K, L>,
 	/// Full bins yet to be looked up.
-	full: Vec<Bin<M, C, K>>,
+	full: Bins<'l, M, C, K, L>,
 	/// States to clone over, reusing what they allocated.
 	spares: Vec<M>,
 	/// What a step builds its next state in, taken once that state is kept or binned.
 	spare: Option<M>,
 	events: Vec<M::Event>,
-	/// The states it is placing.
-	placing: Vec<Reached<M, C::Key>>,
 }
 
-impl<'s, 'a, M, C, K, D, G> Worker<'s, 'a, M, C, K, D, G>
+/// The probe and the note that matching `K` keeps of a key of `C`.
+type Probe<M, C, K> = <K as Matching<<C as Canonical<M>>::Key>>::Probe;
+type Noted<M, C, K> = <K as Matching<<C as Canonical<M>>::Key>>::Note;
+
+/// What ledger `L` stamps a state with.
+type Stamp<M, C, K, L> = <L as Ledger<M, Probe<M, C, K>, Noted<M, C, K>>>::Stamp;
+
+type Posts<M, C, K, H, S> = Vec<Post<M, C, K, H, S>>;
+type Finding<M, C, K, D, L> = Found<M, <D as Mode>::Hit, Noted<M, C, K>, Stamp<M, C, K, L>>;
+type Bins<'l, M, C, K, L> = Vec<Bin<M, C, K, Slot<'l, M, C, K, L>>>;
+
+/// What a thread's scribe knows a step by.
+type Slot<'l, M, C, K, L> =
+	<<L as Ledger<M, Probe<M, C, K>, Noted<M, C, K>>>::Scribe<'l> as Scribe<M, Noted<M, C, K>>>::Slot;
+
+impl<'s, 'a, 'l, M, C, K, D, G, L> Worker<'s, 'a, 'l, M, C, K, D, G, L>
 where
 	M: Machine,
 	C: Canonical<M>,
 	K: Matching<C::Key>,
 	D: Mode,
 	G: Fn(&Offer<'_, M>, usize, u32) -> bool,
+	L: Ledger<M, K::Probe, K::Note>,
 {
-	fn new(shared: &'s Shared<'a, M, C, K, D, G>, index: usize) -> Self {
+	fn new(shared: &'s Shared<'a, 'l, M, C, K, D, G, L>, index: usize) -> Self {
 		Self {
 			shared,
 			index,
+			scribe: shared.ledger.scribe(),
 			found: Found::default(),
 			observing: false,
 			bins: Vec::new(),
@@ -722,13 +979,14 @@ where
 			spares: Vec::new(),
 			spare: None,
 			events: Vec::new(),
-			placing: Vec::new(),
 		}
 	}
 
-	/// Take each turn this thread is told to until the search is over.
-	fn run(mut self) {
-		self.shared.crew.work(self.index, || self.turn());
+	/// Take each turn this thread is told to until the search is over, returning what it kept.
+	fn run(mut self) -> <L::Scribe<'l> as Scribe<M, K::Note>>::Page {
+		let crew = &self.shared.crew;
+		crew.work(self.index, || self.turn());
+		self.scribe.close()
 	}
 
 	/// Take a turn, on the first thread, with those up to `active`.
@@ -748,6 +1006,7 @@ where
 				Turn::Expand => self.expand(plan),
 				Turn::Deal => self.deal(plan),
 				Turn::Place => self.place(plan),
+				Turn::Settle => self.scribe.settle(plan.limit, |index| plan.state(index)),
 				Turn::Offer => self.offer(plan),
 			}
 		}));
@@ -770,10 +1029,7 @@ where
 		// Held for the whole level by a thread expanding it alone.
 		let mut held = (plan.active == 1).then(|| lock(&shared.posts[0].part));
 		while self.bins.len() < plan.active {
-			self.bins.push(Bin {
-				part: self.bins.len(),
-				steps: Vec::with_capacity(BIN),
-			});
+			self.bins.push(Bin::empty(self.bins.len()));
 		}
 		let grain = grain(plan);
 		loop {
@@ -801,7 +1057,7 @@ where
 	}
 
 	/// Expand `state`, at position `at` in the level.
-	fn step(&mut self, plan: &Plan<M>, at: usize, state: &M, mut held: Option<&mut Part<M, C, K>>) {
+	fn step(&mut self, plan: &Plan<M>, at: usize, state: &M, mut held: Option<&mut Part<M, C, K, L::Stamp>>) {
 		let shared = self.shared;
 		let mode = shared.run.mode;
 		let index = plan.first + at as u32;
@@ -809,6 +1065,7 @@ where
 			// One thread stops before this state.
 			return;
 		}
+		self.scribe.expand(index, state);
 		let ask = |observing: &mut bool, offer: &Offer<'_, M>, depth| {
 			*observing = true;
 			let holds = (shared.goal)(offer, depth, index);
@@ -837,7 +1094,8 @@ where
 				continue;
 			}
 			let position = u32::try_from(position).ok().filter(|&position| position != LAST);
-			let order = order(index, position.expect("more than 2^32 events"));
+			let position = position.expect("more than 2^32 events");
+			let order = order(index, position);
 			if let Some(hit) = mode.rule(|| taken.check(state, &event)) {
 				self.broke(order, hit, None);
 				broken = true;
@@ -864,18 +1122,32 @@ where
 			};
 			let key = shared.run.canonical.key(next);
 			let probe = K::probe(shared.engine, &key);
+			self.observing = L::Scribe::SETTLES;
+			let slot = self.scribe.step(state, position, next);
+			self.observing = false;
 			if let Some(part) = &mut held {
-				if plan.last {
-					if !part.visited.contains(&key, probe) {
-						self.found.past = Some(order);
+				let note = K::Note::mint(&mut part.mint, &shared.minted);
+				let visited = if plan.last {
+					part.visited.find(&key, probe).ok_or(None)
+				} else {
+					part.visited.note(&key, probe, note).err().ok_or(Some(note))
+				};
+				match visited {
+					Ok(to) => self.scribe.reach(slot, to),
+					Err(None) => self.found.past = Some(order),
+					Err(Some(note)) => {
+						drop(key);
+						K::Note::spend(&mut part.mint);
+						self.scribe.reach(slot, note);
+						part.reached.push(Reached {
+							// The first step into it, as one thread takes them in order.
+							order,
+							state: self.spare.take().expect("stepped"),
+							note,
+							stamp: shared.ledger.stamp(probe),
+						});
+						self.count(plan, 1);
 					}
-				} else if part.visited.insert(&key, probe) {
-					drop(key);
-					let state = self.spare.take().expect("stepped");
-					// The first step into it, as one thread takes them in order.
-					let key = None;
-					part.reached.push(Reached { order, state, key });
-					self.count(plan, 1);
 				}
 				continue;
 			}
@@ -885,12 +1157,15 @@ where
 			};
 			let part = part::<C::Key, K>(probe, plan.active);
 			let state = self.spare.take().expect("stepped");
-			let steps = &mut self.bins[part].steps;
-			steps.push(Step {
+			let bin = &mut self.bins[part];
+			bin.steps.push(Step {
 				probe,
-				reached: Reached { order, state, key },
+				order,
+				state,
+				slot,
 			});
-			if steps.len() == BIN {
+			bin.keys.extend(key);
+			if bin.steps.len() == BIN {
 				self.fill(part);
 				self.look_up(plan, AHEAD * plan.active);
 			}
@@ -975,10 +1250,7 @@ where
 
 	/// Set the bin for `part` aside to look up, starting another.
 	fn fill(&mut self, part: usize) {
-		let mut empty = self.idle.pop().unwrap_or_else(|| Bin {
-			part,
-			steps: Vec::with_capacity(BIN),
-		});
+		let mut empty = self.idle.pop().unwrap_or_else(|| Bin::empty(part));
 		empty.part = part;
 		self.full.push(std::mem::replace(&mut self.bins[part], empty));
 	}
@@ -1001,39 +1273,71 @@ where
 	}
 
 	/// Look a bin's states up in their part, keeping the new ones there.
-	fn visit(&mut self, plan: &Plan<M>, mut bin: Bin<M, C, K>, part: &mut Part<M, C, K>) {
-		let canonical = self.shared.run.canonical;
+	fn visit(
+		&mut self,
+		plan: &Plan<M>,
+		mut bin: Bin<M, C, K, Slot<'l, M, C, K, L>>,
+		part: &mut Part<M, C, K, L::Stamp>,
+	) {
+		let shared = self.shared;
+		let canonical = shared.run.canonical;
 		let before = part.reached.len();
-		for Step { probe, mut reached } in bin.steps.drain(..) {
-			let own = key(canonical, &reached.state, reached.key.as_ref());
-			if plan.last {
-				if !part.visited.contains(&own, probe) {
-					let past = self.found.past.get_or_insert(reached.order);
-					*past = reached.order.min(*past);
-				}
-			} else if part.visited.insert(&own, probe) {
+		let mut keys = bin.keys.drain(..);
+		for step in bin.steps.drain(..) {
+			let Step {
+				probe,
+				order,
+				mut state,
+				slot,
+			} = step;
+			let stored = keys.next();
+			let own = key(canonical, &state, stored.as_ref());
+			let note = K::Note::mint(&mut part.mint, &shared.minted);
+			let visited = if plan.last {
+				part.visited.find(&own, probe)
+			} else {
+				part.visited.note(&own, probe, note).err()
+			};
+			let Some(to) = visited else {
 				drop(own);
+				if plan.last {
+					let past = self.found.past.get_or_insert(order);
+					*past = order.min(*past);
+					self.reuse(state);
+					continue;
+				}
+				K::Note::spend(&mut part.mint);
+				self.scribe.reach(slot, note);
 				let place = u32::try_from(part.reached.len()).expect("more than 2^32 states");
 				part.places
 					.insert_unique(K::hash(probe), (probe, place), |&(probe, _)| K::hash(probe));
-				part.reached.push(reached);
-				continue;
-			} else {
-				let place = part.places.find(K::hash(probe), |&(other, place)| {
-					let kept = &part.reached[place as usize];
-					let kept = key(canonical, &kept.state, kept.key.as_ref());
-					K::same((&own, probe), (&kept, other))
+				part.keys.extend(stored);
+				part.reached.push(Reached {
+					order,
+					state,
+					note,
+					stamp: shared.ledger.stamp(probe),
 				});
-				if let Some(&(_, place)) = place {
-					drop(own);
-					let kept = &mut part.reached[place as usize];
-					if reached.order < kept.order {
-						std::mem::swap(kept, &mut reached);
-					}
+				continue;
+			};
+			self.scribe.reach(slot, to);
+			let place = part.places.find(K::hash(probe), |&(other, place)| {
+				let kept = &part.reached[place as usize];
+				let kept = key(canonical, &kept.state, part.keys.get(place as usize));
+				K::same((&own, probe), (&kept, other))
+			});
+			if let Some(&(_, place)) = place {
+				drop(own);
+				// Its key, if kept, equals the one there.
+				let kept = &mut part.reached[place as usize];
+				if order < kept.order {
+					kept.order = order;
+					std::mem::swap(&mut kept.state, &mut state);
 				}
 			}
-			self.reuse(reached.state);
+			self.reuse(state);
 		}
+		drop(keys);
 		let new = part.reached.len() - before;
 		self.count(plan, new);
 		self.idle.push(bin);
@@ -1045,14 +1349,21 @@ where
 		let post = &shared.posts[self.index];
 		let mut part = lock(&post.part);
 		part.places.clear();
-		let mut dealt = std::mem::take(&mut *lock(&post.dealt));
-		dealt.resize_with(plan.active, Vec::new);
-		for reached in part.reached.drain(..) {
-			let at = (step(reached.order).0 - plan.first) as usize;
-			dealt[at * plan.active / plan.len].push(reached);
+		part.keys.clear();
+		// Freed rather than kept, as it takes far more than the bins a wide level is found in.
+		let reached = std::mem::take(&mut part.reached);
+		let share = |reached: &Reached<_, _, _>| {
+			let at = (step_of(reached.order).0 - plan.first) as usize;
+			at * plan.active / plan.len
+		};
+		let mut counts = vec![0; plan.active];
+		reached.iter().for_each(|reached| counts[share(reached)] += 1);
+		let mut dealt: Vec<_> = counts.iter().map(|&count| Vec::with_capacity(count)).collect();
+		for reached in reached {
+			dealt[share(&reached)].push(Some(reached));
 		}
-		for (post, dealt) in shared.posts.iter().zip(&dealt) {
-			post.share.fetch_add(dealt.len(), Ordering::Relaxed);
+		for (post, count) in shared.posts.iter().zip(counts) {
+			post.share.fetch_add(count, Ordering::Relaxed);
 		}
 		*lock(&post.dealt) = dealt;
 	}
@@ -1060,41 +1371,55 @@ where
 	/// Put its share of the new states in order, then check their invariant.
 	fn place(&mut self, plan: &Plan<M>) {
 		let shared = self.shared;
-		let mut placing = std::mem::take(&mut self.placing);
-		// How many states come before its share.
+		// How many states come before its share, and how many are in it.
 		let mut before = 0;
-		if plan.crew == 1 {
+		let share;
+		let mut alone = None;
+		let mut dealt = Vec::new();
+		if plan.active == 1 {
+			let part = lock(&shared.posts[0].part);
+			share = part.reached.len();
+			alone = Some(part);
+		} else if plan.crew == 1 {
 			for post in &shared.posts[..plan.active] {
 				let part = &mut *lock(&post.part);
 				part.places.clear();
-				if placing.is_empty() {
-					std::mem::swap(&mut placing, &mut part.reached);
-				} else {
-					placing.append(&mut part.reached);
-				}
+				part.keys.clear();
+				dealt.push(part.reached.drain(..).map(Some).collect::<Vec<_>>());
 			}
+			share = dealt.iter().map(Vec::len).sum();
 		} else {
 			for post in &shared.posts[..self.index] {
 				before += post.share.load(Ordering::Relaxed);
 			}
-			placing.reserve(shared.posts[self.index].share.load(Ordering::Relaxed));
+			share = shared.posts[self.index].share.load(Ordering::Relaxed);
 			for post in &shared.posts[..plan.active] {
-				let dealt = std::mem::take(&mut lock(&post.dealt)[self.index]);
-				placing.extend(dealt);
+				dealt.push(std::mem::take(&mut lock(&post.dealt)[self.index]));
 			}
 		}
 
 		let next = plan.first as usize + plan.len + before;
 		let room = plan.room.saturating_sub(before);
 		let found = &mut self.found;
-		found.nodes.reserve(placing.len().min(room));
-		found.next.reserve(placing.len().min(room));
-		let mut place = |order, state| {
+		let placed = share.min(room);
+		found.nodes.reserve_exact(placed);
+		found.next.reserve_exact(placed);
+		found.notes.reserve_exact(placed);
+		found.stamps.reserve_exact(placed);
+		let mut place = |reached: Reached<_, _, _>| {
+			let Reached {
+				order,
+				state,
+				note,
+				stamp,
+			} = reached;
 			let i = found.nodes.len();
 			if i < room {
-				let (parent, event) = step(order);
+				let (parent, event) = step_of(order);
 				found.nodes.push(Node { parent, event });
 				found.next.push(state);
+				found.notes.push(note);
+				found.stamps.push(stamp);
 				// Once its parent is expanded, the states up to this one but its parent's wait.
 				found.widest = found.widest.max(next + i - parent as usize);
 				return;
@@ -1105,20 +1430,21 @@ where
 			}
 			found.beyond.push(state);
 		};
-		if placing.is_sorted_by_key(|reached| reached.order) {
-			for reached in placing.drain(..) {
-				place(reached.order, reached.state);
-			}
+		if let Some(mut part) = alone {
+			// Its one thread took the steps in order.
+			part.reached.drain(..).for_each(&mut place);
 		} else {
 			// Sorted by reference, as states may be large.
-			let mut sorted: Vec<_> = (placing.iter().map(|reached| reached.order)).zip(0u32..).collect();
+			let mut sorted = Vec::with_capacity(share);
+			for (from, dealt) in (0u32..).zip(&dealt) {
+				let orders = dealt.iter().flatten().map(|reached| reached.order);
+				sorted.extend(orders.zip(0u32..).map(|(order, i)| (order, from, i)));
+			}
 			sorted.sort_unstable();
-			let mut states: Vec<_> = placing.drain(..).map(|reached| Some(reached.state)).collect();
-			for (order, i) in sorted {
-				place(order, states[i as usize].take().expect("placed once"));
+			for (_, from, i) in sorted {
+				place(dealt[from as usize][i as usize].take().expect("placed once"));
 			}
 		}
-		self.placing = placing;
 
 		assert!(
 			(next + self.found.next.len()) as u64 <= 1 << 32,

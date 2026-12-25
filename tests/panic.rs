@@ -123,7 +123,7 @@ fn checker_names_the_shortest_panicking_trace() {
 	let two = NonZeroUsize::new(2).unwrap();
 	for (fault, expected) in CHECKER {
 		let init = || Counter(0, fault);
-		let runs: [Run<'_>; 8] = [
+		let runs: [Run<'_>; 9] = [
 			("check", Box::new(|| drop(checker(init()).check()))),
 			("audit", Box::new(|| drop(checker(init()).audit().check()))),
 			("find", Box::new(|| drop(checker(init()).find(|_| false)))),
@@ -135,6 +135,13 @@ fn checker_names_the_shortest_panicking_trace() {
 			(
 				"live",
 				Box::new(|| drop(checker(init()).live(&[Property::eventually("three", |c: &Counter| c.0 == 3)]))),
+			),
+			(
+				"parallel live",
+				Box::new(|| {
+					let three = Property::eventually("three", |c: &Counter| c.0 == 3);
+					drop(checker(init()).threads(two).live(&[three]));
+				}),
 			),
 			(
 				"audited live",
@@ -223,11 +230,14 @@ fn live_names_panicking_fairness_and_properties() {
 		false
 	}
 	let live = |fault, property: fn() -> Property<'static, Counter>, audit| {
-		message(|| {
+		let run = || {
 			let run = checker(Counter(0, fault));
-			let run = if audit { run.audit() } else { run };
-			drop(run.live(&[property()]));
-		})
+			if audit { run.audit() } else { run }
+		};
+		let one = message(|| drop(run().live(&[property()])));
+		let two = NonZeroUsize::new(2).unwrap();
+		assert_eq!(message(|| drop(run().threads(two).live(&[property()]))), one);
+		one
 	};
 	let still = || Property::steps_settle("still", |_, _| true);
 	assert_eq!(
@@ -422,7 +432,7 @@ fn checker_names_a_panicking_hash_or_eq() {
 	let again = "klaw: `Hash` or `Eq` panicked on One after events [One]";
 	for (hash, boom, matched) in [(true, "hash boom", reached), (false, "eq boom", again)] {
 		let init = || Brittle { at: 0, hash };
-		let runs: [(&str, Run<'_>); 5] = [
+		let runs: [(&str, Run<'_>); 6] = [
 			(matched, ("find", Box::new(|| drop(checker(init()).find(|_| false))))),
 			(matched, ("check", Box::new(|| drop(checker(init()).check())))),
 			(
@@ -431,6 +441,13 @@ fn checker_names_a_panicking_hash_or_eq() {
 			),
 			// These compare the states a step leads between.
 			(reached, ("live", Box::new(|| drop(checker(init()).live(&three()))))),
+			(
+				reached,
+				(
+					"parallel live",
+					Box::new(|| drop(checker(init()).threads(two).live(&three()))),
+				),
+			),
 			(reached, ("audit", Box::new(|| drop(checker(init()).audit().check())))),
 		];
 		for (expected, (run, check)) in runs {

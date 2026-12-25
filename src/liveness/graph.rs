@@ -20,11 +20,11 @@ pub(super) fn admit(index: usize) {
 /// step leads back to its own state where a quotient merges the two it is between.
 pub(super) struct StateGraph {
 	/// Each state's first edge, then the end of the last state's.
-	offsets: Offsets,
+	pub(super) offsets: Offsets,
 	/// The state each edge leads to.
-	to: Chunks<u32>,
+	pub(super) to: Chunks<u32>,
 	/// The class each edge takes, counted from one, or zero.
-	classes: Packed,
+	pub(super) classes: Packed,
 	/// Whether each class is strongly fair.
 	pub(super) strong: Vec<bool>,
 	/// Per property, per state: bit 0 its first predicate, bit 1 its second, bit 2 its third.
@@ -55,6 +55,12 @@ impl StateGraph {
 	#[inline]
 	pub(super) fn edge(&mut self, to: u32, class: Option<usize>) {
 		self.to.push(to);
+		self.take(class);
+	}
+
+	/// Add the class of the next edge without one.
+	#[inline]
+	pub(super) fn take(&mut self, class: Option<usize>) {
 		self.classes
 			.push(class.map_or(0, |c| u32::try_from(c + 1).expect("fewer than 2^32 classes")));
 	}
@@ -62,6 +68,12 @@ impl StateGraph {
 	/// End the last state's edges, after which the graph is only read.
 	pub(super) fn end(&mut self) {
 		self.offsets.push(self.to.len());
+	}
+
+	/// The first edge of `state`, or past the last's once ended.
+	#[inline]
+	pub(super) fn first(&self, state: usize) -> usize {
+		self.offsets.get(state)
 	}
 
 	/// How many states it holds, once ended.

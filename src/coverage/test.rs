@@ -485,6 +485,25 @@ impl Machine for Noted {
 	}
 }
 
+impl Fair for Noted {
+	type Class = ();
+
+	fn fairness(&self, _: &usize) -> Fairness {
+		Fairness::Unfair
+	}
+}
+
+/// Run either kind of checker, by `live` with a property that always holds if `$live`, or else by
+/// `check`.
+macro_rules! run {
+	($checker:expr, $live:expr) => {
+		match $live {
+			true => $checker.live(&[Property::settles("true", |_: &Noted| true)]),
+			false => $checker.check(),
+		}
+	};
+}
+
 /// How a check ended, leaving out a complete search's queue, which several threads count by level.
 fn ended(result: Result<Report<'_, Noted>, Error<Trace<Noted>>>) -> String {
 	match result {
@@ -509,13 +528,13 @@ fn ended(result: Result<Report<'_, Noted>, Error<Trace<Noted>>>) -> String {
 #[test]
 fn steps_past_a_bound_ask_nothing() {
 	for threads in 0..=4 {
-		for by_depth in [true, false] {
+		for (by_depth, live) in [(true, false), (true, true), (false, false), (false, true)] {
 			let init = Noted::new(vec![vec![0, 1], vec![]], &[]);
 			let (depth, states) = if by_depth { (0, 9) } else { (9, 1) };
 			let one = checker(init.clone()).max_depth(depth).max_states(states);
 			let result = match threads {
-				0 => one.cover_step("never", Noted::never).check(),
-				n => spread(one, n).cover_step("never", Noted::never).check(),
+				0 => run!(one.cover_step("never", Noted::never), live),
+				n => run!(spread(one, n).cover_step("never", Noted::never), live),
 			};
 			assert!(matches!(result, Err(Error::Exceeded(_))), "{threads} threads");
 			let (checked, asked) = init.take();
@@ -537,14 +556,14 @@ fn converging_steps_ask_nothing_of_a_bad_state() {
 	edges.push(vec![]);
 	for round in 0..if cfg!(miri) { 4 } else { 200 } {
 		let threads = 1 + round % 4;
-		for broken in [true, false] {
+		for (broken, live) in [(true, false), (true, true), (false, false), (false, true)] {
 			let breaks = [bad];
 			let init = Noted::new(edges.clone(), if broken { &breaks } else { &[] });
 			let bound = if broken { bad + 1 } else { bad };
 			let one = || checker(init.clone()).max_states(bound);
-			let expected = ended(one().cover_step("never", Noted::never).check());
+			let expected = ended(run!(one().cover_step("never", Noted::never), live));
 			assert_eq!(init.take().1[bad], 0);
-			let got = ended(spread(one(), threads).cover_step("never", Noted::never).check());
+			let got = ended(run!(spread(one(), threads).cover_step("never", Noted::never), live));
 			assert_eq!(got, expected, "{threads} threads");
 			assert!(got.starts_with(if broken { "broken" } else { "States" }), "{got}");
 			assert_eq!(init.take().1[bad], 0, "{threads} threads asked of the bad state");
@@ -558,12 +577,11 @@ fn converging_steps_ask_nothing_of_a_bad_state() {
 fn a_step_goal_checks_no_invariant_again() {
 	let nodes = 100;
 	let edges = vec![(0..nodes).collect::<Vec<_>>(); nodes];
-	for threads in 1..=4 {
+	for (threads, live) in (1..=4).flat_map(|threads| [(threads, false), (threads, true)]) {
 		let init = Noted::new(edges.clone(), &[]);
-		let report = spread(checker(init.clone()), threads)
-			.cover_step("last", |before, _, after| before.at == nodes - 1 && after.at == 1)
-			.check()
-			.unwrap();
+		let checker = spread(checker(init.clone()), threads)
+			.cover_step("last", |before, _, after| before.at == nodes - 1 && after.at == 1);
+		let report = run!(checker, live).unwrap();
 		assert_eq!(init.take().0, vec![1; nodes], "{threads} threads");
 		assert_eq!(report.witness("last").unwrap().events, [nodes - 1, 1]);
 		assert_eq!(init.take().0, vec![0; nodes], "{threads} threads");
@@ -605,15 +623,21 @@ fn random_step_goals_see_only_admitted_states() {
 
 		let init = Noted::new(edges, &broken);
 		let threads = 1 + round % 4;
+		let live = next(2) == 0;
 		let one = || checker(init.clone()).max_depth(bound);
-		let expected = ended(one().cover_step("never", Noted::never).check());
+		let expected = ended(run!(one().cover_step("never", Noted::never), live));
 		let single = init.take();
-		let got = ended(spread(one(), threads).cover_step("never", Noted::never).check());
+		let got = ended(run!(spread(one(), threads).cover_step("never", Noted::never), live));
 		let (checked, asked) = init.take();
-		assert_eq!(got, expected, "{threads} threads, {:?}", init.spec);
+		assert_eq!(got, expected, "{threads} threads, live {live}, {:?}", init.spec);
 		if got.starts_with('[') {
 			kinds[0] += 1;
-			assert_eq!((checked, asked), single, "{threads} threads, {:?}", init.spec);
+			assert_eq!(
+				(checked, asked),
+				single,
+				"{threads} threads, live {live}, {:?}",
+				init.spec
+			);
 			continue;
 		}
 		kinds[if got.starts_with("broken") { 1 } else { 2 }] += 1;

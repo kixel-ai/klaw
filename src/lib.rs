@@ -46,8 +46,8 @@
 //! arrivals, or the search never ends. [`max_states`](Checker::max_states) and
 //! [`max_depth`](Checker::max_depth) stop a search that outgrows what it was meant to cover
 //! with a trace into the excess and the states admitted at each depth, rather than letting it exhaust memory.
-//! [`parallel`](Checker::parallel) and [`threads`](Checker::threads) run `check` and `find` on
-//! several threads for the same verdict and trace, given a `Send + Sync` machine, and
+//! [`parallel`](Checker::parallel) and [`threads`](Checker::threads) run `check`, `find`, and
+//! `live` on several threads for the same verdict and trace, given a `Send + Sync` machine, and
 //! [`Histories::threads`] runs a history `check` on several where each replay takes milliseconds.
 //! [`canonical`](Checker::canonical) matches states by a key, visiting one state of each set
 //! sharing it, so a machine with interchangeable parts checks one arrangement of each.
@@ -706,8 +706,8 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 /// A search from an initial state, configured and then run by
 /// [`check`](Checker::check), [`find`](Checker::find), [`live`](Checker::live), or
 /// [`properties`](Checker::properties), where `S` says on how many threads, and `C` what it matches visited states by: [`Identity`],
-/// [`Symmetry`], or [`Quotient`]. Only one thread runs `live` or `properties`, and not by
-/// symmetry. `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
+/// [`Symmetry`], or [`Quotient`]. Neither `live` nor `properties` runs by
+/// symmetry, and on several threads `live` runs by [`Identity`] alone and `properties` not at all. `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
 #[must_use = "a checker searches only when run"]
 pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
 	/// The goals of a search on one thread.
@@ -724,8 +724,8 @@ pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
 	canonical: C,
 }
 
-/// A [`Checker`] that searches on one thread, and so may run [`live`](Checker::live) and
-/// [`properties`](Checker::properties) unless [`canonical`](Checker::canonical).
+/// A [`Checker`] that searches on one thread, and so may run [`properties`](Checker::properties),
+/// as well as [`live`](Checker::live), unless [`canonical`](Checker::canonical).
 #[derive(Clone, Copy, Debug)]
 pub struct Full;
 
@@ -743,7 +743,7 @@ pub struct Symmetry<F>(F);
 pub struct Quotient<F>(F);
 
 /// A [`Checker`] that searches on [several threads](Checker::threads), offering
-/// [`check`](Checker::check) and [`find`](Checker::find) only.
+/// [`check`](Checker::check), [`find`](Checker::find), and [`live`](Checker::live) only.
 #[derive(Clone, Copy, Debug)]
 pub struct Parallel {
 	threads: NonZeroUsize,
@@ -1089,15 +1089,18 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
 	/// unknown), as [`threads`](Checker::threads) does.
 	///
-	/// ```compile_fail,E0599
+	/// ```
 	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
-	/// # #[derive(Clone, PartialEq, Eq, Hash)]
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
 	/// #     fn events(&self, _: &mut Vec<()>) {}
 	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
 	/// #         Err(Disabled)
+	/// #     }
+	/// #     fn quiet(&self) -> Result<(), &'static str> {
+	/// #         Ok(())
 	/// #     }
 	/// # }
 	/// # impl Fair for Idle {
@@ -1106,8 +1109,9 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// #         Fairness::Unfair
 	/// #     }
 	/// # }
-	/// // Liveness runs on one thread only.
-	/// let _ = klaw::checker(Idle).parallel().live(&[]);
+	/// klaw::checker(Idle).parallel().check().unwrap();
+	/// let idle = klaw::Property::settles("Idle", |_: &Idle| true);
+	/// klaw::checker(Idle).parallel().live(&[idle]).unwrap();
 	/// ```
 	///
 	/// # Panics
@@ -1117,8 +1121,8 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 		self.threads(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
 	}
 
-	/// Search on `n` threads, running [`check`](Checker::check) and [`find`](Checker::find)
-	/// only.
+	/// Search on `n` threads, running [`check`](Checker::check), [`find`](Checker::find), and,
+	/// unless matching by a key, [`live`](Checker::live), but not [`properties`](Checker::properties).
 	///
 	/// The search expands each level of states on every thread at once, then the next. It
 	/// visits the same states and reports the same verdict, trace, and counts as one thread
@@ -1131,33 +1135,8 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// panics, one thread searches that level again to name the events. The machine must be
 	/// `Send + Sync`, a [`find`](Checker::find) or [`cover`](Checker::cover) goal and a
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) closure `Sync`, and its keys
-	/// `Send`. The threads get Rust's default
+	/// and a [`Fair::Class`] `Send`. The threads get Rust's default
 	/// stack size, which `RUST_MIN_STACK` raises for a machine that recurses deeply.
-	///
-	/// [`live`](Checker::live) runs on one thread only, so it is not offered here:
-	///
-	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
-	/// # #[derive(Clone, PartialEq, Eq, Hash)]
-	/// # struct Idle;
-	/// # impl Machine for Idle {
-	/// #     type Event = ();
-	/// #     fn events(&self, _: &mut Vec<()>) {}
-	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	/// #         Err(Disabled)
-	/// #     }
-	/// # }
-	/// # impl Fair for Idle {
-	/// #     type Class = ();
-	/// #     fn fairness(&self, (): &()) -> Fairness {
-	/// #         Fairness::Unfair
-	/// #     }
-	/// # }
-	/// let threads = std::num::NonZeroUsize::new(4).unwrap();
-	/// let _ = klaw::checker(Idle).threads(threads).live(&[]);
-	/// ```
-	///
-	/// while a check of the same machine runs on several threads:
 	///
 	/// ```
 	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
@@ -1181,9 +1160,8 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// # }
 	/// let threads = std::num::NonZeroUsize::new(4).unwrap();
 	/// klaw::checker(Idle).threads(threads).check().unwrap();
-	/// klaw::checker(Idle).parallel().check().unwrap();
 	/// let idle = klaw::Property::settles("Idle", |_: &Idle| true);
-	/// klaw::checker(Idle).live(&[idle]).unwrap();
+	/// klaw::checker(Idle).threads(threads).live(&[idle]).unwrap();
 	/// ```
 	///
 	/// # Panics

@@ -2,6 +2,9 @@
 
 use std::borrow::Cow;
 use std::hash::Hash;
+use std::marker::PhantomData;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
@@ -90,10 +93,12 @@ pub(crate) use matching;
 pub(crate) trait Matching<M>: Sized {
 	/// What a lookup computes of a state, once for every table it consults.
 	type Probe: Copy + Send;
+	/// What is kept of each visited state for later lookups to find.
+	type Note: Note;
 	/// The visited states of a short search.
-	type Small: Set<M, Self::Probe>;
+	type Small: Set<M, Self::Probe, Note = Self::Note>;
 	/// The states of one of [`Shards`].
-	type Shard: Set<M, Self::Probe>;
+	type Shard: Set<M, Self::Probe, Note = Self::Note>;
 
 	fn probe(engine: Engine, state: &M) -> Self::Probe;
 
@@ -110,14 +115,19 @@ pub(crate) trait Matching<M>: Sized {
 	/// Move every state of `small` into `shards`, which are empty.
 	fn split(small: Self::Small, shards: &mut Shards<Self::Shard>);
 
-	/// [`Visited::insert`].
-	fn insert(tables: &mut Tables<Self::Small, Self::Shard>, state: &M, probe: Self::Probe) -> bool {
-		tables.insert::<M, Self>(state, probe)
+	/// [`Visited::note`].
+	fn note(
+		tables: &mut Tables<Self::Small, Self::Shard>,
+		state: &M,
+		probe: Self::Probe,
+		note: Self::Note,
+	) -> Result<(), Self::Note> {
+		tables.note::<M, Self>(state, probe, note)
 	}
 
-	/// [`Visited::contains`].
-	fn contains(tables: &Tables<Self::Small, Self::Shard>, state: &M, probe: Self::Probe) -> bool {
-		tables.contains::<M, Self>(state, probe)
+	/// [`Visited::find`].
+	fn find(tables: &Tables<Self::Small, Self::Shard>, state: &M, probe: Self::Probe) -> Option<Self::Note> {
+		tables.find::<M, Self>(state, probe)
 	}
 
 	/// The shards `tables` keep, or move into.
@@ -126,13 +136,67 @@ pub(crate) trait Matching<M>: Sized {
 	}
 }
 
+/// What tables keep of a visited state beside what tells it apart.
+pub(crate) trait Note: Copy + PartialEq + Send + Sync {
+	/// The note of the state visited `index`th, by one thread.
+	fn new(index: u32) -> Self;
+
+	/// The note of the next new state of one of several threads' `mint`, which stays the next
+	/// until [`spent`](Note::spend).
+	fn mint(mint: &mut Mint, minted: &AtomicU64) -> Self;
+
+	/// Leave the last note minted to the state it is kept of.
+	fn spend(mint: &mut Mint);
+}
+
+/// The numbers a part of the visited states has yet to give its own, so that each new state gets
+/// one no other has, whatever thread looks it up.
+#[derive(Default)]
+pub(crate) struct Mint(Range<u32>);
+
+/// How many numbers a [`Mint`] takes at once. What is left of its last goes unused.
+const MINTED: u32 = 256;
+
+/// Nothing, for a search that asks only whether a state was visited.
+impl Note for () {
+	fn new(_: u32) {}
+
+	fn mint(_: &mut Mint, _: &AtomicU64) {}
+
+	fn spend(_: &mut Mint) {}
+}
+
+/// Its number.
+impl Note for u32 {
+	fn new(index: u32) -> Self {
+		index
+	}
+
+	fn mint(Mint(left): &mut Mint, minted: &AtomicU64) -> Self {
+		if left.start == left.end {
+			let first = minted.fetch_add(MINTED.into(), Ordering::Relaxed);
+			// Below `u32::MAX`, for an index that keeps a niche.
+			let last = u32::try_from(first + u64::from(MINTED)).expect("more than 2^32 - 2 states in a liveness check");
+			*left = last - MINTED..last;
+		}
+		left.start
+	}
+
+	fn spend(Mint(left): &mut Mint) {
+		left.start += 1;
+	}
+}
+
 /// Visited states. A panic in the model's code leaves one valid.
 pub(crate) trait Set<M, P>: Default {
-	/// Mark `state` visited, returning whether it is new.
-	fn insert(&mut self, state: &M, probe: P) -> bool;
+	type Note: Note;
 
-	/// Whether `state` was visited, marking nothing.
-	fn contains(&self, state: &M, probe: P) -> bool;
+	/// Mark `state` visited, keeping `note` of it if it is new, or else returning, as `Err`, what
+	/// was kept.
+	fn note(&mut self, state: &M, probe: P, note: Self::Note) -> Result<(), Self::Note>;
+
+	/// What was kept of `state` if it was visited, marking nothing.
+	fn find(&self, state: &M, probe: P) -> Option<Self::Note>;
 
 	/// How many states are visited.
 	fn len(&self) -> usize;
@@ -143,6 +207,7 @@ pub(crate) struct Wide;
 
 impl<M: Hash> Matching<M> for Wide {
 	type Probe = [u64; 2];
+	type Note = ();
 	type Small = Small;
 	type Shard = Fingerprints;
 
@@ -168,12 +233,12 @@ impl<M: Hash> Matching<M> for Wide {
 		probe[0]
 	}
 
-	fn insert(tables: &mut Tables<Small, Fingerprints>, _: &M, probe: [u64; 2]) -> bool {
-		wide::insert(tables, probe)
+	fn note(tables: &mut Tables<Small, Fingerprints>, _: &M, probe: [u64; 2], (): ()) -> Result<(), ()> {
+		wide::note(tables, probe)
 	}
 
-	fn contains(tables: &Tables<Small, Fingerprints>, _: &M, probe: [u64; 2]) -> bool {
-		wide::contains(tables, probe)
+	fn find(tables: &Tables<Small, Fingerprints>, _: &M, probe: [u64; 2]) -> Option<()> {
+		wide::find(tables, probe)
 	}
 
 	fn shards(tables: Tables<Small, Fingerprints>) -> Shards<Fingerprints> {
@@ -188,13 +253,13 @@ mod wide {
 	use super::{Fingerprints, Shards, Small, Tables, Wide};
 
 	#[inline(never)]
-	pub(super) fn insert(tables: &mut Tables<Small, Fingerprints>, probe: [u64; 2]) -> bool {
-		tables.insert::<(), Wide>(&(), probe)
+	pub(super) fn note(tables: &mut Tables<Small, Fingerprints>, probe: [u64; 2]) -> Result<(), ()> {
+		tables.note::<(), Wide>(&(), probe, ())
 	}
 
 	#[inline(never)]
-	pub(super) fn contains(tables: &Tables<Small, Fingerprints>, probe: [u64; 2]) -> bool {
-		tables.contains::<(), Wide>(&(), probe)
+	pub(super) fn find(tables: &Tables<Small, Fingerprints>, probe: [u64; 2]) -> Option<()> {
+		tables.find::<(), Wide>(&(), probe)
 	}
 
 	#[inline(never)]
@@ -224,12 +289,14 @@ impl Small {
 }
 
 impl<M> Set<M, [u64; 2]> for Small {
-	fn insert(&mut self, _: &M, probe: [u64; 2]) -> bool {
-		self.insert(probe)
+	type Note = ();
+
+	fn note(&mut self, _: &M, probe: [u64; 2], (): ()) -> Result<(), ()> {
+		if self.insert(probe) { Ok(()) } else { Err(()) }
 	}
 
-	fn contains(&self, _: &M, probe: [u64; 2]) -> bool {
-		self.contains(probe)
+	fn find(&self, _: &M, probe: [u64; 2]) -> Option<()> {
+		self.contains(probe).then_some(())
 	}
 
 	fn len(&self) -> usize {
@@ -238,12 +305,14 @@ impl<M> Set<M, [u64; 2]> for Small {
 }
 
 impl<M> Set<M, [u64; 2]> for Fingerprints {
-	fn insert(&mut self, _: &M, probe: [u64; 2]) -> bool {
-		self.insert(probe)
+	type Note = ();
+
+	fn note(&mut self, _: &M, probe: [u64; 2], (): ()) -> Result<(), ()> {
+		if self.insert(probe) { Ok(()) } else { Err(()) }
 	}
 
-	fn contains(&self, _: &M, probe: [u64; 2]) -> bool {
-		self.contains(probe)
+	fn find(&self, _: &M, probe: [u64; 2]) -> Option<()> {
+		self.contains(probe).then_some(())
 	}
 
 	fn len(&self) -> usize {
@@ -256,6 +325,7 @@ pub(crate) struct Exact;
 
 impl<M: Clone + Eq + Hash> Matching<M> for Exact {
 	type Probe = u64;
+	type Note = ();
 	type Small = Dense<M>;
 	type Shard = Dense<M>;
 
@@ -278,24 +348,151 @@ impl<M: Clone + Eq + Hash> Matching<M> for Exact {
 
 	fn split(small: Dense<M>, shards: &mut Shards<Dense<M>>) {
 		let engine = Engine::detect();
-		for state in small.into_states() {
+		for (state, ()) in small.into_states() {
 			let probe = Self::probe(engine, &state);
-			shards.shard_mut::<M, Self>(probe).insert_unique(state, probe);
+			shards.shard_mut::<M, Self>(probe).insert_unique(state, probe, ());
 		}
 	}
 }
 
-impl<M: Clone + Eq> Set<M, u64> for Dense<M> {
-	fn insert(&mut self, state: &M, probe: u64) -> bool {
-		self.insert(state, probe)
+impl<M: Clone + Eq, N: Note> Set<M, u64> for Dense<M, N> {
+	type Note = N;
+
+	fn note(&mut self, state: &M, probe: u64, note: N) -> Result<(), N> {
+		self.insert(state, probe, note)
 	}
 
-	fn contains(&self, state: &M, probe: u64) -> bool {
-		self.contains(state, probe)
+	fn find(&self, state: &M, probe: u64) -> Option<N> {
+		self.find(state, probe)
 	}
 
 	fn len(&self) -> usize {
 		self.len()
+	}
+}
+
+/// Matching as `K` does, keeping a number of each visited state.
+pub(crate) struct Numbered<K>(PhantomData<K>);
+
+impl<M: Hash> Matching<M> for Numbered<Wide> {
+	type Probe = [u64; 2];
+	type Note = u32;
+	type Small = Numbers;
+	type Shard = Numbers;
+
+	fn probe(engine: Engine, state: &M) -> [u64; 2] {
+		<Wide as Matching<M>>::probe(engine, state)
+	}
+
+	fn shard(probe: [u64; 2]) -> u64 {
+		<Wide as Matching<M>>::shard(probe)
+	}
+
+	fn split(small: Numbers, shards: &mut Shards<Numbers>) {
+		for kept in small.0 {
+			let _ = shards.shard_mut::<M, Self>(kept.probe).insert(kept.probe, kept.number);
+		}
+	}
+
+	fn same(a: (&M, [u64; 2]), b: (&M, [u64; 2])) -> bool {
+		Wide::same(a, b)
+	}
+
+	fn hash(probe: [u64; 2]) -> u64 {
+		<Wide as Matching<M>>::hash(probe)
+	}
+}
+
+/// Fingerprints, each with its number, for a search that frees them before anything else grows.
+#[derive(Default)]
+pub(crate) struct Numbers(HashTable<Kept>);
+
+/// Packed, as its padding would take a sixth more.
+#[derive(Clone, Copy)]
+#[repr(C, packed(4))]
+struct Kept {
+	probe: [u64; 2],
+	number: u32,
+}
+
+impl Numbers {
+	// Free of the state type and never inlined, as `wide`'s are.
+	#[inline(never)]
+	fn insert(&mut self, probe: [u64; 2], number: u32) -> Result<(), u32> {
+		match self
+			.0
+			.entry(probe[0], |kept| { kept.probe } == probe, |kept| { kept.probe }[0])
+		{
+			Entry::Occupied(entry) => Err(entry.get().number),
+			Entry::Vacant(entry) => {
+				entry.insert(Kept { probe, number });
+				Ok(())
+			}
+		}
+	}
+
+	#[inline(never)]
+	fn number(&self, probe: [u64; 2]) -> Option<u32> {
+		let kept = self.0.find(probe[0], |kept| { kept.probe } == probe)?;
+		Some(kept.number)
+	}
+}
+
+impl<M> Set<M, [u64; 2]> for Numbers {
+	type Note = u32;
+
+	fn note(&mut self, _: &M, probe: [u64; 2], number: u32) -> Result<(), u32> {
+		self.insert(probe, number)
+	}
+
+	fn find(&self, _: &M, probe: [u64; 2]) -> Option<u32> {
+		self.number(probe)
+	}
+
+	fn len(&self) -> usize {
+		self.0.len()
+	}
+}
+
+impl<M: Clone + Eq + Hash> Matching<M> for Numbered<Exact> {
+	type Probe = u64;
+	type Note = u32;
+	type Small = Dense<M, u32>;
+	type Shard = Dense<M, u32>;
+
+	fn probe(engine: Engine, state: &M) -> u64 {
+		Exact::probe(engine, state)
+	}
+
+	fn shard(probe: u64) -> u64 {
+		<Exact as Matching<M>>::shard(probe)
+	}
+
+	fn same(a: (&M, u64), b: (&M, u64)) -> bool {
+		Exact::same(a, b)
+	}
+
+	fn hash(probe: u64) -> u64 {
+		<Exact as Matching<M>>::hash(probe)
+	}
+
+	fn split(small: Dense<M, u32>, shards: &mut Shards<Dense<M, u32>>) {
+		let engine = Engine::detect();
+		for (state, number) in small.into_states() {
+			let probe = Exact::probe(engine, &state);
+			shards.shard_mut::<M, Self>(probe).insert_unique(state, probe, number);
+		}
+	}
+}
+
+impl<M: Clone + Eq + Hash> Visited<M, Numbered<Exact>> {
+	/// Every state with its number, in no order, in chunks.
+	pub(crate) fn into_chunks(self) -> Vec<Vec<(M, u32)>> {
+		let tables = match self.0 {
+			Tables::One(table) => vec![Some(table)],
+			Tables::Sharded(shards) => shards.tables,
+		};
+		tables.into_iter().flatten().flat_map(Dense::into_chunks).collect()
 	}
 }
 
@@ -362,14 +559,25 @@ impl<M, K: Matching<M>> Default for Visited<M, K> {
 }
 
 impl<M, K: Matching<M>> Visited<M, K> {
-	/// Mark `state` visited, returning whether it is new.
+	/// Mark `state` visited, keeping `note` of it if it is new, or else returning, as `Err`, what
+	/// was kept.
+	pub(crate) fn note(&mut self, state: &M, probe: K::Probe, note: K::Note) -> Result<(), K::Note> {
+		K::note(&mut self.0, state, probe, note)
+	}
+
+	/// What was kept of `state` if it was visited, marking nothing.
+	pub(crate) fn find(&self, state: &M, probe: K::Probe) -> Option<K::Note> {
+		K::find(&self.0, state, probe)
+	}
+
+	/// Mark `state` visited, returning whether it is new, where nothing reads its note.
 	pub(crate) fn insert(&mut self, state: &M, probe: K::Probe) -> bool {
-		K::insert(&mut self.0, state, probe)
+		self.note(state, probe, K::Note::new(0)).is_ok()
 	}
 
 	/// Whether `state` was visited, marking nothing.
 	pub(crate) fn contains(&self, state: &M, probe: K::Probe) -> bool {
-		K::contains(&self.0, state, probe)
+		self.find(state, probe).is_some()
 	}
 
 	/// Split into `count` parts, each holding the states whose probe is of that [`part`].
@@ -420,18 +628,23 @@ pub(crate) enum Tables<S, T> {
 }
 
 impl<S, T> Tables<S, T> {
-	fn insert<M, K: Matching<M, Small = S, Shard = T>>(&mut self, state: &M, probe: K::Probe) -> bool
+	fn note<M, K: Matching<M, Small = S, Shard = T>>(
+		&mut self,
+		state: &M,
+		probe: K::Probe,
+		note: K::Note,
+	) -> Result<(), K::Note>
 	where
-		S: Set<M, K::Probe>,
-		T: Set<M, K::Probe>,
+		S: Set<M, K::Probe, Note = K::Note>,
+		T: Set<M, K::Probe, Note = K::Note>,
 	{
 		match self {
 			Self::One(table) if table.len() == SPLIT => {
 				*self = Self::Sharded(Self::One(std::mem::take(table)).shards::<M, K>());
-				self.insert::<M, K>(state, probe)
+				self.note::<M, K>(state, probe, note)
 			}
-			Self::One(table) => table.insert(state, probe),
-			Self::Sharded(shards) => shards.shard_mut::<M, K>(probe).insert(state, probe),
+			Self::One(table) => table.note(state, probe, note),
+			Self::Sharded(shards) => shards.shard_mut::<M, K>(probe).note(state, probe, note),
 		}
 	}
 
@@ -448,16 +661,14 @@ impl<S, T> Tables<S, T> {
 		}
 	}
 
-	fn contains<M, K: Matching<M, Small = S, Shard = T>>(&self, state: &M, probe: K::Probe) -> bool
+	fn find<M, K: Matching<M, Small = S, Shard = T>>(&self, state: &M, probe: K::Probe) -> Option<K::Note>
 	where
-		S: Set<M, K::Probe>,
-		T: Set<M, K::Probe>,
+		S: Set<M, K::Probe, Note = K::Note>,
+		T: Set<M, K::Probe, Note = K::Note>,
 	{
 		match self {
-			Self::One(table) => table.contains(state, probe),
-			Self::Sharded(shards) => shards
-				.shard::<M, K>(probe)
-				.is_some_and(|shard| shard.contains(state, probe)),
+			Self::One(table) => table.find(state, probe),
+			Self::Sharded(shards) => shards.shard::<M, K>(probe)?.find(state, probe),
 		}
 	}
 }

@@ -14,15 +14,15 @@ fn hash(state: u32) -> u64 {
 fn states_with_equal_hashes_stay_apart() {
 	let mut dense = Dense::default();
 	for state in 0..STATES {
-		assert!(!dense.contains(&state, hash(state)));
-		assert!(dense.insert(&state, hash(state)));
-		assert!(!dense.insert(&state, hash(state)));
+		assert_eq!(dense.find(&state, hash(state)), None);
+		assert_eq!(dense.insert(&state, hash(state), !state), Ok(()));
+		assert_eq!(dense.insert(&state, hash(state), 0), Err(!state));
 	}
 	for state in 0..STATES {
-		assert!(dense.contains(&state, hash(state)));
+		assert_eq!(dense.find(&state, hash(state)), Some(!state));
 	}
 	assert_eq!(dense.len(), STATES as usize);
-	assert!(dense.into_states().eq(0..STATES));
+	assert!(dense.into_states().eq((0..STATES).map(|state| (state, !state))));
 }
 
 /// Panics when cloned if told to.
@@ -43,11 +43,11 @@ fn a_panicking_clone_adds_nothing() {
 	for state in 0..STATES {
 		let state = Fragile(state, &broken);
 		broken.set(true);
-		let insert = AssertUnwindSafe(|| dense.insert(&state, hash(state.0)));
+		let insert = AssertUnwindSafe(|| dense.insert(&state, hash(state.0), ()));
 		assert!(std::panic::catch_unwind(insert).is_err());
 		broken.set(false);
-		assert!(!dense.contains(&state, hash(state.0)));
-		assert!(dense.insert(&state, hash(state.0)));
-		assert!(dense.contains(&state, hash(state.0)));
+		assert_eq!(dense.find(&state, hash(state.0)), None);
+		assert_eq!(dense.insert(&state, hash(state.0), ()), Ok(()));
+		assert_eq!(dense.find(&state, hash(state.0)), Some(()));
 	}
 }

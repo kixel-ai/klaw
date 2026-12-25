@@ -65,7 +65,8 @@ struct Run {
 #[derive(Clone, Copy)]
 enum Search {
 	Check,
-	Live,
+	/// On this many threads if given.
+	Live(Option<NonZeroUsize>),
 	/// `check` on this many threads.
 	Threads(NonZeroUsize),
 	/// A search that builds a trace, on this many threads if given.
@@ -108,7 +109,7 @@ macro_rules! traced {
 	};
 }
 
-fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, properties: &[Property<'_, M>]) {
+fn measure<M: Fair<Class: Send> + std::fmt::Debug + Send + Sync>(run: Run, model: M, properties: &[Property<'_, M>]) {
 	let start = Instant::now();
 	let checker = if run.exact {
 		klaw::checker(model)
@@ -117,7 +118,8 @@ fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, properti
 	};
 	let klaw::Report { stats, .. } = match run.search {
 		Search::Check => checker.check().unwrap(),
-		Search::Live => checker.live(properties).unwrap(),
+		Search::Live(None) => checker.live(properties).unwrap(),
+		Search::Live(Some(n)) => checker.threads(n).live(properties).unwrap(),
 		Search::Threads(n) => checker.threads(n).check().unwrap(),
 		Search::Traced(search, threads) => {
 			let (verdict, steps) = match threads {
@@ -173,7 +175,7 @@ const CAPACITY: usize = 4;
 fn main() {
 	let args: Vec<_> = std::env::args().skip(1).collect();
 	let [case, checker, matching, states @ ..] = args.as_slice() else {
-		panic!("expected: <case> <check|live|threads-N|[cover|find|exhaust|bounded][-N]> <128|exact> [<states>]");
+		panic!("expected: <case> <check|live[-N]|threads-N|[cover|find|exhaust|bounded][-N]> <128|exact> [<states>]");
 	};
 	let (name, threads) = match checker.split_once('-') {
 		Some((name, n)) => (name, Some(n.parse().expect("a number of threads"))),
@@ -181,7 +183,7 @@ fn main() {
 	};
 	let search = match (name, threads) {
 		("check", None) => Search::Check,
-		("live", None) => Search::Live,
+		("live", n) => Search::Live(n),
 		("threads", Some(n)) => Search::Threads(n),
 		("cover", n) => Search::Traced(Traced::Cover, n),
 		("find", n) => Search::Traced(Traced::Find, n),

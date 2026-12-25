@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Exact, Matching, SPLIT, Small, Tables, Visited, Wide, part};
+use super::{Exact, Matching, Mint, Note, Numbered, SPLIT, Small, Tables, Visited, Wide, part};
 use crate::hash::Engine;
 
 /// A state sharing its hash with three others, which `Eq` tells apart.
@@ -58,6 +59,62 @@ fn visited_matches_a_set_by_fingerprint() {
 #[test]
 fn visited_matches_a_set_exactly() {
 	matches_a_set::<u64, Exact>();
+}
+
+#[test]
+fn numbered_matches_a_set() {
+	matches_a_set::<u64, Numbered<Wide>>();
+	matches_a_set::<Colliding, Numbered<Exact>>();
+}
+
+/// Each state keeps the first number given it, however the tables split and join, whether by
+/// fingerprint or exactly.
+#[test]
+fn numbers_stay_with_their_states() {
+	fn stay<M: From<u64>, K: Matching<M, Note = u32>>() -> Visited<M, K> {
+		let engine = Engine::detect();
+		let mut visited = Visited::<M, K>::default();
+		for (round, count) in [1, 3, 64, 1024, 7].into_iter().enumerate() {
+			let mut parts = visited.split(count);
+			for id in 0..(round as u64 + 1) * (SPLIT as u64 / 2) {
+				let state = M::from(id);
+				let probe = K::probe(engine, &state);
+				let part = &mut parts[part::<M, K>(probe, count)];
+				let known = (id < round as u64 * (SPLIT as u64 / 2)).then_some(!id as u32);
+				assert_eq!(part.find(&state, probe), known);
+				let number = if known.is_some() { 5 } else { !id as u32 };
+				assert_eq!(part.note(&state, probe, number).err(), known);
+				assert_eq!(part.find(&state, probe), Some(!id as u32));
+			}
+			visited = Visited::join(parts);
+		}
+		visited
+	}
+	stay::<u64, Numbered<Wide>>();
+	let exact = stay::<Colliding, Numbered<Exact>>();
+	let mut chunks: Vec<_> = exact.into_chunks().into_iter().flatten().collect();
+	chunks.sort_unstable_by_key(|(state, _)| state.0);
+	assert!(chunks.iter().map(|(state, _)| state.0).eq(0..5 * (SPLIT as u64 / 2)));
+	assert!(chunks.iter().all(|(state, number)| *number == !state.0 as u32));
+}
+
+/// Parts mint numbers no other does, each until it is spent.
+#[test]
+fn mints_give_each_number_once() {
+	let minted = AtomicU64::new(1);
+	let mut mints: Vec<Mint> = (0..3).map(|_| Mint::default()).collect();
+	let mut seen = HashSet::from([0]);
+	for i in 0..3_000 {
+		let mint = &mut mints[i * i % 3];
+		let number = u32::mint(mint, &minted);
+		assert_eq!(u32::mint(mint, &minted), number, "unspent");
+		u32::spend(mint);
+		assert!(seen.insert(number) && u64::from(number) < minted.load(Ordering::Relaxed));
+	}
+	// The last a `u32` holds less the one an index keeps for a niche.
+	let last = AtomicU64::new(u64::from(u32::MAX) - 256);
+	assert_eq!(u32::mint(&mut Mint::default(), &last), u32::MAX - 256);
+	assert!(std::panic::catch_unwind(|| u32::mint(&mut Mint::default(), &last)).is_err());
 }
 
 #[test]

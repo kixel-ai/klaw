@@ -35,10 +35,6 @@ Settled design choices:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Unlock .parallel().live() with parallel deterministic CSR construction](/quest/m1/engine-scaling/parallel-live.md) - provides the parallel liveness entry point and thread count
-
 ## Closes
 
 - [#99](https://github.com/kixel-ai/klaw/issues/99)
