@@ -15,9 +15,8 @@ Work in order of production impact:
 2. **Pick a mode** and call the shipped code directly (`cargo add --dev klaw`); never reimplement it. Reach `pub(super)` internals with `#[cfg(test)] #[path = "..."] mod`; prefer `#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]` on a production type over copying it.
 3. **Prove reachability** with `.cover(name, pred).check()` for every precondition a rule depends on (or `.find(...)` for one-off witnesses). Inspect each witness trace to verify it hits the real interleaving, not trivial setup. A `find` or `cover` stopped by `Exceeded` is inconclusive, not proof a goal is unreachable.
 4. **Audit** with `.audit()` on a small instance while developing and fix every panic before trusting a verdict.
-5. **Run a negative control** by breaking the code or environment on purpose and confirming the expected rule fails (`err.rule()`). A surviving mutant can mean the rule itself is too loose. Revert afterwards.
-6. **Classify counterexamples**: first verify whether an outer protocol/type/caller contract forbids the sequence (if so, gate it with `Disabled` as a named assumption and add a negative control removing it). Otherwise fix the root cause and keep the trace as a plain `#[test]` regression.
-7. **Report** verdict, bounds, assumptions, witnesses, negative controls, `.audit()` scope, and what stays unchecked.
+5. **Classify counterexamples**: first verify whether an outer protocol/type/caller contract forbids the sequence (if so, gate it with `Disabled` as a named assumption). Otherwise fix the root cause and keep the trace as a plain `#[test]` regression.
+6. **Report** verdict, bounds, assumptions, witnesses, any committed negative tests, `.audit()` scope, and what stays unchecked.
 
 ## Modes
 
@@ -57,4 +56,4 @@ Work in order of production impact:
 
 ## Report
 
-For each rule: verdict (proved in model, counterexample + regression test, or inconclusive), bounds (`distinct`, `depth`, history depth, `Exceeded` levels), assumptions (environment, fairness, symmetry, 128-bit vs `.exact()`), witnesses, negative controls, `.audit()` scope, and unchecked behavior.
+For each rule: verdict (proved in model, counterexample + regression test, or inconclusive), bounds (`distinct`, `depth`, history depth, `Exceeded` levels), assumptions (environment, fairness, symmetry, 128-bit vs `.exact()`), witnesses, any committed negative tests, `.audit()` scope, and unchecked behavior.

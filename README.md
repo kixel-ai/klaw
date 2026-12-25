@@ -15,10 +15,10 @@ Use klaw to check the most consequential implicit invariants in my
 production Rust code, following
 https://github.com/kixel-ai/klaw/blob/main/skills/klaw/SKILL.md.
 For each rule, call the shipped code from a state machine, bounded
-history, or async task-polling model, audit the model, find a witness
-that its preconditions are reachable, and confirm a deliberately
-broken variant fails. Turn each counterexample into a regression
-test. Report bounds, assumptions, and what the model leaves unchecked.
+history, or async task-polling model, audit the model, and find a
+witness that its preconditions are reachable. Turn each counterexample
+into a regression test. Report bounds, assumptions, and what the model
+leaves unchecked.
 ```
 
 ## Catch bugs your tests miss
