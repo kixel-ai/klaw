@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 use super::Engine;
+use crate::tests::{SHARDS, shards};
 
 /// Every engine this host runs.
 fn engines() -> Vec<Engine> {
@@ -270,9 +271,9 @@ fn lengths_are_told_apart() {
 /// takes a one-byte difference to a multiple of (2, 1, 1, 3) down one column, which a next block
 /// differing by just that undoes. Each input differs in a byte of the first block, maybe in
 /// the same byte of the second, and by such a column in the second or third.
-#[test]
-fn column_differences_do_not_cancel() {
-	let positions = if cfg!(miri) { 0..1 } else { 0..16 };
+fn column_differences_do_not_cancel(shard: usize) {
+	let first = shard * 16 / SHARDS;
+	let positions = first..if cfg!(miri) { first + 1 } else { first + 16 / SHARDS };
 	let steps = if cfg!(miri) { 64 } else { 1 };
 	for engine in engines() {
 		for position in positions.clone() {
@@ -305,34 +306,47 @@ fn column_differences_do_not_cancel() {
 	}
 }
 
+shards!(column_differences_do_not_cancel);
+
 /// States of small integers, as models have, collide in each 32 bits of a digest about as often
-/// as random numbers do.
-#[test]
-fn small_integers_hash_like_random_numbers() {
-	fn check<T: Hash>(engine: Engine, name: &str, state: impl Fn(u64) -> T) {
-		let count = if cfg!(miri) { 1 << 6 } else { 1 << 18 };
-		let digests: Vec<_> = (0..count).map(|i| engine.digest(&state(i))).collect();
+/// as random numbers do. `state` takes six bits of its number per counter.
+fn small_integers_hash_like_random_numbers<T: Hash>(state: impl Fn([u64; 3]) -> T) {
+	let count = if cfg!(miri) { 1 << 6 } else { 1 << 18 };
+	for engine in engines() {
+		let digests: Vec<_> = (0..count)
+			.map(|i: u64| engine.digest(&state([i & 63, i >> 6 & 63, i >> 12 & 63])))
+			.collect();
 		for part in 0..4 {
 			let words = digests
 				.iter()
 				.map(|digest| (digest[part / 2] >> (32 * (part % 2))) as u32);
 			let collisions = digests.len() - words.collect::<HashSet<_>>().len();
 			// Random numbers collide 2^18 × 2^18 / 2^33 = 8 times, give or take 2.8.
-			assert!(collisions < 28, "{name}: {collisions} collisions in part {part}");
+			assert!(collisions < 28, "{collisions} collisions in part {part}");
 		}
 	}
-	for engine in engines() {
-		// Six bits of `i` per counter.
-		let at = |i: u64, counter: u32| i >> (6 * counter) & 63;
-		check(engine, "bytes", |i| [at(i, 0) as u8, at(i, 1) as u8, at(i, 2) as u8]);
-		check(engine, "one block each", |i| [at(i, 0), 0, at(i, 1), 0, at(i, 2), 0]);
-		check(engine, "far apart", |i| {
-			let mut state = [0u64; 64];
-			(state[0], state[31], state[63]) = (at(i, 0), at(i, 1), at(i, 2));
-			state
-		});
-		check(engine, "vectors", |i| {
-			(vec![at(i, 0) as u8; at(i, 1) as usize + 1], at(i, 2))
-		});
-	}
+}
+
+#[test]
+fn small_integers_in_bytes_hash_like_random_numbers() {
+	small_integers_hash_like_random_numbers(|at| at.map(|n| n as u8));
+}
+
+#[test]
+fn small_integers_in_a_block_each_hash_like_random_numbers() {
+	small_integers_hash_like_random_numbers(|[a, b, c]| [a, 0, b, 0, c, 0]);
+}
+
+#[test]
+fn small_integers_far_apart_hash_like_random_numbers() {
+	small_integers_hash_like_random_numbers(|at| {
+		let mut state = [0u64; 64];
+		[state[0], state[31], state[63]] = at;
+		state
+	});
+}
+
+#[test]
+fn small_integers_in_vectors_hash_like_random_numbers() {
+	small_integers_hash_like_random_numbers(|[a, b, c]| (vec![a as u8; b as usize + 1], c));
 }

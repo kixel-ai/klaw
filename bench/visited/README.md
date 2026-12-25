@@ -2,7 +2,7 @@
 
 A one-thread safety search starts its visited states in one hash table. At 16,384 states it moves them into the parallel pass's 1,024-shard `Seen`, then inserts without locking. Before this change, every one-thread search built that `Seen` up front. Building and dropping its locked shards cost more than a tiny search itself, and tripled the time of the differential oracle test, which runs about 250,000 searches over graphs of at most three nodes. Large searches still grow one shard at a time, which [cut one-thread peak memory by 21% / 26%](../state-matching/README.md#parallel-safety-search) at 11 million states.
 
-`quest gate python3 bench/visited/run.py [--base REF]` (POSIX only) checks out `REF` (default `origin/main`) under `.tmp/visited/` and alternates the two trees. It times the debug oracle test through nextest and the release probes in [probe.rs](probe.rs), each probe reporting its fastest of 10 searches.
+`quest gate python3 bench/visited/run.py [--base REF]` (POSIX only) checks out `REF` (default `origin/main`) under `.tmp/visited/` and alternates the two trees. It times the debug oracle test through nextest, summing its shards run one at a time, and the release probes in [probe.rs](probe.rs), each probe reporting its fastest of 10 searches.
 
 ## Results
 

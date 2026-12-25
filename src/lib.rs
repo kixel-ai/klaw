@@ -2753,6 +2753,38 @@ mod tests {
 		}
 	}
 
+	/// How many tests [`shards!`] splits one into, so nextest runs its cases in parallel.
+	pub(crate) const SHARDS: usize = 4;
+
+	/// Runs a test on each shard under [`SHARDS`], each its own `#[test]`. The shards partition
+	/// the cases, and each asserts its share of any coverage the whole must reach.
+	macro_rules! shards {
+		($test:ident) => {
+			mod $test {
+				#[test]
+				fn shard_0() {
+					super::$test(0);
+				}
+
+				#[test]
+				fn shard_1() {
+					super::$test(1);
+				}
+
+				#[test]
+				fn shard_2() {
+					super::$test(2);
+				}
+
+				#[test]
+				fn shard_3() {
+					super::$test(3);
+				}
+			}
+		};
+	}
+	pub(crate) use shards;
+
 	/// `checker` on `threads` threads, each level spread over all of them.
 	pub(crate) fn spread<M: Machine + Send + Sync, C>(
 		checker: Checker<'_, M, Full, C>,
@@ -2782,8 +2814,7 @@ mod tests {
 
 	/// Random graphs, rules, goals, and bounds: on 1 to 8 threads, each level spread over all
 	/// of them, `check` and `find` report exactly what one thread does.
-	#[test]
-	fn threads_report_what_one_thread_does() {
+	fn threads_report_what_one_thread_does(shard: usize) {
 		let mut seed = 0x9e37_79b9_7f4a_7c15u64;
 		let mut next = move |bound: u64| {
 			seed ^= seed << 13;
@@ -2792,7 +2823,7 @@ mod tests {
 			seed % bound
 		};
 		let mut seen = HashMap::<String, usize>::new();
-		for _ in 0..800 {
+		for round in 0..800 {
 			let nodes = 1 + next(48);
 			let edges = (0..next(2 * nodes))
 				.map(|_| (next(nodes) as u8, next(nodes) as u8))
@@ -2816,6 +2847,10 @@ mod tests {
 				replay: None,
 			};
 			let goal = next(nodes) as u8;
+			// Each shard draws every round, so the shards together run the same ones.
+			if round % SHARDS != shard {
+				continue;
+			}
 			let at = move |net: &Net| net.at == goal;
 			// The first edge into the node may be missed, but any later one counts too.
 			let into = move |_: &Net, edge: &usize, net: &Net| net.at == goal && edge.is_multiple_of(2);
@@ -2864,9 +2899,11 @@ mod tests {
 			"found",
 			"none",
 		] {
-			assert!(seen.get(kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
+			assert!(seen.get(kind).is_some_and(|&n| n >= 20 / SHARDS), "{kind}: {seen:?}");
 		}
 	}
+
+	shards!(threads_report_what_one_thread_does);
 
 	/// Four counters, each stepped up to `cap` or reset, the invariant broken where they sum to
 	/// `broken`.

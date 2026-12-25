@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::*;
+use crate::tests::{SHARDS, shards};
 use crate::{Bound, Machine, Step, Uncovered, checker};
 
 type Broken = Violation<Vec<u8>>;
@@ -868,10 +869,9 @@ fn on<H: History>(search: Histories<H>, threads: usize) -> Threaded<H> {
 
 /// Every small drawn model at every depth up to four: on any count of threads, `check` returns
 /// exactly what one thread does and, where that is a pass, evaluates exactly the same.
-#[test]
-fn threads_match_the_serial_search() {
+fn threads_match_the_serial_search(shard: usize) {
 	let mut seen = BTreeMap::<String, usize>::new();
-	for seed in 0..SEEDS {
+	for seed in (0..SEEDS).skip(shard).step_by(SHARDS) {
 		for depth in 0..=4 {
 			let (one, one_log) = check(Tiny { seed }, depth);
 			*seen.entry(kind(&one)).or_default() += 1;
@@ -919,9 +919,11 @@ fn threads_match_the_serial_search() {
 	for kind in [
 		"pass", "Bad", "Odd", "Deadlock", "Stuck", "bounded", "exceeded", "broken",
 	] {
-		assert!(seen.get(kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
+		assert!(seen.get(kind).is_some_and(|&n| n >= 20 / SHARDS), "{kind}: {seen:?}");
 	}
 }
+
+shards!(threads_match_the_serial_search);
 
 /// Eight events, few of them refused and fewer still breaking a rule, so a level holds hundreds
 /// of histories and each thread claims several at once.
@@ -1192,13 +1194,17 @@ fn play(
 /// Two faults of every kind at histories of one or two events, in either order: whichever one
 /// thread reports, or panics at, so do several, whether auditing or not. A broken child yields to
 /// a shorter history's quiet rule before or after it, but not to a panic one thread never reaches.
-#[test]
-fn threads_match_the_serial_search_past_faults() {
+fn threads_match_the_serial_search_past_faults(shard: usize) {
 	const AT: [&[u8]; 5] = [&[0], &[1], &[0, 1], &[1, 0], &[2, 1]];
 	let mut seen = BTreeMap::<String, usize>::new();
 	for (i, first) in AT.iter().enumerate() {
 		for second in &AT[i + 1..] {
-			for (a, b) in FAULTS.iter().flat_map(|a| FAULTS.iter().map(move |b| (*a, *b))) {
+			for (a, b) in (0..FAULTS.len()).flat_map(|a| (0..FAULTS.len()).map(move |b| (a, b))) {
+				// Every fault comes first and second in every shard.
+				if (a + b) % SHARDS != shard {
+					continue;
+				}
+				let (a, b) = (FAULTS[a], FAULTS[b]);
 				let faults = [(*first, a), (*second, b)];
 				for (max_depth, audit) in [(3, false), (3, true), (2, false)] {
 					let flickers = |fault| FAULTS[9..].contains(&fault);
@@ -1255,6 +1261,8 @@ fn threads_match_the_serial_search_past_faults() {
 		assert!(seen.keys().any(mismatch), "{audit}: {seen:?}");
 	}
 }
+
+shards!(threads_match_the_serial_search_past_faults);
 
 /// One thread extends `[0]` and `[2]` and the other `[1]`, finishing after both, so in whatever
 /// order their work is joined it is out of order: the first history still wins.

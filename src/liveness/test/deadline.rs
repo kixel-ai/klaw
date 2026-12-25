@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use super::*;
+use crate::tests::{SHARDS, shards};
 use crate::{Graph, Report};
 
 /// Every path reaches `target`, a node set, in at most `steps` steps from a node in `from`, or
@@ -125,12 +126,15 @@ fn paths(spec: &Spec, most: usize) -> Vec<Vec<u8>> {
 }
 
 /// Every graph of up to three nodes, stutters included, with every `from`, target and bound.
-#[test]
-fn matches_every_path_on_every_small_graph() {
+fn matches_every_path_on_every_small_graph(shard: usize) {
 	let (mut missed, mut cases) = (0, 0);
 	for nodes in 1..=3u8 {
 		let sets = 1u64 << nodes;
 		for edges in 0..1u64 << (nodes * nodes) {
+			// An even share of the 512 graphs of three nodes, with every smaller graph in the first.
+			if edges as usize / (512 / SHARDS) != shard {
+				continue;
+			}
 			let steps: Vec<WalkStep> = (0..nodes * nodes)
 				.filter(|&e| has(edges, e))
 				.map(|e| (e / nodes, e % nodes, N))
@@ -163,6 +167,8 @@ fn matches_every_path_on_every_small_graph() {
 	}
 	assert!((cases / 4..cases * 3 / 4).contains(&missed), "{missed} of {cases}");
 }
+
+shards!(matches_every_path_on_every_small_graph);
 
 fn steps(next: &mut impl FnMut(u64) -> u64, nodes: u8, most: u64) -> Vec<WalkStep> {
 	(0..next(most))

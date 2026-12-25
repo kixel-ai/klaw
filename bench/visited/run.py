@@ -75,11 +75,12 @@ def main():
 	for _ in range(args.trials):
 		# Alternate sides so drifting host load hits both alike.
 		for side, tree in trees.items():
-			out, _ = run("cargo", "nextest", "run", "--locked", ORACLE, "--", "--exact", cwd=tree)
-			passed = re.search(r"PASS \[\s*([\d.]+)s\]", out)
-			if passed is None:
+			# One at a time, summed, so a tree that splits the test into shards compares with one that does not.
+			out, _ = run("cargo", "nextest", "run", "--locked", "--test-threads=1", ORACLE, cwd=tree)
+			passed = re.findall(r"PASS \[\s*([\d.]+)s\]", out)
+			if not passed:
 				sys.exit(f"no PASS line in nextest's output:\n{out}")
-			samples.setdefault(("oracle (debug)", side), []).append((float(passed[1]), 0))
+			samples.setdefault(("oracle (debug)", side), []).append((sum(map(float, passed)), 0))
 			for mode, side_len in PROBES:
 				out, rss = run(str(binaries[side]), mode, str(side_len), cwd=ROOT)
 				name = f"{mode} {side_len}^3 (release)"

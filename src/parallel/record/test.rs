@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
-use crate::tests::spread;
+use crate::tests::{SHARDS, shards, spread};
 use crate::{Checker, Disabled, Error, Exceeded, Machine, Report, Step, Trace, checker};
 
 /// A walk along a random graph, told apart by node alone.
@@ -244,8 +244,7 @@ fn maze(next: &mut impl FnMut(u64) -> u64, nodes: u64, degree: u64, faults: u64)
 /// Random graphs that break rules and panic, several at once and often in one level, under
 /// random bounds: on 1 to 8 threads every search ends as on one, by the same verdict, bound,
 /// counts, witnesses, or panic, naming the same events.
-#[test]
-fn every_end_is_one_threads() {
+fn every_end_is_one_threads(shard: usize) {
 	let rounds = if cfg!(miri) { 4 } else { 1_500 };
 	let mut seen = HashMap::<String, usize>::new();
 	let mut next = random(0x9e37_79b9_7f4a_7c15);
@@ -257,6 +256,7 @@ fn every_end_is_one_threads() {
 		let depth = (next(3) == 0).then(|| next(6) as usize);
 		let goal = next(nodes) as u32;
 		let exact = next(2) == 0;
+		let canonical = next(2) != 0;
 		let one = || -> Checker<'_, Maze> {
 			let mut one = checker(init.clone());
 			one.fingerprint = !exact;
@@ -268,19 +268,11 @@ fn every_end_is_one_threads() {
 			maze.at
 		};
 		let threads = 1 + round % 8;
-		let (expected, got) = if next(2) == 0 {
-			(searches!(one(), goal), searches!(spread(one(), threads), goal))
+		let expected = if canonical {
+			searches!(one().canonical(key), goal)
 		} else {
-			(
-				searches!(one().canonical(key), goal),
-				searches!(spread(one().canonical(key), threads), goal),
-			)
+			searches!(one(), goal)
 		};
-		assert_eq!(
-			got, expected,
-			"{threads} threads, goal {goal}, {states:?} {depth:?}, {:?}",
-			init.spec
-		);
 		for end in &expected {
 			let kind: Vec<_> = end.split([' ', '(']).take(3).collect();
 			let kind = if kind[0] == "panic" {
@@ -290,6 +282,21 @@ fn every_end_is_one_threads() {
 			};
 			*seen.entry(kind).or_default() += 1;
 		}
+		// Every shard tallies every round, and runs only its own on several threads. A shard's
+		// rounds come in eights, so each covers every count of threads.
+		if round / 8 % SHARDS != shard {
+			continue;
+		}
+		let got = if canonical {
+			searches!(spread(one().canonical(key), threads), goal)
+		} else {
+			searches!(spread(one(), threads), goal)
+		};
+		assert_eq!(
+			got, expected,
+			"{threads} threads, goal {goal}, {states:?} {depth:?}, {:?}",
+			init.spec
+		);
 	}
 	if cfg!(miri) {
 		return;
@@ -315,6 +322,8 @@ fn every_end_is_one_threads() {
 		assert!(seen.get(kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
 	}
 }
+
+shards!(every_end_is_one_threads);
 
 /// One thread asks a goal nothing once it holds, so it passes though the goal would panic on a
 /// later state of the level, whichever of the two several threads ask first.
@@ -349,9 +358,8 @@ fn a_goal_reached_first_hides_its_later_panic() {
 }
 
 /// Levels wide enough to fill bins and share out new states, stopped partway by a bound, a goal,
-/// or a rule.
-#[test]
-fn wide_levels_keep_one_threads_order() {
+/// or a rule: a shard for each rule, with a bound on the states where `bounded`.
+fn wide_levels(shard: usize, bounded: bool) {
 	let mut next = random(0x6a09_e667_f3bc_c908);
 	for (nodes, degree) in [(3_000, 6), (20_000, 12)] {
 		let nodes = if cfg!(miri) { 200 } else { nodes };
@@ -360,35 +368,51 @@ fn wide_levels_keep_one_threads_order() {
 		let spec = Arc::get_mut(&mut init.spec).unwrap();
 		spec.edges[0] = (1..=degree).map(|to| Some(to as u32)).collect();
 		let goal = next(nodes) as u32;
-		for fault in [
+		let stops: [_; SHARDS] = [
 			None,
 			Some(Fault::Invariant),
 			Some(Fault::Quiet),
 			Some(Fault::InInvariant),
-		] {
+		];
+		for (index, fault) in stops.into_iter().enumerate() {
 			let faults = fault.into_iter().flat_map(|fault| (0..3).map(move |_| fault));
 			let faults = faults
 				.map(|fault| (fault, nodes as u32 / 2 + next(nodes / 2) as u32))
 				.collect();
+			// Drawn for every shard, so each graph is the same in all of them.
+			if index != shard {
+				continue;
+			}
 			Arc::get_mut(&mut init.spec).unwrap().faults = faults;
-			for states in [None, Some(nodes as usize / 3)] {
-				let one = || -> Checker<'_, Maze> {
-					let mut one = checker(init.clone());
-					one.bounds.states = states;
-					one
-				};
-				let expected = searches!(one(), goal);
-				for threads in [1, 2, 7, 16] {
-					let got = searches!(spread(one(), threads), goal);
-					assert!(
-						got == expected,
-						"{nodes} nodes, {threads} threads, {fault:?}, {states:?}"
-					);
-				}
+			let states = bounded.then_some(nodes as usize / 3);
+			let one = || -> Checker<'_, Maze> {
+				let mut one = checker(init.clone());
+				one.bounds.states = states;
+				one
+			};
+			let expected = searches!(one(), goal);
+			for threads in [1, 2, 7, 16] {
+				let got = searches!(spread(one(), threads), goal);
+				assert!(
+					got == expected,
+					"{nodes} nodes, {threads} threads, {fault:?}, {states:?}"
+				);
 			}
 		}
 	}
 }
+
+fn wide_levels_keep_one_threads_order(shard: usize) {
+	wide_levels(shard, false);
+}
+
+shards!(wide_levels_keep_one_threads_order);
+
+fn wide_levels_past_a_bound_keep_one_threads_order(shard: usize) {
+	wide_levels(shard, true);
+}
+
+shards!(wide_levels_past_a_bound_keep_one_threads_order);
 
 /// A search past the state bound reports one thread's counts, its longest queue included.
 #[test]

@@ -2,6 +2,7 @@
 
 use super::recover::steps;
 use super::*;
+use crate::tests::{SHARDS, shards};
 use crate::{Graph, Report};
 
 /// A rule over node sets, in the order its constructor takes them.
@@ -120,8 +121,7 @@ pub(super) fn agrees(init: &Walk, rule: Rule, result: Result<Report<'_, Walk>, E
 }
 
 /// Every graph of up to three nodes, stutters included, with every rule.
-#[test]
-fn matches_a_monitor_on_every_small_graph() {
+fn matches_a_monitor_on_every_small_graph(shard: usize) {
 	let (mut broken, mut cases) = (0, 0);
 	for nodes in 1..=3u8 {
 		let all = 1u64 << nodes;
@@ -133,6 +133,10 @@ fn matches_a_monitor_on_every_small_graph() {
 			})
 			.collect();
 		for edges in 0..1u64 << (nodes * nodes) {
+			// An even share of the 512 graphs of three nodes, with every smaller graph in the first.
+			if edges as usize / (512 / SHARDS) != shard {
+				continue;
+			}
 			let steps: Vec<WalkStep> = (0..nodes * nodes)
 				.filter(|&e| has(edges, e))
 				.map(|e| (e / nodes, e % nodes, N))
@@ -147,6 +151,8 @@ fn matches_a_monitor_on_every_small_graph() {
 	}
 	assert!((cases / 4..cases * 3 / 4).contains(&broken), "{broken} of {cases}");
 }
+
+shards!(matches_a_monitor_on_every_small_graph);
 
 /// Larger graphs, each way to match states, audited or not, with and without fairness.
 #[test]

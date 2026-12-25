@@ -54,5 +54,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Shard slow differential tests and bound multi-thread concurrency in nextest](/quest/m0/shard-slow-tests-and-nextest.md) - cuts `test` runtime after `doctest` and lock contention are removed from the critical path
 - [Move public-API test suites to tests/*.rs and split src/lib.rs into internal modules](/quest/m1/split-lib-and-integration-tests.md) - cuts `test` compile time in parallel with these workflow speedups

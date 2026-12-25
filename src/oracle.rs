@@ -7,7 +7,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::tests::spread;
+use crate::tests::{SHARDS, shards, spread};
 use crate::{
 	Bound, Counterexample, Disabled, Error, Exceeded, Fair, Fairness, Machine, Property, Report, Stats, Step, Trace,
 	checker,
@@ -696,27 +696,30 @@ enum Shape {
 	Idling,
 }
 
-// One test for each shape, so that they run at once.
+// Tests for each shape, so that they run at once.
 
-#[test]
-fn safety_verdicts_match_tiny_graphs() {
-	safety_verdicts(Shape::Plain);
+fn safety_verdicts_match_tiny_graphs(shard: usize) {
+	safety_verdicts(Shape::Plain, shard);
 }
 
-#[test]
-fn canonical_verdicts_match_tiny_graphs() {
-	safety_verdicts(Shape::Mirrored);
+shards!(safety_verdicts_match_tiny_graphs);
+
+fn canonical_verdicts_match_tiny_graphs(shard: usize) {
+	safety_verdicts(Shape::Mirrored, shard);
 }
 
-#[test]
-fn quotient_verdicts_match_tiny_graphs() {
-	safety_verdicts(Shape::Idling);
+shards!(canonical_verdicts_match_tiny_graphs);
+
+fn quotient_verdicts_match_tiny_graphs(shard: usize) {
+	safety_verdicts(Shape::Idling, shard);
 }
+
+shards!(quotient_verdicts_match_tiny_graphs);
 
 /// Every small graph with drawn rules, goals, and bounds: `check` and `find`, on one thread and
 /// on several each spreading a level over all of them, by fingerprint and exactly, report what
 /// the graph's breadth-first order says they must, however many copies of it a key merges.
-fn safety_verdicts(shape: Shape) {
+fn safety_verdicts(shape: Shape, shard: usize) {
 	let mut seed = 0x6a09_e667_f3bc_c908u64;
 	let mut next = move |bound: u64| {
 		seed ^= seed << 13;
@@ -727,7 +730,7 @@ fn safety_verdicts(shape: Shape) {
 	let mut seen = HashMap::<String, usize>::new();
 	// Passes that a key makes shorter, and those that count an idle step.
 	let (mut merged, mut idled) = (0, 0);
-	for edges in edge_lists() {
+	for (index, edges) in edge_lists().into_iter().enumerate() {
 		for _ in 0..VARIANTS {
 			let mut mask = |one_in: u64| {
 				(0..NODES)
@@ -796,6 +799,10 @@ fn safety_verdicts(shape: Shape) {
 				merged += usize::from(whole.distinct > stats.distinct);
 				let steps = order.nodes.iter().map(|&node| graph.out(node).count()).sum();
 				idled += usize::from(stats.generated > steps);
+			}
+			// Every shard draws and tallies every graph, and compares only its own.
+			if index % SHARDS != shard {
+				continue;
 			}
 			for exact in [false, true] {
 				let one = || {
@@ -883,11 +890,10 @@ fn graph_context(graph: &Graph) -> String {
 /// Every small graph: a passing check or liveness run with goals of every kind, on one thread
 /// and several, by fingerprint, exactly, and by a key, replays each goal's first shortest
 /// witness in offer order, or names every goal missed and how far the rest are.
-#[test]
-fn coverage_matches_offer_order() {
+fn coverage_matches_offer_order(shard: usize) {
 	let (mut covered, mut uncovered, mut revisits) = (0, 0, 0);
 	let mut threaded = [0; 4];
-	for (index, edges) in edge_lists().into_iter().enumerate() {
+	for (index, edges) in edge_lists().into_iter().enumerate().skip(shard).step_by(SHARDS) {
 		// Vary how states are matched, which edges lead between the copies a key merges, and which
 		// goals several threads cover, from graph to graph: running every combination on every
 		// graph would mostly repeat itself.
@@ -1018,9 +1024,12 @@ fn coverage_matches_offer_order() {
 			}
 		}
 	}
-	assert!(threaded.iter().all(|&n| n > 1_000), "{threaded:?}");
+	let least = 1_000 / SHARDS;
+	assert!(threaded.iter().all(|&n| n > least), "{threaded:?}");
 	assert!(
-		covered > 1_000 && uncovered > 1_000 && revisits > 1_000,
+		covered > least && uncovered > least && revisits > least,
 		"{covered} {uncovered} {revisits}"
 	);
 }
+
+shards!(coverage_matches_offer_order);
