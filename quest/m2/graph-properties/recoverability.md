@@ -31,4 +31,8 @@ Implementation:
    - Tests covering `live` interop (mixed fair + recoverability properties in one pass), `.cover()`, `.exact()`, `.audit()`, `Exceeded` bounds, empty `from`/`target` sets, and `compile_fail` doctests for passing `eventually` to `.properties()` and combining `.parallel()`/`.canonical()` with `.properties()`.
 5. **Docs**: Document `Checker::properties`, `Graph`, `Liveness`, and the recoverability constructors in `src/lib.rs` and `skills/klaw/SKILL.md`.
 
-Public API: additive (`Graph`, `Liveness`, `Property<M, F = Liveness>` with default preserving `Property<M>`, `From<Property<M, Graph>> for Property<M, Liveness>`, `Checker::properties`, and four `Property` constructors). Wire: none.
+Public API: additive (`Graph`, `Liveness`, `Property<'a, M, F = Liveness>` with default preserving `Property<'a, M>`, `From<Property<'a, M, Graph>> for Property<'a, M, Liveness>`, `Checker::properties`, and four `Property` constructors). Wire: none.
+
+## Related
+
+- [Document, polish, and release klaw 0.7.0](/quest/m1/v0.7/README.md) - builds on the `0.7.0` unified `Machine`, `Checker<'a, M>`, lazy `Report`, `Property<'a, M>`, and boxed `Error` shapes

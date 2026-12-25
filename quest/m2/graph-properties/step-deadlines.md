@@ -31,4 +31,4 @@ Public API: additive (`Property::eventually_within`, `Property::leads_to_within`
 
 ## Required
 
-- [Add Fair-free graph properties and branching-time recoverability](/quest/m1/graph-properties/recoverability.md) - introduces `Property<M, Graph>` and `Checker::properties`
+- [Add Fair-free graph properties and branching-time recoverability](/quest/m2/graph-properties/recoverability.md) - introduces `Property<M, Graph>` and `Checker::properties`
