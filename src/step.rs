@@ -8,7 +8,8 @@ use crate::{Disabled, Machine, Stats};
 /// What one [`Machine::step`] does: the next state, the rules it breaks, and the outputs it emits.
 ///
 /// A step that accepts its event without calling [`mutate`](Step::mutate) or
-/// [`replace`](Step::replace) stays in the state it left, at the cost of no clone.
+/// [`replace`](Step::replace) stays in the state it left, at the cost of no clone. The event was
+/// still enabled, so the state is not [quiet](Machine::quiet), though no property counts it a step.
 ///
 /// Only klaw makes one, so nothing else can call [`Machine::step`]. Put what a step shares with
 /// production code or a hand-written test in an inherent method that `step` calls.

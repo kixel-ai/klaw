@@ -1,5 +1,8 @@
 //! Searches matching by a quotient key against the unreduced graph's brute force.
 
+use super::deadline::Deadline;
+use super::past::Rule;
+use super::recover::Reach;
 use super::*;
 use crate::{Quotient, Report};
 
@@ -341,6 +344,115 @@ fn audits_accept_exactly_the_sound_quotients() {
 		"{broken} of {cases} broken"
 	);
 	assert!(shorter < broken, "{shorter} of {broken} shorter");
+}
+
+/// A property of each kind a `live` search takes.
+#[derive(Clone, Copy, Debug)]
+enum Mixed {
+	/// The one a [`Copies`] holds.
+	Fair,
+	Past(Rule),
+	Deadline(Deadline),
+	Recover(Reach),
+}
+
+/// A fair, a past, a deadline and a recoverability property in one search of a random lift, in
+/// any order: the first the whole graph breaks is reported, by a counterexample as short as the
+/// whole graph's, which replays there.
+#[test]
+fn mixed_properties_match_the_whole_graph() {
+	const NAMES: [&str; 4] = ["0", "1", "2", "3"];
+	let mut next = random(0x1f83_d9ab_fb41_bd6b);
+	// How often each kind is the first broken, then how often none is.
+	let mut first = [0; 5];
+	// How often a property after the first is the first broken.
+	let mut later = 0;
+	for _ in 0..4_000 {
+		let (nodes, copies) = [(1, 2), (2, 2), (2, 3), (3, 2), (4, 2)][next(5) as usize];
+		let total = nodes * copies;
+		let edges = edges(&mut next, nodes, copies);
+		let prop = match next(2) {
+			0 => Prop::random(&mut next, nodes),
+			_ => Prop::Settles(u64::MAX),
+		};
+		let lifted = lift(nodes, copies, &edges, prop);
+		let init = &lifted.init;
+		let paths = recover::all_pairs(&init.spec);
+		let over = |set| spread(set, total, &lifted.key);
+
+		let small = Deadline::random(&mut next, nodes);
+		let reach = recover::reach(&mut next, nodes);
+		let mut mixed = [
+			Mixed::Fair,
+			Mixed::Past(Rule::random(&mut next, nodes).map(over)),
+			Mixed::Deadline(Deadline {
+				from: small.from.map(over),
+				target: over(small.target),
+				..small
+			}),
+			Mixed::Recover(Reach {
+				from: over(reach.from),
+				target: over(reach.target),
+				..reach
+			}),
+		];
+		for i in (1..mixed.len()).rev() {
+			mixed.swap(i, next(i as u64 + 1) as usize);
+		}
+		let properties: Vec<Property<'_, Walk>> = mixed
+			.iter()
+			.zip(NAMES)
+			.map(|(kind, name)| match kind {
+				Mixed::Fair => lifted.prop.named(name),
+				Mixed::Past(rule) => rule.property(name),
+				Mixed::Deadline(deadline) => deadline.named(name),
+				Mixed::Recover(reach) => reach.property(name, total),
+			})
+			.collect();
+		let fair = oracle(&init.spec, lifted.prop);
+		let expected = mixed.iter().position(|kind| match kind {
+			Mixed::Fair => fair.is_some(),
+			Mixed::Past(rule) => rule.shortest(&init.spec).is_some(),
+			Mixed::Deadline(deadline) => deadline.counted(&init.spec).is_some(),
+			Mixed::Recover(reach) => recover::nearest(&paths, reach.wedged(&paths)).is_some(),
+		});
+		later += usize::from(expected.is_some_and(|i| i > 0));
+		first[expected.map_or(4, |i| match mixed[i] {
+			Mixed::Fair => 0,
+			Mixed::Past(_) => 1,
+			Mixed::Deadline(_) => 2,
+			Mixed::Recover(_) => 3,
+		})] += 1;
+
+		for checker in [
+			lifted.checker(),
+			lifted.checker().fingerprint(),
+			lifted.checker().audit(),
+			lifted.checker().fingerprint().audit(),
+		] {
+			let result = checker.live(&properties);
+			let rule = result.as_ref().err().and_then(Error::rule);
+			assert_eq!(rule, expected.map(|i| NAMES[i]), "{mixed:?} on {:?}", init.spec.steps);
+			let Some(i) = expected else {
+				assert!(result.is_ok(), "{mixed:?} on {:?}", init.spec.steps);
+				continue;
+			};
+			match mixed[i] {
+				Mixed::Fair => {
+					let violation = violation(result);
+					assert_eq!(Some(violation.trace().events.len()), fair);
+					lifted.validate(violation);
+				}
+				Mixed::Past(rule) => drop(past::agrees(init, rule, result)),
+				Mixed::Deadline(deadline) => {
+					deadline::agrees(init, deadline, deadline.counted(&init.spec), result);
+				}
+				Mixed::Recover(reach) => drop(recover::agrees(init, &paths, reach.wedged(&paths), result)),
+			}
+		}
+	}
+	assert!(first.iter().all(|&n| n >= 200), "{first:?}");
+	assert!(later >= 1_000, "{later}");
 }
 
 #[test]

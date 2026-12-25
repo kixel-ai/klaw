@@ -42,5 +42,4 @@ Public API: none (all public types, traits, functions, and re-exports remain at 
 ## Related
 
 - [Shard slow differential tests and bound multi-thread concurrency in nextest](/quest/m0/shard-slow-tests-and-nextest.md) - pairs faster test execution with faster parallel compilation
-- [Harden TCB, Eq/Hash & canonical audits, and in-process differential oracles](/quest/m0/tcb-audit-hardening.md) - touches `src/lib.rs` and `src/liveness/test/quotient.rs`
 - [Unlock .parallel().live() with parallel deterministic CSR construction](/quest/m1/engine-scaling/parallel-live.md) - touches `src/lib.rs` and `src/liveness/test.rs`

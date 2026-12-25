@@ -39,4 +39,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Support overlapping and next-state fairness in Fair::fairness](/quest/m1/v0.7/overlapping-fairness.md) - once landed, extend the generator to also emit overlapping `WF(Next) /\ SF(A)` fairness formulas
-- [Harden TCB, Eq/Hash & canonical audits, and in-process differential oracles](/quest/m0/tcb-audit-hardening.md) - sibling in-process differential oracle work

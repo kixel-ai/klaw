@@ -1048,3 +1048,14 @@ fn threads_share_a_property_whatever_its_machine() {
 	shared(&Property::steps_settle("Steps", |a: &Walk, b| a.at == b.at));
 	shared(&Property::<Walk, Graph>::recoverable("Graph", |w| w.at == 0));
 }
+
+#[test]
+fn a_stem_reaches_the_longest_an_id_holds() {
+	assert_eq!(lasso::farther(Id::new(u32::MAX - 2)).get(), u32::MAX - 1);
+}
+
+#[test]
+#[should_panic(expected = "a stem would take 2^32 - 1 steps or more")]
+fn a_longer_stem_panics() {
+	lasso::farther(Id::new(u32::MAX - 1));
+}

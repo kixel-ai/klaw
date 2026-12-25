@@ -815,3 +815,260 @@ fn bounds_never_fail_a_sound_quotient() {
 		(2, 1)
 	);
 }
+
+/// What a [`Tagged`] walk does with a tag its `Hash` or its key reads but its `Eq` skips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tag {
+	/// 0 steps back to itself, tagged anew.
+	Back,
+	/// 0 leads to 1, and by way of 2 to 1 tagged anew.
+	Apart,
+	/// 0 leads to 1, tagged at random.
+	Random,
+}
+
+/// A walk whose equal states, by `at` alone, may feed `Hash` different tags.
+#[derive(Clone, Debug)]
+struct Tagged {
+	at: u8,
+	tag: u8,
+	/// Whether `Hash` skips the tag too.
+	skips: bool,
+	how: Tag,
+}
+
+impl Tagged {
+	fn new(how: Tag, skips: bool) -> Self {
+		Self {
+			at: 0,
+			tag: 0,
+			skips,
+			how,
+		}
+	}
+}
+
+impl PartialEq for Tagged {
+	fn eq(&self, other: &Self) -> bool {
+		self.at == other.at
+	}
+}
+
+impl Eq for Tagged {}
+
+impl Hash for Tagged {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.at.hash(state);
+		if !self.skips {
+			self.tag.hash(state);
+		}
+	}
+}
+
+impl Machine for Tagged {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		out.extend([0, 1, 2]);
+	}
+
+	fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let tag = match (self.how, self.at, to) {
+			(Tag::Back, 0, 0) if self.tag < 3 => self.tag + 1,
+			(Tag::Apart, 0, 1 | 2) => 0,
+			(Tag::Apart, 2, 1) => 1,
+			(Tag::Random, 0, 1) => u8::from(flip()),
+			_ => return Err(Disabled),
+		};
+		let next = cx.mutate();
+		(next.at, next.tag) = (to, tag);
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+impl Fair for Tagged {
+	type Class = ();
+
+	fn fairness(&self, _: &u8) -> Fairness {
+		Fairness::Unfair
+	}
+}
+
+#[test]
+fn equal_states_must_hash_alike() {
+	let holds = || [Property::settles("holds", |_: &Tagged| true)];
+	for (how, message) in [
+		(
+			Tag::Back,
+			"step for 0 after [] led back to an equal state of unequal `Hash`",
+		),
+		(Tag::Apart, "equal states of unequal `Hash` after [1] and [2, 1]"),
+		(
+			Tag::Random,
+			"step for 1 after [] produced equal states of unequal `Hash`",
+		),
+	] {
+		for fingerprint in [false, true] {
+			let run = |skips| {
+				let run = checker(Tagged::new(how, skips));
+				if fingerprint { run.fingerprint() } else { run }
+			};
+			rejects(message, || drop(run(false).audit().check()));
+			rejects(message, || drop(run(false).audit().live(&holds())));
+			rejects(message, || drop(run(false).audit().find(|_| false)));
+			// Skipping what `Eq` skips is sound.
+			run(true).audit().check().unwrap();
+			run(true).audit().live(&holds()).unwrap();
+		}
+	}
+}
+
+/// Unaudited, a liveness search would take a step back into an equal state for progress.
+#[test]
+fn live_refuses_a_stutter_told_apart() {
+	// Every state is at 0, so no step settles or fails to: told apart, a fake edge would.
+	let still = || [Property::steps_settle("still", |_: &Tagged, _| false)];
+	let told_apart = "led back to an equal state that was told apart";
+	for fingerprint in [false, true] {
+		let run = |skips| {
+			let run = checker(Tagged::new(Tag::Back, skips));
+			if fingerprint { run.fingerprint() } else { run }
+		};
+		rejects(told_apart, || drop(run(false).live(&still())));
+		// A key may tell equal states apart too.
+		rejects(told_apart, || drop(run(true).quotient(|t| t.tag).live(&still())));
+		run(true).live(&still()).unwrap();
+	}
+	rejects("led back to an equal state of an unequal quotient key", || {
+		drop(
+			checker(Tagged::new(Tag::Back, true))
+				.quotient(|t| t.tag)
+				.audit()
+				.check(),
+		);
+	});
+}
+
+#[test]
+fn equal_keys_must_hash_alike() {
+	let key = |at, tag| Tagged {
+		at,
+		tag,
+		..Tagged::new(Tag::Apart, false)
+	};
+	let run = || checker(Tagged::new(Tag::Apart, true));
+	for (message, keyed) in [
+		// 0 and 2 share a key, a step apart, and 1 has another.
+		(
+			"step for 2 after [] led to an equal canonical key of unequal `Hash`",
+			(|at| (at % 2, at)) as fn(u8) -> (u8, u8),
+		),
+		// 1 and 2 share a key, with no step between them that the audit takes first.
+		(
+			"canonical returned equal keys of unequal `Hash` after [1] and [2]",
+			|at| (at.min(1), at),
+		),
+	] {
+		rejects(message, || {
+			let keyed = |t: &Tagged| {
+				let (at, tag) = keyed(t.at);
+				key(at, tag)
+			};
+			drop(run().canonical(keyed).audit().check());
+		});
+	}
+	rejects("canonical returned equal keys of unequal `Hash`", || {
+		drop(run().canonical(|t| key(t.at, u8::from(flip()))).audit().check());
+	});
+}
+
+/// 0 forks into 1 and 2, which share a key but not how many events they take or refuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Uneven {
+	/// Each takes three steps into the same two states, but 1 takes two into 3 and 2 two into 4.
+	Steps,
+	/// 2 is offered an event that it refuses.
+	Refusals,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Lopsided(u8, Uneven);
+
+impl Machine for Lopsided {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		out.extend([0, 1, 2]);
+		if self.1 == Uneven::Refusals && self.0 == 2 {
+			out.push(9);
+		}
+	}
+
+	fn step(&self, event: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0 = match (self.0, event) {
+			(_, 9) => return Err(Disabled),
+			(0, 0 | 1) => event + 1,
+			(1, 0 | 1) | (2, 0) => 3,
+			(1, 2) | (2, 2) => 4,
+			(2, 1) if self.1 == Uneven::Steps => 4,
+			(2, 1) => 3,
+			_ => return Err(Disabled),
+		};
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+/// A symmetry keeps how many events each state takes and refuses, so that every search counts
+/// alike, where a bisimulation need not.
+#[test]
+fn canonical_keys_count_steps_and_refusals() {
+	for uneven in [Uneven::Steps, Uneven::Refusals] {
+		let run = || checker(Lopsided(0, uneven));
+		let key = |s: &Lopsided| if s.0 == 2 { 1 } else { s.0 };
+		run().canonical(key).check().unwrap();
+		rejects("canonical key 1 disagrees after [0] and [1]", || {
+			drop(run().canonical(key).audit().check());
+		});
+		run().quotient(key).audit().check().unwrap();
+	}
+}
+
+/// Refuses its second event after breaking a rule.
+struct Impure;
+
+impl History for Impure {
+	type Event = ();
+	type Observation = ();
+
+	fn events(&self, _: &[()], (): &(), out: &mut Vec<()>) {
+		out.push(());
+	}
+
+	fn replay(&self, history: &[()], cx: &mut ReplayCx) -> Result<(), Disabled> {
+		cx.require(history.len() < 2, "impure");
+		if history.len() < 2 { Ok(()) } else { Err(Disabled) }
+	}
+}
+
+/// `find` ignores the rules, but not a refusal that broke one.
+#[test]
+fn refused_histories_break_no_rule() {
+	let refused = "`replay` refused [(), ()] but broke rule \"impure\"";
+	for audit in [false, true] {
+		let run = || {
+			let run = history(Impure).max_depth(3);
+			if audit { run.audit() } else { run }
+		};
+		rejects(refused, || drop(run().check()));
+		rejects(refused, || drop(run().find(|_, ()| false)));
+		rejects(refused, || drop(run().find_quiet(|_, ()| false)));
+	}
+}

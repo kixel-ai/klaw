@@ -136,20 +136,16 @@ pub trait History {
 
 /// What one [`replay`](History::replay) reports beside its observation: the first rule it broke.
 ///
-/// [`Histories::find`] ignores rules, so its replays record none. A
-/// [default](ReplayCx::default) one records them, to replay a history by hand.
+/// Make a [default](ReplayCx::default) one to replay a history by hand.
 #[derive(Debug, Default)]
 pub struct ReplayCx {
-	ignore_rules: bool,
 	broken: Option<&'static str>,
 }
 
 impl ReplayCx {
 	/// Break the rule `result` names, unless an earlier one is already broken.
 	pub fn rule(&mut self, result: Result<(), &'static str>) {
-		if let Err(rule) = result
-			&& !self.ignore_rules
-		{
+		if let Err(rule) = result {
 			self.broken.get_or_insert(rule);
 		}
 	}
@@ -597,12 +593,9 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 			.collect()
 	}
 
-	/// Every replay and the rule it broke, naming its history if it panics.
+	/// Every replay and the rule it broke, if the [`Mode`] checks rules, naming its history if it panics.
 	fn replay(&self, path: &[H::Event]) -> (Result<H::Observation, Disabled>, Option<D::Hit>) {
-		let mut cx = ReplayCx {
-			ignore_rules: self.mode.found().is_some(),
-			broken: None,
-		};
+		let mut cx = ReplayCx::default();
 		let result = blame(|| self.model.replay(path, &mut cx), || context("`replay`", &path, None));
 		if result.is_err()
 			&& let Some(rule) = cx.broken

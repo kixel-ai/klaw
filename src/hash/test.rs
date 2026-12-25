@@ -156,13 +156,19 @@ impl Hash for Split<'_> {
 					}
 				};
 			}
-			match random.next() >> 61 {
+			match random.next() >> 60 {
 				0 => number!(write_u8, u8),
 				1 => number!(write_u16, u16),
 				2 => number!(write_u32, u32),
 				3 => number!(write_u64, u64),
 				4 => number!(write_u128, u128),
 				5 => number!(write_usize, usize),
+				6 => number!(write_i8, i8),
+				7 => number!(write_i16, i16),
+				8 => number!(write_i32, i32),
+				9 => number!(write_i64, i64),
+				10 => number!(write_i128, i128),
+				11 => number!(write_isize, isize),
 				_ => {
 					let (value, rest) = bytes.split_at(random.next() as usize % (bytes.len() + 1));
 					state.write(value);

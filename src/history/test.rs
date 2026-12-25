@@ -2294,8 +2294,6 @@ fn replay_rules_break_checks_and_not_finds() {
 		history(Midway { impure: false }).max_depth(2).find_quiet(past),
 		Ok(Some(vec![0, 0]))
 	);
-	// Refusing after breaking a rule is ignored by `find`, which records none.
-	assert_eq!(history(Midway { impure: true }).max_depth(2).find_quiet(past), Ok(None));
 }
 
 #[test]

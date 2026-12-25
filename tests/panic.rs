@@ -1,6 +1,7 @@
 //! A model that panics, such as by a production `debug_assert!`, re-panics naming the shortest
 //! events reaching the panic, before the original message.
 
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 
@@ -357,4 +358,89 @@ fn history_names_the_shortest_panicking_history() {
 fn history_resumes_a_payload_that_is_not_a_string() {
 	let payload = catch_unwind(|| drop(history(Pair(Fault::Payload)).up_to(2).check())).unwrap_err();
 	assert_eq!(payload.downcast_ref::<Boom>(), Some(&Boom(7)));
+}
+
+/// Counts to 3 by one or two, with a `Hash` or an `Eq` that panics at 2.
+#[derive(Clone, Debug)]
+struct Brittle {
+	at: u8,
+	hash: bool,
+}
+
+impl PartialEq for Brittle {
+	fn eq(&self, other: &Self) -> bool {
+		assert!(self.hash || self.at != 2 && other.at != 2, "eq boom");
+		self.at == other.at
+	}
+}
+
+impl Eq for Brittle {}
+
+impl Hash for Brittle {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		assert!(!self.hash || self.at != 2, "hash boom");
+		self.at.hash(state);
+	}
+}
+
+impl Machine for Brittle {
+	type Event = Add;
+
+	fn events(&self, out: &mut Vec<Add>) {
+		out.extend([Add::One, Add::Two]);
+	}
+
+	fn step(&self, event: Add, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let next = self.at + if event == Add::One { 1 } else { 2 };
+		if next > 3 {
+			return Err(Disabled);
+		}
+		cx.mutate().at = next;
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+impl Fair for Brittle {
+	type Class = ();
+
+	fn fairness(&self, _: &Add) -> Fairness {
+		Fairness::Unfair
+	}
+}
+
+/// A search matching by the state itself blames the state's own `Hash` or `Eq`, and no key.
+#[test]
+fn checker_names_a_panicking_hash_or_eq() {
+	let two = NonZeroUsize::new(2).unwrap();
+	let three = || [Property::eventually("three", |b: &Brittle| b.at == 3)];
+	let reached = "klaw: `Hash` or `Eq` panicked on Two after events []";
+	// Matching compares only states of equal hash, so not before 2 is reached again.
+	let again = "klaw: `Hash` or `Eq` panicked on One after events [One]";
+	for (hash, boom, matched) in [(true, "hash boom", reached), (false, "eq boom", again)] {
+		let init = || Brittle { at: 0, hash };
+		let runs: [(&str, Run<'_>); 5] = [
+			(matched, ("find", Box::new(|| drop(checker(init()).find(|_| false))))),
+			(matched, ("check", Box::new(|| drop(checker(init()).check())))),
+			(
+				matched,
+				("parallel", Box::new(|| drop(checker(init()).threads(two).check()))),
+			),
+			// These compare the states a step leads between.
+			(reached, ("live", Box::new(|| drop(checker(init()).live(&three()))))),
+			(reached, ("audit", Box::new(|| drop(checker(init()).audit().check())))),
+		];
+		for (expected, (run, check)) in runs {
+			assert_eq!(message(check), format!("{expected}: {boom}"), "{run}");
+		}
+	}
+	// The key's own are still the key's.
+	let keyed = || checker(Brittle { at: 0, hash: true }).canonical(Brittle::clone);
+	assert_eq!(
+		message(|| drop(keyed().check())),
+		"klaw: the canonical key panicked on Two after events []: hash boom"
+	);
 }

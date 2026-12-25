@@ -12,6 +12,10 @@
 //! 2⁻¹⁵⁰ (Daemen and Rijmen's wide trail strategy). One round would spread a one-byte
 //! difference to only four bytes, which the next blocks could cancel. No block waits for the
 //! `P` of the one before, so the CPU overlaps the two.
+//!
+//! This is no cryptographic hash. The keys are public and few rounds separate the blocks, so
+//! whoever chose the states could make two collide, and none of this helps a `Hash` that skips a
+//! field.
 
 use std::hash::{Hash, Hasher};
 
@@ -152,6 +156,9 @@ impl<C: Core> Buffer<C> {
 	}
 }
 
+/// Each integer feeds the bytes it has in memory, as `write` would, so that a slice of integers,
+/// which feeds them all in one write, hashes on any target as they do one by one. The methods left
+/// out, of the signed integers and `u128`, feed those bytes by default.
 impl<C: Core> Hasher for Buffer<C> {
 	#[inline]
 	fn write(&mut self, bytes: &[u8]) {
@@ -180,22 +187,22 @@ impl<C: Core> Hasher for Buffer<C> {
 
 	#[inline]
 	fn write_u16(&mut self, value: u16) {
-		self.push(value.into(), size_of::<u16>());
+		self.push(value.to_le().into(), size_of::<u16>());
 	}
 
 	#[inline]
 	fn write_u32(&mut self, value: u32) {
-		self.push(value.into(), size_of::<u32>());
+		self.push(value.to_le().into(), size_of::<u32>());
 	}
 
 	#[inline]
 	fn write_u64(&mut self, value: u64) {
-		self.push(value, size_of::<u64>());
+		self.push(value.to_le(), size_of::<u64>());
 	}
 
 	#[inline]
 	fn write_usize(&mut self, value: usize) {
-		self.push(value as u64, size_of::<usize>());
+		self.push(value.to_le() as u64, size_of::<usize>());
 	}
 
 	fn finish(&self) -> u64 {

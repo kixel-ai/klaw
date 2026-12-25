@@ -5,14 +5,14 @@ use crate::{Graph, Report};
 
 /// `from` leads to `target`, node sets, in at most `steps` steps if bounded.
 #[derive(Clone, Copy, Debug)]
-struct Reach {
-	from: u64,
-	target: u64,
-	steps: Option<usize>,
+pub(super) struct Reach {
+	pub(super) from: u64,
+	pub(super) target: u64,
+	pub(super) steps: Option<usize>,
 }
 
 impl Reach {
-	fn property<F>(self, name: &'static str, nodes: u8) -> Property<'static, Walk, F> {
+	pub(super) fn property<F>(self, name: &'static str, nodes: u8) -> Property<'static, Walk, F> {
 		let Self { from, target, steps } = self;
 		let every = (1 << nodes) - 1;
 		let from = move |w: &Walk| has(from, w.at);
@@ -26,7 +26,7 @@ impl Reach {
 	}
 
 	/// The nodes with no short enough way to the target, by the graph's `paths`.
-	fn wedged(self, paths: &[Vec<Option<usize>>]) -> u64 {
+	pub(super) fn wedged(self, paths: &[Vec<Option<usize>>]) -> u64 {
 		(0..paths.len() as u8)
 			.filter(|&s| {
 				let nearest = (0..paths.len() as u8)
@@ -40,7 +40,7 @@ impl Reach {
 }
 
 /// The length of a shortest path between each two nodes, by Floyd and Warshall's algorithm.
-fn all_pairs(spec: &Spec) -> Vec<Vec<Option<usize>>> {
+pub(super) fn all_pairs(spec: &Spec) -> Vec<Vec<Option<usize>>> {
 	let n = spec.nodes as usize;
 	let mut paths = vec![vec![None; n]; n];
 	for &(a, b, _) in &spec.steps {
@@ -62,7 +62,7 @@ fn all_pairs(spec: &Spec) -> Vec<Vec<Option<usize>>> {
 }
 
 /// The depth of the nearest reachable node in `set`.
-fn nearest(paths: &[Vec<Option<usize>>], set: u64) -> Option<usize> {
+pub(super) fn nearest(paths: &[Vec<Option<usize>>], set: u64) -> Option<usize> {
 	(0..paths.len() as u8)
 		.filter(|&s| has(set, s))
 		.filter_map(|s| paths[0][s as usize])
@@ -71,7 +71,7 @@ fn nearest(paths: &[Vec<Option<usize>>], set: u64) -> Option<usize> {
 
 /// Check that `result` breaks with a replayable shortest trace into the nodes `wedged`, or
 /// passes if none is reachable. Returns the trace's length.
-fn agrees(
+pub(super) fn agrees(
 	init: &Walk,
 	paths: &[Vec<Option<usize>>],
 	wedged: u64,
@@ -126,7 +126,7 @@ fn matches_all_pairs_on_every_small_graph() {
 	assert!((cases / 4..cases * 3 / 4).contains(&broken), "{broken} of {cases}");
 }
 
-fn reach(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Reach {
+pub(super) fn reach(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Reach {
 	Reach {
 		from: if next(3) == 0 {
 			(1 << nodes) - 1

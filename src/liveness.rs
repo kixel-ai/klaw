@@ -558,7 +558,8 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	///
 	/// If `properties` is empty, as [`check`](Checker::check) checks the rules alone. If
 	/// [`fairness`](Fair::fairness) promises one class both weak and strong fairness. If
-	/// [`step`](Machine::step) acts on an event it refuses, or if the second search or the
+	/// [`step`](Machine::step) acts on an event it refuses, or leads back to an equal state that
+	/// `Hash` or a key tells apart, or if the second search or the
 	/// replay ends somewhere else because [`events`](Machine::events), `step` or `fairness` is
 	/// not deterministic. Also if the graph would hold more than 2^32 - 2 states, or a shortest
 	/// stem would take 2^32 - 1 steps or more.
@@ -959,12 +960,23 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 		}
 	}
 
+	/// A step into another state sharing this one's key is no stutter: it may take a class or
+	/// break a step predicate forever.
+	///
+	/// # Panics
+	///
+	/// If the states are equal but told apart, as an edge between them would read as progress
+	/// no behavior makes.
+	fn stutters(&self, state: &M, next: &M, to: &u32) -> bool {
+		let equal = next == state;
+		assert!(
+			!equal || *to as usize + 1 == self.graph.begun(),
+			"a step led back to an equal state that was told apart: equal states must feed `Hash` the same input and share a key"
+		);
+		equal
+	}
+
 	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: u32) {
-		// A step into another state sharing this one's key is no stutter: it may take a class or
-		// break a step predicate forever.
-		if to as usize + 1 == self.graph.begun() && next == state {
-			return;
-		}
 		let class = F::promise(state, event).map(|(class, strong)| self.class(class, strong));
 		self.graph.edge(to, class);
 		for (property, steps) in self.properties.iter().zip(&mut self.graph.steps) {

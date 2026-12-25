@@ -5,6 +5,9 @@ use std::any::Any;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 
+/// The model's code a search runs to tell its states apart.
+pub(crate) const MATCHING: &str = "`Hash` or `Eq`";
+
 /// What a panic carried.
 pub(crate) type Payload = Box<dyn Any + Send>;
 

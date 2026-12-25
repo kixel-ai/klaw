@@ -6,14 +6,14 @@ use crate::{Graph, Report};
 
 /// A rule over node sets, in the order its constructor takes them.
 #[derive(Clone, Copy, Debug)]
-enum Rule {
+pub(super) enum Rule {
 	Once(u64, u64),
 	Historically(u64, u64),
 	Since(u64, u64, u64),
 }
 
 impl Rule {
-	fn property<F>(self, name: &'static str) -> Property<'static, Walk, F> {
+	pub(super) fn property<F>(self, name: &'static str) -> Property<'static, Walk, F> {
 		let at = |set| move |w: &Walk| has(set, w.at);
 		match self {
 			Self::Once(when, earlier) => Property::once(name, at(when), at(earlier)),
@@ -22,7 +22,7 @@ impl Rule {
 		}
 	}
 
-	fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {
+	pub(super) fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {
 		let all = 1 << nodes;
 		// Few nodes ask, and most keep, so that a break is often deep.
 		let when = next(all) & next(all);
@@ -34,7 +34,7 @@ impl Rule {
 	}
 
 	/// The same rule over each set `f` maps this one's to.
-	fn map(self, f: impl Fn(u64) -> u64) -> Self {
+	pub(super) fn map(self, f: impl Fn(u64) -> u64) -> Self {
 		match self {
 			Self::Once(p, q) => Self::Once(f(p), f(q)),
 			Self::Historically(p, q) => Self::Historically(f(p), f(q)),
@@ -76,7 +76,7 @@ impl Rule {
 
 	/// The length of a shortest path that breaks the rule, breadth first over each node paired
 	/// with what the monitor says there.
-	fn shortest(self, spec: &Spec) -> Option<usize> {
+	pub(super) fn shortest(self, spec: &Spec) -> Option<usize> {
 		let first = (0, self.monitor(self.unstarted(), 0));
 		let mut seen = vec![first];
 		let mut queue = VecDeque::from([(first, 0)]);
@@ -98,7 +98,7 @@ impl Rule {
 
 /// Check that `result` breaks `rule` with a replayable shortest trace, or passes if no path
 /// breaks it. Returns the trace's length.
-fn agrees(init: &Walk, rule: Rule, result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> Option<usize> {
+pub(super) fn agrees(init: &Walk, rule: Rule, result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> Option<usize> {
 	let expected = rule.shortest(&init.spec);
 	let context = || format!("{rule:?} on {:?}", init.spec.steps);
 	if expected.is_none() {

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use super::*;
 use crate::coverage::Offer;
 use crate::liveness::Scope;
-use crate::panic::{blame, context};
+use crate::panic::{MATCHING, blame, context};
 
 /// Run `f`, the model's `what`, naming the events to here, and `event` if stepping, if it panics.
 fn guard<T>(what: &str, here: impl FnOnce() -> String, event: Option<&dyn fmt::Debug>, f: impl FnOnce() -> T) -> T {
@@ -14,6 +14,31 @@ fn guard<T>(what: &str, here: impl FnOnce() -> String, event: Option<&dyn fmt::D
 type Verdict = Result<(), &'static str>;
 type Answers = Vec<(&'static str, bool)>;
 
+/// How many states, and keys, an audit compares each new one with to find equal ones that `Hash`
+/// tells apart, which the tables a search or this audit keeps would not.
+const SAMPLED: usize = 256;
+
+/// The first states or keys an audit meets, each with its hash and the events to it.
+struct Sample<T>(Vec<(T, [u64; 2], String)>);
+
+impl<T: Clone + Eq> Sample<T> {
+	fn new() -> Self {
+		Self(Vec::new())
+	}
+
+	/// The events to one kept that equals `new` but not its `hash`, or else keep `new` if there
+	/// is room.
+	fn conflict(&mut self, new: &T, hash: [u64; 2], here: impl FnOnce() -> String) -> Option<&str> {
+		if let Some(i) = self.0.iter().position(|(kept, other, _)| *other != hash && kept == new) {
+			return Some(&self.0[i].2);
+		}
+		if self.0.len() < SAMPLED {
+			self.0.push((new.clone(), hash, here()));
+		}
+		None
+	}
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Behavior {
 	invariant: Verdict,
@@ -21,8 +46,12 @@ struct Behavior {
 	goals: Answers,
 	/// What each liveness property marks the state.
 	marks: Vec<u32>,
+	/// How many events the state refuses, which a symmetry keeps but a bisimulation need not, so
+	/// zero for a quotient.
+	refused: usize,
+	/// How many steps are alike, which a bisimulation need not keep either, so one for a quotient.
 	// Key indices let diagnostics name even keys without Debug.
-	successors: HashSet<(usize, Verdict, Answers, Option<Observed>)>,
+	successors: HashMap<(usize, Verdict, Answers, Option<Observed>), usize>,
 }
 
 /// What a liveness search reads of a step into another state.
@@ -136,7 +165,14 @@ fn debug_items<T: fmt::Debug>(items: &[T]) -> Vec<String> {
 	items.iter().map(|item| format!("{item:?}")).collect()
 }
 
-fn step<M: Machine>(state: &M, event: &M::Event, here: impl Fn() -> String) -> Option<(M, Verdict)> {
+/// Take a step twice, returning the state it reaches, that state's hash, and the rule it breaks,
+/// or `None` if refused.
+fn step<M: Machine>(
+	engine: Engine,
+	state: &M,
+	event: &M::Event,
+	here: impl Fn() -> String,
+) -> Option<(M, [u64; 2], Verdict)> {
 	let step = || {
 		let mut spare = None;
 		let mut outputs = Vec::new();
@@ -155,12 +191,18 @@ fn step<M: Machine>(state: &M, event: &M::Event, here: impl Fn() -> String) -> O
 	let (Ok((next, broken, out)), Ok((other, again, outputs))) = (first, second) else {
 		return None;
 	};
+	let (equal, hash, rehash) = guard(MATCHING, &here, Some(event), || {
+		(next == other, Wide::probe(engine, &next), Wide::probe(engine, &other))
+	});
 	assert!(
-		next == other,
-		"step for {event:?} after {} produced unequal states {:?} and {:?}",
+		equal,
+		"step for {event:?} after {} produced unequal states {hash:?} and {rehash:?}",
 		here(),
-		Wide::probe(Engine::detect(), &next),
-		Wide::probe(Engine::detect(), &other)
+	);
+	assert!(
+		hash == rehash,
+		"step for {event:?} after {} produced equal states of unequal `Hash`",
+		here()
 	);
 	assert_eq!(broken, again, "step rule for {event:?} after {}", here());
 	assert_eq!(out, outputs, "step outputs for {event:?} after {}", here());
@@ -173,7 +215,7 @@ fn step<M: Machine>(state: &M, event: &M::Event, here: impl Fn() -> String) -> O
 	};
 	let verdict = check(&next);
 	assert_eq!(verdict, check(&other), "transition for {event:?} after {}", here());
-	Some((next, verdict))
+	Some((next, hash, verdict))
 }
 
 impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
@@ -195,31 +237,39 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 		let ask =
 			|offer: &Offer<'_, M>| -> Answers { goals.iter().map(|(name, holds)| (*name, holds(offer))).collect() };
 		let engine = Engine::detect();
-		let kind = if C::REDUCED && C::BISIMILAR {
-			"quotient"
-		} else {
-			"canonical"
+		let kind = match (C::REDUCED, C::BISIMILAR) {
+			(true, true) => "quotient",
+			(true, false) => "canonical",
+			(false, _) => "identity",
 		};
-		let keying = format!("the {kind} key");
+		let keying = if C::REDUCED {
+			format!("the {kind} key")
+		} else {
+			MATCHING.to_owned()
+		};
+		// The key of a state and its hash.
 		let key = |state: &M| {
 			let first = self.canonical.key(state).into_owned();
 			let second = self.canonical.key(state);
-			assert!(
-				first == *second,
-				"{kind} returned unequal keys {:?} and {:?}",
-				Wide::probe(engine, &first),
-				Wide::probe(engine, &*second)
-			);
-			first
+			let (hash, rehash) = (Wide::probe(engine, &first), Wide::probe(engine, &*second));
+			assert!(first == *second, "{kind} returned unequal keys {hash:?} and {rehash:?}");
+			assert!(hash == rehash, "{kind} returned equal keys of unequal `Hash`");
+			(first, hash)
 		};
-		let initial = guard(&keying, || "[]".to_owned(), None, || key(&self.init));
+		let root = || path::<M::Event>(&[], 0, None);
+		let (initial, initial_hash) = guard(&keying, root, None, || key(&self.init));
+		let mut sampled = Sample::new();
+		let init_hash = guard(MATCHING, root, None, || Wide::probe(engine, &self.init));
+		sampled.conflict(&self.init, init_hash, root);
+		let mut sampled_keys = Sample::new();
 		let mut admitted = HashSet::from([0]);
 		let mut fingerprints = HashMap::new();
 		if self.fingerprint {
-			fingerprints.insert(Wide::probe(engine, &initial), (initial.clone(), 0));
+			fingerprints.insert(initial_hash, (initial.clone(), 0));
 		}
 		let mut keys = HashMap::new();
 		if C::REDUCED {
+			sampled_keys.conflict(&initial, initial_hash, root);
 			keys.insert(initial, 0);
 		}
 		let mut representatives = HashMap::<usize, (usize, Behavior)>::new();
@@ -240,9 +290,13 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				assert_eq!(debug_items(&events), debug_items(&again), "events after {}", here());
 			}
 			let mut terminal = true;
-			let mut successors = HashSet::new();
+			let mut refused = 0;
+			let mut successors = HashMap::new();
+			let state_hash = guard(MATCHING, here, None, || Wide::probe(engine, &state));
+			let own = C::REDUCED.then(|| guard(&keying, here, None, || key(&state)));
 			for event in events {
-				let Some((next, verdict)) = step(&state, &event, || path(&links, index, None)) else {
+				let Some((next, hash, verdict)) = step(engine, &state, &event, || path(&links, index, None)) else {
+					refused += usize::from(!C::BISIMILAR);
 					continue;
 				};
 				terminal = false;
@@ -266,8 +320,27 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				} else {
 					Vec::new()
 				};
-				let target = guard(&keying, || path(&links, index, None), Some(&event), || key(&next));
-				let fingerprint = self.fingerprint.then(|| Wide::probe(engine, &target));
+				let (target, target_hash) = guard(&keying, || path(&links, index, None), Some(&event), || key(&next));
+				let stutter = guard(MATCHING, || path(&links, index, None), Some(&event), || next == state);
+				assert!(
+					!stutter || hash == state_hash,
+					"step for {event:?} after {} led back to an equal state of unequal `Hash`",
+					path(&links, index, None)
+				);
+				if let Some((own, own_hash)) = &own {
+					let same = target == *own;
+					assert!(
+						!same || target_hash == *own_hash,
+						"step for {event:?} after {} led to an equal {kind} key of unequal `Hash`",
+						path(&links, index, None)
+					);
+					assert!(
+						!stutter || same,
+						"step for {event:?} after {} led back to an equal state of an unequal {kind} key",
+						path(&links, index, None)
+					);
+				}
+				let fingerprint = self.fingerprint.then_some(target_hash);
 				if let Some(fingerprint) = fingerprint
 					&& let Some((prior, at)) = fingerprints.get(&fingerprint)
 				{
@@ -285,7 +358,15 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				let kept = !rules || verdict.is_ok();
 				let (id, within) = if C::REDUCED {
 					let count = keys.len();
-					let id = *keys.entry(target.clone()).or_insert(count);
+					let id = *keys.entry(target.clone()).or_insert_with(|| {
+						if let Some(prior) = sampled_keys.conflict(&target, target_hash, reached) {
+							panic!(
+								"{kind} returned equal keys of unequal `Hash` after {prior} and {}",
+								reached()
+							);
+						}
+						count
+					});
 					let within = kept && !past && (admitted.contains(&id) || !full(admitted.len()));
 					if within {
 						admitted.insert(id);
@@ -294,7 +375,6 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				} else {
 					(links.len() + 1, !(past || full(seen.len())) || seen.contains(&next))
 				};
-				let stutter = next == state;
 				// A key's states are compared by every step they take, even past the frontier,
 				// which another of them may be nearer. Identity matching compares none, so it
 				// discards excluded machines immediately.
@@ -309,12 +389,16 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				// breaks and no goal holds of it, but not where another steps within the key.
 				let idle = stutter && verdict.is_ok() && !answers.iter().any(|(_, holds)| *holds);
 				if C::REDUCED && !(C::BISIMILAR && idle) {
-					successors.insert((id, verdict, answers, taken));
+					let alike = successors.entry((id, verdict, answers, taken)).or_insert(0);
+					*alike = if C::BISIMILAR { 1 } else { *alike + 1 };
 				}
 				if !within {
 					continue;
 				}
 				if seen.insert(next.clone()) {
+					if let Some(prior) = sampled.conflict(&next, hash, reached) {
+						panic!("equal states of unequal `Hash` after {prior} and {}", reached());
+					}
 					links.push((index, event));
 					queue.push_back((next, links.len(), id, depth + 1));
 					if let Some(fingerprint) = fingerprint {
@@ -357,6 +441,7 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				quiet,
 				goals: answers,
 				marks,
+				refused,
 				successors,
 			};
 			if let Some((at, first)) = representatives.get(&group) {

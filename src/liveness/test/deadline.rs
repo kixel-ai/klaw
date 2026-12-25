@@ -8,23 +8,27 @@ use crate::{Graph, Report};
 /// Every path reaches `target`, a node set, in at most `steps` steps from a node in `from`, or
 /// from the first node alone.
 #[derive(Clone, Copy, Debug)]
-struct Deadline {
-	from: Option<u64>,
-	target: u64,
-	steps: usize,
+pub(super) struct Deadline {
+	pub(super) from: Option<u64>,
+	pub(super) target: u64,
+	pub(super) steps: usize,
 }
 
 impl Deadline {
 	fn property<F>(self) -> Property<'static, Walk, F> {
+		self.named("deadline")
+	}
+
+	pub(super) fn named<F>(self, name: &'static str) -> Property<'static, Walk, F> {
 		let Self { from, target, steps } = self;
 		let target = move |w: &Walk| has(target, w.at);
 		match from {
-			None => Property::eventually_within("deadline", steps, target),
-			Some(from) => Property::leads_to_within("deadline", steps, move |w: &Walk| has(from, w.at), target),
+			None => Property::eventually_within(name, steps, target),
+			Some(from) => Property::leads_to_within(name, steps, move |w: &Walk| has(from, w.at), target),
 		}
 	}
 
-	fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {
+	pub(super) fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {
 		Self {
 			from: next(3).checked_sub(1).map(|_| next(1 << nodes)),
 			target: next(1 << nodes),
@@ -46,7 +50,7 @@ impl Deadline {
 
 	/// The length of a shortest path that misses it, searching nodes paired with how many steps
 	/// the longest-waiting start has waited.
-	fn counted(self, spec: &Spec) -> Option<usize> {
+	pub(super) fn counted(self, spec: &Spec) -> Option<usize> {
 		let enter = |node: u8, waited: Option<usize>, first: bool| {
 			let starts = self.from.map_or(first, |from| has(from, node));
 			let waited = waited.map(|n| n + 1).or(starts.then_some(0));
@@ -79,7 +83,7 @@ impl Deadline {
 
 /// Check that `result` misses `deadline` with a replayable trace of `expected` steps, or passes
 /// if none.
-fn agrees(
+pub(super) fn agrees(
 	init: &Walk,
 	deadline: Deadline,
 	expected: Option<usize>,

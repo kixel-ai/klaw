@@ -106,6 +106,18 @@ fn edge(graph: &StateGraph, from: u32, to: u32) -> usize {
 	out.find(|&e| graph.to(e) == to).expect("a step in")
 }
 
+/// One step past `dist`.
+///
+/// # Panics
+///
+/// If that is 2^32 - 1 steps or more, which an [`Id`] cannot hold. A stem may pass a state twice,
+/// once on the search's path and once in the region, so it can outgrow the state count.
+pub(super) fn farther(dist: Id) -> Id {
+	let next = dist.get() + 1;
+	assert!(next < u32::MAX, "a stem would take 2^32 - 1 steps or more");
+	Id::new(next)
+}
+
 /// Shortest stems: the search's shortest path to a start, then hops within a region.
 pub(super) struct Stems {
 	/// The length of a shortest stem to each state, if any.
@@ -144,16 +156,11 @@ impl Stems {
 			if ends(u) {
 				break Some(u);
 			}
-			// A stem may pass a state twice, once on the search's path and once in the region, so
-			// it can outgrow the state count.
-			let through = next
-				.expect("queued")
-				.checked_add(1)
-				.expect("a stem shorter than 2^32 - 1 steps");
+			let through = dist[u as usize].expect("queued");
 			for e in graph.out(u) {
 				let to = graph.to(e);
 				if dist[to as usize].is_none() && stays(to) {
-					dist[to as usize] = Some(Id::new(through));
+					dist[to as usize] = Some(farther(through));
 					via[to as usize] = Some(Id::new(u));
 					queue.push_back(to);
 				}

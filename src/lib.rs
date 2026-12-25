@@ -65,7 +65,9 @@
 //! "Every reachable state" then holds up to collisions, because the checker expands
 //! only the first state with a given fingerprint. For `n` states the chance of any collision
 //! is about `n² / 2¹²⁹`, about 10⁻²³ at 100 M states, where TLC's 64 bits give about 1 in
-//! 3,700. Fingerprints use a fixed-key 128-bit hash, so a run is reproducible.
+//! 3,700. Fingerprints use a fixed-key 128-bit hash, four rounds of AES a block where the CPU
+//! has instructions for it, so a run is reproducible. It is not cryptographic: the estimate
+//! assumes states that nobody chose to collide, and a `Hash` that feeds it all of each.
 //!
 //! **Under `fingerprint`, `Hash` must feed the hasher every field that `Eq` compares**, as the
 //! estimate assumes. States that differ only in a field it skips share a fingerprint however
@@ -74,7 +76,8 @@
 //!
 //! [`audit`](Checker::audit) checks the model's side of the bargain before the
 //! search: it repeats `events`, `step`, rules, goals, fairness and properties, and panics where
-//! they disagree, where unequal states share a fingerprint, or where states sharing a
+//! they disagree, where unequal states share a fingerprint, where it finds equal states that
+//! `Hash` tells apart, or where states sharing a
 //! [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key behave differently. It keeps every concrete state, so run it on a
 //! small instance while developing the model, or cap it with [`audit_limit`](Checker::audit_limit).
 //! [`Histories::audit`] instead repeats `events` and `replay`
@@ -183,8 +186,8 @@ use step::Taken;
 /// A pure state machine, a value advanced one event at a time, with the environment offering its
 /// events, so the checker can enumerate every step.
 ///
-/// Its `Eq` must compare every field that steps or rules read. Its `Hash` may skip some, at the
-/// cost of slower lookups, unless the checker matches by [`fingerprint`](Checker::fingerprint),
+/// Its `Eq` must compare every field that steps or rules read. Its `Hash` must feed equal states
+/// alike, but may skip some fields, at the cost of slower lookups, unless the checker matches by [`fingerprint`](Checker::fingerprint),
 /// which takes states that hash the same input to be equal.
 pub trait Machine: Clone + Eq + Hash {
 	/// What the environment tells the machine.
@@ -221,6 +224,13 @@ pub trait Machine: Clone + Eq + Hash {
 	/// Check a rule about a state where no event is enabled, such as what it may leave undone.
 	/// By default every such state is a `"Deadlock"`, as in TLC; a machine meant to stop
 	/// overrides this to accept the states it may stop in.
+	///
+	/// An event accepted without changing the machine is still enabled, so a state whose every
+	/// step leads back to itself is not quiet and this never asks about it, though
+	/// [`live`](Checker::live) and the step deadlines treat it as having no way on. Refuse such an
+	/// event with [`Disabled`] unless it must be accepted, and where the machine is meant to stop,
+	/// check that [`Stats::quiet`] is not zero or require a
+	/// [`cover_quiet`](Checker::cover_quiet) goal.
 	fn quiet(&self) -> Result<(), &'static str> {
 		Err("Deadlock")
 	}
@@ -800,7 +810,9 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	/// # Panics
 	///
 	/// On inconsistent events, steps, rules or goals, differing behavior among states sharing a
-	/// key, or, under [`fingerprint`](Checker::fingerprint), unequal states sharing one. Under
+	/// key, or, under [`fingerprint`](Checker::fingerprint), unequal states sharing one. On equal
+	/// states, or keys, that feed `Hash` different input, comparing each only with those a step
+	/// apart and the first 256. Under
 	/// [`live`](Checker::live) or [`properties`](Checker::properties), also on inconsistent property
 	/// predicates, and under `live` on inconsistent fairness or a class promised both weak and strong fairness. Events and [emitted](Step::emit) outputs
 	/// need stable Debug output for comparison. Repeating calls can expose nondeterminism
@@ -882,7 +894,8 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// [`find`](Checker::find) or [`cover`](Checker::cover) goal answer the same for every state sharing its key, and
 	/// renaming a state into another with its key renames its [events](Machine::events), each
 	/// enabled where its original is, into steps reaching states that share keys and break the
-	/// same rules, by [`Step::rule`] or [`transition`](Machine::transition). A key that merges states which are not
+	/// same rules, by [`Step::rule`] or [`transition`](Machine::transition). So states sharing a key take as many steps into
+	/// each other key, and refuse as many events. A key that merges states which are not
 	/// symmetric leaves some reachable states unchecked.
 	///
 	/// ```
@@ -980,6 +993,11 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// is still a step, which every state sharing it must take, not a stutter: only a step back
 	/// into an equal state is. A key that merges states which behave differently leaves some
 	/// behaviors unchecked.
+	///
+	/// States sharing a key may still take a different number of steps alike, refuse a different
+	/// number of events, or stutter where another refuses, so [`Stats::generated`] and
+	/// [`Stats::refused`] count those of whichever state sharing each key the search expands,
+	/// which on [several threads](Checker::threads) may differ from run to run.
 	///
 	/// A lasso's [cycle](Violation::cycle) returns to the key it left, not always to an equal
 	/// state. From there the machine can take steps between the same keys and classes again,
@@ -1099,7 +1117,9 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	///
 	/// The search expands each level of states on every thread at once, then the next. It
 	/// visits the same states and reports the same verdict, trace, and counts as one thread
-	/// does, except that a passing search's [`Stats::queue`] counts the largest level. A
+	/// does, except that a passing search's [`Stats::queue`] counts the largest level, and that
+	/// under a [`quotient`](Checker::quotient) its [`Stats::generated`] and [`Stats::refused`]
+	/// count the steps of whichever state sharing each key a thread reached first. A
 	/// [`check`](Checker::check) keeps no way into any state, and once it stops it searches again
 	/// to there, on these threads, to build the trace, as does reading a [`Report`]'s witnesses. A
 	/// [`find`](Checker::find) keeps them as it goes, so it never searches twice. Where the model
@@ -1630,8 +1650,15 @@ trait Record<M: Machine, Q, K: Matching<Q>> {
 	/// The next state in index order is about to be expanded.
 	fn expand(&mut self, state: &M);
 
+	/// Whether a step of the state being expanded, `state`, into the visited `next`, known by
+	/// `to`, leads back to an equal state, so that it goes unrecorded; as does every step where
+	/// nothing reads them.
+	fn stutters(&self, _state: &M, _next: &M, _to: &Self::Id) -> bool {
+		true
+	}
+
 	/// A step of the state being expanded, `state`, by `event` into the visited `next`, known
-	/// by `to`. A step that changed nothing goes unrecorded.
+	/// by `to`, that is no [stutter](Record::stutters).
 	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: Self::Id);
 }
 
@@ -1670,6 +1697,8 @@ impl At {
 #[derive(Clone, Copy)]
 enum What {
 	Invariant,
+	/// The state's own `Hash` or `Eq`.
+	Matching,
 	Canonical,
 	Quotient,
 	Property,
@@ -1684,16 +1713,17 @@ enum What {
 impl What {
 	/// What a search keyed by `C` evaluates to match a state.
 	fn keying<M, C: Canonical<M>>() -> Self {
-		if C::REDUCED && C::BISIMILAR {
-			Self::Quotient
-		} else {
-			Self::Canonical
+		match (C::REDUCED, C::BISIMILAR) {
+			(true, true) => Self::Quotient,
+			(true, false) => Self::Canonical,
+			(false, _) => Self::Matching,
 		}
 	}
 
 	fn name(self) -> &'static str {
 		match self {
 			Self::Invariant => "`invariant`",
+			Self::Matching => panic::MATCHING,
 			Self::Canonical => "the canonical key",
 			Self::Quotient => "the quotient key",
 			Self::Property => "a property",
@@ -1899,8 +1929,11 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				let new = match visited {
 					Ok(new) => new,
 					Err(to) => {
-						mark(What::Fairness);
-						record.step(&state, &event, next, to);
+						mark(What::Matching);
+						if !record.stutters(&state, next, &to) {
+							mark(What::Fairness);
+							record.step(&state, &event, next, to);
+						}
 						if mode.found().is_none() {
 							ask(&Offer::step(&state, &event, next), stats.depth + 1, index);
 						}
@@ -1935,8 +1968,11 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				// Recorded once the invariant holds, so a property's step predicate never sees a
 				// state that breaks it.
 				at.state(index, step);
-				mark(What::Fairness);
-				record.step(&state, &event, &next, to);
+				mark(What::Matching);
+				if !record.stutters(&state, &next, &to) {
+					mark(What::Fairness);
+					record.step(&state, &event, &next, to);
+				}
 				if mode.found().is_none() {
 					ask(&Offer::step(&state, &event, &next), stats.depth + 1, index);
 				}
