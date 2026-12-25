@@ -10,7 +10,6 @@ Non-goals: re-running head-to-head benchmarks or regenerating charts (owned by `
 
 Settled design choices:
 
-- **Run after `0.7.0` release PR**: ✅ Require `/quest/m1/v0.7/README.md` so this lands cleanly on top of PR #85's `README.md` and `src/lib.rs` edits without merge conflicts and reflects the final shipped `0.7.0` API (rejected: racing PR #85 on the same files).
 - **Show code and counterexample output directly in `README.md`**: ✅ Place `cargo add --dev klaw` (noting zero feature flags and MSRV `1.88+`) plus a minimal `Machine` and its exact printed shortest counterexample trace right near the top of `README.md`, alongside a link to the interactive visualization on `https://klaw.kixel.me/#how` (rejected: keeping `README.md` code-free with only abstract bullets).
 
 ### Implementation
@@ -37,10 +36,6 @@ Settled design choices:
 - Run `just ci` (including `cargo test --doc`, `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`, and `just site`).
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Document, polish, and release klaw 0.7.0](/quest/m1/v0.7/README.md) - avoids conflicting with PR #85 on `README.md` and `src/lib.rs` and documents the final `0.7.0` surface
 
 ## Related
 

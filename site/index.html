@@ -71,7 +71,7 @@
 <!-- build:runs -->
 				</div>
 			</div>
-			<p class="method">This covers every order of these four events for one job, not more jobs, events left out of the model, or Rust thread timing. klaw also checks deadlocks (<code>quiet</code>), liveness under fairness (<code>live</code>), and async futures (<code>klaw::history</code> with <code>klaw::tasks::Tasks</code>).</p>
+			<p class="method">This covers every order of these four events for one job, not more jobs, events left out of the model, or Rust thread timing. klaw also checks deadlocks (<code>quiet</code>), that the cases you care about are reachable (<code>cover</code>, <code>cover_step</code>), liveness under fairness (<code>live</code>), that recovery stays possible (<code>properties</code>), and async futures (<code>klaw::history</code> with <code>klaw::Tasks</code>). It matches states exactly, so no hash collision can hide one.</p>
 		</section>
 		<section class="wrap" id="why">
 			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>Why klaw</p>
@@ -119,7 +119,7 @@
 					<tr><th scope="row">TLC</th><td>16.293 s</td><td>3.34 GiB</td></tr>
 				</tbody>
 			</table>
-			<p class="method">Medians of three single-worker safety checks on Linux. klaw 0.4.0 (then named kla) timed the in-process search with 128-bit fingerprints. Timing for TLC 1.7.4, the TLA+ model checker, includes JVM startup. Memory is peak RSS.</p>
+			<p class="method">Medians of three single-worker safety checks on Linux. klaw 0.4.0 (then named kla) timed the in-process search with 128-bit fingerprints, now opt-in with <code>.fingerprint()</code>. Its exact matching, the default since 0.7, took 0.320 s and 35.9 MiB: 51x faster than TLC in about 1% of the memory. Timing for TLC 1.7.4, the TLA+ model checker, includes JVM startup. Memory is peak RSS.</p>
 			<a class="text-link" href="https://github.com/kixel-ai/klaw/tree/main/bench/compare#methodology">See the measurements <svg aria-hidden="true"><use href="#external"/></svg></a>
 		</section>
 		<div class="wrap skill-link">

@@ -43,5 +43,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Document, polish, and release klaw 0.7.0](/quest/m1/v0.7/README.md) - benchmark numbers reflect the `0.7.0` release
 - [Overhaul README first screen, positioning matrix, and structured rustdoc](/quest/m1/readme-positioning-and-rustdoc.md) - shares `README.md` positioning and proof sections

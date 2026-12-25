@@ -98,6 +98,11 @@ def build(work):
 		with tarfile.open(fileobj=response, mode="r|gz") as tar:
 			tar.extractall(work, filter=source_file)
 	next(work.glob("moq-*")).rename(moq)
+	# A path, as the released version MoQ asks for would not accept a patch to this one.
+	manifest = moq / "Cargo.toml"
+	manifest.write_text(replace_once(
+		manifest.read_text(encoding="utf-8"), 'klaw = "0.6.0"\n', f"klaw = {{ path = {json.dumps(str(ROOT))} }}\n", "Cargo.toml",
+	), encoding="utf-8")
 	tests = moq / "rs" / "moq-net" / "tests" / "integration" / "publisher_accounting.rs"
 	source = tests.read_text(encoding="utf-8")
 	for old, new in (*PORT, (CHECK, TIMED)):
@@ -105,8 +110,8 @@ def build(work):
 	tests.write_text(source, encoding="utf-8")
 	built = subprocess.run(
 		(
-			"cargo", "--config", f"patch.crates-io.klaw.path={json.dumps(str(ROOT))}", "test", "-p", "moq-net",
-			"--features", "async", "--test", "integration", "--no-run", "--message-format", "json",
+			"cargo", "test", "-p", "moq-net", "--features", "async", "--test", "integration", "--no-run",
+			"--message-format", "json",
 		),
 		cwd=moq, env=dict(os.environ, CARGO_TARGET_DIR=str(work / "target")), stdout=subprocess.PIPE, text=True, check=True,
 	)

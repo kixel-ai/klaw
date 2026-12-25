@@ -12,7 +12,6 @@ Settled design choices:
 
 - **Keep crate privacy strict**: ✅ Move only genuinely public-API test suites into `tests/*.rs` integration binaries, keeping white-box unit tests (`matching/*/test.rs`, `hash/test.rs`, `parallel/test.rs`, `parallel/record/test.rs`, `coverage/test.rs`, `oracle.rs`, the `on()` / `Threaded { spread: 1, .. }` tests in `history/test.rs`, `audits_accept_exactly_the_sound_quotients` using `Property::mark` in `liveness/test/quotient.rs`, plus the `spread`/`Run`/`fair::split`/`store::*`/`Colliding` unit tests in `lib.rs` and `liveness/test.rs`) inside `src/` (rejected: adding `#[doc(hidden)]` test hooks or feature flags to leak internals into the public API, or replacing `spread: 1` with public `.threads(n)` which silently drops small-level multi-threaded coverage).
 - **Split `src/lib.rs` cleanly without changing exports**: ✅ Extract private modules `src/error.rs`, `src/trace.rs`, and `src/search.rs` and re-export every public item at crate root (rejected: changing user-facing module paths, which would break downstream imports in `moq-dev/moq`).
-- **Scheduled in `m1` outside `quest/m1/v0.7/`**: ✅ Avoids merge-conflict churn against active `m0` and `0.7.0` PRs while staying unblocked and non-gating for `0.7.0`.
 
 ### Implementation
 

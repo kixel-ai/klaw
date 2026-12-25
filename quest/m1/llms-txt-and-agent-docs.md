@@ -49,7 +49,3 @@ Settled design choices:
 - Verify `just deploy-site` (or note site deployment follow-up if credentials are unavailable) stages all new endpoints cleanly.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Document, polish, and release klaw 0.7.0](/quest/m1/v0.7/README.md) - finalizes `0.7.0` APIs and avoids merge conflicts on `SKILL.md`, `README.md`, and `site/index.html`

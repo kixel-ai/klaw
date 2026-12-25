@@ -44,7 +44,8 @@ klaw used **under 0.5%** of TLC’s peak memory.
 | TLC | 16.293 s | 3.34 GiB |
 
 <sub>Medians of three single-worker safety checks on Linux. klaw 0.4.0 (then named kla) timed the in-process search with
-128-bit fingerprints. Timing for TLC 1.7.4, the TLA+ model checker, includes JVM startup. Memory is peak RSS.</sub>
+128-bit fingerprints, now opt-in with `.fingerprint()`. Its exact matching, the default since 0.7, took 0.320 s and 35.9 MiB: 51x faster
+than TLC in about 1% of the memory. Timing for TLC 1.7.4, the TLA+ model checker, includes JVM startup. Memory is peak RSS.</sub>
 
 [See the measurements](bench/compare/README.md#methodology) · [Raw results](bench/compare/results.csv)
 
@@ -59,7 +60,23 @@ connection to check that the reader accounts for every group it’s owed.
 
 ## For agents
 
-Point your agent at [SKILL.md](skills/klaw/SKILL.md) for the full modeling workflow (state machines, [bounded history replay](examples/history.rs), and [async future polling](examples/async_tasks.rs)). klaw is complementary to runtime schedulers like `loom`, `shuttle`, and `turmoil`: it exhaustively checks your model's event and poll/cancel interleavings rather than replacing your async runtime.
+Point your agent at [SKILL.md](skills/klaw/SKILL.md) for the full modeling workflow.
+
+| To check | Use |
+| :--- | :--- |
+| Every reachable state of a [`Machine`](examples/job_cancel.rs) | `klaw::checker(init).check()` |
+| That a state or step is reachable | `.cover(name, goal)`, `.cover_step(name, goal)` |
+| Liveness under the weak and strong fairness a `Fair` machine promises | `.live(&[Property::eventually(name, goal)])` |
+| Recoverability, step deadlines, and what came before, with no fairness | `.properties(&[Property::recoverable(name, goal)])` |
+| One schedule, such as a counterexample kept as a regression test | `klaw::walk(init).run(events)` |
+| Fewer states, by symmetry or dropping what nothing reads | `.canonical(key)`, `.quotient(key)` |
+| Code that can't be cloned, by [replaying its events](examples/history.rs) | `klaw::history(model).max_depth(d)` or `.up_to(d)` |
+| [Real futures](examples/async_tasks.rs) for lost wakeups, stale wakers, and cancel safety | `klaw::history` with `klaw::Tasks` |
+
+States are matched exactly, so no hash collision can hide one. `.fingerprint()` trades that for memory on a large model.
+`.parallel()` runs `.check()`, `.live()`, and `.properties()` on every core, with the same verdict and trace.
+
+klaw is complementary to runtime schedulers like `loom`, `shuttle`, and `turmoil`: it exhaustively checks your model's event and poll/cancel interleavings rather than replacing your async runtime.
 
 ---
 

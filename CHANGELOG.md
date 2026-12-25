@@ -5,7 +5,7 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
-## [0.7.0] - Unreleased
+## [0.7.0] - 2026-12-25
 
 One breaking release that makes the sound choice the default: states match exactly, a history says what its depth
 means, and a coverage goal costs no second search.
@@ -61,6 +61,10 @@ the 128-bit hashes 0.6 used, which need `Hash` to cover every field `Eq` compare
 On one thread goals may borrow anything, such as a `Cell`. For several threads, call `.parallel()` or `.threads(n)`
 before `.cover()`, whose goals must then be `Sync`.
 
+`Checker` and `Histories` now take the lifetime of what their goals borrow. A function returning a `Checker<M>` or
+`Histories<H>` returns `Checker<'static, M>` or `Histories<'static, H>` where its goals borrow nothing, and names the
+argument's lifetime where they borrow one, as in `fn search<'a>(target: &'a u8) -> Checker<'a, M>`.
+
 **`Fair::fairness` pushes promises, and `Fair::strong` is gone.** A step may promise several classes, and may read the
 state it leads to.
 
@@ -81,7 +85,7 @@ fn fairness(&self, event: &Event, _next: &Self, out: &mut Vec<Fairness<Class>>) 
 }
 ```
 
-`Property` closures may borrow, and must be `Sync`.
+`Property` closures may borrow, and must be `Sync`. `.live(&[])` panics: `.check()` checks the rules alone.
 
 **A history search says what its depth means.** Replace `history(model, depth)` with one of:
 
@@ -116,7 +120,7 @@ with `index()`. Polling or cancelling a task the pool never spawned panics inste
   `once`, `historically` and `since`. `live` takes them too.
 - `klaw::walk`, which steps a machine through a fixed schedule and checks its rules.
 - `live` and `properties` on several threads, after `.parallel()` or `.threads(n)`, by a `quotient` key too, with one
-  thread's verdict and trace. They analyze the state graph too, and several properties at once.
+  thread's verdict and trace. The threads also analyze the state graph, checking several properties at once.
 - `Histories::threads` and `parallel`, `find_quiet` and `cover_quiet`.
 - `Checker::audit_limit`, which caps the concrete states an audit covers.
 - `TaskStep`, with `Tasks::apply`, `replay`, `offer` and `offer_with_cancels`, plus `spawn_background`, `poll_spurious`,
@@ -127,7 +131,10 @@ with `index()`. Polling or cancelling a task the pool never spawned panics inste
 
 ### Changed
 
-- Searches keep less memory per state, hash with AES instructions, and build traces and witnesses on every thread.
+- Searches keep less memory per state, and build traces and witnesses on every thread.
+- States hash with AES instructions where the CPU has them, compiled inside klaw, so a dev build that optimizes only klaw
+  hashes fast too.
+- `check` and `live` search faster in a dev build that optimizes only klaw, as more of each step is compiled inside klaw.
 - `hashbrown` is the only dependency; `siphasher` is gone.
 - `live` and `audit` panic where they find equal states that `Hash` tells apart. Derive both, or make `Hash` agree with `Eq`.
 - `audit` under `.canonical()` also panics where states sharing a key take or refuse different numbers of events.

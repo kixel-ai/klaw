@@ -157,12 +157,12 @@
 	html_favicon_url = "https://klaw.kixel.me/crab.svg"
 )]
 #![doc(test(attr(deny(warnings))))]
+#![warn(missing_docs)]
 
 mod audit;
 mod coverage;
 mod hash;
 pub mod history;
-pub use coverage::{Reached, Report, Uncovered, Witness};
 mod liveness;
 mod matching;
 #[cfg(test)]
@@ -173,6 +173,7 @@ mod step;
 pub mod tasks;
 mod walk;
 
+pub use coverage::{Reached, Report, Uncovered, Witness};
 pub use history::{Histories, History, ReplayCx, history};
 pub use liveness::{Fair, Fairness, Graph, Liveness, Property};
 pub use step::Step;
@@ -847,8 +848,8 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 		}
 	}
 
-	/// Tell visited states apart by a 128-bit fingerprint of their `Hash`, rather than by `Eq`,
-	/// keeping a clone of each: 1.8 to 2.7 times less memory on moq's largest model. A search of
+	/// Tell visited states apart by a 128-bit fingerprint of their `Hash`, rather than by `Eq` on
+	/// a kept clone of each, for 1.8 to 2.7 times less memory on moq's largest model. A search of
 	/// tiny states whose steps cost almost nothing can take longer than by `Eq`. A
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) search fingerprints
 	/// each state's key.
