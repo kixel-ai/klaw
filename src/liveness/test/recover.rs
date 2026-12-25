@@ -138,7 +138,7 @@ fn reach(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Reach {
 	}
 }
 
-fn steps(next: &mut impl FnMut(u64) -> u64, nodes: u8, most: u64) -> Vec<WalkStep> {
+pub(super) fn steps(next: &mut impl FnMut(u64) -> u64, nodes: u8, most: u64) -> Vec<WalkStep> {
 	(0..next(most))
 		.map(|_| {
 			let class = [N, W, Promise::Strong(1)][next(3) as usize];

@@ -21,7 +21,11 @@
 //! [`Checker::properties`] needs no fairness: it checks what the state graph alone answers, such
 //! as that some path always leads [back to a good state](Property::recoverable), possibly
 //! [within a number of steps](Property::recoverable_within), and returns a shortest trace to the
-//! first state with none. `live` checks those too, in the same search.
+//! first state with none. It also checks what came before a state, such as that a connection
+//! closes only after it [once](Property::once) drained, that something held
+//! [in every state so far](Property::historically), or that it held
+//! [since another did](Property::since), with no witness of the past in the machine to multiply
+//! its states. `live` checks all of these too, in the same search.
 //!
 //! A model whose state is the events it accepted, such as production code replayed from
 //! scratch that cannot be cloned or hashed, implements [`History`] instead, and

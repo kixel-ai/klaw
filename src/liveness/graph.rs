@@ -27,7 +27,7 @@ pub(super) struct StateGraph {
 	classes: Packed,
 	/// Whether each class is strongly fair.
 	pub(super) strong: Vec<bool>,
-	/// Per property, per state: bit 0 its first predicate, bit 1 its second.
+	/// Per property, per state: bit 0 its first predicate, bit 1 its second, bit 2 its third.
 	pub(super) marks: Vec<Packed>,
 	/// Per property, per edge: whether its step predicate holds; empty for state properties.
 	pub(super) steps: Vec<Packed>,

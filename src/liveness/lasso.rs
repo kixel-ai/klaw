@@ -100,6 +100,81 @@ pub(super) fn everywhere(graph: &StateGraph) -> Groups {
 	groups
 }
 
+/// The first edge from `from` to `to`.
+fn edge(graph: &StateGraph, from: u32, to: u32) -> usize {
+	let mut out = graph.out(from);
+	out.find(|&e| graph.to(e) == to).expect("a step in")
+}
+
+/// Shortest stems: the search's shortest path to a start, then hops within a region.
+pub(super) struct Stems {
+	/// The length of a shortest stem to each state, if any.
+	dist: Vec<Option<Id>>,
+	/// The state its last hop leaves, if it hops.
+	via: Vec<Option<Id>>,
+}
+
+impl Stems {
+	/// Breadth first through the states `stays` holds of, joined by each of `starts`, in index
+	/// order, once the search's shortest path reaches it. Stops at a nearest state `ends` holds
+	/// of, if any, returning it.
+	pub(super) fn search(
+		graph: &StateGraph,
+		levels: &Levels,
+		starts: impl Iterator<Item = u32>,
+		stays: impl Fn(u32) -> bool,
+		ends: impl Fn(u32) -> bool,
+	) -> (Self, Option<u32>) {
+		let mut dist: Vec<Option<Id>> = vec![None; graph.len()];
+		let mut via: Vec<Option<Id>> = vec![None; graph.len()];
+		let mut queue: VecDeque<u32> = VecDeque::new();
+		let mut seeds = starts.map(|s| (s, levels.depth(s))).peekable();
+		let end = loop {
+			let next = queue.front().map(|&q| dist[q as usize].expect("queued").get());
+			if let Some((s, depth)) = seeds.next_if(|&(_, depth)| next.is_none_or(|next| depth <= next)) {
+				if dist[s as usize].is_none() {
+					dist[s as usize] = Some(Id::new(depth));
+					queue.push_back(s);
+				}
+				continue;
+			}
+			let Some(u) = queue.pop_front() else {
+				break None;
+			};
+			if ends(u) {
+				break Some(u);
+			}
+			// A stem may pass a state twice, once on the search's path and once in the region, so
+			// it can outgrow the state count.
+			let through = next
+				.expect("queued")
+				.checked_add(1)
+				.expect("a stem shorter than 2^32 - 1 steps");
+			for e in graph.out(u) {
+				let to = graph.to(e);
+				if dist[to as usize].is_none() && stays(to) {
+					dist[to as usize] = Some(Id::new(through));
+					via[to as usize] = Some(Id::new(u));
+					queue.push_back(to);
+				}
+			}
+		};
+		(Self { dist, via }, end)
+	}
+
+	/// The start of the stem to `end`, and the edges it hops from there.
+	pub(super) fn path(&self, graph: &StateGraph, end: u32) -> (u32, Vec<usize>) {
+		let mut start = end;
+		let mut stem = Vec::new();
+		while let Some(from) = self.via[start as usize] {
+			stem.push(edge(graph, from.get(), start));
+			start = from.get();
+		}
+		stem.reverse();
+		(start, stem)
+	}
+}
+
 /// The search for a lasso breaking one property.
 pub(super) struct Search<'g> {
 	pub(super) graph: &'g StateGraph,
@@ -219,13 +294,13 @@ impl Search<'_> {
 	fn shortest(&self, groups: &Groups, breaks: &[bool], need: Need) -> Path {
 		let graph = self.graph;
 		let breaking = |s: &u32| groups[*s as usize].is_some_and(|g| breaks[g.get() as usize]);
-		let (dist, via) = self.stems();
+		let (stems, _) = Stems::search(graph, self.levels, self.starts(), |s| self.stays(s), |_| false);
 		let mut best = graph
 			.states()
 			.filter(breaking)
 			.map(|s| {
 				(
-					dist[s as usize].expect("a counterexample reaches it").get(),
+					stems.dist[s as usize].expect("a counterexample reaches it").get(),
 					Stem::Triggered,
 					s,
 				)
@@ -249,71 +324,16 @@ impl Search<'_> {
 		}
 
 		let (_, how, entry) = best;
-		let mut stem = Vec::new();
-		let mut start = entry;
-		let need = match how {
-			Stem::Triggered => {
-				while let Some(from) = via[start as usize] {
-					stem.push(self.edge(from.get(), start));
-					start = from.get();
-				}
-				stem.reverse();
-				need
-			}
-			Stem::Direct => Need::State(|mark| mark & 1 == 1),
+		let ((start, stem), need) = match how {
+			Stem::Triggered => (stems.path(graph, entry), need),
+			Stem::Direct => ((entry, Vec::new()), Need::State(|mark| mark & 1 == 1)),
 		};
-		drop((dist, via));
+		drop(stems);
 		Path {
 			start,
 			stem,
 			cycle: Some(self.cycle(groups, entry, need)),
 		}
-	}
-
-	/// The first edge from `from` to `to`.
-	fn edge(&self, from: u32, to: u32) -> usize {
-		let mut out = self.graph.out(from);
-		out.find(|&e| self.graph.to(e) == to).expect("a step in")
-	}
-
-	/// The length of a shortest stem to each state, and its last hop's state, if any.
-	///
-	/// Breadth first through the region, joined by each start once the search's shortest path
-	/// reaches it.
-	fn stems(&self) -> (Vec<Option<Id>>, Vec<Option<Id>>) {
-		let graph = self.graph;
-		let mut dist: Vec<Option<Id>> = vec![None; graph.len()];
-		let mut via: Vec<Option<Id>> = vec![None; graph.len()];
-		let mut queue: VecDeque<u32> = VecDeque::new();
-		let mut seeds = self.starts().map(|s| (s, self.levels.depth(s))).peekable();
-		loop {
-			let next = queue.front().map(|&q| dist[q as usize].expect("queued").get());
-			if let Some((s, depth)) = seeds.next_if(|&(_, depth)| next.is_none_or(|next| depth <= next)) {
-				if dist[s as usize].is_none() {
-					dist[s as usize] = Some(Id::new(depth));
-					queue.push_back(s);
-				}
-				continue;
-			}
-			let Some(u) = queue.pop_front() else {
-				break;
-			};
-			// A stem may pass a state twice, once on the search's path and once in the region, so
-			// it can outgrow the state count.
-			let through = next
-				.expect("queued")
-				.checked_add(1)
-				.expect("a stem shorter than 2^32 - 1 steps");
-			for e in graph.out(u) {
-				let to = graph.to(e);
-				if dist[to as usize].is_none() && self.stays(to) {
-					dist[to as usize] = Some(Id::new(through));
-					via[to as usize] = Some(Id::new(u));
-					queue.push_back(to);
-				}
-			}
-		}
-		(dist, via)
 	}
 
 	/// A cycle from `entry` through its fair component that meets every requirement: a step
@@ -399,7 +419,7 @@ impl Search<'_> {
 			let mut hops = Vec::new();
 			while s != at {
 				let from = parent[s as usize].expect("on the search's path").get();
-				hops.push(self.edge(from, s));
+				hops.push(edge(graph, from, s));
 				states.push(from);
 				s = from;
 			}

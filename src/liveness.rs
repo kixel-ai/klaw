@@ -18,11 +18,13 @@
 //!
 //! Recoverability asks what some path can reach rather than what every fair one does, so it reads
 //! no fairness: [`Checker::properties`] records the same graph for any [`Machine`], and a search
-//! backward from the target's states finds the nearest state that cannot reach one.
+//! backward from the target's states finds the nearest state that cannot reach one. A rule about
+//! the past reads none either: a search forward from the states whose past fails it finds the
+//! nearest state it breaks in.
 //!
 //! Everything past the recording is apart from the machine: `store` holds the graph's arrays,
 //! `graph` the graph, `fair` finds its fair components, `lasso` a counterexample among them,
-//! `recover` a state that cannot recover, and `recall` the states a counterexample passes, to
+//! `recover` a state that cannot recover, `past` one whose past breaks a rule, and `recall` the states a counterexample passes, to
 //! replay it.
 
 use std::cell::LazyCell;
@@ -34,6 +36,7 @@ use std::marker::PhantomData;
 
 use graph::StateGraph;
 use lasso::{Form, Levels};
+use past::Past;
 use recall::Recall;
 use recover::Reverse;
 use store::Index;
@@ -127,8 +130,9 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + 'a>;
 /// fair behavior, so they are [`Liveness`], for [`Checker::live`] on a [`Fair`] machine.
 ///
 /// [`recoverable`](Property::recoverable), [`can_reach`](Property::can_reach) and their `within`
-/// forms ask only what some path can reach, so they need no fairness. Each is [`Graph`] or
-/// `Liveness`, as inferred from its use, for [`Checker::properties`] on any [`Machine`] or for
+/// forms ask only what some path can reach, and [`once`](Property::once),
+/// [`historically`](Property::historically) and [`since`](Property::since) only what came before a
+/// state, so they need no fairness. Each is [`Graph`] or `Liveness`, as inferred from its use, for [`Checker::properties`] on any [`Machine`] or for
 /// `live` beside the others.
 ///
 /// Its predicates may borrow for `'a`:
@@ -181,6 +185,12 @@ enum Kind<'a, M> {
 		target: Predicate<'a, M>,
 		steps: Option<usize>,
 	},
+	/// Where the first holds, the second held in some state so far.
+	Once(Predicate<'a, M>, Predicate<'a, M>),
+	/// Where the first holds, the second held in every state so far.
+	Historically(Predicate<'a, M>, Predicate<'a, M>),
+	/// Where the first holds, the third held in some state so far, and the second in every one after.
+	Since(Predicate<'a, M>, Predicate<'a, M>, Predicate<'a, M>),
 }
 
 /// How to search a state graph for what breaks a property.
@@ -189,6 +199,8 @@ enum Query {
 	Lasso(Form),
 	/// A state that cannot reach the target, within this many steps if bounded.
 	Wedged(Option<usize>),
+	/// A state whose past breaks the rule.
+	Past(Past),
 }
 
 impl Query {
@@ -292,6 +304,92 @@ impl<'a, M, F> Property<'a, M, F> {
 		)
 	}
 
+	/// `[](P => O Q)`: wherever `when` holds, `earlier` holds in that state or held in one before
+	/// it, on every path there.
+	///
+	/// This and the other rules about the past need no witness of it in the machine, which would
+	/// multiply its states. Each asks of every path from the initial state, fair or not, and its
+	/// counterexample is a shortest trace to a state `when` holds in whose past breaks it. A step
+	/// back into the same state changes no answer.
+	///
+	/// ```
+	/// use klaw::{Disabled, Machine, Property, Step};
+	///
+	/// /// A connection that drains before it closes, unless aborted.
+	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// enum Connection {
+	///     Open,
+	///     Draining,
+	///     Closed,
+	/// }
+	///
+	/// #[derive(Clone, Debug)]
+	/// enum Event {
+	///     Drain,
+	///     Close,
+	///     Abort,
+	/// }
+	///
+	/// impl Machine for Connection {
+	///     type Event = Event;
+	///
+	///     fn events(&self, out: &mut Vec<Event>) {
+	///         out.extend([Event::Drain, Event::Close, Event::Abort]);
+	///     }
+	///
+	///     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	///         *cx.mutate() = match (self, event) {
+	///             (Self::Open, Event::Drain) => Self::Draining,
+	///             (Self::Draining, Event::Close) | (Self::Open, Event::Abort) => Self::Closed,
+	///             _ => return Err(Disabled),
+	///         };
+	///         Ok(())
+	///     }
+	///
+	///     fn quiet(&self) -> Result<(), &'static str> {
+	///         Ok(())
+	///     }
+	/// }
+	///
+	/// let closed = |c: &Connection| *c == Connection::Closed;
+	/// let opened = Property::once("Opened", closed, |c| *c == Connection::Open);
+	/// klaw::checker(Connection::Open).properties(&[opened]).unwrap();
+	///
+	/// // An abort skips the drain.
+	/// let drained = Property::once("Drained", closed, |c| *c == Connection::Draining);
+	/// let error = klaw::checker(Connection::Open).properties(&[drained]).unwrap_err();
+	/// assert_eq!(error.rule(), Some("Drained"));
+	/// assert_eq!(error.into_violation().unwrap().trace().events.len(), 1);
+	/// ```
+	pub fn once(name: &'static str, when: impl Fn(&M) -> bool + 'a, earlier: impl Fn(&M) -> bool + 'a) -> Self {
+		Self::new(name, Kind::Once(Box::new(when), Box::new(earlier)))
+	}
+
+	/// `[](P => H Q)`: wherever `when` holds, `always_so_far` holds in that state and held in every
+	/// one before it, on every path there, checked as [`once`](Property::once) is.
+	pub fn historically(
+		name: &'static str,
+		when: impl Fn(&M) -> bool + 'a,
+		always_so_far: impl Fn(&M) -> bool + 'a,
+	) -> Self {
+		Self::new(name, Kind::Historically(Box::new(when), Box::new(always_so_far)))
+	}
+
+	/// `[](P => Q S R)`: wherever `when` holds, `since_when` holds in that state or held in one
+	/// before it, and `kept` held in every state after that one up to and including this, on every
+	/// path there, checked as [`once`](Property::once) is.
+	///
+	/// `kept` need not hold where `since_when` does, and where it fails, `since_when` holding again
+	/// makes up for it.
+	pub fn since(
+		name: &'static str,
+		when: impl Fn(&M) -> bool + 'a,
+		kept: impl Fn(&M) -> bool + 'a,
+		since_when: impl Fn(&M) -> bool + 'a,
+	) -> Self {
+		Self::new(name, Kind::Since(Box::new(when), Box::new(kept), Box::new(since_when)))
+	}
+
 	fn query(&self) -> Query {
 		match self.kind {
 			Kind::Eventually(_) => Query::Lasso(Form::Eventually),
@@ -299,16 +397,22 @@ impl<'a, M, F> Property<'a, M, F> {
 			Kind::LeadsTo(..) => Query::Lasso(Form::LeadsTo),
 			Kind::StepsSettle(_) => Query::Lasso(Form::StepsSettle),
 			Kind::Reaches { steps, .. } => Query::Wedged(steps),
+			Kind::Once(..) => Query::Past(Past::Once),
+			Kind::Historically(..) => Query::Past(Past::Historically),
+			Kind::Since(..) => Query::Past(Past::Since),
 		}
 	}
 
-	/// What the state predicates say of `state`: bit 0 the first, bit 1 the second.
+	/// What the state predicates say of `state`: bit 0 the first, bit 1 the second,
+	/// bit 2 the third.
 	pub(crate) fn mark(&self, state: &M) -> u32 {
 		match &self.kind {
 			Kind::Eventually(p) | Kind::Settles(p) => u32::from(p(state)),
-			Kind::LeadsTo(p, q) | Kind::Reaches { from: p, target: q, .. } => {
-				u32::from(p(state)) | u32::from(q(state)) << 1
-			}
+			Kind::LeadsTo(p, q)
+			| Kind::Reaches { from: p, target: q, .. }
+			| Kind::Once(p, q)
+			| Kind::Historically(p, q) => u32::from(p(state)) | u32::from(q(state)) << 1,
+			Kind::Since(p, q, r) => u32::from(p(state)) | u32::from(q(state)) << 1 | u32::from(r(state)) << 2,
 			Kind::StepsSettle(_) => 0,
 		}
 	}
@@ -317,7 +421,13 @@ impl<'a, M, F> Property<'a, M, F> {
 	pub(crate) fn holds(&self, state: &M, next: &M) -> Option<bool> {
 		match &self.kind {
 			Kind::StepsSettle(a) => Some(a(state, next)),
-			Kind::Eventually(_) | Kind::Settles(_) | Kind::LeadsTo(..) | Kind::Reaches { .. } => None,
+			Kind::Eventually(_)
+			| Kind::Settles(_)
+			| Kind::LeadsTo(..)
+			| Kind::Reaches { .. }
+			| Kind::Once(..)
+			| Kind::Historically(..)
+			| Kind::Since(..) => None,
 		}
 	}
 }
@@ -429,14 +539,16 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property of the state graph, such as that every state
-	/// [can recover](Property::recoverable), and stop at the first broken one with a shortest
-	/// trace to a state that breaks it.
+	/// [can recover](Property::recoverable) or that one state comes only
+	/// [after another](Property::once), and stop at the first broken one with a shortest trace to
+	/// a state that breaks it.
 	///
 	/// The machine need not be [`Fair`]; one that is checks these in [`live`](Checker::live)
 	/// beside its other properties, in one search. As there, a pass requires every
 	/// [`cover`](Checker::cover) goal, a step costs 4 bytes, and a broken property under
 	/// [`fingerprint`](Checker::fingerprint) takes a second search to replay. Searching backward
-	/// for a target takes 4 bytes a step and about 13 a state more once the search is done.
+	/// for a target takes 4 bytes a step and about 13 a state more once the search is done, and
+	/// searching for a broken past at most about 16 a state.
 	///
 	/// ```
 	/// use klaw::{Disabled, Machine, Property, Step};
@@ -614,6 +726,7 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 				stem: Vec::new(),
 				cycle: None,
 			}),
+			Query::Past(past) => past::broken(&graph, i, past, &levels),
 		};
 		if let Some(path) = broken {
 			let hops = |edges: Vec<usize>| -> Vec<Hop> {
@@ -851,6 +964,7 @@ impl Replay {
 mod fair;
 mod graph;
 mod lasso;
+mod past;
 mod recall;
 mod recover;
 mod store;

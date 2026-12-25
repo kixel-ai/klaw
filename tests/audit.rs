@@ -238,6 +238,10 @@ fn graph_property_contracts() {
 		Property::can_reach("shaky", |_| flip(), |_| true),
 		Property::recoverable_within("shaky", 1, |_| flip()),
 		Property::can_reach_within("shaky", 1, |_| true, |_| flip()),
+		Property::once("shaky", |_| flip(), |_| true),
+		Property::historically("shaky", |_| true, |_| flip()),
+		Property::since("shaky", |_| true, |_| flip(), |_| true),
+		Property::since("shaky", |_| true, |_| true, |_| flip()),
 	] {
 		rejects("property \"shaky\" after []", || {
 			drop(checker(Model(0, Fault::None)).audit().properties(&[good(), property]));
