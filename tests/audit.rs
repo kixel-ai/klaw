@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -921,6 +921,8 @@ fn equal_states_must_hash_alike() {
 			rejects(message, || drop(run(false).audit().check()));
 			rejects(message, || drop(run(false).audit().live(&holds())));
 			rejects(message, || drop(run(false).audit().find(|_| false)));
+			// Even where the last step leads past the frontier.
+			rejects(message, || drop(run(false).max_depth(1).audit().check()));
 			// Skipping what `Eq` skips is sound.
 			run(true).audit().check().unwrap();
 			run(true).audit().live(&holds()).unwrap();
@@ -969,26 +971,104 @@ fn equal_keys_must_hash_alike() {
 	for (message, keyed) in [
 		// 0 and 2 share a key, a step apart, and 1 has another.
 		(
-			"step for 2 after [] led to an equal canonical key of unequal `Hash`",
+			(|kind| format!("step for 2 after [] led to an equal {kind} key of unequal `Hash`")) as fn(&str) -> String,
 			(|at| (at % 2, at)) as fn(u8) -> (u8, u8),
 		),
 		// 1 and 2 share a key, with no step between them that the audit takes first.
 		(
-			"canonical returned equal keys of unequal `Hash` after [1] and [2]",
+			|kind| format!("{kind} returned equal keys of unequal `Hash` after [1] and [2]"),
 			|at| (at.min(1), at),
 		),
 	] {
-		rejects(message, || {
-			let keyed = |t: &Tagged| {
-				let (at, tag) = keyed(t.at);
-				key(at, tag)
-			};
-			drop(run().canonical(keyed).audit().check());
-		});
+		let keyed = |t: &Tagged| {
+			let (at, tag) = keyed(t.at);
+			key(at, tag)
+		};
+		for fingerprint in [false, true] {
+			let run = || if fingerprint { run().fingerprint() } else { run() };
+			rejects(&message("canonical"), || drop(run().canonical(keyed).audit().check()));
+			rejects(&message("quotient"), || drop(run().quotient(keyed).audit().check()));
+		}
 	}
 	rejects("canonical returned equal keys of unequal `Hash`", || {
 		drop(run().canonical(|t| key(t.at, u8::from(flip()))).audit().check());
 	});
+}
+
+/// Equal to any other of the same `at`, whose tag every hasher but the standard library's reads.
+/// The tables an audit keeps so always find an equal one, as they do by chance where the tag does
+/// feed them.
+#[derive(Clone, Debug)]
+struct Chance {
+	at: u8,
+	tag: u8,
+}
+
+impl PartialEq for Chance {
+	fn eq(&self, other: &Self) -> bool {
+		self.at == other.at
+	}
+}
+
+impl Eq for Chance {}
+
+impl Hash for Chance {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.at.hash(state);
+		if std::any::type_name::<H>() != std::any::type_name::<DefaultHasher>() {
+			self.tag.hash(state);
+		}
+	}
+}
+
+/// 0 leads to 1 and to 2, which leads to 1 tagged anew.
+impl Machine for Chance {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		out.extend([1, 2]);
+	}
+
+	fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		if !matches!((self.at, to), (0, 1 | 2) | (2, 1)) {
+			return Err(Disabled);
+		}
+		*cx.mutate() = Self { at: to, tag: self.at };
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+/// An audit's own tables may find an equal state or key of unequal `Hash`, by chance.
+#[test]
+fn found_equals_must_hash_alike() {
+	for fingerprint in [false, true] {
+		let run = || {
+			let run = checker(Chance { at: 0, tag: 0 });
+			if fingerprint { run.fingerprint() } else { run }
+		};
+		let states = "equal states of unequal `Hash` after [1] and [2, 1]";
+		rejects(states, || drop(run().audit().check()));
+		// Told apart only by a step past the frontier.
+		rejects(states, || drop(run().max_depth(1).audit().check()));
+		rejects(states, || drop(run().audit_limit(3).check()));
+
+		// 1 and 2 share a key, with no step between them that the audit takes first.
+		let keyed = |s: &Chance| Chance {
+			at: s.at.min(1),
+			tag: s.at,
+		};
+		let canonical = "canonical returned equal keys of unequal `Hash` after [1] and [2]";
+		let quotient = "quotient returned equal keys of unequal `Hash` after [1] and [2]";
+		rejects(canonical, || drop(run().canonical(keyed).audit().check()));
+		rejects(quotient, || drop(run().quotient(keyed).audit().check()));
+		// The audit keeps neither state.
+		rejects(canonical, || drop(run().canonical(keyed).max_depth(0).audit().check()));
+		rejects(quotient, || drop(run().quotient(keyed).audit_limit(1).check()));
+	}
 }
 
 /// 0 forks into 1 and 2, which share a key but not how many events they take or refuse.

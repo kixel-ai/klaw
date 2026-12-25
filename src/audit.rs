@@ -1,4 +1,5 @@
 //! A serial preflight. The real search still chooses representatives, counts and traces.
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use super::*;
@@ -15,7 +16,8 @@ type Verdict = Result<(), &'static str>;
 type Answers = Vec<(&'static str, bool)>;
 
 /// How many states, and keys, an audit compares each new one with to find equal ones that `Hash`
-/// tells apart, which the tables a search or this audit keeps would not.
+/// tells apart, which the tables a search or this audit keeps find only if they happen to probe
+/// where the other is.
 const SAMPLED: usize = 256;
 
 /// The first states or keys an audit meets, each with its hash and the events to it.
@@ -26,16 +28,17 @@ impl<T: Clone + Eq> Sample<T> {
 		Self(Vec::new())
 	}
 
-	/// The events to one kept that equals `new` but not its `hash`, or else keep `new` if there
-	/// is room.
-	fn conflict(&mut self, new: &T, hash: [u64; 2], here: impl FnOnce() -> String) -> Option<&str> {
-		if let Some(i) = self.0.iter().position(|(kept, other, _)| *other != hash && kept == new) {
-			return Some(&self.0[i].2);
-		}
+	/// The events to one kept that equals `new` but not its `hash`.
+	fn conflict(&self, new: &T, hash: [u64; 2]) -> Option<&str> {
+		let told_apart = |(kept, other, _): &&(T, [u64; 2], String)| *other != hash && kept == new;
+		self.0.iter().find(told_apart).map(|(_, _, at)| &**at)
+	}
+
+	/// Keep `new` if there is room.
+	fn keep(&mut self, new: &T, hash: [u64; 2], here: impl FnOnce() -> String) {
 		if self.0.len() < SAMPLED {
 			self.0.push((new.clone(), hash, here()));
 		}
-		None
 	}
 }
 
@@ -275,20 +278,23 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 		let (initial, initial_hash) = guard(&keying, root, None, || key(&self.init));
 		let mut sampled = Sample::new();
 		let init_hash = guard(MATCHING, root, None, || Wide::probe(engine, &self.init));
-		sampled.conflict(&self.init, init_hash, root);
+		sampled.keep(&self.init, init_hash, root);
 		let mut sampled_keys = Sample::new();
 		let mut admitted = HashSet::from([0]);
 		let mut fingerprints = HashMap::new();
 		if self.fingerprint {
 			fingerprints.insert(initial_hash, (initial.clone(), 0));
 		}
+		// Each key's number, its hash, and the step that first led to it, whose own state the audit
+		// may never keep.
 		let mut keys = HashMap::new();
 		if C::REDUCED {
-			sampled_keys.conflict(&initial, initial_hash, root);
-			keys.insert(initial, 0);
+			sampled_keys.keep(&initial, initial_hash, root);
+			keys.insert(initial, (0, initial_hash, 0, None));
 		}
 		let mut representatives = HashMap::<usize, (usize, Behavior)>::new();
-		let mut seen = HashSet::from([self.init.clone()]);
+		// Each state's hash and index.
+		let mut seen = HashMap::from([(self.init.clone(), (init_hash, 0))]);
 		let mut links = Vec::new();
 		let mut queue = VecDeque::from([(self.init.clone(), 0, 0, 0)]);
 		while let Some((state, index, group, depth)) = queue.pop_front() {
@@ -366,6 +372,16 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 						path(&links, index, None)
 					);
 				}
+				// Even past the frontier, no state may equal one seen but for its hash.
+				let known = seen.get(&next);
+				let prior = match known {
+					Some((prior, at)) => (*prior != hash).then(|| path(&links, *at, None)),
+					None => sampled.conflict(&next, hash).map(str::to_owned),
+				};
+				if let Some(prior) = prior {
+					panic!("equal states of unequal `Hash` after {prior} and {}", reached());
+				}
+				let known = known.is_some();
 				// These bound every concrete state, since one key may cover infinitely many;
 				// `max_states` instead counts keys, so it never cuts a class short.
 				let past = self.bounds.depth.is_some_and(|d| depth >= d) || limit == Some(seen.len());
@@ -373,22 +389,31 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				let kept = !rules || verdict.is_ok();
 				let (id, within) = if C::REDUCED {
 					let count = keys.len();
-					let id = *keys.entry(target.clone()).or_insert_with(|| {
-						if let Some(prior) = sampled_keys.conflict(&target, target_hash, reached) {
-							panic!(
-								"{kind} returned equal keys of unequal `Hash` after {prior} and {}",
-								reached()
-							);
+					let (id, prior) = match keys.entry(target.clone()) {
+						Entry::Occupied(entry) => {
+							let (id, prior, at, by) = entry.get();
+							(*id, (*prior != target_hash).then(|| path(&links, *at, by.as_ref())))
 						}
-						count
-					});
+						Entry::Vacant(entry) => {
+							let prior = sampled_keys.conflict(&target, target_hash).map(str::to_owned);
+							sampled_keys.keep(&target, target_hash, reached);
+							entry.insert((count, target_hash, index, Some(event.clone())));
+							(count, prior)
+						}
+					};
+					if let Some(prior) = prior {
+						panic!(
+							"{kind} returned equal keys of unequal `Hash` after {prior} and {}",
+							reached()
+						);
+					}
 					let within = kept && !past && (admitted.contains(&id) || !full(admitted.len()));
 					if within {
 						admitted.insert(id);
 					}
 					(id, within)
 				} else {
-					(links.len() + 1, !(past || full(seen.len())) || seen.contains(&next))
+					(links.len() + 1, known || !(past || full(seen.len())))
 				};
 				// A key's states are compared by every step they take, even past the frontier,
 				// which another of them may be nearer. Identity matching compares none, so it
@@ -407,18 +432,15 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 					let alike = successors.entry((id, verdict, answers, taken)).or_insert(0);
 					*alike = if C::BISIMILAR { 1 } else { *alike + 1 };
 				}
-				if !within {
+				if known || !within {
 					continue;
 				}
-				if seen.insert(next.clone()) {
-					if let Some(prior) = sampled.conflict(&next, hash, reached) {
-						panic!("equal states of unequal `Hash` after {prior} and {}", reached());
-					}
-					links.push((index, event));
-					queue.push_back((next, links.len(), id, depth + 1));
-					if let Some(fingerprint) = fingerprint {
-						fingerprints.entry(fingerprint).or_insert((target, links.len()));
-					}
+				sampled.keep(&next, hash, reached);
+				links.push((index, event));
+				seen.insert(next.clone(), (hash, links.len()));
+				queue.push_back((next, links.len(), id, depth + 1));
+				if let Some(fingerprint) = fingerprint {
+					fingerprints.entry(fingerprint).or_insert((target, links.len()));
 				}
 			}
 			let here = || path(&links, index, None);
