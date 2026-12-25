@@ -62,11 +62,13 @@ cargo nextest run --locked
 cargo test --locked --doc
 cargo run --locked --example history
 cargo run --locked --example async_tasks
+cargo run --locked --example job_cancel
 """
 
 [tests.site]
 tier = "gate"
-paths = ["site/", "assets/klaw.svg", "justfile"]
+paths = ["site/", "assets/klaw.svg", "justfile", "examples/job_cancel.rs", "src/", "Cargo.toml", "Cargo.lock", ".cargo/"]
+caches = ["mbx"]
 run = "just site"
 
 # Reads every quest and root file it links.

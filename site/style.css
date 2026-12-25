@@ -18,6 +18,7 @@
 	--line: #272b43;
 	--orange: #ff8644;
 	--mint: #5cebc6;
+	--red: #ff6b7d;
 	--mono: Jet, monospace;
 	background: var(--bg);
 	color: var(--text);
@@ -117,6 +118,50 @@ h3 { letter-spacing: -.035em; font-size: 1.55rem; margin: 1rem 0 .5rem }
 li p { font-size: 1.075rem }
 .intro-text { max-width: 48rem }
 strong { color: var(--text) }
+.demo { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 27rem); gap: 3rem; margin-top: 2.5rem }
+figure { margin: 0 }
+.code { align-self: start; border: 1px solid var(--line); border-radius: .8rem; overflow: hidden; background: #0c1021 }
+figcaption { padding: .7rem 1.2rem; border-bottom: 1px solid var(--line); color: var(--dim); font: .8rem/1.5 var(--mono) }
+figcaption svg { vertical-align: -.2em }
+pre { margin: 0; padding: 1rem 0; overflow-x: auto; tab-size: 2; font: .78rem/1.45 var(--mono) }
+pre:focus-visible { outline-offset: -3px }
+pre code { display: block; width: max-content; min-width: 100%; font: inherit }
+.line { display: block; padding-inline: 1.2rem }
+.fix { background: #ff864426; box-shadow: inset 3px 0 var(--orange) }
+.keyword { color: #c4a7ff }
+.string { color: #ffc48a }
+.type { color: #8ed4ff }
+.comment { color: var(--dim) }
+.search { align-self: start }
+.controls, .controls div { display: flex; align-items: center; gap: .5rem }
+.controls { justify-content: space-between; margin-bottom: 1rem }
+.controls[hidden] { display: none }
+.controls button { border: 1px solid var(--line); border-radius: .5rem; padding: .4rem .95rem; font-size: .95rem; font-weight: 600; color: var(--dim) }
+.controls button:hover { border-color: currentColor; color: var(--text) }
+.controls [data-show=broken][aria-pressed=true] { border-color: var(--red); color: var(--red) }
+.controls [data-show=fixed][aria-pressed=true] { border-color: var(--mint); color: var(--mint) }
+.graph { display: block; width: 100%; height: auto; font: 500 11px Space, system-ui, sans-serif }
+.graph[hidden] { display: none }
+.graph text { fill: var(--fill); text-anchor: middle }
+.node rect { --fill: #12172c; --stroke: #59607f; --width: 1.5; fill: var(--fill); stroke: var(--stroke); stroke-width: var(--width) }
+.node text { --fill: var(--text); font: 500 10.5px var(--mono) }
+.edge path { --stroke: #59607f; --width: 1.5; stroke: var(--stroke); stroke-width: var(--width) }
+.edge text { --fill: var(--dim); --stroke: var(--bg); --width: 5; paint-order: stroke; stroke: var(--stroke); stroke-width: var(--width) }
+.joins path:first-child { stroke-dasharray: 4 4 }
+.graph .ring { fill: none; stroke: var(--orange); stroke-width: 3; opacity: 0 }
+.path rect, .path path { stroke: var(--red); stroke-width: 2.25 }
+.graph .edge.path text { fill: var(--red) }
+.bad rect { fill: var(--red) }
+.graph .bad text { fill: #1a0a12; font-weight: 700 }
+.fixed .node rect { stroke: var(--mint) }
+.verdict { margin-top: 1.1rem; font-size: 1.05rem }
+.broken .verdict strong { color: var(--red) }
+.fixed .verdict strong { color: var(--mint) }
+.trace { display: block; margin: .6rem 0 0; font: .8rem/1.75 var(--mono) }
+.trace li { display: block; padding-left: 3ch; text-indent: -3ch }
+.trace span { color: var(--dim); margin-left: .5ch }
+.trace .bad span { color: var(--red) }
+.method code { font: .92em var(--mono); color: var(--text) }
 #benchmarks { display: grid; grid-template-columns: 1fr 42%; column-gap: 9%; align-items: center }
 table { width: 100%; border-collapse: collapse; text-align: right; font-size: 1.1rem }
 th, td { padding: .8rem 0; border-bottom: 1px solid var(--line) }
@@ -130,6 +175,10 @@ tbody tr:first-child { color: var(--mint) }
 footer { gap: 2rem; padding-block: 2rem; color: var(--dim) }
 footer .brand { margin-right: auto }
 footer img { max-width: 5.5rem }
+/* Keep the graph beside the code only where all of it fits. */
+@media (min-width: 901px) and (min-height: 850px) {
+	.search { position: sticky; top: 1.5rem }
+}
 @media (min-width: 901px) and (max-width: 1150px) {
 	.wrap { width: 88% }
 	.actions { font-size: .9rem; gap: .7em }
@@ -142,12 +191,14 @@ footer img { max-width: 5.5rem }
 	.scene { transform: translateX(-68.47%); mask-image: linear-gradient(transparent 8%, black 24%) }
 	header { padding-top: 1.4rem }
 	nav { gap: 1.35rem }
-	nav a:nth-child(-n+2) { display: none }
+	nav a[href^="#"] { display: none }
 	.intro { padding-top: 3.2rem; text-align: center }
 	h1 { font-size: clamp(2.5rem, 9.9vw, 4.4rem); margin-block: .35em }
 	.intro .label, .actions { justify-content: center }
 	.actions { margin-top: 1.55rem }
 	#benchmarks { display: block }
+	.demo { grid-template-columns: minmax(0, 1fr); gap: 2rem }
+	.search { width: 100%; max-width: 30rem; margin-inline: auto }
 	table { margin-top: 1.5rem }
 	section { padding-block: 4rem }
 	ol { grid-template-columns: auto; gap: 2rem; margin-top: 2.5rem }
@@ -172,6 +223,8 @@ footer img { max-width: 5.5rem }
 	h1 { font-size: clamp(2rem, 10.5vw, 3.7rem) }
 	section { padding-block: 3.25rem }
 	h2 { font-size: clamp(2rem, 8.6vw, 2.6rem) }
+	pre { font-size: .72rem }
+	.controls button { min-height: 2.75rem }
 	table { font-size: clamp(.8rem, 3.7vw, 1rem) }
 	thead { font-size: .85rem }
 	footer { gap: 1.1rem; font-size: .9rem }
@@ -179,4 +232,21 @@ footer img { max-width: 5.5rem }
 }
 @media (prefers-reduced-motion: no-preference) {
 	html { scroll-behavior: smooth }
+
+	/* The rules above draw the finished search. `.play` animates up to it: each part appears at level
+	   `--at`, and the verdict colors it at level `--end`. `.wait` holds the first frame. */
+	.search { --tick: .75s; --state: running }
+	.wait { --state: paused }
+	.play .node { animation: grow .35s calc(var(--at) * var(--tick)) backwards var(--state); transform-box: fill-box; transform-origin: center }
+	.play .edge { animation: appear .4s calc((var(--at) - .6) * var(--tick)) backwards var(--state) }
+	.play .ring { animation: pulse .7s calc(var(--at) * var(--tick)) var(--state) }
+	.play .path :is(rect, path, text), .fixed.play .node rect { animation: undecided .4s calc(var(--end) * var(--tick)) backwards var(--state) }
+	.play :is(.verdict, .trace li) { animation: appear .4s calc(var(--end) * var(--tick) + var(--step, 0) * .25s) backwards var(--state) }
 }
+@media (prefers-reduced-motion: reduce) {
+	.controls .replay { display: none }
+}
+@keyframes appear { from { opacity: 0 } }
+@keyframes undecided { from { fill: var(--fill); stroke: var(--stroke); stroke-width: var(--width) } }
+@keyframes grow { from { opacity: 0; transform: scale(.6) } }
+@keyframes pulse { 40% { opacity: 1 } }

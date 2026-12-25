@@ -20,7 +20,3 @@ Once every child quest in `/quest/m1/v0.7/` has landed:
    - File migration issues (after checking for existing ones) in `moq-dev/moq` (noting `moq#13553` can replace its `RefCell`-in-`canonical` hacks in `stale_model.rs`, `copies.rs`, and `relay_model.rs` with 1-pass `.cover()`/`.cover_step()`, and `test-env/src/schedule.rs` can move to `klaw::history(...).max_depth(...)`), `moq-dev/kodecs`, `kixel-ai/moq.pro`, and `kixel-ai/rattle2`.
 
 Public API: finalizes `0.7.0` release. Wire: none.
-
-## Related
-
-- [Add animated "How it works" section to klaw.kixel.me](/quest/m1/site-how-it-works.md) - align site code snippets (including removing `.exact()` once exact is default) with the `0.7.0` API if landed first

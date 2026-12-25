@@ -29,7 +29,8 @@
 			<header class="wrap">
 				<a class="brand" href="/" aria-label="klaw home"><img src="klaw.svg" width="760" height="220" alt="klaw"></a>
 				<nav aria-label="Main">
-					<a href="#how">Why klaw</a>
+					<a href="#how">How it works</a>
+					<a href="#why">Why klaw</a>
 					<a href="#benchmarks">Benchmarks</a>
 					<a href="https://docs.rs/klaw/">Docs <svg aria-hidden="true"><use href="#external"/></svg></a>
 					<a class="github" href="https://github.com/kixel-ai/klaw">
@@ -51,6 +52,28 @@
 			</div>
 		</div>
 		<section class="wrap" id="how">
+			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>How it works</p>
+			<h2>Write the rules. klaw tries every order.</h2>
+			<p class="intro-text">Can a canceled job still complete? Write what each event does and the rule to keep. klaw searches breadth-first, merging the states it has already seen.</p>
+			<div class="demo">
+				<figure class="code">
+					<figcaption><a href="https://github.com/kixel-ai/klaw/blob/main/examples/job_cancel.rs">examples/job_cancel.rs <svg aria-hidden="true"><use href="#external"/></svg></a></figcaption>
+					<pre tabindex="0" aria-label="Rust model of a cancelable job"><code><!-- build:code --></code></pre>
+				</figure>
+				<div class="search">
+					<div class="controls" hidden>
+						<div role="group" aria-label="Version of the job">
+							<button type="button" data-show="broken" aria-pressed="true">Broken</button>
+							<button type="button" data-show="fixed" aria-pressed="false">Fixed</button>
+						</div>
+						<button class="replay" type="button">Replay</button>
+					</div>
+<!-- build:runs -->
+				</div>
+			</div>
+			<p class="method">This covers every order of these four events for one job, not more jobs, events left out of the model, or Rust thread timing. klaw also checks deadlocks (<code>quiet</code>), liveness under fairness (<code>live</code>), and async futures (<code>klaw::history</code> with <code>klaw::tasks::Tasks</code>).</p>
+		</section>
+		<section class="wrap" id="why">
 			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>Why klaw</p>
 			<h2>Catch bugs your tests miss.</h2>
 			<p class="intro-text">Some bugs only show up when events happen in just the wrong order. With klaw, you don’t have to guess which order that is.</p>
