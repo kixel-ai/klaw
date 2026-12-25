@@ -654,3 +654,248 @@ fn foreground_predicates_match_definition() {
 	}
 	assert_eq!(checked, 1 + 10 + 100 + 1000);
 }
+
+/// A consumer awaiting two sends from a producer that yields between them and wakes the stored
+/// waker by reference, leaving it in the slot.
+struct StaleWaker {
+	/// Replace a stored waker that fails `will_wake`; otherwise only the first is ever registered.
+	update: bool,
+}
+
+impl History for StaleWaker {
+	type Event = TaskStep;
+	type Observation = Tasks<'static>;
+
+	fn events(&self, _: &[TaskStep], tasks: &Tasks<'static>, out: &mut Vec<TaskStep>) {
+		tasks.offer(out);
+	}
+
+	fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
+		let update = self.update;
+		let slot: Rc<RefCell<Option<Waker>>> = Rc::default();
+		let sent = Rc::new(Cell::new(0u8));
+		let mut tasks = Tasks::new();
+		let (s, n) = (Rc::clone(&slot), Rc::clone(&sent));
+		tasks.spawn(poll_fn(move |cx| {
+			if n.get() == 2 {
+				return Poll::Ready(());
+			}
+			let mut slot = s.borrow_mut();
+			if slot.as_ref().is_none_or(|waker| update && !waker.will_wake(cx.waker())) {
+				*slot = Some(cx.waker().clone());
+			}
+			Poll::Pending
+		}));
+		tasks.spawn(poll_fn(move |cx| {
+			sent.set(sent.get() + 1);
+			if let Some(waker) = slot.borrow().as_ref() {
+				waker.wake_by_ref();
+			}
+			if sent.get() == 2 {
+				return Poll::Ready(());
+			}
+			cx.waker().wake_by_ref();
+			Poll::Pending
+		}));
+		tasks.replay(history)?;
+		Ok(tasks)
+	}
+
+	fn invariant(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
+		tasks.check_stuck()
+	}
+
+	fn quiet(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
+		tasks.check_settled()
+	}
+}
+
+#[test]
+fn stale_waker_is_caught_on_the_poll_that_keeps_it() {
+	let (consumer, producer) = (TaskId(0), TaskId(1));
+	let steps = [consumer, producer, consumer].map(TaskStep::Poll);
+
+	let fixed = StaleWaker { update: true };
+	let tasks = fixed.replay(&steps, &mut ReplayCx::default()).unwrap();
+	assert_eq!(tasks.state(consumer), Some(TaskState::Parked));
+	assert_eq!(tasks.orphaned(), None);
+	let covered = history(fixed)
+		.max_depth(6)
+		.audit()
+		.cover("all_done", |_, tasks| tasks.all_done())
+		.check()
+		.unwrap();
+	assert_eq!(covered.stats.refused, 0);
+
+	let buggy = StaleWaker { update: false };
+	let err = history(StaleWaker { update: false })
+		.max_depth(6)
+		.audit()
+		.check()
+		.unwrap_err();
+	assert_eq!(err.rule(), Some("LostWakeup"));
+	assert_eq!(err.violation().unwrap().trace(), &steps);
+	let mut tasks = buggy.replay(&steps, &mut ReplayCx::default()).unwrap();
+	assert_eq!(tasks.orphaned(), Some(consumer));
+	assert!(tasks.is_ready(producer), "caught before the pool runs dry");
+
+	// The producer's last send fires only the stale waker, which no longer reaches the consumer.
+	assert_eq!(tasks.poll(producer), Ok(Poll::Ready(&())));
+	assert_eq!(tasks.state(consumer), Some(TaskState::Parked));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpuriousStep {
+	Step(TaskStep),
+	Spurious(TaskId),
+}
+
+/// A receiver awaiting one value, offered up to `max_spurious` spurious polls per history.
+#[derive(Clone, Copy)]
+struct SpuriousRecv {
+	/// Recheck the value on every poll; otherwise any poll after the first assumes it arrived.
+	guarded: bool,
+	max_spurious: usize,
+}
+
+impl History for SpuriousRecv {
+	type Event = SpuriousStep;
+	type Observation = Tasks<'static, Option<u8>>;
+
+	fn events(&self, history: &[SpuriousStep], tasks: &Self::Observation, out: &mut Vec<SpuriousStep>) {
+		let mut steps = Vec::new();
+		tasks.offer(&mut steps);
+		out.extend(steps.into_iter().map(SpuriousStep::Step));
+		let spurious = history
+			.iter()
+			.filter(|step| matches!(step, SpuriousStep::Spurious(_)))
+			.count();
+		if spurious < self.max_spurious {
+			out.extend(tasks.active().map(SpuriousStep::Spurious));
+		}
+	}
+
+	fn replay(&self, history: &[SpuriousStep], _: &mut ReplayCx) -> Result<Self::Observation, Disabled> {
+		let guarded = self.guarded;
+		let slot: Rc<RefCell<Option<Waker>>> = Rc::default();
+		let value = Rc::new(Cell::new(None));
+		let mut tasks = Tasks::new();
+		let (s, v) = (Rc::clone(&slot), Rc::clone(&value));
+		let mut parked = false;
+		tasks.spawn(poll_fn(move |cx| {
+			if v.get().is_some() || (parked && !guarded) {
+				return Poll::Ready(v.get());
+			}
+			parked = true;
+			*s.borrow_mut() = Some(cx.waker().clone());
+			Poll::Pending
+		}));
+		tasks.spawn(async move {
+			value.set(Some(7));
+			if let Some(waker) = slot.borrow_mut().take() {
+				waker.wake();
+			}
+			None
+		});
+		for &step in history {
+			match step {
+				SpuriousStep::Step(step) => tasks.apply(step)?,
+				SpuriousStep::Spurious(id) => tasks.poll_spurious(id).map(|_| ())?,
+			}
+		}
+		Ok(tasks)
+	}
+
+	fn invariant(&self, tasks: &Self::Observation) -> Result<(), &'static str> {
+		tasks.check_stuck()?;
+		match tasks.output(TaskId(0)) {
+			Some(None) => Err("Garbage"),
+			_ => Ok(()),
+		}
+	}
+
+	fn quiet(&self, tasks: &Self::Observation) -> Result<(), &'static str> {
+		tasks.check_settled()
+	}
+}
+
+#[test]
+fn missing_spurious_guard_is_caught_only_by_spurious_polls() {
+	let receiver = TaskId(0);
+	// Woken polls alone never expose the missing guard, and a guarded future passes either way.
+	for (guarded, max_spurious) in [(false, 0), (true, 0), (true, 2)] {
+		let covered = history(SpuriousRecv { guarded, max_spurious })
+			.max_depth(6)
+			.audit()
+			.cover("received", |_, tasks| tasks.output(receiver) == Some(&Some(7)))
+			.check()
+			.unwrap();
+		assert_eq!(covered.stats.refused, 0);
+	}
+
+	let err = history(SpuriousRecv {
+		guarded: false,
+		max_spurious: 1,
+	})
+	.max_depth(6)
+	.audit()
+	.check()
+	.unwrap_err();
+	assert_eq!(err.rule(), Some("Garbage"));
+	assert_eq!(
+		err.violation().unwrap().trace(),
+		&[
+			SpuriousStep::Step(TaskStep::Poll(receiver)),
+			SpuriousStep::Spurious(receiver)
+		]
+	);
+}
+
+#[test]
+fn poll_spurious_polls_any_active_task_once() {
+	let wake = Rc::new(Cell::new(false));
+	let polls = Rc::new(Cell::new(0u8));
+	let mut tasks = Tasks::new();
+	let (w, p) = (Rc::clone(&wake), Rc::clone(&polls));
+	let id = tasks.spawn(poll_fn(move |cx| {
+		p.set(p.get() + 1);
+		if w.get() {
+			cx.waker().wake_by_ref();
+		}
+		if p.get() == 4 {
+			Poll::Ready(p.get())
+		} else {
+			Poll::Pending
+		}
+	}));
+
+	// Polling a ready task consumes its wakeup, as `poll` does.
+	assert_eq!(tasks.poll_spurious(id), Ok(Poll::Pending));
+	assert_eq!(tasks.state(id), Some(TaskState::Parked));
+	assert_eq!(tasks.poll(id), Err(Disabled));
+	assert_eq!(polls.get(), 1);
+
+	// A parked task is polled too, and stays parked unless it wakes itself.
+	assert_eq!(tasks.poll_spurious(id), Ok(Poll::Pending));
+	assert_eq!(tasks.state(id), Some(TaskState::Parked));
+	wake.set(true);
+	assert_eq!(tasks.poll_spurious(id), Ok(Poll::Pending));
+	assert_eq!(tasks.state(id), Some(TaskState::Ready));
+
+	assert_eq!(tasks.poll_spurious(id), Ok(Poll::Ready(&4)));
+	assert_eq!(tasks.state(id), Some(TaskState::Done));
+	assert_eq!(tasks.poll_spurious(id), Err(Disabled));
+
+	let cancelled = tasks.spawn(std::future::pending());
+	assert_eq!(tasks.cancel(cancelled), Ok(()));
+	assert_eq!(tasks.poll_spurious(cancelled), Err(Disabled));
+	assert_eq!(polls.get(), 4);
+}
+
+#[test]
+#[should_panic(expected = "task 1 was not spawned in this pool")]
+fn poll_spurious_panics_on_unspawned_task_id() {
+	let mut tasks = Tasks::new();
+	tasks.spawn(async {});
+	let _ = tasks.poll_spurious(ghost());
+}

@@ -1,8 +1,9 @@
 //! Single-threaded `std`-only polling harness for checking real Rust futures with [`klaw::history`](crate::history()).
 //!
-//! Each spawned future gets a coalescing [`Waker`]. Only woken tasks can be polled; cancelling a
-//! task drops its future immediately so cancel-safety and lost-wakeup bugs surface under
-//! exhaustive history replay without an async runtime.
+//! Each poll hands the future a fresh coalescing [`Waker`], so one that keeps an earlier poll's waker
+//! is caught. Only woken tasks can be polled, except through the opt-in [`Tasks::poll_spurious`];
+//! cancelling a task drops its future immediately so cancel-safety and lost-wakeup bugs surface
+//! under exhaustive history replay without an async runtime.
 
 use std::fmt;
 use std::future::Future;
@@ -47,7 +48,7 @@ pub enum TaskStep {
 pub enum TaskState {
 	/// Active and woken: [`Tasks::poll`] will poll this future.
 	Ready,
-	/// Active and parked: [`Tasks::poll`] returns [`Disabled`] until its waker fires.
+	/// Active and parked: [`Tasks::poll`] returns [`Disabled`] until its latest waker fires.
 	Parked,
 	/// Completed with `Poll::Ready`.
 	Done,
@@ -55,20 +56,19 @@ pub enum TaskState {
 	Cancelled,
 }
 
-/// One coalescing wakeup flag shared with a task's [`Waker`].
+/// One coalescing wakeup flag shared with the [`Waker`] of a task's latest poll.
 struct Signal(AtomicBool);
 
 impl Signal {
-	fn new_ready() -> Arc<Self> {
-		Arc::new(Self(AtomicBool::new(true)))
+	/// A fresh flag and the only [`Waker`] that sets it.
+	fn new(ready: bool) -> (Arc<Self>, Waker) {
+		let signal = Arc::new(Self(AtomicBool::new(ready)));
+		let waker = Waker::from(Arc::clone(&signal));
+		(signal, waker)
 	}
 
 	fn is_ready(&self) -> bool {
 		self.0.load(Ordering::Acquire)
-	}
-
-	fn take(&self) -> bool {
-		self.0.swap(false, Ordering::AcqRel)
 	}
 }
 
@@ -115,7 +115,7 @@ impl<T> Slot<'_, T> {
 		}
 	}
 
-	/// Whether this task is parked and no [`Waker`] clone survives outside the pool.
+	/// Whether this task is parked and no clone of its latest [`Waker`] survives outside the pool.
 	fn is_orphaned(&self) -> bool {
 		// The slot itself holds exactly two references: `signal` and the one inside `waker`.
 		matches!(self, Self::Active { signal, .. } if !signal.is_ready() && Arc::strong_count(signal) == 2)
@@ -185,8 +185,7 @@ impl<'a, T> Tasks<'a, T> {
 
 	fn insert(&mut self, role: Role, future: Pin<Box<dyn Future<Output = T> + 'a>>) -> TaskId {
 		let id = TaskId(self.tasks.len());
-		let signal = Signal::new_ready();
-		let waker = Waker::from(Arc::clone(&signal));
+		let (signal, waker) = Signal::new(true);
 		self.tasks.push(Task {
 			role,
 			slot: Slot::Active { future, signal, waker },
@@ -211,24 +210,43 @@ impl<'a, T> Tasks<'a, T> {
 			.map(|task| &task.slot)
 	}
 
-	/// Poll a [`TaskState::Ready`] task once with its own [`Waker`].
+	/// Poll a [`TaskState::Ready`] task once with a fresh [`Waker`].
 	///
-	/// Clears the task's wakeup flag before polling so a future that wakes itself during `poll`
-	/// stays [`TaskState::Ready`]. Returns [`Disabled`] if `id` is parked, done, or cancelled.
+	/// Only this poll's waker can make the task ready again; earlier ones are dead. As the
+	/// [`Future::poll`] contract requires, a future returning [`Poll::Pending`] must register the
+	/// waker from the latest [`Context`] (or replace a stored one that fails [`Waker::will_wake`]),
+	/// else it is [`Tasks::orphaned`]. A future that wakes itself during the poll stays
+	/// [`TaskState::Ready`]. Returns [`Disabled`] if `id` is parked, done, or cancelled.
 	///
 	/// # Panics
 	///
 	/// Panics if `id` was not spawned in this pool.
 	pub fn poll(&mut self, id: TaskId) -> Result<Poll<&T>, Disabled> {
+		if self.slot_mut(id).state() != TaskState::Ready {
+			return Err(Disabled);
+		}
+		self.poll_spurious(id)
+	}
+
+	/// [`Tasks::poll`], but also polls a [`TaskState::Parked`] task that nothing woke.
+	///
+	/// Executors may poll spuriously, so a future must recheck its condition instead of assuming a
+	/// poll means it was woken. [`Tasks::offer`] never offers these polls: to check a hand-written
+	/// future, add a spurious-poll event for [`Tasks::active`] tasks to your model's
+	/// [`History::Event`](crate::History::Event) and bound how many each history holds.
+	///
+	/// Returns [`Disabled`] only if `id` is done or cancelled.
+	///
+	/// # Panics
+	///
+	/// Panics if `id` was not spawned in this pool.
+	pub fn poll_spurious(&mut self, id: TaskId) -> Result<Poll<&T>, Disabled> {
 		let slot = self.slot_mut(id);
 		let Slot::Active { future, signal, waker } = slot else {
 			return Err(Disabled);
 		};
-		if !signal.take() {
-			return Err(Disabled);
-		}
-		let mut cx = Context::from_waker(waker);
-		match future.as_mut().poll(&mut cx) {
+		(*signal, *waker) = Signal::new(false);
+		match future.as_mut().poll(&mut Context::from_waker(waker)) {
 			Poll::Pending => Ok(Poll::Pending),
 			Poll::Ready(output) => {
 				*slot = Slot::Done(output);
@@ -346,10 +364,11 @@ impl<'a, T> Tasks<'a, T> {
 	}
 
 	/// First parked foreground task, in spawn order, that nothing can ever wake again because no
-	/// clone of its [`Waker`] survives outside the pool.
+	/// clone of its latest [`Waker`] survives outside the pool.
 	///
-	/// Catches a future that returned [`Poll::Pending`] without registering its waker, or whose
-	/// registered waker was later dropped unfired. This is a bug even while other tasks are ready or
+	/// Catches a future that returned [`Poll::Pending`] without registering that poll's waker, such
+	/// as by keeping a stale one from an earlier poll, or whose registered waker was later dropped
+	/// unfired. This is a bug even while other tasks are ready or
 	/// external events remain, so any model can check it in
 	/// [`History::invariant`](crate::History::invariant). A waker leaked or kept by the future itself
 	/// still counts as surviving.
