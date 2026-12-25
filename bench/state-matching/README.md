@@ -381,6 +381,25 @@ beside it. An `exhaust` peaked 16 to 28% lower than on klaw at `92040e2`, on 16 
 alternating bit and four groups in 128-bit mode, and took 5 to 18% less time. `check` and one-thread
 `live` did not slow.
 
+The threads now analyze the graph too. They find the states a counterexample may pass and peel off
+those on no cycle, level by level, leaving only what lies on cycles to one thread, and check several
+properties at once. Median milliseconds of that analysis alone, before / after, against klaw at
+`c546065`, by a timer added to both builds, over 3 alternating runs in 128-bit mode (5 for the
+alternating bit's first two rows on 2 and 4 threads) on Linux x86-64 with 24 hardware threads shared
+with other work:
+
+| Workload | 2 threads | 4 | 8 | 16 | 24 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SendCreditStreams, four groups | 770 / 643 | 875 / 406 | 981 / 257 | 2,559 / 883 | 1,014 / 202 | 1,475 / 284 |
+| Alternating bit | 53 / 49 | 54 / 49 | | | 67 / 48 | |
+| Alternating bit, three trivial properties more | 249 / 254 | 219 / 214 | | | 261 / 240 | |
+| Alternating bit, its property four times | | 300 / 81 | | | 309 / 65 | |
+
+The runs on 16 threads shared the host with more work than the rest. On 24 threads four groups took
+1.53 s in all, down from 2.47. All its states are peeled, while nearly all the alternating bit's lie
+on cycles, so it gains only where several properties each split them: the trivial ones share one
+split. Peak memory stayed within 3%.
+
 ## AES fingerprints
 
 Fingerprints come from the hash in [hash.rs](../../src/hash.rs): four AES rounds per 16-byte block

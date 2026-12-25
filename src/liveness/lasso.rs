@@ -1,8 +1,11 @@
 //! Finding a lasso that breaks a property among a state graph's fair components.
 
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
 
 use super::fair::{self, Groups, SEARCHED};
+use super::flood::{flood, spreads};
 use super::graph::StateGraph;
 use super::store::Id;
 
@@ -94,9 +97,9 @@ impl Levels {
 }
 
 /// The fair components of the whole graph, all of which the initial state reaches.
-pub(super) fn everywhere(graph: &StateGraph) -> Groups {
+pub(super) fn everywhere(graph: &StateGraph, threads: usize) -> Groups {
 	let mut groups = vec![Some(Id::new(SEARCHED)); graph.len()];
-	fair::split(graph, &mut groups);
+	fair::split(graph, &mut groups, threads);
 	groups
 }
 
@@ -189,6 +192,8 @@ pub(super) struct Search<'g> {
 	pub(super) property: usize,
 	pub(super) form: Form,
 	pub(super) levels: &'g Levels,
+	/// How many threads to go through the graph on, which changes nothing found.
+	pub(super) threads: usize,
 }
 
 impl Search<'_> {
@@ -252,13 +257,27 @@ impl Search<'_> {
 				*group = None;
 			}
 		}
-		fair::split(self.graph, &mut groups);
+		fair::split(self.graph, &mut groups, self.threads);
 		let breaks = self.holding(&groups, |_| true)?;
 		Some(self.shortest(&groups, &breaks, Need::Nothing))
 	}
 
 	/// The states a counterexample may pass, grouped as [`SEARCHED`].
 	fn reached(&self) -> Groups {
+		if spreads(self.graph, self.threads) {
+			let reached: Vec<_> = (0..self.graph.len()).map(|_| AtomicBool::new(false)).collect();
+			// Read first, as most are reached already.
+			let reach = |s: u32| !reached[s as usize].load(Relaxed) && !reached[s as usize].swap(true, Relaxed);
+			let starts = self.starts().filter(|&s| reach(s)).collect();
+			flood(self.threads, starts, |s, next| {
+				let to = self.graph.out(s).map(|e| self.graph.to(e));
+				next.extend(to.filter(|&to| self.stays(to) && reach(to)));
+			});
+			let searched = Id::new(SEARCHED);
+			return (reached.into_iter())
+				.map(|reached| reached.into_inner().then_some(searched))
+				.collect();
+		}
 		let mut groups = vec![None; self.graph.len()];
 		let mut open = Vec::new();
 		for start in self.starts() {

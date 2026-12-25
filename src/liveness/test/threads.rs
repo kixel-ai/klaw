@@ -5,11 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex};
 
+use super::super::lasso::{Path, Search};
 use super::super::recall::{Digest, Share};
 use super::super::threads;
 use super::*;
 use crate::matching::{Exact, LiveCanonical, Wide};
-use crate::tests::spread;
+use crate::tests::{SHARDS, shards, spread};
 use crate::{Bounds, Checker, Full, Identity, Quotient, Report};
 
 /// A walk along a random graph, told apart by node alone.
@@ -313,38 +314,42 @@ macro_rules! covered {
 	}};
 }
 
-/// How `$run` ends on one thread and on `$threads`, without goals and with them, on what `$one` makes.
+/// How `$run` ends on one thread, and on `$threads` if any, without goals and with them, on what `$one` makes.
 macro_rules! ends {
 	($one:expr, $threads:expr, $goal:expr, $run:ident, $properties:expr) => {{
 		let one = $one;
-		let many = || spread(one(), $threads);
 		let expected = [
 			caught(|| ended(one().$run($properties))),
 			caught(|| ended(covered!(one(), $goal, $run, $properties))),
 		];
-		let got = [
-			caught(|| ended(many().$run($properties))),
-			caught(|| ended(covered!(many(), $goal, $run, $properties))),
-		];
+		let got = $threads.map(|threads| {
+			let many = || spread(one(), threads);
+			[
+				caught(|| ended(many().$run($properties))),
+				caught(|| ended(covered!(many(), $goal, $run, $properties))),
+			]
+		});
 		(got, expected)
 	}};
 }
 
-#[test]
-fn every_end_is_one_threads() {
-	every_end(false);
+fn every_end_is_one_threads(shard: usize) {
+	every_end(false, shard);
 }
 
-#[test]
-fn every_end_by_a_quotient_key_is_one_threads() {
-	every_end(true);
+shards!(every_end_is_one_threads);
+
+fn every_end_by_a_quotient_key_is_one_threads(shard: usize) {
+	every_end(true, shard);
 }
+
+shards!(every_end_by_a_quotient_key_is_one_threads);
 
 /// Random graphs under random bounds, with several faults: on 1 to 8 threads `live` and
 /// `properties` end as on one, by the same verdict, lasso, counts, witnesses, or panic, naming the
 /// same events. So they do by a quotient key, whether or not it is a bisimulation, or tells a
 /// state from its equal: the least step into a key is what picks its state on any threads.
-fn every_end(quotient: bool) {
+fn every_end(quotient: bool, shard: usize) {
 	let rounds = if cfg!(miri) { 4 } else { 4_000 };
 	let mut seen = HashMap::<String, usize>::new();
 	let mut next = random(0x9e37_79b9_7f4a_7c15);
@@ -372,7 +377,6 @@ fn every_end(quotient: bool) {
 			one.bounds = bounds;
 			one
 		};
-		let threads = 1 + round % 8;
 		let graph = graph_properties(next(1 << 32) as u32);
 		let by = 1 + next(4) as u32;
 		// One key in four reads what `Eq` skips.
@@ -381,6 +385,9 @@ fn every_end(quotient: bool) {
 			by => (maze.at / by, 0),
 		};
 		let quotiented = || one().quotient(key);
+		// Every shard tallies every round, and runs only its own on several threads. A shard's
+		// rounds come in eights, so each covers every count of threads.
+		let threads = (round / 8 % SHARDS == shard).then_some(1 + round % 8);
 		let ends = if quotient {
 			[
 				("live", ends!(quotiented, threads, goal, live, &properties)),
@@ -393,9 +400,12 @@ fn every_end(quotient: bool) {
 			]
 		};
 		for (way, (got, expected)) in &ends {
+			let Some(got) = got else {
+				continue;
+			};
 			assert_eq!(
 				got, expected,
-				"{way} by {by}, {threads} threads, exact {exact}, goal {goal}, {bounds:?}, {:?}",
+				"{way} by {by}, {threads:?} threads, exact {exact}, goal {goal}, {bounds:?}, {:?}",
 				init.spec
 			);
 		}
@@ -546,6 +556,145 @@ fn small_graphs_are_one_threads() {
 	}
 	assert!(cfg!(miri) || (100..400).contains(&overlapping), "{overlapping} overlap");
 }
+
+/// What shape a graph is, by where its steps may lead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Shape {
+	/// To later nodes alone, so every state is peeled.
+	Acyclic,
+	/// Anywhere, so few are.
+	Cyclic,
+	/// Mostly round the first few nodes, and from half the rest to later ones alone, so tails hang
+	/// off the cycles.
+	Sinks,
+}
+
+impl Shape {
+	fn bend(self, next: &mut impl FnMut(u64) -> u64, maze: &mut Maze) {
+		let edges = &mut Arc::get_mut(&mut maze.spec).expect("not yet shared").edges;
+		let nodes = edges.len() as u32;
+		for (from, out) in (0..).zip(edges) {
+			if self == Self::Cyclic {
+				continue;
+			}
+			let core = nodes.div_ceil(8);
+			if self == Self::Sinks && from < core {
+				// Half of each one's steps stay among them.
+				for (to, _) in out.iter_mut().step_by(2) {
+					*to = to.map(|to| to % core);
+				}
+				continue;
+			}
+			let later = nodes - from - 1;
+			let ends = later == 0 || self == Self::Sinks && next(2) == 0;
+			for (to, _) in out {
+				*to = to.filter(|_| !ends).map(|to| from + 1 + to % later);
+			}
+		}
+	}
+}
+
+/// Going through a graph of any shape on several threads finds the very components, and for each
+/// property the very stem and cycle, that one does, and so the same verdict on several together.
+fn analyzes_as_one_thread_does(shard: usize) {
+	let mut next = random(0x510e_527f_ade6_82d1);
+	// By shape, how many lassos went round a cycle, stopped at a state, or were not found.
+	let mut found = HashMap::<(Shape, &str), usize>::new();
+	let (mut overlapping, mut later) = (0, 0);
+	for round in 0..if cfg!(miri) { 2 } else { 200 } {
+		// Every shard tallies every graph, and goes through only its own on several threads.
+		let mine = round % SHARDS == shard;
+		for shape in [Shape::Acyclic, Shape::Cyclic, Shape::Sinks] {
+			let (nodes, classes) = (1 + next(150), next(8));
+			let overlaps = OVERLAPS[next(4) as usize];
+			let mut init = maze(&mut next, nodes, 4, classes, overlaps, Vec::new());
+			shape.bend(&mut next, &mut init);
+			let seed = next(1 << 32) as u32;
+			let properties: Vec<_> = (properties(0).into_iter().chain(self::properties(seed))).collect();
+			let run = Run {
+				init: &init,
+				bounds: Bounds::default(),
+				canonical: &Identity,
+				mode: Check,
+			};
+			let one = record::<_, _, _, Exact>(run, &properties, |_, _, _| false)
+				.map_err(|_| ())
+				.expect("no rule");
+			let graph = &one.graph;
+			overlapping += usize::from(graph.sets.len() > 0);
+			let levels = Levels::new(one.nodes.iter().map(|node| node.parent));
+
+			let alone = lasso::everywhere(graph, 1);
+			let spread_out = mine.then(|| lasso::everywhere(graph, 4));
+			// Each state's group as the first state in it.
+			let firsts = |groups: &fair::Groups| -> Vec<Option<usize>> {
+				let first = |group: &Option<Id>| group.map(|_| groups.iter().position(|other| other == group).unwrap());
+				groups.iter().map(first).collect()
+			};
+			if let Some(spread_out) = &spread_out {
+				assert_eq!(firsts(spread_out), firsts(&alone), "{shape:?} {:?}", init.spec);
+			}
+
+			for (property, query) in properties.iter().map(Property::query).enumerate() {
+				let Query::Lasso(form) = query else {
+					continue;
+				};
+				let path = |threads, shared| {
+					let search = Search {
+						graph,
+						property,
+						form,
+						levels: &levels,
+						threads,
+					};
+					let path = search.run(shared);
+					path.map(|Path { start, stem, cycle }| (start, stem, cycle.expect("a lasso")))
+				};
+				let expected = path(1, Some(&alone));
+				if let Some(spread_out) = &spread_out {
+					assert_eq!(path(4, Some(spread_out)), expected, "{shape:?} {:?}", init.spec);
+					if !form.everywhere() {
+						assert_eq!(path(4, None), expected, "{shape:?} {:?}", init.spec);
+					}
+				}
+				let kind = expected.map_or("none", |(.., cycle)| if cycle.is_empty() { "stops" } else { "cycles" });
+				*found.entry((shape, kind)).or_default() += 1;
+			}
+
+			// From each property on, so that any may be the first broken.
+			let from = next(properties.len() as u64) as usize;
+			let together = &properties[from..];
+			let live = |threads| match threads {
+				1 => ended(checker(init.clone()).live(together)),
+				_ => ended(spread(checker(init.clone()), threads).live(together)),
+			};
+			let expected = live(1);
+			if mine {
+				assert_eq!(live(4), expected, "{shape:?} {:?}", init.spec);
+			}
+			later += usize::from(!expected.starts_with("pass") && !expected.contains(together[0].name));
+		}
+	}
+	if cfg!(miri) {
+		return;
+	}
+	for shape in [Shape::Acyclic, Shape::Cyclic, Shape::Sinks] {
+		for kind in ["none", "stops", "cycles"] {
+			let count = found.get(&(shape, kind)).copied().unwrap_or(0);
+			let never = shape == Shape::Acyclic && kind == "cycles";
+			assert!(
+				if never { count == 0 } else { count >= 20 },
+				"{shape:?} {kind}: {found:?}"
+			);
+		}
+	}
+	assert!(
+		overlapping > 100 && later > 50,
+		"{overlapping} overlapping, {later} later"
+	);
+}
+
+shards!(analyzes_as_one_thread_does);
 
 /// Levels wide enough to fill bins, and graphs large enough to split the tables and fill several
 /// chunks and blocks of each array.

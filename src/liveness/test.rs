@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::fair::{self, SEARCHED};
 use super::store::{Chunks, Id, Offsets, Packed, Tag};
 use super::*;
-use crate::tests::{Colliding, spread, violation};
+use crate::tests::{Colliding, SHARDS, shards, spread, violation};
 use crate::{Disabled, Step, checker, step};
 
 /// What a [`Walk`] step is promised, by numbered class.
@@ -782,15 +782,15 @@ fn matches_brute_force_on_random_graphs() {
 	assert!(overlaps.iter().all(|&n| n > 500), "{overlaps:?}");
 }
 
-/// Check `props` together on `init`, both ways to match states, on one thread and several, against
-/// [`oracle`] of each: the first broken one is reported, with a lasso as short as when checked
-/// alone. Returns its index.
-fn matches_oracle_together(init: &Walk, props: &[Prop]) -> Option<usize> {
+/// The index of the first of `props` that [`oracle`] finds broken, and the length of its stem.
+fn first_broken(init: &Walk, props: &[Prop]) -> Option<(usize, usize)> {
+	(props.iter().enumerate()).find_map(|(i, &prop)| oracle(&init.spec, prop).map(|stem| (i, stem)))
+}
+
+/// Check `props` together on `init`, both ways to match states, on one thread and several: the
+/// [`first_broken`] is reported, with a lasso as short as when checked alone.
+fn matches_oracle_together(init: &Walk, props: &[Prop], expected: Option<(usize, usize)>) {
 	const NAMES: [&str; 5] = ["0", "1", "2", "3", "4"];
-	let expected = props
-		.iter()
-		.enumerate()
-		.find_map(|(i, &prop)| oracle(&init.spec, prop).map(|stem| (i, stem)));
 	for (exact, threads) in [(false, None), (true, None), (false, Some(2)), (true, Some(3))] {
 		let properties: Vec<_> = props.iter().zip(NAMES).map(|(prop, name)| prop.named(name)).collect();
 		let mut checker = checker(init.clone());
@@ -812,12 +812,10 @@ fn matches_oracle_together(init: &Walk, props: &[Prop]) -> Option<usize> {
 		);
 		validate(init, props[i], &violation);
 	}
-	expected.map(|(i, _)| i)
 }
 
 /// Several properties sharing one graph, on graphs with and without cycles.
-#[test]
-fn matches_brute_force_with_several_properties() {
+fn matches_brute_force_with_several_properties(shard: usize) {
 	let mut next = random(0x6a09_e667_f3bc_c908);
 	// How often each position was the first broken, and how often none was.
 	let mut first = [0; 6];
@@ -850,10 +848,18 @@ fn matches_brute_force_with_several_properties() {
 				_ => Prop::random(&mut next, nodes),
 			})
 			.collect();
-		first[matches_oracle_together(&init, &props).unwrap_or(5)] += 1;
+		let expected = first_broken(&init, &props);
+		first[expected.map_or(5, |(i, _)| i)] += 1;
+		// Every shard tallies every graph, and checks only its own, by pairs so that each has
+		// graphs with and without cycles.
+		if case / 2 % SHARDS == shard {
+			matches_oracle_together(&init, &props, expected);
+		}
 	}
 	assert!(first.iter().all(|&n| n >= 50), "{first:?}");
 }
+
+shards!(matches_brute_force_with_several_properties);
 
 /// As many classes as each width a packed label takes, up to past a byte, alone and overlapping.
 #[test]
@@ -892,7 +898,10 @@ fn matches_brute_force_with_many_classes() {
 				})
 				.collect();
 			let props = [Prop::random(&mut next, nodes), Prop::random(&mut next, nodes)];
-			broken += usize::from(matches_oracle_together(&walk(nodes, &steps), &props).is_some());
+			let init = walk(nodes, &steps);
+			let expected = first_broken(&init, &props);
+			matches_oracle_together(&init, &props, expected);
+			broken += usize::from(expected.is_some());
 		}
 	}
 	assert!((100..350).contains(&broken), "{broken} broken");
@@ -950,13 +959,12 @@ fn components(edges: &[Vec<(u32, Vec<usize>)>], strong: &[bool], within: u64) ->
 }
 
 /// Splitting parts of random graphs of up to 40 states, sparse to dense, into fair components
-/// against [`components`].
-#[test]
-fn splits_into_the_fair_components() {
+/// against [`components`], on one thread and several.
+fn splits_into_the_fair_components(shard: usize) {
 	let mut next = random(0x3c6e_f372_fe94_f82b);
 	let mut kept = [0; 2];
 	let mut overlapping = 0;
-	for _ in 0..3_000 {
+	for case in 0..3_000 {
 		let n = 1 + next(40);
 		let degree = 1 + next(3);
 		let strong: Vec<bool> = (0..next(5)).map(|_| next(2) == 0).collect();
@@ -998,29 +1006,34 @@ fn splits_into_the_fair_components() {
 		assert_eq!(graph.sets.len() > 0, overlaps);
 		overlapping += usize::from(overlaps);
 		let within = if next(2) == 0 { u64::MAX } else { next(u64::MAX) } & ((1 << n) - 1);
-		let mut groups: fair::Groups = (0..n)
-			.map(|s| (within >> s & 1 == 1).then(|| Id::new(SEARCHED)))
-			.collect();
-		fair::split(&graph, &mut groups);
-		let got: Vec<u64> = groups
-			.iter()
-			.map(|group| {
-				let same = |t: &u64| group.is_some() && groups[*t as usize] == *group;
-				(0..n).filter(same).fold(0, |set, t| set | 1 << t)
-			})
-			.collect();
-		assert_eq!(
-			got,
-			components(&edges, &strong, within),
-			"{edges:?} {strong:?} {within:#b}"
-		);
-		for set in got {
+		let expected = components(&edges, &strong, within);
+		for &set in &expected {
 			kept[usize::from(set.count_ones() > 1)] += usize::from(set != 0);
+		}
+		// Every shard tallies every graph, and splits only its own.
+		if case % SHARDS != shard {
+			continue;
+		}
+		for threads in [1, 4] {
+			let mut groups: fair::Groups = (0..n)
+				.map(|s| (within >> s & 1 == 1).then(|| Id::new(SEARCHED)))
+				.collect();
+			fair::split(&graph, &mut groups, threads);
+			let got: Vec<u64> = groups
+				.iter()
+				.map(|group| {
+					let same = |t: &u64| group.is_some() && groups[*t as usize] == *group;
+					(0..n).filter(same).fold(0, |set, t| set | 1 << t)
+				})
+				.collect();
+			assert_eq!(got, expected, "{threads} threads on {edges:?} {strong:?} {within:#b}");
 		}
 	}
 	assert!(kept.iter().all(|&n| n > 1_000), "{kept:?}");
 	assert!((500..2_500).contains(&overlapping), "{overlapping} overlapping");
 }
+
+shards!(splits_into_the_fair_components);
 
 /// A line of states into a ring, long enough to split the index into shards and fill chunks.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

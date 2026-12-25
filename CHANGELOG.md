@@ -116,7 +116,7 @@ with `index()`. Polling or cancelling a task the pool never spawned panics inste
   `once`, `historically` and `since`. `live` takes them too.
 - `klaw::walk`, which steps a machine through a fixed schedule and checks its rules.
 - `live` and `properties` on several threads, after `.parallel()` or `.threads(n)`, by a `quotient` key too, with one
-  thread's verdict and trace.
+  thread's verdict and trace. They analyze the state graph too, and several properties at once.
 - `Histories::threads` and `parallel`, `find_quiet` and `cover_quiet`.
 - `Checker::audit_limit`, which caps the concrete states an audit covers.
 - `TaskStep`, with `Tasks::apply`, `replay`, `offer` and `offer_with_cancels`, plus `spawn_background`, `poll_spurious`,

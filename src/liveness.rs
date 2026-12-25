@@ -31,16 +31,18 @@
 //! parts together as the graph one thread records, array for array.
 //!
 //! Everything past the recording is apart from the machine: `store` holds the graph's arrays,
-//! `graph` the graph, `fair` finds its fair components, `lasso` a counterexample among them,
-//! `recover` a state that cannot recover, `deadline` a path that misses a deadline, `past` a state
-//! whose past breaks a rule, and `recall` the states a counterexample passes, to replay it.
+//! `graph` the graph, `flood` goes through it on several threads, `fair` finds its fair components,
+//! `lasso` a counterexample among them, `recover` a state that cannot recover, `deadline` a path
+//! that misses a deadline, `past` a state whose past breaks a rule, and `recall` the states a
+//! counterexample passes, to replay it.
 
-use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use graph::StateGraph;
 use lasso::{Form, Levels};
@@ -731,9 +733,9 @@ where
 	/// same verdict, lasso, witnesses, and [`Stats`], but for the counts that a
 	/// [`quotient`](Checker::quotient) lets vary.
 	///
-	/// The threads visit the states and record the graph, which one then analyzes. Holding a level's
-	/// new states and each thread's part of the graph takes two to three times the memory one
-	/// thread does. Where the model panics, one thread searches that level again to name the events,
+	/// The threads visit the states, record the graph, and analyze it, several properties at once,
+	/// though one thread alone splits what lies on cycles. Holding a level's new states and each
+	/// thread's part of the graph takes two to three times the memory one thread does. Where the model panics, one thread searches that level again to name the events,
 	/// as in [`check`](Checker::check).
 	///
 	/// # Panics
@@ -974,7 +976,7 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	} = record::<M, F, C, K>(run, properties, observe)?;
 	// The analysis reads the graph alone, so free the tables before it allocates.
 	let kept = K::keep(visited);
-	broken::<M, F, C, K>(run, properties, &nodes, graph, &classes, |states| {
+	broken::<M, F, C, K>(run, properties, &nodes, graph, &classes, 1, |states| {
 		K::recall(kept, run.init, run.bounds, run.canonical, states.into_iter())
 	})?;
 	Ok((stats, nodes))
@@ -1017,30 +1019,38 @@ fn record<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 }
 
 /// `Err` of the first of `properties` that `graph` breaks. `recall` is what the index kept of the
-/// key of each state given it, once the graph is freed.
+/// key of each state given it, once the graph is freed. The analysis runs on up to `threads`
+/// threads.
 fn broken<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
 	nodes: &[Node],
 	mut graph: StateGraph,
 	classes: &Classes<F::Class>,
+	threads: usize,
 	recall: impl FnOnce(Vec<u32>) -> HashMap<u32, K::Key>,
 ) -> Result<(), Error<Trace<M>>> {
-	let levels = LazyCell::new(|| Levels::new(nodes.iter().map(|node| node.parent)));
-	let reverse = LazyCell::new(|| Reverse::new(&graph));
-	let shared = properties
-		.iter()
-		.any(|property| property.query().everywhere())
-		.then(|| lasso::everywhere(&graph));
-	for (i, property) in properties.iter().enumerate() {
-		let query = property.query();
+	let levels = LazyLock::new(|| Levels::new(nodes.iter().map(|node| node.parent)));
+	let reverse = LazyLock::new(|| Reverse::new(&graph));
+	let queries: Vec<_> = properties.iter().map(Property::query).collect();
+	let everywhere = queries.iter().any(|query| query.everywhere());
+	let shared = everywhere.then(|| lasso::everywhere(&graph, threads));
+
+	let together = if flood::spreads(&graph, threads) { threads } else { 1 };
+	// Only some take more than one thread, which share what the rest leave.
+	let wide = (queries.iter())
+		.filter(|query| matches!(query, Query::Lasso(form) if !form.everywhere()))
+		.count();
+	let each = (threads.saturating_sub(queries.len() - wide) / wide.max(1)).max(1);
+	let find = |i: usize| {
 		let search = |form| lasso::Search {
 			graph: &graph,
 			property: i,
 			form,
 			levels: &levels,
+			threads: each,
 		};
-		let broken = match query {
+		match queries[i] {
 			Query::Lasso(form) => search(form).run(shared.as_ref()),
 			Query::Missed(form, steps) => deadline::missed(&search(form), steps, || &reverse),
 			Query::Wedged(steps) => recover::wedged(&graph, i, steps, || &reverse).map(|start| lasso::Path {
@@ -1049,43 +1059,55 @@ fn broken<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 				cycle: None,
 			}),
 			Query::Past(past) => past::broken(&graph, i, past, &levels),
-		};
-		if let Some(path) = broken {
-			let hops = |edges: Vec<usize>| -> Vec<Hop> {
-				edges
-					.into_iter()
-					.map(|e| Hop {
-						to: graph.to(e),
-						classes: graph.classes(e).collect(),
-						holds: (query == Query::Lasso(Form::StepsSettle)).then(|| graph.holds(i, e)),
-					})
-					.collect()
-			};
-			let replay = Replay {
-				start: path.start,
-				stem: hops(path.stem),
-				cycle: path.cycle.map(hops),
-			};
-			// Free the graph too before recalling the states may search again.
-			drop((reverse, shared, levels));
-			let strong = std::mem::take(&mut graph.strong);
-			drop(graph);
-			let states = recall(replay.states().collect());
-			let engine = Engine::detect();
-			let violation = replay.run(
-				run.init,
-				nodes,
-				|state, index| {
-					let key = run.canonical.key(state);
-					K::matches(&states[&index], &key, K::probe(engine, &key))
-				},
-				|class, promised| classes.known(class, promised, &strong),
-				property,
-			);
-			return Err(Error::Violation(Box::new(violation)));
 		}
-	}
-	Ok(())
+	};
+	// The first property known to be broken. Each is begun after those before it, so all of those
+	// are searched, and only later ones, which say nothing more, are skipped.
+	let first = AtomicUsize::new(usize::MAX);
+	let paths = gather::collect(together, queries.len(), |i| {
+		if first.load(Ordering::Relaxed) < i {
+			return None;
+		}
+		let path = find(i)?;
+		first.fetch_min(i, Ordering::Relaxed);
+		Some(path)
+	});
+	let Some((i, path)) = (0..).zip(paths).find_map(|(i, path)| Some((i, path?))) else {
+		return Ok(());
+	};
+
+	let hops = |edges: Vec<usize>| -> Vec<Hop> {
+		edges
+			.into_iter()
+			.map(|e| Hop {
+				to: graph.to(e),
+				classes: graph.classes(e).collect(),
+				holds: (queries[i] == Query::Lasso(Form::StepsSettle)).then(|| graph.holds(i, e)),
+			})
+			.collect()
+	};
+	let replay = Replay {
+		start: path.start,
+		stem: hops(path.stem),
+		cycle: path.cycle.map(hops),
+	};
+	// Free the graph too before recalling the states may search again.
+	drop((reverse, shared, levels));
+	let strong = std::mem::take(&mut graph.strong);
+	drop(graph);
+	let states = recall(replay.states().collect());
+	let engine = Engine::detect();
+	let violation = replay.run(
+		run.init,
+		nodes,
+		|state, index| {
+			let key = run.canonical.key(state);
+			K::matches(&states[&index], &key, K::probe(engine, &key))
+		},
+		|class, promised| classes.known(class, promised, &strong),
+		&properties[i],
+	);
+	Err(Error::Violation(Box::new(violation)))
 }
 
 /// Why a search refuses a step back into an equal state that it matches as another.
@@ -1342,6 +1364,7 @@ impl Replay {
 
 mod deadline;
 mod fair;
+mod flood;
 mod gather;
 mod graph;
 mod lasso;

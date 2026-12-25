@@ -4,6 +4,7 @@ use super::deadline::Deadline;
 use super::past::Rule;
 use super::recover::Reach;
 use super::*;
+use crate::tests::{SHARDS, shards};
 use crate::{Graph, Quotient, Report, Stats};
 
 /// A walk whose nodes are copies of a smaller graph's, `key` mapping each to the one it copies.
@@ -499,11 +500,10 @@ fn ended(result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> String {
 /// `live` by a quotient key, and `properties` by one and by the states alone, end on 1 to 4
 /// threads as on one, which [`mixed_properties_match_the_whole_graph`] checks against brute force:
 /// by the same verdict, trace, cycle, witnesses, and counts.
-#[test]
-fn threads_end_as_one_does() {
+fn threads_end_as_one_does(shard: usize) {
 	let mut next = random(0x428a_2f98_d728_ae22);
 	let mut seen = std::collections::BTreeMap::<_, usize>::new();
-	for _ in 0..if cfg!(miri) { 2 } else { 600 } {
+	for round in 0..if cfg!(miri) { 2 } else { 600 } {
 		let (lifted, mixed) = mixed(&mut next);
 		let live = named(&lifted, &mixed);
 		let graph: Vec<Property<'_, Walk, Graph>> = (mixed.iter().zip(NAMES))
@@ -526,7 +526,8 @@ fn threads_end_as_one_does() {
 						ended(one().cover("at", at).$run($properties)),
 						ended(one().cover_step("within", within).$run($properties)),
 					];
-					for threads in 1..=4 {
+					// Every shard tallies every graph, and runs only its own on several threads.
+					for threads in (1..=4).filter(|_| round % SHARDS == shard) {
 						let many = || crate::tests::spread(one(), threads);
 						let got = [
 							ended(many().$run($properties)),
@@ -552,6 +553,8 @@ fn threads_end_as_one_does() {
 		"{seen:?}"
 	);
 }
+
+shards!(threads_end_as_one_does);
 
 #[test]
 fn coverage_and_bounds_count_keys() {

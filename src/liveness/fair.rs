@@ -1,6 +1,10 @@
 //! The fair components of a state graph: the sets of states a fair behavior can stay in
 //! forever, visiting each infinitely often.
 
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering::Relaxed;
+
+use super::flood::{blocks, flood, spreads};
 use super::graph::StateGraph;
 use super::store::Id;
 
@@ -12,8 +16,9 @@ pub(super) type Groups = Vec<Option<Id>>;
 pub(super) const SEARCHED: u32 = 0;
 
 /// Split the states grouped as [`SEARCHED`] into their fair components, each its own group,
-/// ungrouping the rest.
-pub(super) fn split(graph: &StateGraph, groups: &mut Groups) {
+/// ungrouping the rest, on up to `threads` threads. The components are the same on any number, but
+/// not how their groups are numbered.
+pub(super) fn split(graph: &StateGraph, groups: &mut Groups, threads: usize) {
 	let mut split = Split {
 		graph,
 		groups,
@@ -22,48 +27,22 @@ pub(super) fn split(graph: &StateGraph, groups: &mut Groups) {
 	};
 	let searched = Some(Id::new(SEARCHED));
 
-	// A state no searched step leaves is a component alone. Steps mostly lead to later states,
-	// so going backward each state's successors are mostly settled before it.
-	let mut left = 0;
-	for s in graph.states().rev() {
-		if split.groups[s as usize] != searched {
-			continue;
+	let left;
+	let index;
+	if spreads(graph, threads) {
+		// The entered first, as threads can peel those in any order.
+		let counts = peel(graph, split.groups, threads);
+		if split.number(&counts) == 0 {
+			return;
 		}
-		if graph.out(s).any(|e| split.groups[graph.to(e) as usize] == searched) {
-			left += 1;
-		} else {
-			split.alone(s);
+		left = split.ends();
+		index = counts.into_iter().map(AtomicU32::into_inner).collect();
+	} else {
+		let ended = split.ends();
+		if ended == 0 {
+			return;
 		}
-	}
-	if left == 0 {
-		return;
-	}
-
-	// So is a state no searched step enters, once those before it are settled. A count that
-	// saturates never reaches zero, leaving its state to Tarjan's algorithm.
-	let mut index = vec![0u32; graph.len()];
-	for s in graph.states().filter(|&s| split.groups[s as usize] == searched) {
-		for e in graph.out(s) {
-			let to = graph.to(e) as usize;
-			index[to] = index[to].saturating_add(1);
-		}
-	}
-	let mut stack: Vec<u32> = graph
-		.states()
-		.filter(|&s| split.groups[s as usize] == searched && index[s as usize] == 0)
-		.collect();
-	while let Some(s) = stack.pop() {
-		split.alone(s);
-		left -= 1;
-		for e in graph.out(s) {
-			let to = graph.to(e);
-			if split.groups[to as usize] == searched && index[to as usize] != u32::MAX {
-				index[to as usize] -= 1;
-				if index[to as usize] == 0 {
-					stack.push(to);
-				}
-			}
-		}
+		(left, index) = split.starts(ended);
 	}
 	if left == 0 {
 		return;
@@ -73,13 +52,66 @@ pub(super) fn split(graph: &StateGraph, groups: &mut Groups) {
 	set.extend(graph.states().filter(|&s| split.groups[s as usize] == searched));
 	let mut tarjan = Tarjan {
 		index,
-		stack,
+		stack: Vec::new(),
 		calls: Vec::new(),
 	};
 	let mut work = vec![set];
 	while let Some(set) = work.pop() {
 		tarjan.run(graph, set, &mut split, &mut work);
 	}
+}
+
+/// The count of a state not to peel, as it saturated: Tarjan's algorithm settles it instead.
+const STUCK: u32 = u32::MAX - 1;
+
+/// The count [`peel`] leaves of a state it peeled that is fair alone. It leaves zero of any other
+/// it peeled.
+const FAIR: u32 = u32::MAX;
+
+/// Peel every searched state no searched step enters once those before it are peeled, returning a
+/// count for each: [`FAIR`] or zero if peeled, else how many steps enter it yet, up to [`STUCK`].
+/// Which are peeled depends on no order, so the threads take each level of them in any.
+fn peel(graph: &StateGraph, groups: &Groups, threads: usize) -> Vec<AtomicU32> {
+	let searched = |s: u32| groups[s as usize] == Some(Id::new(SEARCHED));
+	let counts: Vec<_> = (0..graph.len()).map(|_| AtomicU32::new(0)).collect();
+	blocks(threads, graph.len(), |range| {
+		for s in range.map(|s| s as u32).filter(|&s| searched(s)) {
+			for to in graph.out(s).map(|e| graph.to(e)).filter(|&to| searched(to)) {
+				let count = &counts[to as usize];
+				let mut n = count.load(Relaxed);
+				while n < STUCK
+					&& let Err(now) = count.compare_exchange_weak(n, n + 1, Relaxed, Relaxed)
+				{
+					n = now;
+				}
+			}
+		}
+	});
+	let first = blocks(threads, graph.len(), |range| {
+		range
+			.map(|s| s as u32)
+			.filter(|&s| searched(s) && counts[s as usize].load(Relaxed) == 0)
+			.collect::<Vec<_>>()
+	});
+	flood(threads, first.concat(), |s, next| {
+		// No step enters it any more, so no other thread reads its count.
+		if alone(graph, s) {
+			counts[s as usize].store(FAIR, Relaxed);
+		}
+		for to in graph.out(s).map(|e| graph.to(e)).filter(|&to| searched(to)) {
+			let count = &counts[to as usize];
+			// None is added to by now, so none becomes stuck after it is read.
+			if count.load(Relaxed) != STUCK && count.fetch_sub(1, Relaxed) == 1 {
+				next.push(to);
+			}
+		}
+	});
+	counts
+}
+
+/// Whether a component of `state` alone, that no step leads back into, is fair: it enables no class.
+fn alone(graph: &StateGraph, state: u32) -> bool {
+	graph.out(state).all(|e| !graph.has_classes(e))
 }
 
 struct Split<'g> {
@@ -97,11 +129,81 @@ impl Split<'_> {
 		Id::new(self.last)
 	}
 
-	/// Settle a component of one state that no step leads back into, so it is fair where it
-	/// enables no class.
+	/// Settle a component of one state that no step leads back into.
 	fn alone(&mut self, state: u32) {
-		let fair = self.graph.out(state).all(|e| !self.graph.has_classes(e));
+		let fair = alone(self.graph, state);
 		self.groups[state as usize] = fair.then(|| self.fresh());
+	}
+
+	fn searched(&self, state: u32) -> bool {
+		self.groups[state as usize] == Some(Id::new(SEARCHED))
+	}
+
+	/// Settle the states [`peel`] left `counts` of, in index order so that no schedule shows,
+	/// returning how many are left to search.
+	fn number(&mut self, counts: &[AtomicU32]) -> usize {
+		let mut left = 0;
+		for (s, count) in (0..).zip(counts) {
+			if self.searched(s) {
+				match count.load(Relaxed) {
+					FAIR => self.groups[s as usize] = Some(self.fresh()),
+					0 => self.groups[s as usize] = None,
+					_ => left += 1,
+				}
+			}
+		}
+		left
+	}
+
+	/// Settle states no searched step leaves, each a component alone, returning how many are left
+	/// to search. Steps mostly lead to later states, so going backward each state's successors are
+	/// mostly settled before it.
+	fn ends(&mut self) -> usize {
+		let graph = self.graph;
+		let mut left = 0;
+		for s in graph.states().rev() {
+			if !self.searched(s) {
+				continue;
+			}
+			if graph.out(s).any(|e| self.searched(graph.to(e))) {
+				left += 1;
+			} else {
+				self.alone(s);
+			}
+		}
+		left
+	}
+
+	/// Settle, of the `left` to search, every state no searched step enters once those before it
+	/// are settled, returning how many are left and what is left of the counts, to reuse.
+	fn starts(&mut self, mut left: usize) -> (usize, Vec<u32>) {
+		let graph = self.graph;
+		// A count that saturates never reaches zero, leaving its state to Tarjan's algorithm.
+		let mut counts = vec![0u32; graph.len()];
+		for s in graph.states().filter(|&s| self.searched(s)) {
+			for e in graph.out(s) {
+				let to = graph.to(e) as usize;
+				counts[to] = counts[to].saturating_add(1);
+			}
+		}
+		let mut stack: Vec<u32> = graph
+			.states()
+			.filter(|&s| self.searched(s) && counts[s as usize] == 0)
+			.collect();
+		while let Some(s) = stack.pop() {
+			self.alone(s);
+			left -= 1;
+			for e in graph.out(s) {
+				let to = graph.to(e);
+				if self.searched(to) && counts[to as usize] != u32::MAX {
+					counts[to as usize] -= 1;
+					if counts[to as usize] == 0 {
+						stack.push(to);
+					}
+				}
+			}
+		}
+		(left, counts)
 	}
 
 	/// Settle a component, or return what remains of it to split again.

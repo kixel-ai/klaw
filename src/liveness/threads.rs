@@ -56,9 +56,15 @@ where
 		classes,
 		visited: (kept, digest),
 	} = recorded;
-	broken::<M, F, C, K>(run, properties, &nodes, graph, &classes, |states| {
-		K::recall_shared(kept, digest, run, workers, states)
-	})?;
+	broken::<M, F, C, K>(
+		run,
+		properties,
+		&nodes,
+		graph,
+		&classes,
+		workers.threads.get(),
+		|states| K::recall_shared(kept, digest, run, workers, states),
+	)?;
 	Ok((stats, nodes))
 }
 
