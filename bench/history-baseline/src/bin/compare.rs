@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use klaw::{Disabled, Explore, History, Machine};
+use klaw::{Disabled, Explore, History, Machine, ReplayCx};
 use klaw_history_baseline::{
 	Case, Counters, Model, Replayed, SEARCHES, Search, Tree, Variant, Verdict, Visit, VisitHistory, cases,
 	gaps_replayed, run, search, search_history, spans_replayed,
@@ -307,8 +307,8 @@ impl<H: Replayed> History for RecordedHistory<H> {
 		self.model.events(history, observation, out);
 	}
 
-	fn replay(&self, history: &[H::Event]) -> Result<H::Observation, Disabled> {
-		let result = self.model.replay(history);
+	fn replay(&self, history: &[H::Event], cx: &mut ReplayCx) -> Result<H::Observation, Disabled> {
+		let result = self.model.replay(history, cx);
 		let mut log = self.log.lock().unwrap();
 		match &result {
 			Ok(observation) => {

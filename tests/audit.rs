@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use klaw::{Disabled, Explore, Fair, History, Machine, Property, checker, history};
+use klaw::{Disabled, Explore, Fair, History, Machine, Property, ReplayCx, checker, history};
 
 fn rejects(operation: &str, run: impl FnOnce()) {
 	let error = catch_unwind(AssertUnwindSafe(run)).expect_err("audit accepted a broken model");
@@ -27,6 +27,7 @@ enum Fault {
 	Invariant,
 	Quiet,
 	Replay,
+	Rule,
 	AsymmetricRule,
 	AsymmetricEdge,
 	AsymmetricQuiet,
@@ -230,10 +231,11 @@ impl History for Fault {
 			out.extend([false, true]);
 		}
 	}
-	fn replay(&self, path: &[bool]) -> Result<Opaque, Disabled> {
+	fn replay(&self, path: &[bool], cx: &mut ReplayCx) -> Result<Opaque, Disabled> {
 		if path == [false] || *self == Fault::Replay && flip() {
 			Err(Disabled)
 		} else {
+			cx.require(*self != Fault::Rule || !flip(), "bad");
 			Ok(Opaque(!path.is_empty()))
 		}
 	}
@@ -258,32 +260,72 @@ fn opaque_histories() {
 	for (fault, operation) in [
 		(Fault::Events, "events"),
 		(Fault::Replay, "replay"),
+		(Fault::Rule, "replay"),
 		(Fault::Invariant, "invariant"),
 		(Fault::Quiet, "quiet"),
 	] {
 		rejects(operation, || {
-			let _ = history(fault, 2).audit().check();
+			let _ = history(fault).up_to(2).audit().check();
+		});
+		rejects(operation, || {
+			let _ = history(fault).max_depth(1).audit().check();
 		});
 	}
 	rejects("find", || {
-		let _ = history(Fault::None, 2).audit().find(|_, _, _| flip());
+		let _ = history(Fault::None).up_to(2).audit().find(|_, _, _| flip());
 	});
 	rejects("unstable", || {
-		let _ = history(Fault::None, 2)
+		let _ = history(Fault::None)
+			.up_to(2)
 			.audit()
 			.cover("unstable", |_, _, _| flip())
 			.check();
 	});
 	// A goal is compared on every replay, even after its witness.
 	rejects("witnessed", || {
-		let _ = history(Fault::None, 2)
+		let _ = history(Fault::None)
+			.up_to(2)
 			.audit()
 			.cover("witnessed", |_, o, quiet| !o.0 || (quiet && flip()))
 			.check();
 	});
-	let run = || history(Fault::None, 2).cover("nonempty", |_, o, _| o.0);
+	let run = || history(Fault::None).up_to(2).cover("nonempty", |_, o, _| o.0);
 	assert_eq!(run().check(), run().audit().check());
-	assert_eq!(history(Fault::None, 2).audit().find(|_, o, _| o.0), Ok(vec![true]));
+	assert_eq!(
+		history(Fault::None).up_to(2).audit().find(|_, o, _| o.0),
+		Ok(Some(vec![true]))
+	);
+
+	// A rule broken only on another replay is caught where that replay is a terminal history's
+	// quiet one, or past the depth, where the rule itself is not judged.
+	struct Late {
+		calls: Cell<usize>,
+		breaks_at: usize,
+	}
+	impl History for Late {
+		type Event = ();
+		type Observation = ();
+		fn events(&self, path: &[()], (): &(), out: &mut Vec<()>) {
+			if path.is_empty() {
+				out.push(());
+			}
+		}
+		fn replay(&self, _: &[()], cx: &mut ReplayCx) -> Result<(), Disabled> {
+			self.calls.set(self.calls.get() + 1);
+			cx.require(self.calls.get() != self.breaks_at, "late");
+			Ok(())
+		}
+	}
+	let late = |breaks_at| {
+		history(Late {
+			calls: Cell::new(0),
+			breaks_at,
+		})
+	};
+	// The empty history, its child, then the child as quiet.
+	rejects("replay must be deterministic", || drop(late(3).max_depth(1).check()));
+	// The empty history twice, then its child past the depth twice.
+	rejects("replay after [()]", || drop(late(4).max_depth(0).audit().check()));
 
 	// A nondeterministic replay whose observation changes only the offered events is caught too.
 	struct Drift;
@@ -293,12 +335,12 @@ fn opaque_histories() {
 		fn events(&self, _: &[bool], obs: &bool, out: &mut Vec<bool>) {
 			out.push(*obs);
 		}
-		fn replay(&self, path: &[bool]) -> Result<bool, Disabled> {
+		fn replay(&self, path: &[bool], _: &mut ReplayCx) -> Result<bool, Disabled> {
 			Ok(if path.is_empty() { flip() } else { true })
 		}
 	}
 	rejects("events", || {
-		let _ = history(Drift, 1).audit().check();
+		let _ = history(Drift).up_to(1).audit().check();
 	});
 }
 

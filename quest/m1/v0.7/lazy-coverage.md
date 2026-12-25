@@ -46,5 +46,4 @@ Public API: breaking (removes `G`, `Goals`, `StateGoals`, `HistoryGoals`; `check
 ## Related
 
 - [Unify Machine + Explore and replace &mut self + Output with lazy Step context](/quest/m1/v0.7/unified-machine-step.md) - coordinates `Machine` step signatures and `Step`
-- [Require History depth policy and pass &mut ReplayCx for mid-replay rules](/quest/m1/v0.7/history-depth-and-replay.md) - touches `src/history.rs`
 - [Graph properties without fairness](/quest/m2/graph-properties/README.md) - `Checker::properties` returns `Report` cleanly without `StateGoals`

@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::*;
-use crate::{Error, Explore, Machine, checker};
+use crate::{Explore, Machine, checker};
 
 /// A history model the tests can also ask for a goal, and for a key a broken checker would
 /// merge equal observations by.
@@ -18,6 +18,14 @@ trait Probe: History<Event = u8> {
 	fn goal(&self, observation: &Self::Observation, quiet: bool) -> bool;
 
 	fn key(&self, observation: &Self::Observation) -> u64;
+}
+
+/// What a fresh replay of `history` observes, and the replay rule or invariant it breaks.
+fn judge<P: Probe>(model: &P, history: &[u8]) -> Result<(P::Observation, Result<(), &'static str>), Disabled> {
+	let mut cx = ReplayCx::default();
+	let observation = model.replay(history, &mut cx)?;
+	let rule = cx.broken().map_or_else(|| model.invariant(&observation), Err);
+	Ok((observation, rule))
 }
 
 fn splitmix(mut z: u64) -> u64 {
@@ -67,10 +75,15 @@ impl History for Tiny {
 		out.extend_from_slice(&seen.offers);
 	}
 
-	fn replay(&self, history: &[u8]) -> Result<Seen, Disabled> {
+	fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<Seen, Disabled> {
 		if !history.is_empty() && draw(self.seed, history, 20).is_multiple_of(3) {
 			return Err(Disabled);
 		}
+		cx.require(!draw(self.seed, history, 36).is_multiple_of(13), "Mid");
+		cx.require(
+			!draw(self.seed, history, 37).is_multiple_of(5) || cx.broken().is_none(),
+			"Later",
+		);
 		let mut offers: Vec<u8> = (0..ALPHABET)
 			.filter(|&event| !draw(self.seed, history, event).is_multiple_of(4))
 			.collect();
@@ -158,8 +171,8 @@ impl<P: Probe> History for Recorded<P> {
 		self.model.events(history, observation, out);
 	}
 
-	fn replay(&self, history: &[u8]) -> Result<P::Observation, Disabled> {
-		let result = self.model.replay(history);
+	fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<P::Observation, Disabled> {
+		let result = self.model.replay(history, cx);
 		let mut log = self.log.borrow_mut();
 		log.replays.entry(history.to_vec()).or_insert((0, result.is_ok())).0 += 1;
 		result
@@ -189,11 +202,15 @@ impl<P: Probe> Probe for Recorded<P> {
 /// What a fresh replay says of an accepted history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Judged {
+	/// The replay rule or invariant broken.
 	invariant: Result<(), &'static str>,
 	quiet: Result<(), &'static str>,
 	/// The goal where the history is not quiet, and where it is.
 	goal: [bool; 2],
 }
+
+/// What a check, and a find, return.
+type Bounded = (Result<Stats, Error<u8>>, Result<Option<Vec<u8>>, Exceeded<u8>>);
 
 /// What every event sequence up to a depth says of a model, found by trying each sequence
 /// over the alphabet from scratch, with no tree.
@@ -233,10 +250,10 @@ impl Oracle {
 			if !offered {
 				continue;
 			}
-			match model.replay(sequence) {
-				Ok(observation) => {
+			match judge(model, sequence) {
+				Ok((observation, invariant)) => {
 					let judged = Judged {
-						invariant: model.invariant(&observation),
+						invariant,
 						quiet: model.quiet(&observation),
 						goal: [false, true].map(|quiet| model.goal(&observation, quiet)),
 					};
@@ -329,11 +346,11 @@ impl Oracle {
 		if broken.events.len() != want.0 {
 			return Err(format!("not a shortest history: {broken:?}, want {want:?}"));
 		}
-		let breaks = match (model.replay(&broken.events), want.1) {
-			(Ok(observation), true) => {
+		let breaks = match (judge(model, &broken.events), want.1) {
+			(Ok((observation, _)), true) => {
 				model.quiet(&observation) == Err(broken.rule) && self.terminals.contains(&broken.events)
 			}
-			(Ok(observation), false) => model.invariant(&observation) == Err(broken.rule),
+			(Ok((_, invariant)), false) => invariant == Err(broken.rule),
 			(Err(Disabled), _) => false,
 		};
 		if !breaks || !self.accepted.contains_key(&broken.events) {
@@ -342,14 +359,66 @@ impl Oracle {
 		Ok(())
 	}
 
-	/// Whether `find` returned the first shortest history its goal holds of, or exhaustion
-	/// once there is none.
-	fn expect_find(&self, got: &Result<Vec<u8>, Unreached>) -> Result<(), String> {
-		match (self.witness(|history| self.goal(history)), got) {
-			(None, Err(Unreached { stats })) => self.counts(stats),
-			(Some(want), Ok(events)) if want == events => Ok(()),
-			(want, got) => Err(format!("expected a witness {want:?}, got {got:?}")),
-		}
+	/// What a check, and a find of the goal, return under `max_depth(bound)`, where this
+	/// enumerates one event more, so a history past the bound shows what it cuts off.
+	fn max_depth(&self, bound: usize) -> Bounded {
+		let within = |history: &[u8]| history.len() <= bound;
+		let parents: BTreeSet<_> = (self.accepted.keys())
+			.filter(|history| !within(history))
+			.map(|history| &history[..bound])
+			.collect();
+		// Past the bound, a history's offers are replayed only until one is accepted.
+		let refused = (self.refused.iter())
+			.filter(|history| {
+				let (last, parent) = history.split_last().expect("the empty history replays");
+				let offers = &self.offers[parent];
+				let accepted = |event: &u8| self.accepted.contains_key(&[parent, &[*event]].concat());
+				within(history)
+					|| offers
+						.iter()
+						.position(accepted)
+						.is_none_or(|first| !offers[first..].contains(last) || offers[..first].contains(last))
+			})
+			.count();
+		let distinct = self.accepted.keys().filter(|history| within(history)).count();
+		let stats = Stats {
+			distinct,
+			generated: distinct - 1 + parents.len(),
+			depth: self.deepest().min(bound),
+			queue: 0,
+			refused,
+			quiet: self.terminals.len(),
+		};
+		let past = self.witness(|history| !within(history)).map(|events| Exceeded {
+			bound: Bound::Depth(bound),
+			stats,
+			levels: (0..=bound)
+				.map(|length| self.accepted.keys().filter(|history| history.len() == length).count())
+				.collect(),
+			events: events.clone(),
+		});
+		let invariant = self.witness(|history| within(history) && self.accepted[history].invariant.is_err());
+		let quiet = self.witness(|history| self.terminals.contains(history) && self.accepted[history].quiet.is_err());
+		let broken = match (invariant, quiet) {
+			(Some(invariant), quiet) if quiet.is_none_or(|quiet| invariant.len() <= quiet.len()) => {
+				Some((invariant, self.accepted[invariant].invariant))
+			}
+			(_, quiet) => quiet.map(|quiet| (quiet, self.accepted[quiet].quiet)),
+		};
+		let checked = match (broken, &past) {
+			(Some((events, rule)), _) => Err(Error::Broken(Broken {
+				rule: rule.unwrap_err(),
+				events: events.clone(),
+			})),
+			(None, Some(past)) => Err(Error::Exceeded(past.clone())),
+			(None, None) => Ok(stats),
+		};
+		let found = match (self.witness(|history| within(history) && self.goal(history)), past) {
+			(Some(events), _) => Ok(Some(events.clone())),
+			(None, Some(past)) => Err(past),
+			(None, None) => Ok(None),
+		};
+		(checked, found)
 	}
 
 	/// How many times a search replays `history`: once, and again for its quiet rule where it
@@ -430,7 +499,7 @@ struct Graphed<P> {
 
 impl<P: Probe> Graphed<P> {
 	fn new(model: Rc<P>, depth: usize, variant: Variant) -> Self {
-		let observation = model.replay(&[]).expect("the empty history replays");
+		let (observation, invariant) = judge(&*model, &[]).expect("the empty history replays");
 		let mut root = Self {
 			model,
 			depth,
@@ -442,13 +511,13 @@ impl<P: Probe> Graphed<P> {
 			key: 0,
 			offers: Vec::new(),
 		};
-		root.observe(&observation);
+		root.observe(&observation, invariant);
 		root
 	}
 
-	fn observe(&mut self, observation: &P::Observation) {
+	fn observe(&mut self, observation: &P::Observation, invariant: Result<(), &'static str>) {
 		if self.variant != Variant::Twice {
-			self.invariant = self.model.invariant(observation);
+			self.invariant = invariant;
 		}
 		self.quiet = self.model.quiet(observation);
 		self.goal = [false, true].map(|quiet| self.model.goal(observation, quiet));
@@ -498,9 +567,9 @@ impl<P: Probe> Machine for Graphed<P> {
 
 	fn step(&mut self, event: u8, _: &mut Vec<()>) -> Result<(), Disabled> {
 		self.history.push(event);
-		match self.model.replay(&self.history) {
-			Ok(observation) => {
-				self.observe(&observation);
+		match judge(&*self.model, &self.history) {
+			Ok((observation, invariant)) => {
+				self.observe(&observation, invariant);
 				Ok(())
 			}
 			Err(Disabled) => {
@@ -513,8 +582,9 @@ impl<P: Probe> Machine for Graphed<P> {
 	fn invariant(&self) -> Result<(), &'static str> {
 		match self.variant {
 			Variant::Twice => {
-				let observation = self.model.replay(&self.history).expect("an accepted history replays");
-				self.model.invariant(&observation)
+				judge(&*self.model, &self.history)
+					.expect("an accepted history replays")
+					.1
 			}
 			Variant::Exact | Variant::Merge => self.invariant,
 		}
@@ -540,11 +610,11 @@ fn graph_check<P: Probe>(model: P, depth: usize, variant: Variant) -> (Result<St
 	let (model, log) = Recorded::new(model);
 	let result = match checker(Graphed::new(Rc::new(model), depth, variant)).exact().check() {
 		Ok(stats) => Ok(stats),
-		Err(Error::Violation(violation)) => Err(Broken {
+		Err(crate::Error::Violation(violation)) => Err(Broken {
 			rule: violation.rule,
 			events: violation.trace.events,
 		}),
-		Err(Error::Exceeded(_) | Error::Uncovered(_)) => unreachable!("unbounded without goals"),
+		Err(crate::Error::Exceeded(_) | crate::Error::Uncovered(_)) => unreachable!("unbounded without goals"),
 	};
 	(result, log)
 }
@@ -561,9 +631,9 @@ fn graph_find<P: Probe>(model: P, depth: usize) -> Option<Vec<u8>> {
 
 fn check<P: Probe>(model: P, depth: usize) -> (Result<Stats, Broken<u8>>, Log) {
 	let (model, log) = Recorded::new(model);
-	let result = history(model, depth).check().map_err(|error| match error {
-		super::Error::Broken(e) => e,
-		super::Error::Uncovered(_) => unreachable!(),
+	let result = history(model).up_to(depth).check().map_err(|error| match error {
+		Error::Broken(e) => e,
+		Error::Exceeded(_) | Error::Uncovered(_) => unreachable!("cut off at the depth without goals"),
 	});
 	(
 		result,
@@ -571,11 +641,11 @@ fn check<P: Probe>(model: P, depth: usize) -> (Result<Stats, Broken<u8>>, Log) {
 	)
 }
 
-fn find<P: Probe>(model: P, depth: usize) -> (Result<Vec<u8>, Unreached>, Log) {
+fn find<P: Probe>(model: P, depth: usize) -> (Option<Vec<u8>>, Log) {
 	let (model, log) = Recorded::new(model);
-	let result = history(model, depth).find(Probe::goal);
+	let result = history(model).up_to(depth).find(Probe::goal);
 	(
-		result,
+		result.expect("cut off at the depth"),
 		Rc::try_unwrap(log).expect("the search dropped the model").into_inner(),
 	)
 }
@@ -611,7 +681,7 @@ fn verdicts_match_every_small_history() {
 			let tally = |seen: &mut BTreeMap<_, _>, kind: String| *seen.entry(kind).or_insert(0) += 1;
 			if oracle.accepted.keys().any(|history| {
 				let mut out = Vec::new();
-				let obs = Tiny { seed }.replay(history).unwrap();
+				let obs = judge(&Tiny { seed }, history).unwrap().0;
 				Tiny { seed }.events(history, &obs, &mut out);
 				history.len() < depth && out.iter().enumerate().any(|(i, e)| out[..i].contains(e))
 			}) {
@@ -653,13 +723,14 @@ fn verdicts_match_every_small_history() {
 			);
 
 			let (recorded, calls) = Recorded::new(Tiny { seed });
-			let covered = history(recorded, depth)
+			let covered = history(recorded)
+				.up_to(depth)
 				.cover("goal", Probe::goal)
 				.cover("empty", |_, _, _| true)
 				.cover("quiet", |_, _, quiet| quiet)
 				.check();
 			match (&checked, covered) {
-				(Err(want), Err(super::Error::Broken(got))) => assert_eq!(want, &got),
+				(Err(want), Err(Error::Broken(got))) => assert_eq!(want, &got),
 				(Ok(stats), result) => {
 					oracle.expect_coverage(&calls.borrow(), true).unwrap();
 					let goal = oracle.witness(|history| oracle.goal(history));
@@ -669,7 +740,7 @@ fn verdicts_match_every_small_history() {
 					}
 					let (got, reached) = match result {
 						Ok(report) => (report.stats, report.witnesses),
-						Err(super::Error::Uncovered(e)) => (e.stats, e.reached),
+						Err(Error::Uncovered(e)) => (e.stats, e.reached),
 						other => panic!("{other:?}"),
 					};
 					assert_eq!(&got, stats, "{}", context());
@@ -684,24 +755,30 @@ fn verdicts_match_every_small_history() {
 			tally(
 				&mut seen,
 				match &found {
-					Ok(events) if events.is_empty() => "found at 0".to_string(),
-					Ok(_) => "found".to_string(),
-					Err(_) => "unreached".to_string(),
+					Some(events) if events.is_empty() => "found at 0".to_string(),
+					Some(_) => "found".to_string(),
+					None => "unreached".to_string(),
 				},
 			);
-			let verdict = oracle.expect_find(&found).and_then(|()| match &found {
-				Err(_) => oracle.expect_coverage(&log, true),
-				Ok(_) if (log.replays.iter()).any(|(h, &(n, _))| n > oracle.replays(h, true)) => {
+			assert_eq!(
+				found.as_ref(),
+				oracle.witness(|history| oracle.goal(history)),
+				"{}",
+				context()
+			);
+			let verdict = match &found {
+				None => oracle.expect_coverage(&log, true),
+				Some(_) if (log.replays.iter()).any(|(h, &(n, _))| n > oracle.replays(h, true)) => {
 					Err("replayed twice".to_string())
 				}
-				Ok(_) => Ok(()),
-			});
+				Some(_) => Ok(()),
+			};
 			if let Err(error) = verdict {
 				panic!("find: {error}\n{}", context());
 			}
 			assert_eq!((log.invariants, log.quiets), (0, 0), "find checks no rules");
 			assert_eq!(
-				found.ok(),
+				found,
 				graph_find(Tiny { seed }, depth),
 				"the graph finder disagrees: {}",
 				context()
@@ -710,6 +787,8 @@ fn verdicts_match_every_small_history() {
 	}
 	for kind in [
 		"pass",
+		"Mid at 0",
+		"Mid",
 		"Bad at 0",
 		"Odd at 0",
 		"Deadlock at 0",
@@ -792,7 +871,7 @@ impl History for Fork {
 		}
 	}
 
-	fn replay(&self, history: &[u8]) -> Result<Forked, Disabled> {
+	fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<Forked, Disabled> {
 		Ok(Forked {
 			len: history.len(),
 			bad: history == [1, 2],
@@ -818,7 +897,7 @@ impl Probe for Fork {
 fn histories_observing_the_same_keep_their_own_futures() {
 	let (result, _) = check(Fork, 2);
 	assert_eq!(result.unwrap_err().events, [1, 2]);
-	assert_eq!(find(Fork, 2).0, Ok(vec![1, 2]));
+	assert_eq!(find(Fork, 2).0, Some(vec![1, 2]));
 	let (graph, _) = graph_check(Fork, 2, Variant::Exact);
 	assert_eq!(graph.unwrap_err().events, [1, 2]);
 
@@ -839,7 +918,7 @@ impl History for Offers {
 		out.extend([2, 0, 2, 1, 0]);
 	}
 
-	fn replay(&self, history: &[u8]) -> Result<(), Disabled> {
+	fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<(), Disabled> {
 		if history == [0] { Err(Disabled) } else { Ok(()) }
 	}
 }
@@ -873,8 +952,8 @@ fn evaluates_a_repeated_offer_once_at_its_first_position() {
 		]
 	);
 	// The first history the goal holds of beyond the empty one is the first offered.
-	let first = history(Offers, 1).find(|_, (), _| true).unwrap();
-	assert!(first.is_empty());
+	let first = history(Offers).up_to(1).find(|_, (), _| true).unwrap();
+	assert_eq!(first, Some(vec![]));
 	struct Deeper(Offers);
 	impl History for Deeper {
 		type Event = u8;
@@ -884,11 +963,14 @@ fn evaluates_a_repeated_offer_once_at_its_first_position() {
 			self.0.events(history, &(), out);
 		}
 
-		fn replay(&self, history: &[u8]) -> Result<usize, Disabled> {
-			self.0.replay(history).map(|()| history.len())
+		fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<usize, Disabled> {
+			self.0.replay(history, cx).map(|()| history.len())
 		}
 	}
-	assert_eq!(history(Deeper(Offers), 1).find(|_, len, _| *len == 1), Ok(vec![2]));
+	assert_eq!(
+		history(Deeper(Offers)).up_to(1).find(|_, len, _| *len == 1),
+		Ok(Some(vec![2]))
+	);
 }
 
 /// Three histories of one event: `[0]` leads to a broken rule, `[1]` refuses its first offer
@@ -911,7 +993,7 @@ impl History for Level {
 		}
 	}
 
-	fn replay(&self, history: &[u8]) -> Result<bool, Disabled> {
+	fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<bool, Disabled> {
 		match history {
 			[1, 3] => Err(Disabled),
 			[2, 8] if self.deadlock => Err(Disabled),
@@ -975,7 +1057,7 @@ fn checks_the_empty_history_at_depth_zero() {
 		(1, 0, 0, 0)
 	);
 	assert_eq!(log.replays.len(), 1);
-	assert_eq!(history(Offers, 0).find(|_, (), _| true), Ok(vec![]));
+	assert_eq!(history(Offers).up_to(0).find(|_, (), _| true), Ok(Some(vec![])));
 
 	struct Broke;
 	impl History for Broke {
@@ -986,7 +1068,7 @@ fn checks_the_empty_history_at_depth_zero() {
 			unreachable!("nothing is extended at depth zero");
 		}
 
-		fn replay(&self, _: &[u8]) -> Result<(), Disabled> {
+		fn replay(&self, _: &[u8], _: &mut ReplayCx) -> Result<(), Disabled> {
 			Ok(())
 		}
 
@@ -995,14 +1077,13 @@ fn checks_the_empty_history_at_depth_zero() {
 		}
 	}
 	assert_eq!(
-		history(Broke, 0).check(),
-		Err(super::Error::Broken(Broken {
+		history(Broke).up_to(0).check(),
+		Err(Error::Broken(Broken {
 			rule: "Never",
 			events: vec![]
 		}))
 	);
-	let unreached = history(Broke, 0).find(|_, (), _| false).unwrap_err();
-	assert_eq!(unreached.stats.distinct, 1);
+	assert_eq!(history(Broke).up_to(0).find(|_, (), _| false), Ok(None));
 }
 
 #[test]
@@ -1015,11 +1096,11 @@ fn panics_where_the_empty_history_is_disabled() {
 
 		fn events(&self, _: &[u8], (): &(), _: &mut Vec<u8>) {}
 
-		fn replay(&self, _: &[u8]) -> Result<(), Disabled> {
+		fn replay(&self, _: &[u8], _: &mut ReplayCx) -> Result<(), Disabled> {
 			Err(Disabled)
 		}
 	}
-	let _ = history(Never, 1).check();
+	let _ = history(Never).up_to(1).check();
 }
 
 /// A counter its model caps at `limit`, whose increments never check it.
@@ -1035,7 +1116,7 @@ impl History for Counter {
 		out.push(());
 	}
 
-	fn replay(&self, history: &[()]) -> Result<usize, Disabled> {
+	fn replay(&self, history: &[()], _: &mut ReplayCx) -> Result<usize, Disabled> {
 		Ok(history.len())
 	}
 
@@ -1052,27 +1133,27 @@ impl History for Counter {
 /// on past one.
 #[test]
 fn find_witnesses_a_broken_rule_and_goes_past_it() {
-	let broken = history(Counter { limit: 2 }, 5)
+	let broken = history(Counter { limit: 2 })
+		.up_to(5)
 		.find(|model, count, _| model.invariant(count) == Err("AtMostLimit"))
+		.unwrap()
 		.unwrap();
 	assert_eq!(broken.len(), 3);
 	assert_eq!(
-		history(Counter { limit: 2 }, 5)
+		history(Counter { limit: 2 })
+			.up_to(5)
 			.find(|_, count, _| *count == 5)
+			.unwrap()
 			.unwrap()
 			.len(),
 		5
 	);
-	let unreached = history(Counter { limit: 2 }, 5)
-		.find(|_, count, _| *count == 6)
-		.unwrap_err();
-	assert_eq!((unreached.stats.distinct, unreached.stats.depth), (6, 5));
 	assert_eq!(
-		unreached.to_string(),
-		"no history reaches the goal: checked 6 histories, the longest of 5 events"
+		history(Counter { limit: 2 }).up_to(5).find(|_, count, _| *count == 6),
+		Ok(None)
 	);
 
-	let broken = history(Counter { limit: 2 }, 5).check().unwrap_err();
+	let broken = history(Counter { limit: 2 }).up_to(5).check().unwrap_err();
 	assert_eq!(broken.to_string(), "AtMostLimit broken after 3 events: [(), (), ()]");
 	let error: Box<dyn std::error::Error> = Box::new(broken);
 	assert!(error.to_string().starts_with("AtMostLimit"));
@@ -1105,7 +1186,7 @@ impl History for Ends {
 		}
 	}
 
-	fn replay(&self, history: &[u8]) -> Result<Vec<u8>, Disabled> {
+	fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<Vec<u8>, Disabled> {
 		Ok(history.to_vec())
 	}
 
@@ -1201,8 +1282,8 @@ fn quiet_terminal_histories() {
 /// A terminal witness counts only if the rules pass, even with another goal missing.
 #[test]
 fn covered_terminal_histories() {
-	fn search(model: Ends, terminal: &[u8]) -> Histories<Ends, crate::HistoryGoals<'_, Ends>> {
-		history(model, 2).cover("end", move |_, path, _| path == terminal)
+	fn search(model: Ends, terminal: &[u8]) -> Histories<Ends, DepthPolicy, crate::HistoryGoals<'_, Ends>> {
+		history(model).up_to(2).cover("end", move |_, path, _| path == terminal)
 	}
 
 	for stuck in [false, true] {
@@ -1218,14 +1299,14 @@ fn covered_terminal_histories() {
 		match oracle.accepted[&terminal].quiet {
 			Ok(()) => {
 				assert_eq!(covered.unwrap().witness("end"), Some(&terminal));
-				let Err(super::Error::Uncovered(report)) = missing else {
+				let Err(Error::Uncovered(report)) = missing else {
 					panic!("{missing:?}")
 				};
 				assert_eq!(report.missing, ["missing"]);
 				assert_eq!(report.reached[0].path, terminal);
 			}
 			Err(rule) => {
-				let broken = super::Error::Broken(Broken { rule, events: terminal });
+				let broken = Error::Broken(Broken { rule, events: terminal });
 				assert_eq!(covered.unwrap_err(), broken);
 				assert_eq!(missing.unwrap_err(), broken);
 			}
@@ -1243,7 +1324,7 @@ fn quiet_root_history() {
 
 		fn events(&self, _: &[u8], (): &(), _: &mut Vec<u8>) {}
 
-		fn replay(&self, _: &[u8]) -> Result<(), Disabled> {
+		fn replay(&self, _: &[u8], _: &mut ReplayCx) -> Result<(), Disabled> {
 			Ok(())
 		}
 
@@ -1280,7 +1361,8 @@ fn quiet_root_history() {
 #[test]
 #[should_panic(expected = "duplicate coverage goal")]
 fn duplicate_goals_fail_at_registration() {
-	let _ = history(Counter { limit: 2 }, 1)
+	let _ = history(Counter { limit: 2 })
+		.up_to(1)
 		.cover("same", |_, _, _| true)
 		.cover("same", |_, _, _| false);
 }
@@ -1288,7 +1370,7 @@ fn duplicate_goals_fail_at_registration() {
 #[test]
 fn error_accessors_distinguish_broken_rules_from_uncovered_goals() {
 	// Broken rule: `broken`, `into_broken`, and `rule` return the broken rule and history.
-	let err = history(Fork, 2).check().unwrap_err();
+	let err = history(Fork).up_to(2).check().unwrap_err();
 	assert_eq!(err.rule(), Some("Bad"));
 	assert_ne!(err.rule(), Some("Other"));
 	assert_eq!(err.broken().unwrap().rule, "Bad");
@@ -1298,12 +1380,16 @@ fn error_accessors_distinguish_broken_rules_from_uncovered_goals() {
 	assert_eq!(owned.events, [1, 2]);
 
 	// Passing check: negative control sees no broken rule.
-	let ok = history(Fork, 1).check();
-	assert_eq!(ok.as_ref().err().and_then(super::Error::rule), None);
+	let ok = history(Fork).up_to(1).check();
+	assert_eq!(ok.as_ref().err().and_then(Error::rule), None);
 
 	// Uncovered goals: not a broken rule, so accessors return `None`.
-	let uncovered = history(Fork, 1).cover("never", |_, _, _| false).check().unwrap_err();
-	assert!(matches!(uncovered, super::Error::Uncovered(_)));
+	let uncovered = history(Fork)
+		.up_to(1)
+		.cover("never", |_, _, _| false)
+		.check()
+		.unwrap_err();
+	assert!(matches!(uncovered, Error::Uncovered(_)));
 	assert_eq!(uncovered.rule(), None);
 	assert!(uncovered.broken().is_none());
 	assert!(uncovered.into_broken().is_none());
@@ -1324,7 +1410,7 @@ fn events_buffer_is_isolated_between_siblings() {
 			out.sort_unstable();
 		}
 
-		fn replay(&self, history: &[u8]) -> Result<Vec<u8>, Disabled> {
+		fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<Vec<u8>, Disabled> {
 			Ok(history.to_vec())
 		}
 
@@ -1333,8 +1419,8 @@ fn events_buffer_is_isolated_between_siblings() {
 		}
 	}
 
-	let plain = history(Sorting, 2).check().unwrap_err();
-	let audited = history(Sorting, 2).audit().check().unwrap_err();
+	let plain = history(Sorting).up_to(2).check().unwrap_err();
+	let audited = history(Sorting).up_to(2).audit().check().unwrap_err();
 	assert_eq!(plain, audited);
 	assert_eq!(plain.rule(), Some("Crossed"));
 	assert_eq!(plain.broken().unwrap().events, [1, 2]);
@@ -1360,7 +1446,7 @@ fn vacuous_quiet_rule_is_visible() {
 			}
 		}
 
-		fn replay(&self, history: &[u8]) -> Result<usize, Disabled> {
+		fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<usize, Disabled> {
 			Ok(history.len())
 		}
 
@@ -1369,17 +1455,17 @@ fn vacuous_quiet_rule_is_visible() {
 		}
 	}
 
-	let forever = || history(Retransmit { limit: None }, 3);
+	let forever = || history(Retransmit { limit: None }).up_to(3);
 	assert_eq!(forever().check().unwrap().quiet, 0);
-	let Err(super::Error::Uncovered(uncovered)) = forever().cover("done", |_, _, quiet| quiet).check() else {
+	let Err(Error::Uncovered(uncovered)) = forever().cover("done", |_, _, quiet| quiet).check() else {
 		panic!("a history cut off at the depth is not quiet");
 	};
 	assert_eq!((uncovered.missing, uncovered.stats.quiet), (vec!["done"], 0));
-	assert_eq!(forever().find(|_, _, quiet| quiet).unwrap_err().stats.quiet, 0);
+	assert_eq!(forever().find(|_, _, quiet| quiet), Ok(None));
 	// Without quiet, the history at the depth still witnesses the goal.
-	assert_eq!(forever().find(|_, sent, _| *sent == 3), Ok(vec![0; 3]));
+	assert_eq!(forever().find(|_, sent, _| *sent == 3), Ok(Some(vec![0; 3])));
 
-	let bounded = || history(Retransmit { limit: Some(1) }, 3);
+	let bounded = || history(Retransmit { limit: Some(1) }).up_to(3);
 	assert_eq!(bounded().check().unwrap().quiet, 1);
 	// Only the terminal history, after two sends, is ever called quiet.
 	let covered = (bounded().audit())
@@ -1390,7 +1476,7 @@ fn vacuous_quiet_rule_is_visible() {
 		.check()
 		.unwrap();
 	assert_eq!(covered.witness("done"), Some(&vec![0; 2]));
-	assert_eq!(bounded().find(|_, _, quiet| quiet), Ok(vec![0; 2]));
+	assert_eq!(bounded().find(|_, _, quiet| quiet), Ok(Some(vec![0; 2])));
 }
 
 /// Offers `0, 1, 2` after every history except `[2]`, which is terminal, and counts replays.
@@ -1408,7 +1494,7 @@ impl History for Counted {
 		}
 	}
 
-	fn replay(&self, history: &[u8]) -> Result<Vec<u8>, Disabled> {
+	fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<Vec<u8>, Disabled> {
 		self.replays.set(self.replays.get() + 1);
 		Ok(history.to_vec())
 	}
@@ -1423,8 +1509,8 @@ fn find_stops_once_its_witness_is_settled() {
 		let model = Counted {
 			replays: Rc::clone(&replays),
 		};
-		let found = history(model, depth).find(|_, seen, quiet| goal(seen, quiet));
-		(found.ok(), replays.get())
+		let found = history(model).up_to(depth).find(|_, seen, quiet| goal(seen, quiet));
+		(found.unwrap(), replays.get())
 	};
 
 	// Every history up to depth 3, plus `[2]`'s quiet replay.
@@ -1459,4 +1545,181 @@ fn find_stops_once_its_witness_is_settled() {
 		replays(2, |seen, quiet| seen == [2] && quiet),
 		(Some(vec![2]), 1 + 3 + 3 + 3 + 1)
 	);
+}
+
+/// Every small drawn model under every `max_depth` up to two reports what enumerating one event
+/// further says: the same shortest broken rule or witness within the bound, else that it was
+/// exceeded exactly where a longer history exists, with terminal histories at the bound quiet.
+#[test]
+fn max_depth_matches_a_deeper_enumeration() {
+	let mut seen = BTreeMap::<&str, usize>::new();
+	for seed in 0..SEEDS {
+		for bound in 0..=2 {
+			let oracle = Oracle::new(&Tiny { seed }, bound + 1);
+			let context = || format!("seed {seed} bound {bound}: {oracle:?}");
+			let (want_check, want_find) = oracle.max_depth(bound);
+			let unqueued = |stats: Stats| Stats { queue: 0, ..stats };
+			let normalize = |exceeded: Exceeded<u8>| Exceeded {
+				stats: unqueued(exceeded.stats),
+				..exceeded
+			};
+			let normalize_error = |error| match error {
+				Error::Exceeded(exceeded) => Error::Exceeded(normalize(exceeded)),
+				error => error,
+			};
+
+			let (model, log) = Recorded::new(Tiny { seed });
+			let checked = (history(model).max_depth(bound).check())
+				.map(unqueued)
+				.map_err(normalize_error);
+			assert_eq!(checked, want_check, "{}", context());
+			let log = log.borrow();
+			assert!(
+				log.replays.iter().all(|(h, &(n, _))| n <= oracle.replays(h, true)),
+				"replayed twice: {}",
+				context()
+			);
+			if !matches!(checked, Err(Error::Broken(_))) {
+				// Every terminal history ran its quiet rule, and none past the bound its invariant.
+				let within = oracle.accepted.keys().filter(|h| h.len() <= bound).count();
+				assert_eq!((log.quiets, log.invariants), (oracle.terminals.len(), within));
+				if oracle.terminals.iter().any(|h| h.len() == bound) {
+					*seen.entry("quiet at the bound").or_default() += 1;
+				}
+			}
+			let audited = history(Tiny { seed }).max_depth(bound).audit().check();
+			assert_eq!(audited.map(unqueued).map_err(normalize_error), checked, "{}", context());
+
+			let found = history(Tiny { seed }).max_depth(bound).find(Probe::goal);
+			assert_eq!(found.clone().map_err(normalize), want_find, "{}", context());
+
+			// Goals are judged only once the rules and the bound pass.
+			let covered = (history(Tiny { seed }).max_depth(bound))
+				.cover("goal", Probe::goal)
+				.check();
+			let goal = oracle.witness(|history| oracle.goal(history));
+			match (&checked, covered, goal) {
+				(Err(want), Err(got), _) => assert_eq!(&normalize_error(got), want),
+				(Ok(_), Ok(report), Some(goal)) => assert_eq!(report.witness("goal"), Some(goal)),
+				(Ok(_), Err(Error::Uncovered(_)), None) => {}
+				other => panic!("{other:?}: {}", context()),
+			}
+
+			let longer = oracle.accepted.keys().any(|h| h.len() > bound);
+			for (kind, saw) in [
+				("pass", checked.is_ok()),
+				("exceeded", matches!(checked, Err(Error::Exceeded(_)))),
+				(
+					"broken before exceeded",
+					longer && matches!(checked, Err(Error::Broken(_))),
+				),
+				("found before exceeded", longer && matches!(found, Ok(Some(_)))),
+				("absent", found == Ok(None)),
+				("inconclusive", found.is_err()),
+			] {
+				*seen.entry(kind).or_default() += usize::from(saw);
+			}
+		}
+	}
+	assert_eq!(seen.len(), 7);
+	assert!(seen.values().all(|&n| n >= 20), "{seen:?}");
+}
+
+/// A terminal history at the depth is quiet under `max_depth`, and never under `up_to`.
+#[test]
+fn only_max_depth_judges_quiet_at_the_depth() {
+	/// Ends after two events, breaking its quiet rule.
+	struct Two;
+	impl History for Two {
+		type Event = u8;
+		type Observation = usize;
+
+		fn events(&self, _: &[u8], len: &usize, out: &mut Vec<u8>) {
+			if *len < 2 {
+				out.push(0);
+			}
+		}
+
+		fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<usize, Disabled> {
+			Ok(history.len())
+		}
+	}
+
+	assert_eq!(history(Two).up_to(2).check().unwrap().quiet, 0);
+	assert_eq!(history(Two).max_depth(2).check().unwrap_err().rule(), Some("Deadlock"));
+	assert_eq!(history(Two).up_to(2).find(|_, _, quiet| quiet), Ok(None));
+	assert_eq!(
+		history(Two).max_depth(2).find(|_, _, quiet| quiet),
+		Ok(Some(vec![0, 0]))
+	);
+
+	let err = history(Two).max_depth(1).check().unwrap_err();
+	assert_eq!((err.rule(), err.broken()), (None, None));
+	assert_eq!(
+		err.to_string(),
+		"Depth(1) exceeded after 2 distinct histories, per depth [1, 1], reaching: [0, 0]"
+	);
+	// The largest depth has no longer one to probe, and never overflows.
+	assert_eq!(history(Two).max_depth(usize::MAX).find(|_, _, _| false), Ok(None));
+}
+
+/// Offers `0` and `1` for two events, breaking replay rules after `[1]`, then refuses a third.
+struct Midway {
+	impure: bool,
+}
+
+impl History for Midway {
+	type Event = u8;
+	type Observation = ();
+
+	fn events(&self, _: &[u8], (): &(), out: &mut Vec<u8>) {
+		out.extend([0, 1]);
+	}
+
+	fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<(), Disabled> {
+		if history.len() > 2 {
+			cx.require(!self.impure, "Impure");
+			return Err(Disabled);
+		}
+		if history.contains(&1) && !self.impure {
+			cx.rule(Ok(()));
+			cx.rule(Err("First"));
+			cx.require(false, "Second");
+		}
+		Ok(())
+	}
+
+	fn invariant(&self, (): &()) -> Result<(), &'static str> {
+		Ok(())
+	}
+
+	fn quiet(&self, (): &()) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+/// A check reports the first rule a shortest history's replay breaks, and `find` goes past it.
+#[test]
+fn replay_rules_break_checks_and_not_finds() {
+	let broken = history(Midway { impure: false }).max_depth(2).check().unwrap_err();
+	assert_eq!(
+		broken,
+		Error::Broken(Broken {
+			rule: "First",
+			events: vec![1]
+		})
+	);
+	let past = |model: &Midway, (): &(), quiet: bool| !model.impure && quiet;
+	assert_eq!(
+		history(Midway { impure: false }).max_depth(2).find(past),
+		Ok(Some(vec![0, 0]))
+	);
+	// Refusing after breaking a rule is ignored by `find`, which records none.
+	assert_eq!(history(Midway { impure: true }).max_depth(2).find(past), Ok(None));
+}
+
+#[test]
+#[should_panic(expected = "`replay` refused [0, 0, 0] but broke rule \"Impure\"")]
+fn a_refused_replay_breaking_a_rule_panics() {
+	let _ = history(Midway { impure: true }).max_depth(2).check();
 }

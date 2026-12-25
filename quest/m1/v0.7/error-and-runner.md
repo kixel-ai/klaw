@@ -14,8 +14,8 @@ Implementation:
    - Parameterize `Violation<P>` and `Exceeded<P>` by path type `P` (`Trace<M>` for `Checker`, `Vec<H::Event>` for `Histories`), matching `Coverage<W>` and `Uncovered<W>` which are already generic over path type.
    - Replace `Violation::cycle: Option<Vec<M::Event>>` with a typed `Counterexample<P, E>` (or `pub enum Path<M> { Trace(Trace<M>), Lasso { stem: Trace<M>, cycle: Vec<M::Event> } }` on machine violations, with convenience `trace()`, `cycle()`, `is_lasso()`, and `replay()` accessors so callers can match exhaustively without `Option` ambiguity).
    - Box cold `Error` payloads: `Error::Violation(Box<Violation<...>>)`, `Error::Exceeded(Box<Exceeded<...>>)`, `Error::Uncovered(Box<Uncovered<...>>)` (asserting `size_of::<Error<...>>() <= 24` — or `<= 16` via a single `Box<ErrorKind<...>>` — in a unit test!).
-   - Delete `klaw::history::Error<E>` and `klaw::history::Broken<E>`: `Histories::check` returns `Result<..., klaw::Error<Vec<H::Event>>>` (with `Violation<Vec<H::Event>>`, `Exceeded<Vec<H::Event>>`, `Uncovered<Vec<H::Event>>`).
-   - Implement custom `Debug` delegating to `Display` on `Violation<Vec<E>>`, `Exceeded<Vec<E>>`, `Unreached`, and `Uncovered<W>` so `.unwrap()` on both `Checker` and `Histories` prints human-readable traces instead of raw struct dumps.
+   - Delete `klaw::history::Error<E>`, `klaw::history::Broken<E>`, and `klaw::history::Exceeded<E>` (`Histories::find` already returns `Result<Option<_>, Exceeded<_>>` as `Checker::find` does): `Histories::check` returns `Result<..., klaw::Error<Vec<H::Event>>>` (with `Violation<Vec<H::Event>>`, `Exceeded<Vec<H::Event>>`, `Uncovered<Vec<H::Event>>`).
+   - Implement custom `Debug` delegating to `Display` on `Violation<Vec<E>>`, `Exceeded<Vec<E>>`, and `Uncovered<W>` so `.unwrap()` on both `Checker` and `Histories` prints human-readable traces instead of raw struct dumps.
    - Remove `#[expect(clippy::result_large_err)]` from `tests/trace.rs`.
 2. **Collapse internal 6–8 arg functions & duplicated step loops (`src/lib.rs`, `src/parallel.rs`, `src/coverage.rs`, `src/liveness.rs`)**:
    - Introduce an internal `Run<'a, M, C>` (holding `&'a M`, `Bounds`, `&'a C`) and a typed `enum Mode` (`Check` vs `Find`) eliminating the 6–8 arg free functions (`explore` 8 args with `#[expect(clippy::too_many_arguments)]`, `search` 7 args, `replay` 7 args, `parallel::pass` 7 args, `check_parallel` 6 args) and all 6 `unreachable!()` branches (`src/lib.rs:1053,1205,1648`, `src/history.rs:229,314`, `src/coverage.rs:212`).
@@ -26,10 +26,9 @@ Implementation:
    - Tests verifying `format!("{err:?}") == err.to_string()` across every `Error` variant for both `Checker` and `Histories`, and preserving `tests/trace.rs` bounded memory and formatted elision assertions.
    - Full differential test suite (`check_replays_what_a_search_keeping_parents_reports`, `threads_report_what_one_thread_does`, liveness oracle, history brute-force oracle) passing unchanged.
 
-Public API: breaking (boxes `Error` payloads; removes `history::Error` and `history::Broken` in favor of unified `klaw::Error` / `Violation`; types `Trace` vs `Lasso` counterexamples). Wire: none.
+Public API: breaking (boxes `Error` payloads; removes `history::Error`, `history::Broken`, and `history::Exceeded` in favor of unified `klaw::Error` / `Violation`; types `Trace` vs `Lasso` counterexamples). Wire: none.
 
 ## Related
 
 - [Unify Machine + Explore and replace &mut self + Output with lazy Step context](/quest/m1/v0.7/unified-machine-step.md) - both refactor the serial/parallel step loop
-- [Require History depth policy and pass &mut ReplayCx for mid-replay rules](/quest/m1/v0.7/history-depth-and-replay.md) - `Histories::max_depth` produces `Error::Exceeded`
 - [Make coverage 1-pass with lazy witnesses and add cover_step](/quest/m1/v0.7/lazy-coverage.md) - shares `Uncovered` and `Report`

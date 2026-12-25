@@ -11,7 +11,7 @@ Non-goals: migrating downstream repositories inside this PR; adding new graph pr
 Once every child quest in `/quest/m1/v0.7/` has landed:
 
 1. **Cohesion pass & docs**:
-   - Audit the full `0.7.0` public surface (`src/lib.rs` re-exports, docstrings, doctests, `examples/history.rs`, `examples/async_tasks.rs`, `bench/` harnesses) for naming consistency, single-line docstrings on every export, and zero stale references to removed types (`Explore`, `Output`, `Goals`, `StateGoals`, `HistoryGoals`, `Fair::strong`, `history::Broken`, `history::Error`).
+   - Audit the full `0.7.0` public surface (`src/lib.rs` re-exports, docstrings, doctests, `examples/history.rs`, `examples/async_tasks.rs`, `bench/` harnesses) for naming consistency, single-line docstrings on every export, and zero stale references to removed types (`Explore`, `Output`, `Goals`, `StateGoals`, `HistoryGoals`, `Fair::strong`, `Unreached`, `history::Broken`, `history::Error`, `history::Exceeded`).
    - Update `README.md`, `skills/klaw/SKILL.md`, and `site/index.html` to reflect the `0.7.0` API (unified `Machine`, exact-by-default + `.fingerprint()`, `.quotient()`, 1-pass `.cover()`/`.cover_step()`, `Fairness<C>`, `history(model).max_depth(d)`/`.up_to(d)`, and `Tasks` orphaned-waker checks).
    - Verify `just ci` passes cleanly (including `cargo test --doc`, examples, clippy, and `just site`).
 2. **Release `0.7.0`**:

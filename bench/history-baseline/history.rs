@@ -30,7 +30,7 @@ impl kla::History for Replayed {
 		self.at(history).events(out);
 	}
 
-	fn replay(&self, history: &[Op]) -> Result<Observation, Disabled> {
+	fn replay(&self, history: &[Op], _: &mut kla::ReplayCx) -> Result<Observation, Disabled> {
 		match history.split_last() {
 			// Counted as an attempt to extend the shorter history, as `step` counts it.
 			Some((&op, before)) => self.at(before).attempt(op),

@@ -19,8 +19,9 @@
 //!
 //! A model whose state is the events it accepted, such as production code replayed from
 //! scratch that cannot be cloned or hashed, implements [`History`] instead, and
-//! [`history()`] checks every such history up to a depth, exactly, with no state matching. A history
-//! shorter than the depth that no event extends is a deadlock unless [`History::quiet`] accepts it, and
+//! [`history()`] checks every such history up to a depth, exactly, with no state matching.
+//! [`Histories::max_depth`] fails if any history goes on past it, and [`Histories::up_to`] leaves
+//! longer ones out. A history that no event extends is a deadlock unless [`History::quiet`] accepts it, and
 //! [`Histories::cover`] requires named witnesses as [`Checker::cover`] does. Pair [`history()`] with
 //! [`Tasks`] to poll and cancel real Rust futures with coalescing wakers and no async runtime.
 //!
@@ -144,7 +145,7 @@ mod panic;
 mod parallel;
 pub mod tasks;
 
-pub use history::{Broken, Histories, History, HistoryGoals, Unreached, history};
+pub use history::{Broken, Histories, History, HistoryGoals, ReplayCx, history};
 pub use liveness::{Fair, Property};
 pub use tasks::{TaskId, TaskState, TaskStep, Tasks};
 
@@ -226,7 +227,8 @@ pub struct Stats {
 	pub refused: usize,
 	/// Quiet states reached, each with no enabled event, on which a check runs the
 	/// [quiet rule](Explore::quiet); for a [history search](mod@crate::history), the terminal
-	/// histories shorter than the depth, which a check runs [`History::quiet`](crate::History::quiet) on.
+	/// histories, never one at an [`up_to`](Histories::up_to) depth, which a check runs
+	/// [`History::quiet`] on.
 	/// A `find` counts them too, though it checks no rule. Zero where no state is quiet, so the
 	/// quiet rule was never checked.
 	pub quiet: usize,
@@ -480,14 +482,15 @@ impl<M: Machine + fmt::Debug> fmt::Display for Error<M> {
 
 impl<M: Machine + fmt::Debug> std::error::Error for Error<M> {}
 
-/// A search bound, as set on the [`Checker`]. A step past both bounds at once reports
+/// A search bound, as set on the [`Checker`] or [`Histories`]. A step past both bounds at once reports
 /// [`States`](Bound::States).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
 	/// [`max_states`](Checker::max_states): this many distinct states.
 	States(usize),
-	/// [`max_depth`](Checker::max_depth): this many steps from the initial state.
+	/// [`Checker::max_depth`]: this many steps from the initial state, or
+	/// [`Histories::max_depth`]: this many events.
 	Depth(usize),
 }
 
@@ -522,33 +525,39 @@ pub struct Exceeded<M: Machine> {
 
 impl<M: Machine + fmt::Debug> fmt::Debug for Exceeded<M> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(
-			f,
-			"{:?} exceeded after {} distinct states, per depth [",
-			self.bound, self.stats.distinct
-		)?;
-		// The first levels and the last, which show the growth that hit the bound.
-		const HEAD: usize = 4;
-		const TAIL: usize = 6;
-		let elided = self.levels.len() > HEAD + TAIL + 1;
-		for (i, level) in self.levels.iter().enumerate() {
-			if elided && (HEAD..self.levels.len() - TAIL).contains(&i) {
-				if i == HEAD {
-					write!(f, ", ...")?;
-				}
-				continue;
-			}
-			if i > 0 {
-				write!(f, ", ")?;
-			}
-			write!(f, "{level}")?;
-		}
-		write!(f, "]")?;
-		if self.stats.refused > 0 {
-			write!(f, ", {} offered events refused", self.stats.refused)?;
-		}
+		fmt_exceeded(f, "states", self.bound, &self.stats, &self.levels)?;
 		write!(f, ", reaching:\n{}", self.trace)
 	}
+}
+
+/// What an exceeded search of `what` covered: the bound, counts, and growth.
+fn fmt_exceeded(f: &mut fmt::Formatter<'_>, what: &str, bound: Bound, stats: &Stats, levels: &[usize]) -> fmt::Result {
+	write!(
+		f,
+		"{:?} exceeded after {} distinct {what}, per depth [",
+		bound, stats.distinct
+	)?;
+	// The first levels and the last, which show the growth that hit the bound.
+	const HEAD: usize = 4;
+	const TAIL: usize = 6;
+	let elided = levels.len() > HEAD + TAIL + 1;
+	for (i, level) in levels.iter().enumerate() {
+		if elided && (HEAD..levels.len() - TAIL).contains(&i) {
+			if i == HEAD {
+				write!(f, ", ...")?;
+			}
+			continue;
+		}
+		if i > 0 {
+			write!(f, ", ")?;
+		}
+		write!(f, "{level}")?;
+	}
+	write!(f, "]")?;
+	if stats.refused > 0 {
+		write!(f, ", {} offered events refused", stats.refused)?;
+	}
+	Ok(())
 }
 
 /// The same text as `Debug`.

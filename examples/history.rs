@@ -8,14 +8,15 @@
 //! events on a fresh production object and checks what that replay observed. Choose it when the
 //! object cannot be cloned or compared, such as one holding channels, tasks, or sockets, and a
 //! bound on the number of events defines the model. It never merges histories, so it replays
-//! every accepted sequence up to the depth, and a pass covers only that depth.
+//! every accepted sequence up to the depth. Nothing ends these histories, so `up_to` searches a
+//! prefix and a pass covers only that depth; `max_depth` would instead require them all to end.
 //!
 //! Here the production object is a bounded standard library channel, which is neither `Clone`
 //! nor `Eq`. Run with `cargo run --example history`.
 
 use std::sync::mpsc::{TryRecvError, TrySendError, sync_channel};
 
-use klaw::{Disabled, History};
+use klaw::{Disabled, History, ReplayCx};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Op {
@@ -42,7 +43,7 @@ impl History for Channel {
 		out.extend([Op::Send(1), Op::Send(2), Op::Recv]);
 	}
 
-	fn replay(&self, history: &[Op]) -> Result<Seen, Disabled> {
+	fn replay(&self, history: &[Op], _: &mut ReplayCx) -> Result<Seen, Disabled> {
 		let (tx, rx) = sync_channel(self.capacity);
 		let mut seen = Seen {
 			sent: Vec::new(),
@@ -76,14 +77,17 @@ impl History for Channel {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-	let stats = klaw::history(Channel { capacity: 2 }, 6).check()?;
+	let stats = klaw::history(Channel { capacity: 2 }).up_to(6).check()?;
 	println!("Fifo holds on all {} histories of up to 6 operations", stats.distinct);
 
 	// A shortest history that received a value and then filled the channel again, against the
 	// model's own capacity.
-	let refilled = klaw::history(Channel { capacity: 2 }, 6).find(|channel, seen, _| {
-		!seen.received.is_empty() && seen.sent.len() - seen.received.len() == channel.capacity
-	})?;
+	let refilled = klaw::history(Channel { capacity: 2 })
+		.up_to(6)
+		.find(|channel, seen, _| {
+			!seen.received.is_empty() && seen.sent.len() - seen.received.len() == channel.capacity
+		})?
+		.expect("six operations refill the channel");
 	println!("refilled after {refilled:?}");
 	assert_eq!(refilled.len(), 4);
 	Ok(())

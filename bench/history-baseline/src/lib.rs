@@ -294,7 +294,7 @@ pub fn search<M: Model>(root: M, search: Search, exact: bool) -> Verdict {
 /// Search every history of `root` up to `depth` calls with klaw's history search, as a case does.
 pub fn search_history<H: Replayed>(root: H, depth: usize, search: Search) -> Verdict {
 	let calls = |events: &[H::Event]| events.iter().map(|event| format!("{event:?}")).collect();
-	let histories = klaw::history(root, depth);
+	let histories = klaw::history(root).up_to(depth);
 	match search {
 		Search::Check => match histories.check() {
 			Ok(stats) => Verdict::Pass(stats),
@@ -302,8 +302,9 @@ pub fn search_history<H: Replayed>(root: H, depth: usize, search: Search) -> Ver
 			Err(error) => panic!("{error}"),
 		},
 		Search::Find(rule) => match histories.find(|model, observation, _| model.invariant(observation) == Err(rule)) {
-			Ok(events) => Verdict::Found(calls(&events)),
-			Err(unreached) => panic!("no history breaks {rule}: {unreached}"),
+			Ok(Some(events)) => Verdict::Found(calls(&events)),
+			Ok(None) => panic!("no history breaks {rule}"),
+			Err(exceeded) => panic!("unexpected bound: {exceeded}"),
 		},
 	}
 }

@@ -4,7 +4,7 @@
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 
-use klaw::{Disabled, Explore, Fair, History, Machine, Property, checker, history};
+use klaw::{Disabled, Explore, Fair, History, Machine, Property, ReplayCx, checker, history};
 
 /// What a model panicked with, which must be a string.
 fn message(run: impl FnOnce()) -> String {
@@ -215,7 +215,7 @@ impl History for Pair {
 		}
 	}
 
-	fn replay(&self, history: &[Ev]) -> Result<Vec<Ev>, Disabled> {
+	fn replay(&self, history: &[Ev], _: &mut ReplayCx) -> Result<Vec<Ev>, Disabled> {
 		match self.0 {
 			Fault::Step if doomed(history) => panic!("replay boom"),
 			Fault::Payload if doomed(history) => panic_any(Boom(7)),
@@ -250,26 +250,32 @@ fn history_names_the_shortest_panicking_history() {
 		let expected = format!("klaw: {what} panicked after events [B, B]: {boom}");
 		// At depth 3, `[B, B]` is extended, and quiet because nothing extends it.
 		let depth = 3;
-		assert_eq!(message(|| drop(history(Pair(fault), depth).check())), expected);
-		assert_eq!(message(|| drop(history(Pair(fault), depth).audit().check())), expected);
+		assert_eq!(message(|| drop(history(Pair(fault)).up_to(depth).check())), expected);
+		assert_eq!(
+			message(|| drop(history(Pair(fault)).up_to(depth).audit().check())),
+			expected
+		);
 		if matches!(fault, Fault::Step | Fault::Events) {
 			// A search for a goal checks no rules.
-			assert_eq!(message(|| drop(history(Pair(fault), depth).find(goal))), expected);
+			assert_eq!(message(|| drop(history(Pair(fault)).up_to(depth).find(goal))), expected);
 		}
 	}
 	let expected = "klaw: goal \"find\" panicked after events [B, B]: goal boom";
-	assert_eq!(message(|| drop(history(Pair(Fault::Goal), 2).find(goal))), expected);
 	assert_eq!(
-		message(|| drop(history(Pair(Fault::Goal), 2).audit().find(goal))),
+		message(|| drop(history(Pair(Fault::Goal)).up_to(2).find(goal))),
+		expected
+	);
+	assert_eq!(
+		message(|| drop(history(Pair(Fault::Goal)).up_to(2).audit().find(goal))),
 		expected
 	);
 	let expected = "klaw: goal \"bb\" panicked after events [B, B]: goal boom";
-	let covered = || drop(history(Pair(Fault::Goal), 2).cover("bb", goal).check());
+	let covered = || drop(history(Pair(Fault::Goal)).up_to(2).cover("bb", goal).check());
 	assert_eq!(message(covered), expected);
 }
 
 #[test]
 fn history_resumes_a_payload_that_is_not_a_string() {
-	let payload = catch_unwind(|| drop(history(Pair(Fault::Payload), 2).check())).unwrap_err();
+	let payload = catch_unwind(|| drop(history(Pair(Fault::Payload)).up_to(2).check())).unwrap_err();
 	assert_eq!(payload.downcast_ref::<Boom>(), Some(&Boom(7)));
 }

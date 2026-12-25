@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use klaw::{Disabled, History, TaskId, TaskState, TaskStep, Tasks};
+use klaw::{Disabled, History, ReplayCx, TaskId, TaskState, TaskStep, Tasks};
 
 struct Waiter {
 	id: usize,
@@ -178,7 +178,7 @@ impl History for Model {
 		obs.tasks.offer_with_cancels(history, 1, out);
 	}
 
-	fn replay(&self, history: &[TaskStep]) -> Result<Observed, Disabled> {
+	fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Observed, Disabled> {
 		let sem = Semaphore::new(1, self.forward_on_drop);
 		let mut tasks = Tasks::new();
 		for _ in 0..3 {
@@ -222,7 +222,8 @@ impl History for Model {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// Fixed implementation: prove no lost wakeups or permit leaks through every terminal history
 	// (including quiet checks on the 7-step forwarding witness and 8-step cancellations).
-	let covered = klaw::history(Model { forward_on_drop: true }, 9)
+	let covered = klaw::history(Model { forward_on_drop: true })
+		.max_depth(9)
 		.audit()
 		.cover("all_done", |_, obs, _| obs.tasks.all_done())
 		.cover("forwarded_on_cancel", |_, obs, _| {
@@ -237,7 +238,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	);
 
 	// Negative control: omitting wakeup forwarding strands the next queued waiter.
-	let err = klaw::history(Model { forward_on_drop: false }, 7)
+	let err = klaw::history(Model { forward_on_drop: false })
+		.max_depth(9)
 		.audit()
 		.check()
 		.unwrap_err();
@@ -252,7 +254,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	assert_eq!(broken.events.len(), 5);
 
 	// Double-check the witness leaves a parked task while the permit is free.
-	let obs = Model { forward_on_drop: false }.replay(&broken.events).unwrap();
+	let obs = Model { forward_on_drop: false }
+		.replay(&broken.events, &mut ReplayCx::default())
+		.unwrap();
 	assert_eq!(obs.permits, 1);
 	assert!(obs.tasks.is_stuck());
 	let Some(&TaskStep::Cancel(cancelled)) = broken.events.last() else {

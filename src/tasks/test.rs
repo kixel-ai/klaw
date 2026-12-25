@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::task::Poll;
 
 use super::*;
-use crate::{History, history};
+use crate::{History, ReplayCx, history};
 
 #[test]
 fn self_wake_keeps_task_ready() {
@@ -313,7 +313,7 @@ impl History for Orphan {
 		tasks.offer_with_cancels(history, max_cancels, out);
 	}
 
-	fn replay(&self, history: &[TaskStep]) -> Result<Tasks<'static>, Disabled> {
+	fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
 		let mut tasks = self.spawn();
 		tasks.replay(history)?;
 		Ok(tasks)
@@ -341,15 +341,21 @@ fn orphaned_waker_is_caught_on_the_step_that_loses_it() {
 	] {
 		// Every proper prefix is healthy and the last step loses the only waker.
 		for len in 0..steps.len() {
-			assert_eq!(model.replay(&steps[..len]).unwrap().orphaned(), None);
+			assert_eq!(
+				model
+					.replay(&steps[..len], &mut ReplayCx::default())
+					.unwrap()
+					.orphaned(),
+				None
+			);
 		}
-		let tasks = model.replay(&steps).unwrap();
+		let tasks = model.replay(&steps, &mut ReplayCx::default()).unwrap();
 		assert_eq!(tasks.orphaned(), Some(first));
 		assert!(tasks.is_stuck());
 		assert!(tasks.ready().next().is_some(), "another task is still ready");
 
 		// The checker reports the same shortest trace while `Cancel` is on offer.
-		let err = history(model, 5).audit().check().unwrap_err();
+		let err = history(model).max_depth(5).audit().check().unwrap_err();
 		assert_eq!(err.rule(), Some("LostWakeup"));
 		assert_eq!(err.broken().unwrap().events, steps);
 	}
@@ -358,7 +364,8 @@ fn orphaned_waker_is_caught_on_the_step_that_loses_it() {
 #[test]
 fn surviving_or_background_wakers_are_not_orphaned() {
 	for model in [Orphan::WokenByPeer, Orphan::Background] {
-		let covered = history(model, 7)
+		let covered = history(model)
+			.max_depth(7)
 			.audit()
 			.cover("parked", |_, tasks, _| {
 				tasks.state(TaskId(0)) == Some(TaskState::Parked)
@@ -421,7 +428,7 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 			tasks.offer_with_cancels(history, usize::MAX, out);
 		}
 
-		fn replay(&self, history: &[TaskStep]) -> Result<Tasks<'static>, Disabled> {
+		fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
 			let lock = Rc::new(RefCell::new(Lock {
 				held: false,
 				waiter: None,
@@ -478,7 +485,8 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 	}
 
 	// Fixed implementation: every poll/cancel interleaving settles with zero lost wakeups.
-	let covered = history(LockModel { wake_on_drop: true }, 6)
+	let covered = history(LockModel { wake_on_drop: true })
+		.max_depth(6)
 		.audit()
 		.cover("both_done", |_, t, _| t.all_done())
 		.cover("cancel_wakes_peer", |_, t, _| {
@@ -491,7 +499,8 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 	assert_eq!(covered.stats.refused, 0);
 
 	// Negative control: forgetting to wake on drop strands the waiting task.
-	let err = history(LockModel { wake_on_drop: false }, 6)
+	let err = history(LockModel { wake_on_drop: false })
+		.max_depth(6)
 		.audit()
 		.check()
 		.unwrap_err();
