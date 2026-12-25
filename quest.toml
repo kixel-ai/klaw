@@ -65,6 +65,28 @@ cargo run --locked --example async_tasks
 cargo run --locked --example job_cancel
 """
 
+# Type-checks the benchmarks that need only klaw; the rest need crates or sources the gate does not download.
+[tests.bench-check]
+tier = "gate"
+paths = [
+    "bench/check.py",
+    "bench/legacy.rs",
+    "bench/visited/dev.rs",
+    "bench/visited/probe.rs",
+    "bench/state-matching/abp.rs",
+    "bench/state-matching/grid.rs",
+    "bench/history-baseline/expiry.py",
+    "src/",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/",
+]
+caches = ["mbx"]
+run = """
+if [[ -z ${CARGO_NET_OFFLINE:-} ]]; then cargo fetch --locked; fi
+python3 bench/check.py
+"""
+
 [tests.site]
 tier = "gate"
 paths = ["site/", "assets/klaw.svg", "justfile", "examples/job_cancel.rs", "src/", "Cargo.toml", "Cargo.lock", ".cargo/"]
