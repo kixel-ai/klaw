@@ -60,7 +60,14 @@ These results compare base 0aab911 with the concrete operations, with siphasher,
 
 Build times overlap, so they show no change. Release searches, which `run.py` times, also overlap with the base.
 
-Hashing a state runs in the models' crate too, as its `Hash` does. So where klaw is built with debug assertions, as an `opt-level` override leaves them, [hash.rs](../../src/hash.rs) keeps packing words and the AES rounds out of line, compiled at klaw's `opt-level`. A release build inlines both. Medians and ranges of 5 alternating trials on Linux x86_64 (Core Ultra 7 270K Plus, shared), one model:
+Hashing a state runs in the models' crate too, as its `Hash` does. So where klaw is built with debug assertions, as an `opt-level` override leaves them, [hash.rs](../../src/hash.rs) keeps the hasher's methods out of line, and writes them once per hash rather than generically, so klaw compiles them at its own `opt-level`. A release build inlines them. Medians and ranges of 9 alternating trials on Linux arm64 (Neoverse-V3, shared), with one model and only the hash differing: SipHash is 87b4918, with siphasher at 3 too, and generic methods are its child 2ae7731:
+
+| Case | SipHash | AES, generic methods | AES, a method per hash |
+| --- | ---: | ---: | ---: |
+| `check` | 61.7 ms (61.4-65.6) | 68.0 ms (67.8-69.5) | 49.2 ms (48.8-49.7) |
+| `live` | 87.6 ms (86.6-89.0) | 94.4 ms (92.4-107.6) | 74.1 ms (73.4-77.1) |
+
+Before that, only packing words and the AES rounds were out of line. Medians and ranges of 5 alternating trials on Linux x86_64 (Core Ultra 7 270K Plus, shared), one model:
 
 | Case | SipHash (dc86df1) | AES, all inlined | AES, out of line in dev |
 | --- | ---: | ---: | ---: |

@@ -1,8 +1,8 @@
 //! The AES hash on the CPU's AES instructions.
 
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 
-use super::{Block, Core};
+use super::{BATCH, Block, Buffer, Core};
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
@@ -44,15 +44,17 @@ impl Detected {
 /// Hash `value` where the compiler may inline both its `Hash` and the AES instructions.
 #[target_feature(enable = "aes")]
 fn digest<T: Hash + ?Sized>(value: &T) -> [u64; 2] {
-	super::digest(Aes(START.map(|block| load(block))), value)
+	let mut buffer = Buffer::<Aes>::new(Aes(START.map(|block| load(block))));
+	value.hash(&mut buffer);
+	buffer.digest()
 }
-
-// `absorb` and `finish` are out of line in dev builds, as `Words::push` is.
 
 /// The last two values of `b`, made only in [`digest`], so holding one proves the CPU has AES
 /// instructions.
 #[derive(Clone, Copy)]
 struct Aes([Vector; 2]);
+
+buffer!(Aes);
 
 impl Core for Aes {
 	#[inline(always)]
@@ -68,8 +70,7 @@ impl Core for Aes {
 	}
 }
 
-#[cfg_attr(debug_assertions, inline(never))]
-#[cfg_attr(not(debug_assertions), inline)]
+#[inline]
 #[target_feature(enable = "aes")]
 fn absorb([mut prior, mut last]: [Vector; 2], blocks: &[Block]) -> [Vector; 2] {
 	for &block in blocks {
@@ -78,8 +79,7 @@ fn absorb([mut prior, mut last]: [Vector; 2], blocks: &[Block]) -> [Vector; 2] {
 	[prior, last]
 }
 
-#[cfg_attr(debug_assertions, inline(never))]
-#[cfg_attr(not(debug_assertions), inline)]
+#[inline]
 #[target_feature(enable = "aes")]
 fn finish(state: [Vector; 2], blocks: &[Block], last: Block, len: u64) -> [u64; 2] {
 	let mut state = absorb(state, blocks);

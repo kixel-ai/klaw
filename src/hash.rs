@@ -19,33 +19,6 @@
 
 use std::hash::{Hash, Hasher};
 
-#[cfg(all(
-	any(target_arch = "aarch64", target_arch = "x86_64"),
-	target_endian = "little",
-	not(miri)
-))]
-mod aes;
-#[cfg(not(all(
-	any(target_arch = "aarch64", target_arch = "x86_64"),
-	target_endian = "little",
-	not(miri)
-)))]
-mod aes {
-	/// Never made, as no AES hash is written for this target.
-	#[derive(Clone, Copy)]
-	pub(crate) enum Detected {}
-
-	impl Detected {
-		pub(super) fn new() -> Option<Self> {
-			None
-		}
-
-		pub(super) fn digest<T: ?Sized>(self, _: &T) -> [u64; 2] {
-			match self {}
-		}
-	}
-}
-
 /// The hash the CPU runs fastest. Detect it once per search, as each state is hashed with it.
 #[derive(Clone, Copy)]
 pub(crate) enum Engine {
@@ -63,23 +36,13 @@ impl Engine {
 	pub(crate) fn digest<T: Hash + ?Sized>(self, value: &T) -> [u64; 2] {
 		match self {
 			Self::Aes(detected) => detected.digest(value),
-			Self::Portable => digest(Sip::new(), value),
+			Self::Portable => {
+				let mut buffer = Buffer::<Sip>::new(Sip::new());
+				value.hash(&mut buffer);
+				buffer.digest()
+			}
 		}
 	}
-}
-
-#[inline(always)]
-fn digest<C: Core, T: Hash + ?Sized>(core: C, value: &T) -> [u64; 2] {
-	let mut buffer = Buffer {
-		core,
-		words: Words {
-			blocks: [[0; 2]; BATCH],
-			tail: 0,
-			len: 0,
-		},
-	};
-	value.hash(&mut buffer);
-	buffer.digest()
 }
 
 /// 16 bytes of input, each word little-endian.
@@ -102,12 +65,6 @@ trait Core: Copy {
 /// waits for every narrower store it overlaps to reach the cache.
 struct Buffer<C> {
 	core: C,
-	words: Words,
-}
-
-/// The input a [`Buffer`] has yet to hand its [`Core`]. Not generic, and out of line in dev
-/// builds, so that a crate checking a model at `opt-level = 0` runs it at this crate's own.
-struct Words {
 	/// The whole words written since the last batch, then anything.
 	blocks: [Block; BATCH],
 	/// The last `len % 8` bytes written, zero above them.
@@ -115,100 +72,110 @@ struct Words {
 	len: u64,
 }
 
-impl Words {
-	/// Write the low `size` bytes of `value`, whose others are zero, returning whether that
-	/// filled the batch.
-	#[cfg_attr(debug_assertions, inline(never))]
-	#[cfg_attr(not(debug_assertions), inline(always))]
-	fn push(&mut self, value: u64, size: usize) -> bool {
-		let (at, fill) = (self.len as usize / 8 % (2 * BATCH), self.len as usize % 8);
-		self.len = self.len.wrapping_add(size as u64);
-		self.tail |= value << (8 * fill);
-		if fill + size >= 8 {
-			self.blocks[at / 2][at % 2] = self.tail;
-			// In two shifts, as a word that was empty took all 64 bits.
-			self.tail = value >> 1 >> (63 - 8 * fill);
-			return at == 2 * BATCH - 1;
+/// Writes a [`Buffer`]'s methods for one [`Core`] rather than for any, so that they are compiled
+/// here: a dev build that optimizes only this crate then hashes with optimized code. Release
+/// builds inline them into each model's `Hash` instead.
+macro_rules! buffer {
+	($core:ty) => {
+		impl Buffer<$core> {
+			#[cfg_attr(not(debug_assertions), inline)]
+			fn new(core: $core) -> Self {
+				Self {
+					core,
+					blocks: [[0; 2]; BATCH],
+					tail: 0,
+					len: 0,
+				}
+			}
+
+			/// Write the low `size` bytes of `value`, whose others are zero.
+			#[inline(always)]
+			fn push(&mut self, value: u64, size: usize) {
+				let (at, fill) = (self.len as usize / 8 % (2 * BATCH), self.len as usize % 8);
+				self.len = self.len.wrapping_add(size as u64);
+				self.tail |= value << (8 * fill);
+				if fill + size >= 8 {
+					self.blocks[at / 2][at % 2] = self.tail;
+					// In two shifts, as a word that was empty took all 64 bits.
+					self.tail = value >> 1 >> (63 - 8 * fill);
+					if at == 2 * BATCH - 1 {
+						self.core.absorb(&self.blocks);
+					}
+				}
+			}
+
+			#[cfg_attr(not(debug_assertions), inline)]
+			fn digest(&self) -> [u64; 2] {
+				let words = self.len as usize / 8 % (2 * BATCH);
+				let (blocks, rest) = self.blocks.split_at(words / 2);
+				let last = if words.is_multiple_of(2) {
+					[self.tail, 0]
+				} else {
+					[rest[0][0], self.tail]
+				};
+				self.core.finish(blocks, last, self.len)
+			}
 		}
-		false
-	}
+
+		/// Each integer feeds the bytes it has in memory, as `write` would, so that a slice of
+		/// integers, which feeds them all in one write, hashes on any target as they do one by
+		/// one. The methods left out, of the signed integers and `u128`, feed those bytes by
+		/// default.
+		impl Hasher for Buffer<$core> {
+			#[cfg_attr(not(debug_assertions), inline)]
+			fn write(&mut self, bytes: &[u8]) {
+				let (words, rest) = bytes.as_chunks();
+				for word in words {
+					self.push(u64::from_le_bytes(*word), 8);
+				}
+				// Two overlapping reads cover each length without a call to copy it.
+				let size = rest.len();
+				let value = if let (Some(low), Some(high)) = (rest.first_chunk(), rest.last_chunk()) {
+					u64::from(u32::from_le_bytes(*low)) | u64::from(u32::from_le_bytes(*high)) << (8 * (size - 4))
+				} else if let (Some(low), Some(high)) = (rest.first_chunk(), rest.last_chunk()) {
+					u64::from(u16::from_le_bytes(*low)) | u64::from(u16::from_le_bytes(*high)) << (8 * (size - 2))
+				} else if let [byte] = rest {
+					u64::from(*byte)
+				} else {
+					return;
+				};
+				self.push(value, size);
+			}
+
+			#[cfg_attr(not(debug_assertions), inline)]
+			fn write_u8(&mut self, value: u8) {
+				self.push(value.into(), size_of::<u8>());
+			}
+
+			#[cfg_attr(not(debug_assertions), inline)]
+			fn write_u16(&mut self, value: u16) {
+				self.push(value.to_le().into(), size_of::<u16>());
+			}
+
+			#[cfg_attr(not(debug_assertions), inline)]
+			fn write_u32(&mut self, value: u32) {
+				self.push(value.to_le().into(), size_of::<u32>());
+			}
+
+			#[cfg_attr(not(debug_assertions), inline)]
+			fn write_u64(&mut self, value: u64) {
+				self.push(value.to_le(), size_of::<u64>());
+			}
+
+			#[cfg_attr(not(debug_assertions), inline)]
+			fn write_usize(&mut self, value: usize) {
+				self.push(value.to_le() as u64, size_of::<usize>());
+			}
+
+			#[cfg_attr(not(debug_assertions), inline)]
+			fn finish(&self) -> u64 {
+				self.digest()[0]
+			}
+		}
+	};
 }
 
-impl<C: Core> Buffer<C> {
-	#[inline(always)]
-	fn push(&mut self, value: u64, size: usize) {
-		if self.words.push(value, size) {
-			self.core.absorb(&self.words.blocks);
-		}
-	}
-
-	#[inline(always)]
-	fn digest(&self) -> [u64; 2] {
-		let Words { blocks, tail, len } = &self.words;
-		let words = *len as usize / 8 % (2 * BATCH);
-		let (blocks, rest) = blocks.split_at(words / 2);
-		let last = if words.is_multiple_of(2) {
-			[*tail, 0]
-		} else {
-			[rest[0][0], *tail]
-		};
-		self.core.finish(blocks, last, *len)
-	}
-}
-
-/// Each integer feeds the bytes it has in memory, as `write` would, so that a slice of integers,
-/// which feeds them all in one write, hashes on any target as they do one by one. The methods left
-/// out, of the signed integers and `u128`, feed those bytes by default.
-impl<C: Core> Hasher for Buffer<C> {
-	#[inline]
-	fn write(&mut self, bytes: &[u8]) {
-		let (words, rest) = bytes.as_chunks();
-		for word in words {
-			self.push(u64::from_le_bytes(*word), 8);
-		}
-		// Two overlapping reads cover each length without a call to copy it.
-		let size = rest.len();
-		let value = if let (Some(low), Some(high)) = (rest.first_chunk(), rest.last_chunk()) {
-			u64::from(u32::from_le_bytes(*low)) | u64::from(u32::from_le_bytes(*high)) << (8 * (size - 4))
-		} else if let (Some(low), Some(high)) = (rest.first_chunk(), rest.last_chunk()) {
-			u64::from(u16::from_le_bytes(*low)) | u64::from(u16::from_le_bytes(*high)) << (8 * (size - 2))
-		} else if let [byte] = rest {
-			u64::from(*byte)
-		} else {
-			return;
-		};
-		self.push(value, size);
-	}
-
-	#[inline]
-	fn write_u8(&mut self, value: u8) {
-		self.push(value.into(), size_of::<u8>());
-	}
-
-	#[inline]
-	fn write_u16(&mut self, value: u16) {
-		self.push(value.to_le().into(), size_of::<u16>());
-	}
-
-	#[inline]
-	fn write_u32(&mut self, value: u32) {
-		self.push(value.to_le().into(), size_of::<u32>());
-	}
-
-	#[inline]
-	fn write_u64(&mut self, value: u64) {
-		self.push(value.to_le(), size_of::<u64>());
-	}
-
-	#[inline]
-	fn write_usize(&mut self, value: usize) {
-		self.push(value.to_le() as u64, size_of::<usize>());
-	}
-
-	fn finish(&self) -> u64 {
-		self.digest()[0]
-	}
-}
+buffer!(Sip);
 
 /// SipHash-1-3-128 under a zero key.
 #[derive(Clone, Copy)]
@@ -272,6 +239,34 @@ impl Core for Sip {
 		let low = self.output();
 		self.0[1] ^= 0xdd;
 		[low, self.output()]
+	}
+}
+
+// Below `buffer!`, which it uses.
+#[cfg(all(
+	any(target_arch = "aarch64", target_arch = "x86_64"),
+	target_endian = "little",
+	not(miri)
+))]
+mod aes;
+#[cfg(not(all(
+	any(target_arch = "aarch64", target_arch = "x86_64"),
+	target_endian = "little",
+	not(miri)
+)))]
+mod aes {
+	/// Never made, as no AES hash is written for this target.
+	#[derive(Clone, Copy)]
+	pub(crate) enum Detected {}
+
+	impl Detected {
+		pub(super) fn new() -> Option<Self> {
+			None
+		}
+
+		pub(super) fn digest<T: ?Sized>(self, _: &T) -> [u64; 2] {
+			match self {}
+		}
 	}
 }
 
