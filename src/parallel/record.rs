@@ -33,11 +33,12 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use hashbrown::HashTable;
 
 use super::crew::{Crew, Halt, Padded, lock, try_lock};
-use super::{AHEAD, BIN, NONE, Panic, SPARES, active};
+use super::{AHEAD, BIN, NONE, Panic, SPARES, Spread};
 use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Mint, Note, SHARDS, Visited, part};
@@ -330,6 +331,7 @@ where
 			let halt = Halt(&shared.crew);
 			let mut own = Worker::new(&shared, 0);
 			let mut others = Vec::new();
+			let mut spread = Spread::new(workers.spread);
 			let mut parts = 1;
 			let search = loop {
 				let depth = stats.depth;
@@ -337,7 +339,7 @@ where
 					let plan = &mut *shared.plan.write().unwrap_or_else(PoisonError::into_inner);
 					plan.turn = Turn::Expand;
 					plan.depth = depth;
-					plan.active = active(plan.len, workers.spread, threads);
+					plan.active = spread.active(plan.len, threads);
 					plan.crew = plan.active;
 					plan.last = self.bounds.deepest(depth).is_some();
 					plan.passed = passed.is_some();
@@ -357,7 +359,11 @@ where
 				}
 				shared.reset();
 
+				own.busy = spread.learns(len, threads).then_some(Duration::ZERO);
 				own.turns(active);
+				if let Some(busy) = own.busy {
+					spread.learn(len, active, busy);
+				}
 				let mut found = shared.found(active);
 				let resume = |stats, levels, passed, found: Vec<Found<M, D::Hit, K::Note, L::Stamp>>| {
 					let panic = lock(&shared.panic).take().expect("a thread panicked");
@@ -927,6 +933,8 @@ where
 	index: usize,
 	scribe: L::Scribe<'l>,
 	found: Found<M, D::Hit, K::Note, L::Stamp>,
+	/// How long it took to expand the level, but for waiting on the others, if that is timed.
+	busy: Option<Duration>,
 	/// Whether it is asking the goal, or the scribe, what one thread might not.
 	observing: bool,
 	/// The bin it is filling for each part.
@@ -972,6 +980,7 @@ where
 			index,
 			scribe: shared.ledger.scribe(),
 			found: Found::default(),
+			busy: None,
 			observing: false,
 			bins: Vec::new(),
 			idle: Vec::new(),
@@ -1003,7 +1012,11 @@ where
 		let done = std::panic::catch_unwind(AssertUnwindSafe(|| {
 			let plan = &*shared.read();
 			match plan.turn {
-				Turn::Expand => self.expand(plan),
+				Turn::Expand => {
+					let start = self.busy.map(|_| Instant::now());
+					self.expand(plan);
+					self.busy = start.map(|start| start.elapsed());
+				}
 				Turn::Deal => self.deal(plan),
 				Turn::Place => self.place(plan),
 				Turn::Settle => self.scribe.settle(plan.limit, |index| plan.state(index)),

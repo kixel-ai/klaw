@@ -76,6 +76,7 @@ impl<M, N> Dense<M, N> {
 impl<M: Clone + Eq, N: Copy> Dense<M, N> {
 	/// Add a clone of `state` with `note`, unless it is here, returning, as `Err`, what is kept
 	/// beside it.
+	#[inline]
 	pub(crate) fn insert(&mut self, state: &M, hash: u64, note: N) -> Result<(), N> {
 		let new = Slot::new(hash, self.len());
 		let same = |slot: &Slot| slot.tag == new.tag && slot.kept(&self.chunks).0 == *state;

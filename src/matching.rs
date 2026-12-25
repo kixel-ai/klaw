@@ -211,6 +211,7 @@ impl<M: Hash> Matching<M> for Wide {
 	type Small = Small;
 	type Shard = Fingerprints;
 
+	#[inline]
 	fn probe(engine: Engine, state: &M) -> [u64; 2] {
 		engine.digest(state)
 	}
@@ -329,6 +330,7 @@ impl<M: Clone + Eq + Hash> Matching<M> for Exact {
 	type Small = Dense<M>;
 	type Shard = Dense<M>;
 
+	#[inline]
 	fn probe(engine: Engine, state: &M) -> u64 {
 		engine.digest(state)[0]
 	}
@@ -380,6 +382,7 @@ impl<M: Hash> Matching<M> for Numbered<Wide> {
 	type Small = Numbers;
 	type Shard = Numbers;
 
+	#[inline]
 	fn probe(engine: Engine, state: &M) -> [u64; 2] {
 		<Wide as Matching<M>>::probe(engine, state)
 	}
@@ -460,6 +463,7 @@ impl<M: Clone + Eq + Hash> Matching<M> for Numbered<Exact> {
 	type Small = Dense<M, u32>;
 	type Shard = Dense<M, u32>;
 
+	#[inline]
 	fn probe(engine: Engine, state: &M) -> u64 {
 		Exact::probe(engine, state)
 	}

@@ -1,14 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, ThreadId};
+use std::time::Duration;
 
 use super::crew::Bell;
-use super::{Pass, active};
+use super::{Pass, Spread, active};
 use crate::coverage::Offer;
 use crate::matching::{Canonical, Exact, Matching, Wide};
-use crate::{Bounds, Check, Disabled, Identity, Machine, Parallel, Run, Stats, Step, Symmetry, checker};
+use crate::{
+	Bounds, Check, Checker, Disabled, Fair, Fairness, Identity, Machine, Parallel, Property, Run, Stats, Step,
+	Symmetry, checker,
+};
 
 /// A random graph of `nodes` nodes, each stepping to `degree` others, with some steps refused.
 /// The state is on the heap, so a state reused wrongly shows.
@@ -176,6 +181,152 @@ fn threads_grow_with_the_level() {
 	}
 	assert_eq!(active(1 << 30, 128, 3), 3);
 	assert_eq!(active(usize::MAX, 1, 1024), 1024);
+}
+
+/// How far `spread` spreads a level after ones of `len` states taking `each`, on one thread.
+fn learned(spread: &mut Spread, levels: usize, len: usize, each: Duration) -> usize {
+	for _ in 0..levels {
+		spread.learn(len, 1, each * len as u32);
+	}
+	spread.get()
+}
+
+#[test]
+fn expensive_steps_spread_narrow_levels() {
+	for (each, expected) in [
+		(Duration::ZERO, 128),
+		(Duration::from_nanos(100), 128),
+		(Duration::from_micros(1), 128),
+		(Duration::from_micros(10), 20),
+		(Duration::from_micros(100), 2),
+		(Duration::from_millis(1), 1),
+		(Duration::MAX / 1_000, 1),
+	] {
+		let mut spread = Spread::new(128);
+		assert_eq!(spread.get(), 128);
+		// From the first level on.
+		for _ in 0..3 {
+			assert_eq!(learned(&mut spread, 1, 1, each), expected, "{each:?}");
+		}
+		// Threads sharing a level each take part of it.
+		let mut shared = Spread::new(128);
+		shared.learn(40, 4, each * 10);
+		assert_eq!(shared.get(), expected, "{each:?}");
+	}
+	let mut slow = Spread::new(128);
+	learned(&mut slow, 1, 1, Duration::from_millis(1));
+	assert_eq!(slow.active(4, 4), 4);
+}
+
+/// A level the host held up spreads none after it, or a few if it is the first, and one of cheap
+/// states leaves the rest spread.
+#[test]
+fn one_odd_level_is_forgotten() {
+	let (fast, slow) = (Duration::from_micros(1), Duration::from_millis(1));
+	let mut spread = Spread::new(128);
+	assert_eq!(learned(&mut spread, 1, 1, 10 * slow), 1);
+	assert_eq!(learned(&mut spread, 16, 100, fast), 128);
+	assert_eq!(learned(&mut spread, 1, 1, 10 * slow), 128);
+	assert_eq!(learned(&mut spread, 1, 100, fast), 128);
+	// Slow from here on.
+	learned(&mut spread, 1, 4, slow);
+	assert_eq!(learned(&mut spread, 1, 4, slow), 1);
+	let mut spread = Spread::new(128);
+	learned(&mut spread, 1, 1, slow);
+	assert_eq!(learned(&mut spread, 1, 4, Duration::ZERO), 1);
+	assert_eq!(learned(&mut spread, 1, 4, slow), 1);
+}
+
+/// Only levels too narrow for every thread are timed, and none where nothing could be learned.
+#[test]
+fn few_levels_are_timed() {
+	let spread = Spread::new(128);
+	assert!(spread.learns(1, 4) && spread.learns(511, 4));
+	assert!(!spread.learns(512, 4));
+	assert!(!spread.learns(1, 1));
+	let mut every = Spread::new(1);
+	assert!(!every.learns(1, 4));
+	assert_eq!(learned(&mut every, 3, 1, Duration::ZERO), 1);
+}
+
+/// Sixteen lanes of states, each a millisecond to step, counting the steps each thread takes.
+#[derive(Clone, Debug)]
+struct Slow {
+	at: (u8, u8),
+	steps: Arc<Mutex<HashMap<ThreadId, usize>>>,
+}
+
+impl PartialEq for Slow {
+	fn eq(&self, other: &Self) -> bool {
+		self.at == other.at
+	}
+}
+
+impl Eq for Slow {}
+
+impl Hash for Slow {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.at.hash(state);
+	}
+}
+
+impl Machine for Slow {
+	type Event = u8;
+
+	fn step(&self, lane: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		*self.steps.lock().unwrap().entry(thread::current().id()).or_default() += 1;
+		// Asleep, so threads gain on one whatever cores are free.
+		thread::sleep(Duration::from_millis(1));
+		cx.mutate().at = (self.at.0 + 1, lane);
+		Ok(())
+	}
+
+	fn events(&self, out: &mut Vec<u8>) {
+		match self.at {
+			(0, _) => out.extend(0..16),
+			(8, _) => {}
+			(_, lane) => out.push(lane),
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+impl Fair for Slow {
+	type Class = ();
+
+	fn fairness(&self, _: &u8, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
+	}
+}
+
+/// Every thread steps states of levels far narrower than `SPREAD`, sharing them well, whether a
+/// search keeps no way into a state, does, or records a graph.
+#[test]
+fn slow_steps_use_every_thread() {
+	type Search = fn(Checker<'_, Slow, Parallel>);
+	let searches: [(&str, Search); 3] = [
+		("check", |many| assert_eq!(many.check().unwrap().stats.distinct, 129)),
+		("find", |many| assert!(many.find(|_| false).unwrap().is_none())),
+		("live", |many| {
+			let ends = Property::eventually("Ends", |slow: &Slow| slow.at.0 == 8);
+			many.live(&[ends]).unwrap();
+		}),
+	];
+	for (name, search) in searches {
+		let slow = Slow {
+			at: (0, 0),
+			steps: Arc::default(),
+		};
+		search(checker(slow.clone()).threads(NonZeroUsize::new(4).unwrap()));
+		let steps = slow.steps.lock().unwrap();
+		assert_eq!(steps.len(), 4, "{name}: {steps:?}");
+		// The time a sleeping search takes is its busiest thread's.
+		let (busiest, all) = (steps.values().max().unwrap(), steps.values().sum::<usize>());
+		assert!(busiest * 2 < all, "{name}: {steps:?}");
+	}
 }
 
 /// Two threads take turns, each ringing the other once, so a ring lost to a thread about to

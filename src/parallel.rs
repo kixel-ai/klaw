@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::coverage::Offer;
 use crate::hash::Engine;
@@ -69,7 +70,7 @@ where
 	C::Key: Send,
 {
 	/// Visit every reachable state level by level on up to the threads of `workers`, a level
-	/// getting a thread for each `spread` states, matching states by their canonical keys, until
+	/// getting as many as its [`Spread`] says, matching states by their canonical keys, until
 	/// a broken rule or a bound stops the search. `goal` is given a level's steps only if `steps`
 	/// says so before it is expanded, each once the state it reaches is admitted and keeps the
 	/// invariant.
@@ -129,10 +130,11 @@ where
 			let halt = Halt(&shared.crew);
 			let mut handles = Vec::new();
 			let mut own = Worker::new(&shared, 0);
+			let mut spread = Spread::new(spread);
 			let mut parts = 1;
 			let mut len = 1;
 			loop {
-				let active = active(len, spread, threads);
+				let active = spread.active(len, threads);
 				if active != parts {
 					shared.deal(parts, active);
 					parts = active;
@@ -142,9 +144,13 @@ where
 					handles.push(scope.spawn(move || Worker::new(shared, index).run()));
 				}
 				shared.start(stats.depth, len, active, steps());
+				own.busy = spread.learns(len, threads).then_some(Duration::ZERO);
 				own.level();
 				if shared.crew.stopped() {
 					return false;
+				}
+				if let Some(busy) = own.busy {
+					spread.learn(len, active, busy);
 				}
 				len = shared.reached.swap(0, Ordering::Relaxed);
 				if len == 0 {
@@ -187,6 +193,56 @@ where
 fn active(len: usize, spread: usize, threads: usize) -> usize {
 	let share = len / spread;
 	share.min(share.saturating_mul(16).isqrt()).clamp(1, threads)
+}
+
+/// How many states of a level are worth another thread: `max`, or fewer once stepping one proves
+/// expensive.
+struct Spread {
+	max: usize,
+	/// The nanoseconds a state takes one thread, rising only as far as two narrow levels in a row
+	/// agree, so one slowed by the host spreads nothing unless it is the first. It falls by halves,
+	/// so one of cheap states hardly hides that the rest are expensive.
+	cost: u128,
+	/// What a state of the last narrow level took, if any was timed.
+	last: Option<u128>,
+}
+
+impl Spread {
+	/// The nanoseconds of work worth another thread: several times what waking a parked one
+	/// takes, yet less than one millisecond step.
+	const WORTH: u128 = 200_000;
+
+	fn new(max: usize) -> Self {
+		Self {
+			max,
+			cost: 0,
+			last: None,
+		}
+	}
+
+	fn get(&self) -> usize {
+		usize::try_from(Self::WORTH / self.cost.max(1)).map_or(self.max, |spread| spread.clamp(1, self.max))
+	}
+
+	/// How many of `threads` threads expand a level of `len` states.
+	fn active(&self, len: usize, threads: usize) -> usize {
+		active(len, self.get(), threads)
+	}
+
+	/// Whether to time a level of `len` states: only if a smaller spread could give it more
+	/// threads, so one thread never reads the clock, nor do levels wide enough for them all.
+	fn learns(&self, len: usize, threads: usize) -> bool {
+		self.max > 1 && active(len, self.max, threads) < threads
+	}
+
+	/// `active` threads expanded a level of `len` states, which kept the first `busy`. Its wait
+	/// for the others does not count, or a host slow to wake them would make any step look
+	/// expensive, and so keep waking them.
+	fn learn(&mut self, len: usize, active: usize, busy: Duration) {
+		let cost = busy.as_nanos() * active as u128 / len as u128;
+		let agreed = self.last.replace(cost).map_or(cost, |last| last.min(cost));
+		self.cost = agreed.max((self.cost + agreed) / 2);
+	}
 }
 
 /// How many successors a [`Bin`] carries, at most the bits of [`Bin::new`]: enough that
@@ -378,6 +434,8 @@ struct Worker<'s, 'a, M: Machine, C: Canonical<M>, K: Matching<C::Key>, G> {
 	index: usize,
 	/// The steps it took, the offered events refused, and the quiet states it expanded.
 	stats: Stats,
+	/// How long it took to expand the level, but for waiting on the others, if that is timed.
+	busy: Option<Duration>,
 	/// Whether it is asking the goal.
 	observing: bool,
 	/// The states it claimed and has yet to expand.
@@ -422,6 +480,7 @@ where
 			shared,
 			index,
 			stats: NONE,
+			busy: None,
 			observing: false,
 			claimed: Vec::new(),
 			next: Vec::new(),
@@ -473,6 +532,17 @@ where
 			steps: shared.level.steps.load(Ordering::Relaxed),
 			visited: visited.as_deref_mut(),
 		};
+		let start = self.busy.map(|_| Instant::now());
+		self.sweep(turn)?;
+		self.busy = start.map(|start| start.elapsed());
+		self.finish(turn);
+		Ok(())
+	}
+
+	/// Expand states of the level until none are left to claim, and look up what they reach.
+	fn sweep(&mut self, turn: &mut Turn<'_, C::Key, K>) -> Result<(), Stopped> {
+		let shared = self.shared;
+		let Turn { depth, active, .. } = *turn;
 		while self.bins.len() < active {
 			self.bins.push(Bin::empty(self.bins.len()));
 		}
@@ -503,9 +573,7 @@ where
 				self.fill(part);
 			}
 		}
-		self.look_up(0, turn)?;
-		self.finish(turn);
-		Ok(())
+		self.look_up(0, turn)
 	}
 
 	/// Claim up to `grain` states of the level at `depth`, looking from thread `source`'s on;

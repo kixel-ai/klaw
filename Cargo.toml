@@ -23,7 +23,8 @@ resolver = "3"
 allow_attributes_without_reason = "warn"
 
 [dependencies]
-hashbrown = { version = "0.17.2", default-features = false }
+# `inline-more` keeps the visited-set lookup, taken once a step, inlined however rustc divides the crate.
+hashbrown = { version = "0.17.2", default-features = false, features = ["inline-more"] }
 
 [lints]
 workspace = true

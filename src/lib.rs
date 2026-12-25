@@ -751,12 +751,12 @@ pub struct Quotient<F>(F);
 #[derive(Clone, Copy, Debug)]
 pub struct Parallel {
 	threads: NonZeroUsize,
-	/// The states in a level worth another thread, which tests lower to 1.
+	/// The most states in a level worth another thread, which tests lower to 1.
 	spread: usize,
 }
 
 /// The states in a level worth another thread: with fewer, handing states over costs more than
-/// the thread saves.
+/// the thread saves, unless steps prove expensive.
 const SPREAD: usize = 128;
 
 /// How much of the model to audit before a search.

@@ -130,6 +130,7 @@ with `index()`. Polling or cancelling a task the pool never spawned panics inste
 - `hashbrown` is the only dependency; `siphasher` is gone.
 - `live` and `audit` panic where they find equal states that `Hash` tells apart. Derive both, or make `Hash` agree with `Eq`.
 - `audit` under `.canonical()` also panics where states sharing a key take or refuse different numbers of events.
+- Searches on several threads use them on narrow levels too where steps are slow, timing those levels to tell.
 
 ### Fixed
 
