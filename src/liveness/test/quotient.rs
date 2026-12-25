@@ -1,10 +1,5 @@
 //! Searches matching by a quotient key against the unreduced graph's brute force.
 
-#![expect(
-	clippy::result_large_err,
-	reason = "each error holds a small walk inline and is matched at once"
-)]
-
 use super::*;
 use crate::{Quotient, Stats};
 
@@ -93,7 +88,10 @@ impl Copies {
 		checker(self.init.clone()).quotient(move |w: &Walk| key[w.at as usize])
 	}
 
-	fn live(&self, checker: Checker<Walk, crate::Full, Quotient<impl Fn(&Walk) -> u8>>) -> Result<Stats, Error<Walk>> {
+	fn live(
+		&self,
+		checker: Checker<Walk, crate::Full, Quotient<impl Fn(&Walk) -> u8>>,
+	) -> Result<Stats, Error<Trace<Walk>>> {
 		checker.live(&[self.prop.property()])
 	}
 
@@ -109,11 +107,14 @@ impl Copies {
 
 	/// Repeat the cycle, by the steps each lap that match the first's, until it returns to a
 	/// state it began a lap in, then check that lasso against the machine alone.
-	fn validate(&self, mut violation: Violation<Walk>) {
+	fn validate(&self, mut violation: Violation<Trace<Walk>>) {
 		let steps = &self.init.spec.steps;
-		let lap = violation.cycle.take().expect("a lasso");
+		let Counterexample::Lasso { stem, cycle } = &mut violation.path else {
+			panic!("a lasso");
+		};
+		let lap = std::mem::take(&mut cycle.events);
 		let mut at = 0;
-		for &event in &violation.trace.events {
+		for &event in &stem.events {
 			assert_eq!(steps[event].0, at, "the stem replays");
 			at = steps[event].1;
 		}
@@ -146,9 +147,9 @@ impl Copies {
 				})
 				.collect();
 		};
-		let cycle = laps.split_off(first);
-		violation.trace.events.extend(laps.concat());
-		violation.cycle = Some(cycle.concat());
+		cycle.events = laps.split_off(first).concat();
+		cycle.init.at = at;
+		stem.events.extend(laps.concat());
 		validate(&self.init, self.prop, &violation);
 	}
 
@@ -170,11 +171,11 @@ impl Copies {
 			}
 			let violation = violation(result);
 			let steps = &self.init.spec.steps;
-			let within = violation.cycle.as_ref().expect("a lasso").iter().any(|&event| {
+			let within = violation.cycle().expect("a lasso").iter().any(|&event| {
 				let (from, to, _) = steps[event];
 				self.key(from) == self.key(to)
 			});
-			found.push(Some((violation.trace.events.len(), within)));
+			found.push(Some((violation.trace().events.len(), within)));
 			self.validate(violation);
 		}
 		assert!(found.iter().all(|got| *got == found[0]), "{found:?}: {}", context());

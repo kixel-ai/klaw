@@ -25,6 +25,8 @@ PORT = (
 		"		fn replay(&self, events: &[Event]) -> Result<Self::Observation, Disabled> {\n",
 		"		fn replay(&self, events: &[Event], _: &mut ReplayCx) -> Result<Self::Observation, Disabled> {\n",
 	),
+	("			Err(klaw::history::Error::Broken(violation)) => {\n", "			Err(klaw::Error::Violation(violation)) => {\n"),
+	("model.differing(&violation.events)", "model.differing(violation.trace())"),
 )
 # Choose the threads at run time, 0 for one thread's own `check`, and print each check's time and
 # result. With `KLAW_LATE`, time a check that fails at the last history a passing one accepts.
@@ -59,7 +61,7 @@ TIMED = """		use std::sync::{Arc, Mutex};
 				self.model.quiet(&seen.0)
 			}
 		}
-		fn timed<H: History + Sync>(name: &str, search: klaw::Histories<H>) -> Result<klaw::Stats, klaw::history::Error<H::Event>>
+		fn timed<H: History + Sync>(name: &str, search: klaw::Histories<H>) -> Result<klaw::Stats, klaw::Error<Vec<H::Event>>>
 		where
 			H::Event: Send + Sync,
 		{

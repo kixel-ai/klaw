@@ -5,7 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use klaw::{Disabled, Error, Explore, Machine};
+use klaw::{Disabled, Error, Explore, Machine, Trace};
 
 /// The system allocator, counting the bytes the calling thread holds and the most it held.
 struct Counting;
@@ -85,10 +85,6 @@ fn bounded(depth: usize, by_states: bool) -> usize {
 	} else {
 		checker.max_depth(depth)
 	};
-	#[expect(
-		clippy::result_large_err,
-		reason = "the error holds the model inline and is matched at once, as a caller's would be"
-	)]
 	let (bytes, result) = peak(|| checker.check());
 	let Err(Error::Exceeded(exceeded)) = result else {
 		panic!("expected the bound exceeded");
@@ -140,4 +136,24 @@ fn long_trace_formats_its_ends() {
 	assert_eq!(exceeded.to_string(), text);
 	let boxed: Box<dyn std::error::Error> = Box::new(exceeded);
 	assert_eq!(boxed.to_string(), text);
+}
+
+/// An error is a tag and a pointer however large the machine, so no caller's `Result` grows.
+#[test]
+fn errors_stay_small() {
+	#[derive(Clone, PartialEq, Eq, Hash)]
+	struct Wide([u64; 32]);
+
+	impl Machine for Wide {
+		type Event = ();
+		type Output = ();
+
+		fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+			Err(Disabled)
+		}
+	}
+
+	assert!(size_of::<Wide>() > 128);
+	assert!(size_of::<Error<Trace<Wide>>>() <= 16);
+	assert!(size_of::<Error<Vec<[u64; 32]>>>() <= 16);
 }

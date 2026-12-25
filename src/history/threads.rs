@@ -6,9 +6,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-use super::{Broken, search, write_path};
-use super::{Error, Evaluator, Extended, Histories, History, Level, Outcome, Scratch, Verdict, distinct, offered};
-use crate::Stats;
+use super::{Evaluator, Extended, Histories, History, Level, Outcome, Scratch, Verdict};
+use super::{broken, distinct, offered, search, write_path};
+use crate::{Check, Error, Stats};
 
 /// The histories a level needs for each further thread.
 const SPREAD: usize = 4;
@@ -75,7 +75,7 @@ impl<H: History> Histories<H> {
 	/// let passed = klaw::history(Counter).up_to(2).threads(threads).check();
 	/// assert_eq!(passed, klaw::history(Counter).up_to(2).check());
 	/// let broken = klaw::history(Counter).up_to(5).audit().parallel().check();
-	/// assert_eq!(broken.unwrap_err().into_broken().unwrap().events, [1, 1, 1]);
+	/// assert_eq!(broken.unwrap_err().violation().unwrap().trace(), &[1, 1, 1]);
 	/// ```
 	///
 	/// [`find`](Histories::find) and [`cover`](Histories::cover) run on one thread only, so they
@@ -132,21 +132,20 @@ where
 	///
 	/// As [`Histories::check`], for the history one thread would panic at. A panic from a history
 	/// one thread would not evaluate changes nothing, though its message is still printed.
-	pub fn check(self) -> Result<Stats, Error<H::Event>> {
+	pub fn check(self) -> Result<Stats, Error<Vec<H::Event>>> {
 		// Only `cover` and `find` ask goals, so there is none, but the type must be `Sync`.
 		type Goal<H> = fn(&H, &<H as History>::Observation, bool) -> bool;
-		let evaluator: Evaluator<'_, H, Goal<H>> = Evaluator {
+		let evaluator: Evaluator<'_, H, Check, Goal<H>> = Evaluator {
 			model: &self.search.model,
 			audit: self.search.audit,
-			rules: true,
+			mode: Check,
 			goals: &[],
 		};
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.threads, self.spread);
 		match search(&evaluator, self.search.depth.0, ahead) {
 			Outcome::Complete(stats, _) => Ok(stats),
-			Outcome::Broken(rule, events) => Err(Error::Broken(Broken { rule, events })),
+			Outcome::Hit(rule, events) => Err(broken(rule, events)),
 			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
-			Outcome::Found(_) => unreachable!("rules are checked"),
 		}
 	}
 }
@@ -154,11 +153,11 @@ where
 /// Extend `level`'s first parents, in order, on up to `threads` threads, one for each `spread` of
 /// them: all of them unless one breaks a rule or panics, and none where one thread is enough.
 fn spread<H, G>(
-	evaluator: &Evaluator<'_, H, G>,
+	evaluator: &Evaluator<'_, H, Check, G>,
 	level: &Level<'_, H::Event>,
 	threads: NonZeroUsize,
 	spread: usize,
-) -> Vec<Extended<H::Event>>
+) -> Vec<Extended<H::Event, &'static str>>
 where
 	H: History + Sync,
 	H::Event: Send + Sync,
@@ -212,12 +211,12 @@ where
 
 /// Extend `level`'s `slot`th parent, stopping where one thread would.
 fn extend<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
-	evaluator: &Evaluator<'_, H, G>,
+	evaluator: &Evaluator<'_, H, Check, G>,
 	level: &Level<'_, H::Event>,
 	slot: usize,
 	path: &mut Vec<H::Event>,
 	scratch: &mut Scratch<H::Event>,
-) -> Extended<H::Event> {
+) -> Extended<H::Event, &'static str> {
 	let mut extended = Extended::default();
 	// Only `extended` is read after a panic, and a verdict enters it whole.
 	let caught = catch_unwind(AssertUnwindSafe(|| {
@@ -250,7 +249,7 @@ fn extend<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 	extended
 }
 
-impl<E> Extended<E> {
+impl<E, H> Extended<E, H> {
 	/// Whether the search ends by this level, if it reaches this parent.
 	fn stops(&self) -> bool {
 		let broken = matches!(self.children.last(), Some((Verdict::Broken(_), _)));

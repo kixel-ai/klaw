@@ -5,13 +5,12 @@
 //! thread, keeping them, so a trace and every reported count are the one-thread search's own.
 
 use std::any::Any;
-use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use crate::matching::{Canonical, Matching, Seen};
-use crate::{Bounds, Explore, Stats};
+use crate::{Explore, Mode, Run, Safety, Stats, Stepper};
 
 /// How a pass ended.
 pub(crate) enum Pass {
@@ -33,110 +32,94 @@ pub(crate) struct Stop {
 /// What a thread panicked with.
 pub(crate) type Panic = Box<dyn Any + Send>;
 
-/// Visit every state reachable from `init` level by level on up to `threads` threads, a level
-/// getting a thread for each `spread` states, checking the rules if `rules`, matching states
-/// by their `canonical` keys, until `goal` holds in one.
-pub(crate) fn pass<M, C, K>(
-	init: &M,
-	bounds: Bounds,
-	rules: bool,
-	goal: &(impl Fn(&M, bool, usize) -> bool + Sync),
-	canonical: &C,
-	threads: NonZeroUsize,
-	spread: usize,
-) -> Pass
+impl<M, C, D> Run<'_, M, C, D>
 where
 	M: Explore + Send + Sync,
 	C: Canonical<M> + Sync,
-	K: Matching<C::Key>,
-	K::Key: Send,
+	D: Mode + Sync,
 {
-	if bounds.states == Some(0) {
-		return Pass::Stopped(Stop { level: 0, panic: None });
-	}
-	let seen = Seen::<C::Key, K>::default();
-	// A panic here stops the pass, as a thread's does, for the search on one thread to name.
-	let admit = std::panic::catch_unwind(AssertUnwindSafe(|| {
-		if rules && init.invariant().is_err() {
-			return false;
+	/// Visit every reachable state level by level on the threads of `workers`, matching states
+	/// by their canonical keys, until the [`Mode`] or a bound stops the search.
+	pub(crate) fn pass<K>(self, workers: Safety, goal: &(impl Fn(&M, bool, usize) -> bool + Sync)) -> Pass
+	where
+		K: Matching<C::Key>,
+		K::Key: Send,
+	{
+		let Safety { threads, spread } = workers;
+		if self.bounds.full(0).is_some() {
+			return Pass::Stopped(Stop { level: 0, panic: None });
 		}
-		let key = canonical.key(init);
-		seen.insert(&key, K::probe(&key));
-		true
-	}));
-	match admit {
-		Ok(true) => {}
-		Ok(false) => return Pass::Stopped(Stop { level: 0, panic: None }),
-		Err(panic) => {
-			return Pass::Stopped(Stop {
-				level: 0,
-				panic: Some(panic),
-			});
+		let seen = Seen::<C::Key, K>::default();
+		// A panic here stops the pass, as a thread's does, for the search on one thread to name.
+		let admit = std::panic::catch_unwind(AssertUnwindSafe(|| {
+			if self.mode.rule(|| self.init.invariant()).is_some() {
+				return false;
+			}
+			let key = self.canonical.key(self.init);
+			seen.insert(&key, K::probe(&key));
+			true
+		}));
+		match admit {
+			Ok(true) => {}
+			Ok(false) => return Pass::Stopped(Stop { level: 0, panic: None }),
+			Err(panic) => {
+				return Pass::Stopped(Stop {
+					level: 0,
+					panic: Some(panic),
+				});
+			}
 		}
-	}
-	let mut shared = Shared {
-		depth: 0,
-		seen: &seen,
-		admitted: AtomicUsize::new(1),
-		stop: AtomicBool::new(false),
-		bounds,
-		rules,
-		goal,
-		canonical,
-	};
-	let mut level = Level::new(vec![vec![init.clone()]]);
-	let mut stats = Stats {
-		distinct: 1,
-		generated: 0,
-		depth: 0,
-		queue: 1,
-		refused: 0,
-		quiet: 0,
-	};
-	loop {
-		// At the depth bound, a level admits nothing, so any new state it reaches is past it.
-		let last = bounds.depth == Some(stats.depth);
-		let workers = (level.len / spread).clamp(1, threads.get());
-		let stop = |panic| {
-			Pass::Stopped(Stop {
-				level: stats.depth,
-				panic,
-			})
+		let mut shared = Shared {
+			run: self,
+			depth: 0,
+			seen: &seen,
+			admitted: AtomicUsize::new(1),
+			stop: AtomicBool::new(false),
+			goal,
 		};
-		shared.depth = stats.depth;
-		let (batches, steps) = match shared.level(&level, last, workers) {
-			Ok(expanded) => expanded,
-			Err(panic) => return stop(Some(panic)),
-		};
-		if shared.stop.load(Ordering::Relaxed) {
-			return stop(None);
+		let mut level = Level::new(vec![vec![self.init.clone()]]);
+		let mut stats = Stats::START;
+		loop {
+			let workers = (level.len / spread).clamp(1, threads.get());
+			let stop = |panic| {
+				Pass::Stopped(Stop {
+					level: stats.depth,
+					panic,
+				})
+			};
+			shared.depth = stats.depth;
+			let (batches, steps) = match shared.level(&level, workers) {
+				Ok(expanded) => expanded,
+				Err(panic) => return stop(Some(panic)),
+			};
+			if shared.stop.load(Ordering::Relaxed) {
+				return stop(None);
+			}
+			stats.generated += steps.generated;
+			stats.refused += steps.refused;
+			stats.quiet += steps.quiet;
+			let next = Level::new(batches);
+			if next.len == 0 {
+				stats.distinct = shared.admitted.load(Ordering::Relaxed);
+				return Pass::Done(stats);
+			}
+			stats.depth += 1;
+			stats.queue = stats.queue.max(next.len);
+			level = next;
 		}
-		stats.generated += steps.generated;
-		stats.refused += steps.refused;
-		stats.quiet += steps.quiet;
-		let next = Level::new(batches);
-		if next.len == 0 {
-			stats.distinct = shared.admitted.load(Ordering::Relaxed);
-			return Pass::Done(stats);
-		}
-		stats.depth += 1;
-		stats.queue = stats.queue.max(next.len);
-		level = next;
 	}
 }
 
 /// What every thread of a pass shares.
-struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, G> {
+struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, D, G> {
+	run: Run<'a, M, C, D>,
 	depth: usize,
 	seen: &'a Seen<C::Key, K>,
 	/// The states marked visited, counting any past the state bound.
 	admitted: AtomicUsize,
 	/// Whether the pass must stop, set by the thread that stops it.
 	stop: AtomicBool,
-	bounds: Bounds,
-	rules: bool,
 	goal: &'a G,
-	canonical: &'a C,
 }
 
 /// One level's states, in the batches the threads that reached them produced.
@@ -173,50 +156,50 @@ impl<M> Level<M> {
 	}
 }
 
-/// The steps one or more threads took, the offered events refused, and the quiet states
-/// expanded, summed in any order.
-#[derive(Clone, Copy, Default)]
-struct Steps {
-	generated: usize,
-	refused: usize,
-	quiet: usize,
-}
+/// No steps, for each thread to count from and the level to sum.
+const NONE: Stats = Stats {
+	distinct: 0,
+	queue: 0,
+	..Stats::START
+};
 
 /// What one thread reuses from state to state.
 struct Scratch<M: Explore> {
 	/// The new states it reached, for the next level.
 	next: Vec<M>,
-	steps: Steps,
+	/// The steps it took, the offered events refused, and the quiet states it expanded.
+	stats: Stats,
 	events: Vec<M::Event>,
 	out: Vec<M::Output>,
 }
 
-impl<M, C, K, G> Shared<'_, M, C, K, G>
+impl<M, C, K, D, G> Shared<'_, M, C, K, D, G>
 where
 	M: Explore + Send + Sync,
 	C: Canonical<M> + Sync,
 	K: Matching<C::Key>,
 	K::Key: Send,
+	D: Mode + Sync,
 	G: Fn(&M, bool, usize) -> bool + Sync,
 {
 	/// Expand every state of `level` on `workers` threads, returning the new states each
 	/// reached and the steps taken, or the first thread's panic.
-	fn level(&self, level: &Level<M>, last: bool, workers: usize) -> Result<(Vec<Vec<M>>, Steps), Panic> {
+	fn level(&self, level: &Level<M>, workers: usize) -> Result<(Vec<Vec<M>>, Stats), Panic> {
 		let cursor = AtomicUsize::new(0);
 		// Small claims balance the threads at the level's end, large ones touch the cursor less.
 		let grain = (level.len / (workers * 16)).clamp(1, 256);
 		if workers == 1 {
 			// The search is left unused once a thread panics, so no broken invariant is observed.
-			let expand = AssertUnwindSafe(|| self.expand(level, &cursor, grain, last));
+			let expand = AssertUnwindSafe(|| self.expand(level, &cursor, grain));
 			let (next, steps) = std::panic::catch_unwind(expand)?;
 			return Ok((vec![next], steps));
 		}
 		thread::scope(|scope| {
 			let handles: Vec<_> = (0..workers)
-				.map(|_| scope.spawn(|| self.expand(level, &cursor, grain, last)))
+				.map(|_| scope.spawn(|| self.expand(level, &cursor, grain)))
 				.collect();
 			let mut batches = Vec::with_capacity(workers);
-			let mut total = Steps::default();
+			let mut total = NONE;
 			let mut panic = None;
 			for handle in handles {
 				match handle.join() {
@@ -242,26 +225,26 @@ where
 
 	/// Claim states of `level` `grain` at a time from `cursor` and expand them until none are
 	/// left or the pass must stop, returning the new states reached and the steps taken.
-	fn expand(&self, level: &Level<M>, cursor: &AtomicUsize, grain: usize, last: bool) -> (Vec<M>, Steps) {
+	fn expand(&self, level: &Level<M>, cursor: &AtomicUsize, grain: usize) -> (Vec<M>, Stats) {
 		let _halt = Halt(&self.stop);
 		let mut scratch = Scratch {
 			next: Vec::new(),
-			steps: Steps::default(),
+			stats: NONE,
 			events: Vec::new(),
 			out: Vec::new(),
 		};
 		loop {
 			let start = cursor.fetch_add(grain, Ordering::Relaxed);
 			if start >= level.len {
-				return (scratch.next, scratch.steps);
+				return (scratch.next, scratch.stats);
 			}
 			for state in level.range(start, (start + grain).min(level.len)) {
 				if self.stop.load(Ordering::Relaxed) {
-					return (scratch.next, scratch.steps);
+					return (scratch.next, scratch.stats);
 				}
-				if !self.step(state, last, &mut scratch) {
+				if !self.step(state, &mut scratch) {
 					self.stop.store(true, Ordering::Relaxed);
-					return (scratch.next, scratch.steps);
+					return (scratch.next, scratch.stats);
 				}
 			}
 		}
@@ -269,35 +252,26 @@ where
 
 	/// Expand `state`, pushing each new state it reaches onto `scratch.next`; `false` once a
 	/// rule breaks, the goal holds, or a step reaches past a bound, so the pass must stop.
-	fn step(&self, state: &M, last: bool, scratch: &mut Scratch<M>) -> bool {
+	fn step(&self, state: &M, scratch: &mut Scratch<M>) -> bool {
+		let Run {
+			bounds,
+			canonical,
+			mode,
+			..
+		} = self.run;
+		// At the depth bound, a level admits nothing, so any new state it reaches is past it.
+		let last = bounds.deepest(self.depth).is_some();
 		scratch.events.clear();
 		state.events(&mut scratch.events);
-		let mut quiet = true;
-		// A copy of `state` to step, kept across refusals, as in the one-thread search.
-		let mut spare: Option<M> = None;
-		let mut stale = false;
+		let mut stepper = Stepper::new(state, &mut scratch.out);
 		for event in scratch.events.drain(..) {
-			if stale {
-				spare.as_mut().expect("a stale copy").clone_from(state);
-				stale = false;
-			}
-			let next = spare.get_or_insert_with(|| state.clone());
-			scratch.out.clear();
-			if next.step(event.clone(), &mut scratch.out).is_err() {
-				assert!(
-					*next == *state && scratch.out.is_empty(),
-					"`step` refused {event:?} but changed the machine or its outputs"
-				);
-				scratch.steps.refused += 1;
+			let Some(stepped) = stepper.step(&event, &mut scratch.stats) else {
 				continue;
-			}
-			quiet = false;
-			scratch.steps.generated += 1;
-			stale = true;
-			if self.rules && state.transition(&event, next, &scratch.out).is_err() {
+			};
+			if mode.rule(|| stepped.transition(&event)).is_some() {
 				return false;
 			}
-			let key = self.canonical.key(next);
+			let key = canonical.key(stepped.next());
 			let probe = K::probe(&key);
 			if last {
 				if !self.seen.contains(&key, probe) {
@@ -309,19 +283,20 @@ where
 				continue;
 			}
 			drop(key);
-			let admitted = self.admitted.fetch_add(1, Ordering::Relaxed) + 1;
-			if self.bounds.states.is_some_and(|n| admitted > n) {
+			let admitted = self.admitted.fetch_add(1, Ordering::Relaxed);
+			if bounds.full(admitted).is_some() {
 				return false;
 			}
-			stale = false;
-			let next = spare.take().expect("stepped");
-			if self.rules && next.invariant().is_err() {
+			let next = stepped.keep();
+			if mode.rule(|| next.invariant()).is_some() {
 				return false;
 			}
 			scratch.next.push(next);
 		}
-		scratch.steps.quiet += usize::from(quiet);
-		!((self.goal)(state, quiet, self.depth) || self.rules && quiet && state.quiet().is_err())
+		let quiet = stepper.quiet;
+		scratch.stats.quiet += usize::from(quiet);
+		let found = (self.goal)(state, quiet, self.depth) && mode.found().is_some();
+		!(found || quiet && mode.rule(|| state.quiet()).is_some())
 	}
 }
 

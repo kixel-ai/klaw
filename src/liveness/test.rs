@@ -237,18 +237,23 @@ fn oracle(spec: &Spec, prop: Prop) -> Option<usize> {
 
 /// Check a lasso against the machine alone: it replays, its cycle closes, its cycle is
 /// fair, and it breaks `prop`.
-fn validate(init: &Walk, prop: Prop, violation: &Violation<Walk>) {
+fn validate(init: &Walk, prop: Prop, violation: &Violation<Trace<Walk>>) {
 	let spec = &init.spec;
-	let cycle = violation.cycle.as_ref().expect("a lasso");
+	let cycle = violation.cycle().expect("a lasso");
 	let mut at = init.clone();
-	assert_eq!(violation.trace.init, at);
+	assert_eq!(violation.trace().init, at);
 	let mut path = vec![at.at];
-	for &event in violation.trace.events.iter().chain(cycle) {
+	for &event in violation.trace().events.iter().chain(cycle) {
 		at.step(event, &mut Vec::new()).expect("replays");
 		path.push(at.at);
 	}
-	let stem = violation.trace.events.len();
+	let stem = violation.trace().events.len();
 	assert_eq!(at.at, path[stem], "the cycle closes");
+	let Counterexample::Lasso { cycle: closed, .. } = &violation.path else {
+		panic!("a lasso");
+	};
+	assert_eq!(closed.init.at, path[stem], "the cycle starts where the stem ends");
+	assert_eq!(closed.replay().finish().at, path[stem], "the cycle replays alone");
 
 	let looped = &path[stem..];
 	let taken: Vec<&WalkStep> = cycle
@@ -302,7 +307,7 @@ fn lasso(checker: Checker<Walk>, init: &Walk, prop: Prop) -> Option<(Vec<u8>, Ve
 	validate(init, prop, &violation);
 	// The stem's states, then the cycle's, as one replay through both reaches them.
 	let mut nodes: Vec<u8> = violation.replay().steps().iter().map(|step| step.state.at).collect();
-	let cycle = nodes.split_off(violation.trace.events.len());
+	let cycle = nodes.split_off(violation.trace().events.len());
 	Some((nodes, cycle))
 }
 
@@ -434,7 +439,7 @@ fn checks_rules_before_properties() {
 	for run in [checker(Capped(0)), checker(Capped(0)).audit()] {
 		let violation = violation(run.live(&properties));
 		assert_eq!(violation.rule, "cap");
-		assert!(violation.cycle.is_none());
+		assert!(!violation.is_lasso());
 	}
 }
 
@@ -486,7 +491,7 @@ fn exact_matching_finds_a_cycle_through_a_hash_collision() {
 	let at_one = [Property::eventually("AtOne", |c: &Colliding| c.at == 1)];
 	let violation = violation(checker(init.clone()).live(&at_one));
 	assert_eq!(violation.rule, "AtOne");
-	assert!(violation.trace.events.is_empty());
+	assert!(violation.trace().events.is_empty());
 	let states = violation
 		.replay()
 		.steps()
@@ -574,7 +579,7 @@ fn matches_oracle_together(init: &Walk, props: &[Prop]) -> Option<usize> {
 		};
 		let violation = violation(result);
 		assert_eq!(
-			(violation.rule, violation.trace.events.len()),
+			(violation.rule, violation.trace().events.len()),
 			(NAMES[i], stem),
 			"{props:?} on {:?}",
 			init.spec.steps
@@ -821,8 +826,8 @@ fn finds_a_ring_past_a_long_line() {
 			Property::settles("Last", |l: &Line| l.0 + 1 == Line::LEN),
 		]));
 		assert_eq!(violation.rule, "Last");
-		assert_eq!(violation.trace.events.len(), Line::RING as usize);
-		assert_eq!(violation.cycle.unwrap().len(), 10);
+		assert_eq!(violation.trace().events.len(), Line::RING as usize);
+		assert_eq!(violation.cycle().unwrap().len(), 10);
 	}
 }
 
@@ -898,7 +903,7 @@ fn detects_a_machine_that_drifts_before_the_replay() {
 			// No audit, whose own steps would count.
 			checker.fingerprint = !exact;
 			let never = [Property::eventually("Never", |_: &Drifting| false)];
-			violation(checker.live(&never)).cycle.map(|cycle| cycle.len())
+			violation(checker.live(&never)).cycle().map(<[_]>::len)
 		});
 		match (result, message) {
 			(Ok(cycle), None) => assert_eq!(cycle, Some(3)),

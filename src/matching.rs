@@ -63,6 +63,20 @@ impl<M, K: Clone + Eq + Hash, F: Fn(&M) -> K> Canonical<M> for Quotient<F> {
 	}
 }
 
+/// Evaluate a body with a name bound to [`Wide`] if told to fingerprint, or else [`Exact`].
+macro_rules! matching {
+	($fingerprint:expr, $K:ident => $body:expr) => {
+		if $fingerprint {
+			type $K = $crate::matching::Wide;
+			$body
+		} else {
+			type $K = $crate::matching::Exact;
+			$body
+		}
+	};
+}
+pub(crate) use matching;
+
 /// A way to tell visited states apart.
 ///
 /// The table operations are here, rather than only on the tables, so that a matching whose keys

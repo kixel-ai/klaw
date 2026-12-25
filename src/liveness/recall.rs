@@ -7,7 +7,7 @@ use std::hash::Hash;
 
 use super::store::{Chunks, Index, Tag};
 use crate::matching::{Canonical, Exact, Matching, Visited, Wide};
-use crate::{Bounds, Explore, Record, Search, search};
+use crate::{Bounds, Explore, Find, Record, Run, Search};
 
 /// Matching by keys, `Q`s, each naming one state of the graph.
 pub(super) trait Recall<Q>: Matching<Q> {
@@ -95,7 +95,13 @@ impl<Q: Hash> Recall<Q> for Wide {
 			found: HashMap::new(),
 		};
 		// Every rule held of these states already.
-		let done = search(init, bounds, false, |_, _, _, _| false, canonical, &mut again, &mut ());
+		let run = Run {
+			init,
+			bounds,
+			canonical,
+			mode: Find,
+		};
+		let done = run.search(|_, _, _, _| false, &mut again, &mut ());
 		assert!(
 			matches!(done, Search::Done(_)) && again.digest == kept,
 			"a second search visited different states: `events` or `step` is not deterministic"

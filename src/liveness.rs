@@ -30,8 +30,8 @@ use recall::Recall;
 use store::Index;
 
 use crate::audit::{Answers, Promises};
-use crate::matching::{Exact, LiveCanonical, Wide};
-use crate::{Bounds, Checker, Error, Explore, Node, Record, Stats, Trace, Violation, path, search, verdict};
+use crate::matching::{LiveCanonical, matching};
+use crate::{Check, Checker, Counterexample, Error, Explore, Node, Record, Run, Stats, Trace, Violation, path};
 
 /// A machine whose environment promises some of its events fairness.
 pub trait Fair: Explore {
@@ -271,10 +271,10 @@ impl<M: Fair, C: LiveCanonical<M>> Checker<M, crate::Full, C> {
 	///     panic!("expected a broken property");
 	/// };
 	/// assert_eq!(violation.rule, "Acked");
-	/// assert!(violation.trace.events.is_empty());
-	/// assert_eq!(violation.cycle.unwrap().len(), 2);
+	/// assert!(violation.trace().events.is_empty());
+	/// assert_eq!(violation.cycle().unwrap().len(), 2);
 	/// ```
-	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Stats, Error<M>> {
+	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Stats, Error<Trace<M>>> {
 		self.validate_live(properties, |_, _| Vec::new());
 		self.run_live(properties, |_, _, _, _| false).map(|(stats, _)| stats)
 	}
@@ -294,26 +294,20 @@ impl<M: Fair, C: LiveCanonical<M>, G> Checker<M, crate::Full, C, G> {
 		&self,
 		properties: &[Property<'_, M>],
 		observe: impl FnMut(&M, bool, usize, u32) -> bool,
-	) -> Result<(Stats, Vec<Node>), Error<M>> {
-		if self.fingerprint {
-			live::<M, C, Wide>(&self.init, self.bounds, &self.canonical, properties, observe)
-		} else {
-			live::<M, C, Exact>(&self.init, self.bounds, &self.canonical, properties, observe)
-		}
+	) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
+		matching!(self.fingerprint, K => live::<M, C, K>(self.run(Check), properties, observe))
 	}
 }
 
 fn live<M: Fair, C: LiveCanonical<M>, K: Recall<C::Key>>(
-	init: &M,
-	bounds: Bounds,
-	canonical: &C,
+	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M>],
 	observe: impl FnMut(&M, bool, usize, u32) -> bool,
-) -> Result<(Stats, Vec<Node>), Error<M>> {
+) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
 	let mut recorder = Recorder::<M, C::Key, K>::new(properties);
 	let mut nodes = Vec::new();
-	let done = search(init, bounds, true, observe, canonical, &mut recorder, &mut nodes);
-	let stats = verdict(init, &nodes, done)?;
+	let done = run.search(observe, &mut recorder, &mut nodes);
+	let stats = run.verdict(&nodes, done)?;
 
 	let Recorder {
 		index,
@@ -355,17 +349,18 @@ fn live<M: Fair, C: LiveCanonical<M>, K: Recall<C::Key>>(
 			// Free the graph too before recalling the states may search again.
 			let strong = std::mem::take(&mut graph.strong);
 			drop((graph, shared, levels));
-			let states = K::recall(states, init, bounds, canonical, replay.states());
-			return Err(Error::Violation(replay.run(
-				init,
+			let states = K::recall(states, run.init, run.bounds, run.canonical, replay.states());
+			let violation = replay.run(
+				run.init,
 				&nodes,
 				|state, index| {
-					let key = canonical.key(state);
+					let key = run.canonical.key(state);
 					K::matches(&states[&index], &key, K::probe(&key))
 				},
 				|class, promised| classes.known(class, promised, &strong),
 				property,
-			)));
+			);
+			return Err(Error::Violation(Box::new(violation)));
 		}
 	}
 	Ok((stats, nodes))
@@ -511,7 +506,7 @@ impl Replay {
 		is: impl Fn(&M, u32) -> bool,
 		known: impl Fn(&M::Class, bool) -> Option<usize>,
 		property: &Property<'_, M>,
-	) -> Violation<M> {
+	) -> Violation<Trace<M>> {
 		let (mut events, mut state) = path(init, nodes, self.start);
 		assert!(
 			is(&state, self.start),
@@ -519,13 +514,13 @@ impl Replay {
 		);
 		let mut offered = Vec::new();
 		let mut outputs = Vec::new();
-		let mut hop = |hop: Hop| {
+		let mut hop = |state: &mut M, hop: Hop| {
 			offered.clear();
 			state.events(&mut offered);
 			for event in offered.drain(..) {
 				let mut next = state.clone();
 				outputs.clear();
-				if next.step(event.clone(), &mut outputs).is_err() || next == state || !is(&next, hop.to) {
+				if next.step(event.clone(), &mut outputs).is_err() || next == *state || !is(&next, hop.to) {
 					continue;
 				}
 				let class = state.fairness(&event).promise().map(|(class, strong)| {
@@ -535,8 +530,8 @@ impl Replay {
 						)
 					})
 				});
-				if class == hop.class && property.holds(&state, &next) == hop.holds {
-					state = next;
+				if class == hop.class && property.holds(state, &next) == hop.holds {
+					*state = next;
 					return event;
 				}
 			}
@@ -544,15 +539,21 @@ impl Replay {
 				"a recorded step did not replay: `events`, `step`, `fairness`, or a step predicate is not deterministic, or a quotient key merges states that behave differently"
 			);
 		};
-		events.extend(self.stem.into_iter().map(&mut hop));
-		let cycle = self.cycle.into_iter().map(hop).collect();
+		events.extend(self.stem.into_iter().map(|to| hop(&mut state, to)));
+		let entry = state.clone();
+		let cycle = self.cycle.into_iter().map(|to| hop(&mut state, to)).collect();
 		Violation {
 			rule: property.name,
-			trace: Trace {
-				init: init.clone(),
-				events,
+			path: Counterexample::Lasso {
+				stem: Trace {
+					init: init.clone(),
+					events,
+				},
+				cycle: Trace {
+					init: entry,
+					events: cycle,
+				},
 			},
-			cycle: Some(cycle),
 		}
 	}
 }

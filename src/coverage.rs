@@ -33,7 +33,7 @@ impl<W> Coverage<W> {
 }
 
 /// A complete search passed all rules but missed goals.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Uncovered<W> {
 	/// Counts from the complete search.
@@ -50,7 +50,14 @@ impl<W> fmt::Display for Uncovered<W> {
 	}
 }
 
-impl<W: fmt::Debug> std::error::Error for Uncovered<W> {}
+/// The same text as `Display`.
+impl<W> fmt::Debug for Uncovered<W> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		fmt::Display::fmt(self, f)
+	}
+}
+
+impl<W> std::error::Error for Uncovered<W> {}
 
 /// Named predicates registered by a covered search.
 pub struct Goals<P: ?Sized>(Vec<(&'static str, Box<P>)>);
@@ -91,7 +98,7 @@ impl<P: ?Sized> Goals<P> {
 		}
 	}
 
-	pub(crate) fn finish<W>(&self, stats: Stats, hits: Vec<Option<W>>) -> Result<Coverage<W>, Uncovered<W>> {
+	pub(crate) fn finish<W>(&self, stats: Stats, hits: Vec<Option<W>>) -> Result<Coverage<W>, Error<W>> {
 		let mut missing = Vec::new();
 		let mut reached = Vec::new();
 		for (&(name, _), hit) in self.0.iter().zip(hits) {
@@ -106,11 +113,11 @@ impl<P: ?Sized> Goals<P> {
 				witnesses: reached,
 			})
 		} else {
-			Err(Uncovered {
+			Err(Error::Uncovered(Box::new(Uncovered {
 				stats,
 				missing,
 				reached,
-			})
+			})))
 		}
 	}
 }
@@ -154,8 +161,8 @@ impl<M: Explore, C: Canonical<M>> Checker<M, Full, C, StateGoals<'_, M>> {
 	/// # Panics
 	///
 	/// As for plain [`check`](Checker::check), or if witness replay disagrees with the first pass.
-	pub fn check(self) -> Result<Coverage<Trace<M>>, Error<M>> {
-		self.coverage(|observe| self.run(observe))
+	pub fn check(self) -> Result<Coverage<Trace<M>>, Error<Trace<M>>> {
+		self.coverage(|observe| self.safety(observe))
 	}
 }
 
@@ -169,8 +176,8 @@ where
 	/// # Panics
 	///
 	/// As for plain [`check`](Checker::check), or if witness replay disagrees with the first pass.
-	pub fn check(self) -> Result<Coverage<Trace<M>>, Error<M>> {
-		self.coverage(|observe| self.run(observe))
+	pub fn check(self) -> Result<Coverage<Trace<M>>, Error<Trace<M>>> {
+		self.coverage(|observe| self.safety(observe))
 	}
 }
 
@@ -179,8 +186,8 @@ type Observer<'a, M> = dyn Fn(&M, bool, usize) + Sync + 'a;
 impl<M: Explore, S, C: Canonical<M>> Checker<M, S, C, StateGoals<'_, M>> {
 	fn coverage(
 		&self,
-		run: impl FnOnce(&Observer<'_, M>) -> Result<Stats, Error<M>>,
-	) -> Result<Coverage<Trace<M>>, Error<M>> {
+		run: impl FnOnce(&Observer<'_, M>) -> Result<Stats, Error<Trace<M>>>,
+	) -> Result<Coverage<Trace<M>>, Error<Trace<M>>> {
 		self.validate(true, |s, q| self.goals.answers(|p| p(s, q)), None);
 		// Even parallel workers finish a whole level before any deeper state is expanded.
 		let depths: Vec<_> = self.goals.0.iter().map(|_| OnceLock::new()).collect();
@@ -195,10 +202,6 @@ impl<M: Explore, S, C: Canonical<M>> Checker<M, S, C, StateGoals<'_, M>> {
 		let mut hits = goals.hits();
 		let mut nodes = Vec::new();
 		if let Some(last) = depths.iter().filter_map(OnceLock::get).max() {
-			let bounds = Bounds {
-				replay: Some(ReplayLimit::Coverage(*last)),
-				..self.bounds
-			};
 			let collect = |state: &M, quiet, depth, index| {
 				for (((_, pred), expected), slot) in goals.0.iter().zip(&depths).zip(&mut hits) {
 					if expected.get() == Some(&depth) && slot.is_none() && pred(state, quiet) {
@@ -211,7 +214,10 @@ impl<M: Explore, S, C: Canonical<M>> Checker<M, S, C, StateGoals<'_, M>> {
 				}
 				false
 			};
-			let done = self.paths(bounds, collect, &mut nodes);
+			let run = self.run(Find).until(ReplayLimit::Coverage(*last));
+			let done = matching!(self.fingerprint, K => {
+				run.search(collect, &mut Visited::<C::Key, K>::default(), &mut nodes)
+			});
 			assert!(
 				matches!(done, Search::Done(_)),
 				"coverage replay exceeded a bound after a complete pass"
@@ -235,12 +241,12 @@ impl<M: Explore> StateGoals<'_, M> {
 		stats: Stats,
 		nodes: &[Node],
 		hits: Vec<Option<End<M>>>,
-	) -> Result<Coverage<Trace<M>>, Error<M>> {
+	) -> Result<Coverage<Trace<M>>, Error<Trace<M>>> {
 		let paths = hits
 			.into_iter()
 			.map(|hit| hit.map(|end| trace(init, nodes, end)))
 			.collect();
-		self.finish(stats, paths).map_err(Error::Uncovered)
+		self.finish(stats, paths)
 	}
 }
 
@@ -250,7 +256,7 @@ impl<M: Fair, C: LiveCanonical<M>> Checker<M, Full, C, StateGoals<'_, M>> {
 	/// # Panics
 	///
 	/// As for plain [`live`](Checker::live).
-	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Coverage<Trace<M>>, Error<M>> {
+	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Coverage<Trace<M>>, Error<Trace<M>>> {
 		self.validate_live(properties, |s, q| self.goals.answers(|p| p(s, q)));
 		let mut hits = self.goals.hits();
 		let (stats, nodes) = self.run_live(properties, |state, quiet, _, index| {

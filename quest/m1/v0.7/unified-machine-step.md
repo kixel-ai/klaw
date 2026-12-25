@@ -42,5 +42,4 @@ Public API: breaking (`Explore` removed; `Machine` unified with `&self` + `&mut 
 
 ## Related
 
-- [Box and unify Error/Violation and collapse internal search runner](/quest/m1/v0.7/error-and-runner.md) - touches the same serial/parallel step loop
 - [Make coverage 1-pass with lazy witnesses and add cover_step](/quest/m1/v0.7/lazy-coverage.md) - step predicates align with the unified `Machine`

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use klaw::{Bound, Disabled, Error, Explore, Machine, Stats, checker};
+use klaw::{Bound, Disabled, Error, Explore, Machine, Stats, Trace, checker};
 
 use Event::{Complete, ConfirmCancel, RequestCancel, Start};
 
@@ -70,7 +70,7 @@ impl<const FIXED: bool> Explore for Job<FIXED> {
 	}
 }
 
-fn check<const FIXED: bool>() -> Result<Stats, Error<Job<FIXED>>> {
+fn check<const FIXED: bool>() -> Result<Stats, Error<Trace<Job<FIXED>>>> {
 	checker(Job::default()).audit().check()
 }
 // site:end
@@ -229,9 +229,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		.into_violation()
 		.expect("the search is unbounded");
 	assert_eq!(violation.rule, "CompletedAfterCancel");
-	assert_eq!(violation.trace.events, [Start, RequestCancel, ConfirmCancel, Complete]);
 	assert_eq!(
-		violation.trace.replay().finish().flags(),
+		violation.trace().events,
+		[Start, RequestCancel, ConfirmCancel, Complete]
+	);
+	assert_eq!(
+		violation.trace().replay().finish().flags(),
 		["cancel_req", "canceled", "completed"]
 	);
 
@@ -239,7 +242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let (rule, path) = broken.violation().expect("klaw found one");
 	assert_eq!(rule, violation.rule);
 	let events: Vec<_> = path.iter().map(|&edge| broken.edges[edge].event).collect();
-	assert_eq!(events, violation.trace.events);
+	assert_eq!(events, violation.trace().events);
 	assert_eq!((broken.nodes.len(), broken.depth()), (9, 4));
 	// A violation carries no counts, so bound the search: klaw needs all 9 states to find it.
 	let bounded = |states| checker(Job::<false>::default()).max_states(states).check();

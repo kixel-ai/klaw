@@ -748,5 +748,8 @@ fn bounds_never_fail_a_sound_quotient() {
 	let Err(klaw::Error::Violation(violation)) = run().live(&stops) else {
 		panic!("a step within a key was dropped");
 	};
-	assert_eq!((violation.trace.events.len(), violation.cycle.unwrap().len()), (2, 1));
+	assert_eq!(
+		(violation.trace().events.len(), violation.cycle().unwrap().len()),
+		(2, 1)
+	);
 }

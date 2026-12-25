@@ -278,8 +278,8 @@ pub fn search<M: Model>(root: M, search: Search, exact: bool) -> Verdict {
 	match search {
 		Search::Check => match checker.check() {
 			Ok(stats) => Verdict::Pass(stats),
-			Err(klaw::Error::Violation(violation)) if violation.cycle.is_none() => {
-				Verdict::Broken(violation.rule, calls(&violation.trace.events))
+			Err(klaw::Error::Violation(violation)) if !violation.is_lasso() => {
+				Verdict::Broken(violation.rule, calls(&violation.trace().events))
 			}
 			Err(err) => panic!("unexpected verdict: {err:?}"),
 		},
@@ -298,7 +298,7 @@ pub fn search_history<H: Replayed>(root: H, depth: usize, search: Search) -> Ver
 	match search {
 		Search::Check => match histories.check() {
 			Ok(stats) => Verdict::Pass(stats),
-			Err(klaw::history::Error::Broken(broken)) => Verdict::Broken(broken.rule, calls(&broken.events)),
+			Err(klaw::Error::Violation(violation)) => Verdict::Broken(violation.rule, calls(violation.trace())),
 			Err(error) => panic!("{error}"),
 		},
 		Search::Find(rule) => match histories.find(|model, observation, _| model.invariant(observation) == Err(rule)) {

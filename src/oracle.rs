@@ -8,7 +8,9 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use crate::{Bound, Checker, Disabled, Error, Exceeded, Explore, Machine, Safety, Stats, Trace, checker};
+use crate::{
+	Bound, Checker, Counterexample, Disabled, Error, Exceeded, Explore, Machine, Safety, Stats, Trace, checker,
+};
 
 /// Every ordered list of up to `EDGES` edges among `NODES` nodes, each emitting one of `TAGS`
 /// outputs, so lists cover refusals, self-loops, converging paths, parallel edges with
@@ -393,23 +395,25 @@ enum Got {
 	Broken(&'static str, Trace<Walk>),
 	Found(Trace<Walk>),
 	Unreachable,
-	Exceeded(Exceeded<Walk>),
+	Exceeded(Box<Exceeded<Trace<Walk>>>),
 }
 
 impl Got {
-	fn check(result: Result<Stats, Error<Walk>>) -> Self {
+	fn check(result: Result<Stats, Error<Trace<Walk>>>) -> Self {
 		match result {
 			Ok(stats) => Self::Pass(stats),
 			Err(Error::Violation(violation)) => {
-				assert!(violation.cycle.is_none(), "a rule broken with a cycle");
-				Self::Broken(violation.rule, violation.trace)
+				let Counterexample::Trace(trace) = violation.path else {
+					panic!("a rule broken with a cycle");
+				};
+				Self::Broken(violation.rule, trace)
 			}
 			Err(Error::Uncovered(_)) => unreachable!(),
 			Err(Error::Exceeded(exceeded)) => Self::Exceeded(exceeded),
 		}
 	}
 
-	fn find(result: Result<Option<Trace<Walk>>, Exceeded<Walk>>) -> Self {
+	fn find(result: Result<Option<Trace<Walk>>, Box<Exceeded<Trace<Walk>>>>) -> Self {
 		match result {
 			Ok(Some(trace)) => Self::Found(trace),
 			Ok(None) => Self::Unreachable,
@@ -585,7 +589,7 @@ fn safety_verdicts_match_tiny_graphs() {
 					one.bounds.depth = limits.depth;
 					one
 				};
-				let compare_covered = |result: Result<crate::Coverage<Trace<Walk>>, Error<Walk>>, threaded| {
+				let compare_covered = |result: Result<crate::Coverage<Trace<Walk>>, Error<Trace<Walk>>>, threaded| {
 					let got = match result {
 						Err(Error::Uncovered(e)) => {
 							assert_eq!(e.missing, ["never"]);

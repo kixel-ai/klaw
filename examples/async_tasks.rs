@@ -244,22 +244,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		.check()
 		.unwrap_err();
 	assert_eq!(err.rule(), Some("LostWakeup"));
-	let broken = err.broken().unwrap();
+	let broken = err.violation().unwrap();
 	println!(
 		"Buggy semaphore caught {} in {} steps: {:?}",
 		broken.rule,
-		broken.events.len(),
-		broken.events
+		broken.trace().len(),
+		broken.trace()
 	);
-	assert_eq!(broken.events.len(), 5);
+	assert_eq!(broken.trace().len(), 5);
 
 	// Double-check the witness leaves a parked task while the permit is free.
 	let obs = Model { forward_on_drop: false }
-		.replay(&broken.events, &mut ReplayCx::default())
+		.replay(broken.trace(), &mut ReplayCx::default())
 		.unwrap();
 	assert_eq!(obs.permits, 1);
 	assert!(obs.tasks.is_stuck());
-	let Some(&TaskStep::Cancel(cancelled)) = broken.events.last() else {
+	let Some(&TaskStep::Cancel(cancelled)) = broken.trace().last() else {
 		panic!("the lost wakeup must follow a cancellation");
 	};
 	assert_eq!(cancelled.index(), 1);

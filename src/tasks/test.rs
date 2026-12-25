@@ -357,7 +357,7 @@ fn orphaned_waker_is_caught_on_the_step_that_loses_it() {
 		// The checker reports the same shortest trace while `Cancel` is on offer.
 		let err = history(model).max_depth(5).audit().check().unwrap_err();
 		assert_eq!(err.rule(), Some("LostWakeup"));
-		assert_eq!(err.broken().unwrap().events, steps);
+		assert_eq!(err.violation().unwrap().trace(), &steps);
 	}
 }
 
@@ -506,8 +506,8 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 		.unwrap_err();
 	assert_eq!(err.rule(), Some("LostWakeup"));
 	assert_eq!(
-		err.broken().unwrap().events,
-		[
+		err.violation().unwrap().trace(),
+		&[
 			TaskStep::Poll(TaskId(0)),
 			TaskStep::Poll(TaskId(1)),
 			TaskStep::Cancel(TaskId(0))
