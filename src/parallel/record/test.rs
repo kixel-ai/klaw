@@ -1,0 +1,411 @@
+//! Searches on several threads against one, on random graphs that also panic.
+
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::Arc;
+
+use crate::tests::spread;
+use crate::{Checker, Disabled, Error, Exceeded, Machine, Report, Step, Trace, checker};
+
+/// A walk along a random graph, told apart by node alone.
+#[derive(Clone, Debug)]
+struct Maze {
+	at: u32,
+	/// The node it came from, which `Eq` and `Hash` skip, so it shows which step a search kept.
+	from: u32,
+	spec: Arc<Spec>,
+}
+
+#[derive(Debug)]
+struct Spec {
+	/// Where each node's events lead, or `None` for one refused.
+	edges: Vec<Vec<Option<u32>>>,
+	/// What breaks or panics, and at which node.
+	faults: Vec<(Fault, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+	Invariant,
+	Transition,
+	Quiet,
+	/// A panic in each callback.
+	InInvariant,
+	InTransition,
+	InQuiet,
+	InEvents,
+	InStep,
+	InGoal,
+	InKey,
+}
+
+const FAULTS: [Fault; 10] = [
+	Fault::Invariant,
+	Fault::Transition,
+	Fault::Quiet,
+	Fault::InInvariant,
+	Fault::InTransition,
+	Fault::InQuiet,
+	Fault::InEvents,
+	Fault::InStep,
+	Fault::InGoal,
+	Fault::InKey,
+];
+
+impl Maze {
+	fn has(&self, fault: Fault) -> bool {
+		self.spec.faults.contains(&(fault, self.at))
+	}
+
+	fn panics(&self, fault: Fault) {
+		if self.has(fault) {
+			// Without the hook, whose message each would print.
+			resume_unwind(Box::new(format!("{fault:?} {}", self.at)));
+		}
+	}
+
+	fn check(&self, fault: Fault) -> Result<(), &'static str> {
+		match fault {
+			Fault::Invariant if self.has(fault) => Err("invariant"),
+			Fault::Transition if self.has(fault) => Err("transition"),
+			Fault::Quiet if self.has(fault) => Err("quiet"),
+			_ => Ok(()),
+		}
+	}
+}
+
+impl PartialEq for Maze {
+	fn eq(&self, other: &Self) -> bool {
+		self.at == other.at
+	}
+}
+
+impl Eq for Maze {}
+
+impl Hash for Maze {
+	fn hash<H: Hasher>(&self, hasher: &mut H) {
+		self.at.hash(hasher);
+	}
+}
+
+impl Machine for Maze {
+	type Event = usize;
+
+	fn events(&self, out: &mut Vec<usize>) {
+		self.panics(Fault::InEvents);
+		out.extend(0..self.spec.edges[self.at as usize].len());
+	}
+
+	fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let to = self.spec.edges[self.at as usize][event].ok_or(Disabled)?;
+		if event % 2 == 1 {
+			self.panics(Fault::InStep);
+		}
+		if to != self.at {
+			let next = cx.mutate();
+			(next.from, next.at) = (self.at, to);
+		}
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		self.panics(Fault::InInvariant);
+		self.check(Fault::Invariant)
+	}
+
+	fn transition(&self, _: &usize, next: &Self) -> Result<(), &'static str> {
+		next.panics(Fault::InTransition);
+		next.check(Fault::Transition)
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		self.panics(Fault::InQuiet);
+		self.check(Fault::Quiet)
+	}
+}
+
+/// What `run` returned, or panicked with.
+fn caught(run: impl FnOnce() -> String) -> String {
+	match catch_unwind(AssertUnwindSafe(run)) {
+		Ok(outcome) => outcome,
+		Err(panic) => match panic.downcast::<String>() {
+			Ok(message) => format!("panic {message}"),
+			Err(panic) => format!("panic {}", panic.downcast_ref::<&str>().expect("a message")),
+		},
+	}
+}
+
+/// A trace's events, and where the search kept each state from.
+fn steps(trace: &Trace<Maze>) -> Vec<(usize, u32, u32)> {
+	(trace.replay().steps().iter())
+		.map(|step| (step.event, step.state.from, step.state.at))
+		.collect()
+}
+
+fn exceeded(exceeded: &Exceeded<Trace<Maze>>) -> String {
+	format!(
+		"{:?} {:?} {:?} {:?}",
+		exceeded.bound,
+		exceeded.stats,
+		exceeded.levels,
+		steps(&exceeded.trace)
+	)
+}
+
+fn found(result: Result<Option<Trace<Maze>>, Box<Exceeded<Trace<Maze>>>>) -> String {
+	match result {
+		Ok(Some(trace)) => format!("found {:?}", steps(&trace)),
+		Ok(None) => "none".to_string(),
+		Err(bound) => exceeded(&bound),
+	}
+}
+
+/// A verdict, leaving out a passing search's queue, and each witness.
+fn checked(result: Result<Report<'_, Maze>, Error<Trace<Maze>>>) -> String {
+	match result {
+		Ok(report) => {
+			let stats = crate::Stats {
+				queue: 0,
+				..report.stats
+			};
+			let witnesses = report.witnesses().iter().map(|witness| steps(&witness.path));
+			format!("pass {stats:?} {:?}", witnesses.collect::<Vec<_>>())
+		}
+		Err(Error::Violation(violation)) => format!("{} {:?}", violation.rule, steps(violation.trace())),
+		Err(Error::Exceeded(bound)) => exceeded(&bound),
+		Err(Error::Uncovered(uncovered)) => format!("uncovered {:?} {:?}", uncovered.missing, uncovered.reached),
+	}
+}
+
+/// Every search of a checker, which the one-thread and threaded kinds share no trait for.
+macro_rules! searches {
+	($checker:expr, $goal:expr) => {{
+		let goal = $goal;
+		let at = move |maze: &Maze| {
+			maze.panics(Fault::InGoal);
+			maze.at == goal
+		};
+		// A single search keeps the state one thread would, so a goal may even tell apart states
+		// that match; a check's first pass on several threads keeps any.
+		let from = move |maze: &Maze| maze.from == goal && maze.at != 0;
+		let into = move |_: &Maze, event: &usize, after: &Maze| {
+			after.panics(Fault::InGoal);
+			after.at == goal && event % 2 == 1
+		};
+		[
+			caught(|| checked($checker.check())),
+			caught(|| {
+				checked(
+					$checker
+						.cover("at", at)
+						.cover_step("into", into)
+						.cover_step("any", |_, _, _| true)
+						.check(),
+				)
+			}),
+			caught(|| checked($checker.cover("at", at).cover_quiet("quiet", |_| true).check())),
+			caught(|| found($checker.find(at))),
+			caught(|| found($checker.find(from))),
+			caught(|| found($checker.find_quiet(|_| true))),
+			caught(|| found($checker.find_step(into))),
+		]
+	}};
+}
+
+fn random(mut seed: u64) -> impl FnMut(u64) -> u64 {
+	move |bound| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		(seed >> 11) % bound
+	}
+}
+
+fn maze(next: &mut impl FnMut(u64) -> u64, nodes: u64, degree: u64, faults: u64) -> Maze {
+	let edges = (0..nodes)
+		.map(|_| {
+			(0..next(degree + 1))
+				.map(|_| (next(5) > 0).then(|| next(nodes) as u32))
+				.collect()
+		})
+		.collect();
+	let faults = (0..faults)
+		.map(|_| (FAULTS[next(FAULTS.len() as u64) as usize], next(nodes) as u32))
+		.collect();
+	Maze {
+		at: 0,
+		from: 0,
+		spec: Arc::new(Spec { edges, faults }),
+	}
+}
+
+/// Random graphs that break rules and panic, several at once and often in one level, under
+/// random bounds: on 1 to 8 threads every search ends as on one, by the same verdict, bound,
+/// counts, witnesses, or panic, naming the same events.
+#[test]
+fn every_end_is_one_threads() {
+	let rounds = if cfg!(miri) { 4 } else { 1_500 };
+	let mut seen = HashMap::<String, usize>::new();
+	let mut next = random(0x9e37_79b9_7f4a_7c15);
+	for round in 0..rounds {
+		let nodes = 1 + next(40);
+		let faults = next(6);
+		let init = maze(&mut next, nodes, 5, faults);
+		let states = (next(3) == 0).then(|| next(nodes + 1) as usize);
+		let depth = (next(3) == 0).then(|| next(6) as usize);
+		let goal = next(nodes) as u32;
+		let exact = next(2) == 0;
+		let one = || -> Checker<'_, Maze> {
+			let mut one = checker(init.clone());
+			one.fingerprint = !exact;
+			(one.bounds.states, one.bounds.depth) = (states, depth);
+			one
+		};
+		let key = |maze: &Maze| {
+			maze.panics(Fault::InKey);
+			maze.at
+		};
+		let threads = 1 + round % 8;
+		let (expected, got) = if next(2) == 0 {
+			(searches!(one(), goal), searches!(spread(one(), threads), goal))
+		} else {
+			(
+				searches!(one().canonical(key), goal),
+				searches!(spread(one().canonical(key), threads), goal),
+			)
+		};
+		assert_eq!(
+			got, expected,
+			"{threads} threads, goal {goal}, {states:?} {depth:?}, {:?}",
+			init.spec
+		);
+		for end in &expected {
+			let kind: Vec<_> = end.split([' ', '(']).take(3).collect();
+			let kind = if kind[0] == "panic" {
+				kind.join(" ")
+			} else {
+				kind[0].to_string()
+			};
+			*seen.entry(kind).or_default() += 1;
+		}
+	}
+	if cfg!(miri) {
+		return;
+	}
+	for kind in [
+		"pass",
+		"uncovered",
+		"invariant",
+		"transition",
+		"quiet",
+		"States",
+		"Depth",
+		"found",
+		"none",
+		"panic klaw: `invariant`",
+		"panic klaw: `transition`",
+		"panic klaw: `quiet`",
+		"panic klaw: `events`",
+		"panic klaw: `step`",
+		"panic klaw: a",
+		"panic klaw: the",
+	] {
+		assert!(seen.get(kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
+	}
+}
+
+/// One thread asks a goal nothing once it holds, so it passes though the goal would panic on a
+/// later state of the level, whichever of the two several threads ask first.
+#[test]
+fn a_goal_reached_first_hides_its_later_panic() {
+	let fan = |faults| Maze {
+		at: 0,
+		from: 0,
+		spec: Arc::new(Spec {
+			edges: [vec![(1..64).map(Some).collect::<Vec<_>>()], vec![vec![None]; 63]].concat(),
+			faults,
+		}),
+	};
+	let two = |maze: &Maze| {
+		maze.panics(Fault::InGoal);
+		maze.at == 2
+	};
+	for round in 0..200 {
+		let threads = 2 + round % 7;
+		let late = spread(checker(fan(vec![(Fault::InGoal, 3), (Fault::InGoal, 63)])), threads);
+		let report = late.cover("two", two).check().unwrap();
+		assert_eq!(
+			(report.stats.distinct, report.witness("two").unwrap().events.len()),
+			(64, 1)
+		);
+		let early = spread(checker(fan(vec![(Fault::InGoal, 1)])), threads);
+		assert_eq!(
+			caught(|| checked(early.cover("two", two).check())),
+			"panic klaw: a goal panicked after events [0]: InGoal 1"
+		);
+	}
+}
+
+/// Levels wide enough to fill bins and share out new states, stopped partway by a bound, a goal,
+/// or a rule.
+#[test]
+fn wide_levels_keep_one_threads_order() {
+	let mut next = random(0x6a09_e667_f3bc_c908);
+	for (nodes, degree) in [(3_000, 6), (20_000, 12)] {
+		let nodes = if cfg!(miri) { 200 } else { nodes };
+		let mut init = maze(&mut next, nodes, degree, 0);
+		// The first edges keep most of the graph in reach.
+		let spec = Arc::get_mut(&mut init.spec).unwrap();
+		spec.edges[0] = (1..=degree).map(|to| Some(to as u32)).collect();
+		let goal = next(nodes) as u32;
+		for fault in [
+			None,
+			Some(Fault::Invariant),
+			Some(Fault::Quiet),
+			Some(Fault::InInvariant),
+		] {
+			let faults = fault.into_iter().flat_map(|fault| (0..3).map(move |_| fault));
+			let faults = faults
+				.map(|fault| (fault, nodes as u32 / 2 + next(nodes / 2) as u32))
+				.collect();
+			Arc::get_mut(&mut init.spec).unwrap().faults = faults;
+			for states in [None, Some(nodes as usize / 3)] {
+				let one = || -> Checker<'_, Maze> {
+					let mut one = checker(init.clone());
+					one.bounds.states = states;
+					one
+				};
+				let expected = searches!(one(), goal);
+				for threads in [1, 2, 7, 16] {
+					let got = searches!(spread(one(), threads), goal);
+					assert!(
+						got == expected,
+						"{nodes} nodes, {threads} threads, {fault:?}, {states:?}"
+					);
+				}
+			}
+		}
+	}
+}
+
+/// A search past the state bound reports one thread's counts, its longest queue included.
+#[test]
+fn a_search_counts_the_queue_as_one_thread_does() {
+	fn same(result: Result<Option<Trace<impl Machine>>, Box<Exceeded<Trace<impl Machine>>>>) -> impl Debug + PartialEq {
+		let Err(exceeded) = result else {
+			panic!("within the bound");
+		};
+		(exceeded.stats, exceeded.levels)
+	}
+	let mut next = random(7);
+	let init = maze(&mut next, 500, 8, 0);
+	for states in [1, 2, 50, 300] {
+		let expected = same(checker(init.clone()).max_states(states).find(|_| false));
+		for threads in [1, 2, 8] {
+			let many = spread(checker(init.clone()).max_states(states), threads);
+			assert_eq!(same(many.find(|_| false)), expected);
+		}
+	}
+}

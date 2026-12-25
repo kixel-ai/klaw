@@ -169,7 +169,8 @@ This section measures the first parallel search, whose locked shards
 one visited set split into 1,024 shards, each behind its own lock. One thread moves its states
 into the same sharded set once it holds 16,384, then inserts without locking. A shard grows on its own, so a growing set holds two copies of one
 shard rather than of the whole table, which is what cut one thread's peak memory below. A search
-that stops searches again on one thread, as one-thread `check` does, for the trace.
+that stopped searched again on one thread, as one-thread `check` does, for the trace, which now
+[runs on them all](#traces-on-several-threads).
 
 Medians of three runs per mode on one Windows 11 host with an Intel Core Ultra 7 260K (20 cores),
 shared with other work, before and after, in 128-bit / exact order. Every run passed with the
@@ -260,6 +261,35 @@ fast with cores to spare, but held to 4 cores it took 2.2 and 5.1 seconds for th
 Bins and each thread's allocator arena cost memory where states are large and threads many. The
 alternating bit peaked at 282 MB, up from 211, on 32 threads in exact matching and at 345, up from
 224, on 64. Four groups peaked at most 11% higher.
+
+## Traces on several threads
+
+A search on several threads that needed a trace used to search again on one: a `check` that stopped,
+a `find` that met its goal, and a covered `check` whose witness was read. Now that search runs on
+the threads too, keeping each state's way in and numbering each level's states as one thread would,
+and `find` keeps them as it goes, so it searches once.
+
+Median milliseconds before / after on 8 threads, over 5 alternating runs of each build, on Linux
+aarch64 with 64 Neoverse-V3 cores shared with other work at a load average of 20 to 60. Before is
+klaw at `8281c1b`. `cover` covers the quiet state and reads its witness, `find` finds it, `bounded`
+is a `check` allowed one state too few, and `exhaust` finds what no state is. See each run in
+[traces.csv](traces.csv).
+
+| Workload | Matching | `cover` | `find` | `bounded` | `exhaust` | `check` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Grid 100³ | Exact | 243 / 127 | 225 / 70 | 224 / 115 | 48 / 70 | 49 / 47 |
+| SendCreditStreams | Exact | 209 / 67 | 205 / 35 | 239 / 72 | 29 / 37 | 33 / 33 |
+| Alternating bit | Exact | | | 3,212 / 1,666 | 751 / 970 | 749 / 716 |
+| Alternating bit | 128-bit | | | 2,212 / 899 | 324 / 582 | 326 / 319 |
+
+A `find` that meets no goal is the one that slows, by 1.3 to 1.8 times, and it peaks 9% to 73%
+higher: it keeps ways in nothing reads. On one thread, a covered `check` that reads its witness did
+not change.
+
+The threads wait for each other up to three times a level, rather than once, so a host with fewer
+free cores than threads gains less. Held to 4 cores by `taskset`, 8 threads took a median 1.9 times
+less time on `bounded` SendCreditStreams and 1.4 times less on the alternating bit (128-bit), but
+1.1 times more on Grid 100³, whose 298 levels are narrow and steps nearly free.
 
 ## Compact liveness
 
@@ -398,7 +428,8 @@ The runner builds one release binary against this checkout's klaw, in
 `.tmp/klaw-state-matching`, after pulling the pinned upstream models. It runs each sample in a
 fresh process and rotates the leading mode across sequential repeats. `--case` selects an
 individual workload, `--runs` changes the repeat count, `--matching` selects one mode, and
-`--checker` selects `check`, `live`, or `threads-N`, by default `check` and `live`. `--base REF`
+`--checker` selects `check`, `live`, `threads-N`, or a search that builds a trace, `cover`, `find`,
+`exhaust`, or `bounded`, each with `-N` for threads, by default `check` and `live`. `--base REF`
 alternates each sample with a build of klaw at `REF`. The `grid-*` cases, in [grid.rs](grid.rs),
 step three counters, so nearly all their time is the search's own; they run only when named.
 

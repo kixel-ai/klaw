@@ -101,6 +101,12 @@ pub(crate) trait Matching<M>: Sized {
 	/// of the bits a shard places it by.
 	fn shard(probe: Self::Probe) -> u64;
 
+	/// Whether two states match, given the probe of each.
+	fn same(a: (&M, Self::Probe), b: (&M, Self::Probe)) -> bool;
+
+	/// A hash of what a probe is of, for a table that keeps the probes.
+	fn hash(probe: Self::Probe) -> u64;
+
 	/// Move every state of `small` into `shards`, which are empty.
 	fn split(small: Self::Small, shards: &mut Shards<Self::Shard>);
 
@@ -152,6 +158,14 @@ impl<M: Hash> Matching<M> for Wide {
 		for probe in small.0 {
 			shards.shard_mut::<M, Self>(probe).insert(probe);
 		}
+	}
+
+	fn same((_, a): (&M, [u64; 2]), (_, b): (&M, [u64; 2])) -> bool {
+		a == b
+	}
+
+	fn hash(probe: [u64; 2]) -> u64 {
+		probe[0]
 	}
 
 	fn insert(tables: &mut Tables<Small, Fingerprints>, _: &M, probe: [u64; 2]) -> bool {
@@ -252,6 +266,14 @@ impl<M: Clone + Eq + Hash> Matching<M> for Exact {
 	fn shard(probe: u64) -> u64 {
 		// A table reads the low half alone, and the shard bits 47 to 56.
 		probe << 7
+	}
+
+	fn same((a, a_probe): (&M, u64), (b, b_probe): (&M, u64)) -> bool {
+		a_probe == b_probe && a == b
+	}
+
+	fn hash(probe: u64) -> u64 {
+		probe
 	}
 
 	fn split(small: Dense<M>, shards: &mut Shards<Dense<M>>) {

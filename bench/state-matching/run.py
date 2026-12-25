@@ -28,6 +28,8 @@ CASES = {
 GRIDS = {"grid-wide": 8_000_000, "grid-deep": 240_000}
 STRATEGIES = ("128", "exact")
 CHECKERS = ("check", "live")
+# Searches that build a trace, or keep what one needs; `-N` runs them on N threads.
+TRACED = re.compile(r"(cover|find|exhaust|bounded)(-[1-9][0-9]*)?")
 
 
 def command(*args, cwd, **kwargs):
@@ -133,10 +135,15 @@ def build(work, klaw):
 
 
 def measure(binary, case, checker, strategy):
-	result = command(binary, case, checker, strategy, cwd=binary.parent, stdout=subprocess.PIPE, text=True)
+	states = (CASES | GRIDS)[case]
+	extra = () if states is None else (str(states),)
+	result = command(binary, case, checker, strategy, *extra, cwd=binary.parent, stdout=subprocess.PIPE, text=True)
 	verdict, states, steps, inline_bytes, seconds, peak_bytes = result.stdout.strip().split(",")
 	states, steps, inline_bytes, peak_bytes = map(int, (states, steps, inline_bytes, peak_bytes))
 	seconds = float(seconds)
+	if TRACED.fullmatch(checker):
+		# `steps` is the trace's length, which must agree between builds.
+		return verdict, states, steps, inline_bytes, seconds, 0, peak_bytes, 0
 	if verdict != "pass" or states <= 0 or seconds <= 0 or peak_bytes <= 0:
 		raise ValueError(f"invalid measurement for {case}/{checker}/{strategy}")
 	if case == "spans" and steps != states - 1:
@@ -150,14 +157,14 @@ def main():
 	parser.add_argument("--case", choices=CASES | GRIDS, action="append")
 	parser.add_argument("--matching", choices=STRATEGIES, action="append", help="default: both")
 	parser.add_argument("--base", metavar="REF", help="alternate with a build of klaw at REF, as `before` and `after`")
-	parser.add_argument("--checker", action="append", help="check, live, or threads-N (default: check and live)")
+	parser.add_argument("--checker", action="append", help="check, live, threads-N, or cover, find, exhaust or bounded, each with -N for threads (default: check and live)")
 	args = parser.parse_args()
 	if args.runs < 1:
 		parser.error("--runs must be positive")
 	checkers = args.checker or CHECKERS
 	strategies = tuple(args.matching or STRATEGIES)
 	for checker in checkers:
-		if checker not in CHECKERS and not re.fullmatch(r"threads-[1-9][0-9]*", checker):
+		if checker not in CHECKERS and not TRACED.fullmatch(checker) and not re.fullmatch(r"threads-[1-9][0-9]*", checker):
 			parser.error(f"unknown checker {checker}")
 	if sys.platform not in ("linux", "win32"):
 		parser.error("peak RSS measurement is supported on Linux and Windows")
@@ -174,7 +181,7 @@ def main():
 		"seconds", "states_per_second", "peak_rss_bytes", "peak_bytes_per_state",
 	))
 	for case in args.case or CASES:
-		expected = None
+		expected = {}
 		for run in range(args.runs):
 			# Rotate which strategy goes first, with one process running at a time.
 			order = strategies[run % len(strategies):] + strategies[:run % len(strategies)]
@@ -183,9 +190,10 @@ def main():
 					for name, binary in binaries.items():
 						row = measure(binary, case, checker, strategy)
 						counts = row[:3]
-						if expected is None:
-							expected = counts
-						if counts != expected or (CASES | GRIDS)[case] not in (None, row[1]):
+						traced = TRACED.fullmatch(checker)
+						# A trace's length is one thread's, on however many.
+						kind = traced and traced[1]
+						if counts != expected.setdefault(kind, counts) or not traced and (CASES | GRIDS)[case] not in (None, row[1]):
 							raise ValueError(f"{case}/{checker}/{strategy}: unexpected verdict or counts {counts}")
 						writer.writerow((*((name,) if args.base else ()), case, checker, strategy, run + 1, *row))
 						sys.stdout.flush()

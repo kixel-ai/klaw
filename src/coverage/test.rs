@@ -112,9 +112,9 @@ fn searches_once_until_a_witness_is_read() {
 			.cover("ten", |r| r.at == 10)
 			.cover_step("reset", |before, event, _| before.at == 20 && *event == Move::Reset)
 	};
-	for run in [&(|| one().check().unwrap()) as &dyn Fn() -> _, &|| {
-		many().check().unwrap()
-	}] {
+	// Threads offer the events of the state they stop at once more, to name the last.
+	let runs: [(&dyn Fn() -> _, _); 2] = [(&|| one().check().unwrap(), 0), (&|| many().check().unwrap(), 1)];
+	for (run, again) in runs {
 		let report = run();
 		assert_eq!(calls.take(), once);
 		assert_eq!(
@@ -135,8 +135,9 @@ fn searches_once_until_a_witness_is_read() {
 		assert_eq!(calls.take(), (0, 0));
 
 		assert_eq!(report.witness("ten").unwrap().events, [Move::Next; 10]);
-		// Through both steps out of the 21st state, then along each witness.
-		assert_eq!(calls.take(), (21 + 10 + 20, 42 + 10 + 20));
+		// Through both steps out of the 21st state, then along each witness, one more to ask the
+		// first's goal where it ends, and through the 21st's again to find the second's last.
+		assert_eq!(calls.take(), (21 + 10 + 1 + 21 + again, 42 + 10 + 1 + 22));
 		let reset = report.witness("reset").unwrap();
 		assert_eq!((reset.events.len(), reset.events[20]), (21, Move::Reset));
 		assert_eq!(report.witnesses().len(), 2);
@@ -333,4 +334,65 @@ fn a_replay_that_disagrees_panics() {
 		message.contains("coverage changed for \"fickle\" during replay"),
 		"{message}"
 	);
+}
+
+/// Events offered in another order each time leave a recorded path leading elsewhere, which is
+/// not returned as a witness.
+#[test]
+fn a_replay_that_strays_panics() {
+	/// Steps from 0 to 1 or 2, offered in turn first.
+	#[derive(Clone, Debug)]
+	struct Swapped {
+		at: u8,
+		asked: Arc<AtomicUsize>,
+	}
+
+	impl PartialEq for Swapped {
+		fn eq(&self, other: &Self) -> bool {
+			self.at == other.at
+		}
+	}
+
+	impl Eq for Swapped {}
+
+	impl Hash for Swapped {
+		fn hash<H: Hasher>(&self, hasher: &mut H) {
+			self.at.hash(hasher);
+		}
+	}
+
+	impl Machine for Swapped {
+		type Event = u8;
+
+		fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().at = to;
+			Ok(())
+		}
+
+		fn events(&self, out: &mut Vec<u8>) {
+			if self.at == 0 {
+				let swap = self.asked.fetch_add(1, Ordering::Relaxed) % 2 == 1;
+				out.extend(if swap { [2, 1] } else { [1, 2] });
+			}
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let init = || Swapped {
+		at: 0,
+		asked: Arc::default(),
+	};
+	let two = |s: &Swapped| s.at == 2;
+	for report in [
+		checker(init()).cover("two", two).check().unwrap(),
+		checker(init()).cover_quiet("two", two).check().unwrap(),
+		spread(checker(init()), 3).cover("two", two).check().unwrap(),
+		spread(checker(init()), 3).cover_quiet("two", two).check().unwrap(),
+	] {
+		let message = message(|| report.witness("two").map(|trace| trace.events.clone()));
+		assert!(message.contains("coverage changed for \"two\""), "{message}");
+	}
 }

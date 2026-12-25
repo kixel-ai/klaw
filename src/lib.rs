@@ -177,7 +177,7 @@ use std::panic::AssertUnwindSafe;
 use coverage::{Goals, Local, Offer, Shared, quiet, state, step};
 use hash::Engine;
 use matching::{Canonical, Matching, Visited, Wide, matching};
-use parallel::{Pass, Stop};
+use parallel::Pass;
 use step::Taken;
 
 /// A pure state machine, a value advanced one event at a time, with the environment offering its
@@ -1099,9 +1099,11 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	///
 	/// The search expands each level of states on every thread at once, then the next. It
 	/// visits the same states and reports the same verdict, trace, and counts as one thread
-	/// does, except that a passing search's [`Stats::queue`] counts the largest level. Like a
-	/// [`check`](Checker::check) that stops, it keeps no way into any state, and once it stops
-	/// it searches again to there on one thread to build the trace. The machine must be
+	/// does, except that a passing search's [`Stats::queue`] counts the largest level. A
+	/// [`check`](Checker::check) keeps no way into any state, and once it stops it searches again
+	/// to there, on these threads, to build the trace, as does reading a [`Report`]'s witnesses. A
+	/// [`find`](Checker::find) keeps them as it goes, so it never searches twice. Where the model
+	/// panics, one thread searches that level again to name the events. The machine must be
 	/// `Send + Sync`, a [`find`](Checker::find) or [`cover`](Checker::cover) goal and a
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) closure `Sync`, and its keys
 	/// `Send`. The threads get Rust's default
@@ -1263,17 +1265,15 @@ where
 	C: Canonical<M> + Sync,
 	C::Key: Send,
 {
-	fn safety(&self, observe: impl Fn(&Offer<'_, M>, usize) + Sync) -> Result<Stats, Error<Trace<M>>> {
+	fn safety(&self, observe: impl Fn(&Offer<'_, M>, usize, Option<u32>) + Sync) -> Result<Stats, Error<Trace<M>>> {
 		matching!(self.fingerprint, K => self.run(Check).check_parallel::<K>(self.searches, observe))
 	}
 
-	/// As [`find`](Checker::find) on one thread, on the [threads](Checker::threads) set. A
-	/// goal that holds is asked again by the search on one thread, so it must answer the same
-	/// each time.
+	/// As [`find`](Checker::find) on one thread, on the [threads](Checker::threads) set.
 	///
 	/// # Panics
 	///
-	/// As on one thread, and as [`check`](Checker::check) on several.
+	/// As on one thread.
 	pub fn find(self, goal: impl Fn(&M) -> bool + Sync) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
 		self.seek(state(goal))
 	}
@@ -1294,14 +1294,18 @@ where
 	fn seek(self, goal: impl Fn(&Offer<'_, M>) -> bool + Sync) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
 		self.goalless();
 		self.validate(false, &[("find", Box::new(&goal))], None);
-		matching!(self.fingerprint, K => self.run(Find).find_parallel::<K>(self.searches, goal))
+		let mut nodes = Vec::new();
+		let run = self.run(Find);
+		let goal = |offer: &Offer<'_, M>, _, _| goal(offer);
+		let found = matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, &mut nodes));
+		run.witness(&nodes, found)
 	}
 }
 
 /// What a search is for, which decides whether rules are checked and what stops it early.
 trait Mode: Copy {
 	/// What stopped the search at a state.
-	type Hit: Copy + PartialEq + fmt::Debug;
+	type Hit: Copy + PartialEq + fmt::Debug + Send;
 
 	/// What a rule stops the search with, if checked and broken.
 	fn rule(self, rule: impl FnOnce() -> Result<(), &'static str>) -> Option<Self::Hit>;
@@ -1448,60 +1452,64 @@ where
 	C: Canonical<M> + Sync,
 	C::Key: Send,
 {
-	/// Search on several threads keeping no way into any state, then, if that stops, on one
-	/// thread keeping them up to where it stopped.
+	/// Search keeping no way into any state, then, if that stops, again keeping them, to where
+	/// one thread reaches the verdict. `observe` is given each state or step offered, the events
+	/// to there, and in the second the index of the state it is in or leaves.
 	fn check_parallel<K>(
 		self,
 		workers: Parallel,
-		observe: impl Fn(&Offer<'_, M>, usize) + Sync,
+		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>) + Sync,
 	) -> Result<Stats, Error<Trace<M>>>
 	where
 		K: Matching<C::Key>,
 		K::Small: Send,
 		K::Shard: Send,
 	{
-		let goal = |offer: &Offer<'_, M>, depth| {
-			observe(offer, depth);
-			false
-		};
-		let stop = match self.pass::<K>(workers, &goal) {
+		let stop = match self.pass::<K>(workers, &|offer, depth| observe(offer, depth, None)) {
 			Pass::Done(stats) => return Ok(stats),
 			Pass::Stopped(stop) => stop,
 		};
-		// Observe again only to name the events where an observer, such as a coverage goal, panicked.
-		let panicked = stop.panic.is_some();
+		// Observe again, as one thread may reach an observer's panic before the verdict.
+		let goal = |offer: &Offer<'_, M>, depth, index| {
+			observe(offer, depth, Some(index));
+			false
+		};
 		let mut nodes = Vec::new();
-		let replay = self.replay::<K>(stop, |offer, depth| panicked && goal(offer, depth), &mut nodes);
+		// One thread reaches it by the level after the one that stopped: past the state bound, it
+		// still expands the states it admitted, a level deeper, for their quiet rule.
+		let run = match stop.observing {
+			// One thread may not have observed there, and so go on.
+			true => self,
+			false => self.until(ReplayLimit::Verdict(stop.level + 1)),
+		};
+		let replay = run.record::<K>(workers, &goal, &mut nodes);
+		if let Search::Done(stats) = replay {
+			if stop.observing {
+				return Ok(stats);
+			}
+			if let Some(panic) = stop.panic {
+				std::panic::resume_unwind(panic);
+			}
+			panic!(
+				"a second search found no verdict where the first stopped: `events` or `step` is not \
+				 deterministic, `Hash` skips a field `Eq` compares under `fingerprint`, or states \
+				 sharing a key behave differently"
+			);
+		}
 		self.verdict(&nodes, replay)
 	}
 }
 
-impl<M, C> Run<'_, M, C, Find>
-where
-	M: Machine + Send + Sync,
-	C: Canonical<M> + Sync,
-	C::Key: Send,
-{
-	/// As [`check_parallel`](Run::check_parallel), for a goal rather than the rules.
-	fn find_parallel<K>(
-		self,
-		workers: Parallel,
-		goal: impl Fn(&Offer<'_, M>) -> bool + Sync,
-	) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>>
-	where
-		K: Matching<C::Key>,
-		K::Small: Send,
-		K::Shard: Send,
-	{
-		let goal = |offer: &Offer<'_, M>, _| goal(offer);
-		let stop = match self.pass::<K>(workers, &goal) {
-			Pass::Done(_) => return Ok(None),
-			Pass::Stopped(stop) => stop,
-		};
-		let mut nodes = Vec::new();
-		let replay = self.replay::<K>(stop, goal, &mut nodes);
-		self.witness(&nodes, replay)
-	}
+/// A level about to be expanded, every state above it checked without a verdict.
+struct Level<M: Machine> {
+	/// Its states, whose indices run up to the count of those distinct.
+	queue: VecDeque<M>,
+	/// The counts so far, its states among the distinct.
+	stats: Stats,
+	/// The states admitted at each depth, through this one.
+	levels: Vec<usize>,
+	/// The first bound passed, the depth of the level that passed it, and the step past it.
+	passed: Option<(Bound, usize, End<M>)>,
 }
 
 /// How a search ended, at the state its trace ends at.
@@ -1665,6 +1673,15 @@ enum What {
 }
 
 impl What {
+	/// What a search keyed by `C` evaluates to match a state.
+	fn keying<M, C: Canonical<M>>() -> Self {
+		if C::REDUCED && C::BISIMILAR {
+			Self::Quotient
+		} else {
+			Self::Canonical
+		}
+	}
+
 	fn name(self) -> &'static str {
 		match self {
 			Self::Invariant => "`invariant`",
@@ -1682,36 +1699,6 @@ impl What {
 }
 
 impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
-	/// Search on one thread for the verdict where a search on several stopped, keeping each
-	/// state's way in in `nodes`; if it reaches none, panic as a thread of the first search did.
-	///
-	/// One thread reaches it by the level after the one that stopped: a step out of that level past
-	/// the state bound may follow other admitted states than on several threads, and one thread then
-	/// still expands the states it admitted, a level deeper, for their quiet rule and the goal.
-	fn replay<K: Matching<C::Key>>(
-		self,
-		stop: Stop,
-		goal: impl Fn(&Offer<'_, M>, usize) -> bool,
-		nodes: &mut Vec<Node>,
-	) -> Search<M, D::Hit> {
-		let replay = self.until(ReplayLimit::Verdict(stop.level + 1)).search(
-			|offer, depth, _| goal(offer, depth),
-			&mut Visited::<C::Key, K>::default(),
-			nodes,
-		);
-		if let Search::Done(_) = replay {
-			if let Some(panic) = stop.panic {
-				std::panic::resume_unwind(panic);
-			}
-			panic!(
-				"a search on one thread found no verdict where the one on several stopped: `events`, \
-				 `step`, or the goal is not deterministic, `Hash` skips a field `Eq` compares under \
-				 `fingerprint`, or states sharing a key behave differently"
-			);
-		}
-		replay
-	}
-
 	/// Visit every reachable state until the [`Mode`] stops the search, matching states by
 	/// their canonical keys, and keeping each state's way in in `tree`. `goal` is given each state
 	/// or step offered, the events to there, and the index of the state it is in or leaves.
@@ -1723,88 +1710,108 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		record: &mut impl Record<M, C::Key, K>,
 		tree: &mut impl Tree,
 	) -> Search<M, D::Hit> {
+		self.blame(tree, |tree, at| match self.start(record, tree, at) {
+			Ok(level) => self.explore(level, goal, record, tree, at),
+			Err(search) => search,
+		})
+	}
+
+	/// Run `search`, which records in an [`At`] what it evaluates, naming the events to there if
+	/// it panics and `tree` keeps them.
+	fn blame<T, W: Tree>(self, tree: &mut W, search: impl FnOnce(&mut W, &At) -> T) -> T {
 		let at = At {
 			what: Cell::new(What::Invariant),
 			index: Cell::new(0),
 			event: Cell::new(None),
 		};
 		// The search is abandoned once the model panics, so nothing half-updated is observed.
-		let explore = AssertUnwindSafe(|| self.explore(goal, record, tree, &at));
-		match std::panic::catch_unwind(explore) {
-			Ok(search) => search,
+		match std::panic::catch_unwind(AssertUnwindSafe(|| search(tree, &at))) {
+			Ok(result) => result,
 			Err(payload) => tree.blame(self.init, &at, payload),
 		}
 	}
 
-	/// As [`search`](Run::search), recording in `at` what it evaluates.
+	/// Visit the initial state, or `Err` of the verdict if it needs no expanding.
+	fn start<K: Matching<C::Key>>(
+		self,
+		record: &mut impl Record<M, C::Key, K>,
+		tree: &mut impl Tree,
+		at: &At,
+	) -> Result<Level<M>, Search<M, D::Hit>> {
+		let Self { init, bounds, .. } = self;
+		let root = || End {
+			index: 0,
+			state: init.clone(),
+			last: None,
+		};
+		// The initial state is past this bound, so none of its rules or goals are checked.
+		if let Some(bound) = bounds.full(0) {
+			let empty = Stats {
+				distinct: 0,
+				queue: 0,
+				..Stats::START
+			};
+			return Err(Search::Exceeded(bound, empty, vec![0], root()));
+		}
+		if let Some(hit) = self.mode.rule(|| init.invariant()) {
+			return Err(Search::Hit(hit, Stats::START, root()));
+		}
+		at.what.set(What::keying::<M, C>());
+		let key = self.canonical.key(init);
+		let _ = record.visit(&key, K::probe(Engine::detect(), &key), 0);
+		tree.add(0, 0);
+		Ok(Level {
+			queue: VecDeque::from([init.clone()]),
+			stats: Stats::START,
+			levels: vec![1],
+			passed: None,
+		})
+	}
+
+	/// Search on from a whole `level`, recording in `at` what it evaluates.
 	fn explore<K: Matching<C::Key>>(
 		self,
+		level: Level<M>,
 		mut goal: impl FnMut(&Offer<'_, M>, usize, u32) -> bool,
 		record: &mut impl Record<M, C::Key, K>,
 		tree: &mut impl Tree,
 		at: &At,
 	) -> Search<M, D::Hit> {
 		let Self {
-			init,
 			bounds,
 			canonical,
 			mode,
+			..
 		} = self;
 		let mark = |what| at.what.set(what);
 		let mut ask = |offer: &Offer<'_, M>, depth, index| {
 			mark(What::Goal);
 			goal(offer, depth, index)
 		};
-		let keying = if C::REDUCED && C::BISIMILAR {
-			What::Quotient
-		} else {
-			What::Canonical
-		};
-		// The states to expand, whose indices run on from the last one expanded: only a state that
-		// breaks an invariant is left out, and nothing is admitted after it.
-		let mut queue: VecDeque<M> = VecDeque::new();
-		let mut stats = Stats::START;
-		let root = || End {
-			index: 0,
-			state: init.clone(),
-			last: None,
-		};
-
-		// The initial state is past this bound, so none of its rules or goals are checked.
-		if let Some(bound) = bounds.full(0) {
-			let empty = Stats {
-				distinct: 0,
-				queue: 0,
-				..stats
-			};
-			return Search::Exceeded(bound, empty, vec![0], root());
-		}
-		if let Some(hit) = mode.rule(|| init.invariant()) {
-			return Search::Hit(hit, stats, root());
-		}
-		mark(keying);
-		let key = canonical.key(init);
+		let keying = What::keying::<M, C>();
 		let engine = Engine::detect();
-		let _ = record.visit(&key, K::probe(engine, &key), 0);
-		tree.add(0, 0);
-		queue.push_back(init.clone());
-
+		let Level {
+			mut queue,
+			mut stats,
+			// The states admitted at each depth up to the one being expanded, each counted once its
+			// level's first state is expanded, so every state of the level above was.
+			mut levels,
+			// The first bound passed and the depth of the level that passed it, reported once every
+			// admitted state is checked without a verdict. A step out of a deeper level breaking a
+			// rule is ignored, since a state left out may break one with a shorter trace.
+			mut passed,
+		} = level;
 		let mut events = Vec::new();
 		// What a step builds its next state in, taken once that state is admitted.
 		let mut spare = None;
-		let mut expanded = 0;
+		// The states to expand have the indices from here on: only a state that breaks an invariant
+		// is left out, and nothing is admitted after it.
+		let mut expanded = stats.distinct - queue.len();
 		// The index of the first state a level deeper than the one being expanded.
-		let mut level_end = 1;
-		// The states admitted at each depth up to the one being expanded, each counted once its
-		// level's first state is expanded, so every state of the level above was.
-		let mut levels = vec![1];
+		let mut level_end = stats.distinct;
 		// A rule broken by a step out of this level, reported once the level's quiet states and
 		// goals, whose traces are a step shorter, are checked.
 		let mut deeper: Option<(D::Hit, End<M>)> = None;
-		// The first bound passed and the depth of the level that passed it, reported once every
-		// admitted state is checked without a verdict. A step out of a deeper level breaking a rule
-		// is ignored, since a state left out may break one with a shorter trace.
-		let mut passed: Option<(Bound, usize, End<M>)> = None;
 		while let Some(state) = queue.pop_front() {
 			// Admitting a state checked that its index fits.
 			let index = expanded as u32;
@@ -2884,8 +2891,8 @@ mod tests {
 				assert_eq!(found.events.len(), 38);
 			}
 		}
-		// The bound falls inside a level, whose states threads admit in any order; the search on
-		// one thread then decides which it admits.
+		// The bound falls inside a level, whose states the threads reach in any order, yet they
+		// admit those one thread does.
 		let bounded = checker(counters(u16::MAX)).max_states(5_000).check();
 		let Err(Error::Exceeded(expected)) = bounded else {
 			panic!("expected the state bound exceeded");
@@ -2946,17 +2953,7 @@ mod tests {
 
 	#[test]
 	fn threads_report_a_verdict_one_thread_reaches_before_a_panic() {
-		// A thread may report 1's deadlock before another expands 5, so the replay is also given
-		// a saved panic directly.
-		let stop = Stop {
-			level: 1,
-			panic: Some(Box::new("a thread's panic")),
-		};
-		let replay =
-			checker(Fan { at: 0, deadlock: true })
-				.run(Check)
-				.replay::<Wide>(stop, |_, _| false, &mut Vec::new());
-		assert!(matches!(replay, Search::Hit("Deadlock", ..)));
+		// Whichever order the threads take them in, one thread stops at 1's deadlock before 5.
 		assert_eq!(violation(fan(true).check()).rule, "Deadlock");
 	}
 

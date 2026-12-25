@@ -1,4 +1,4 @@
-//! The first pass of a safety search on several threads: level by level, each level's states
+//! The first pass of a check on several threads: level by level, each level's states
 //! expanded by every thread at once into a visited set split into a part for each.
 //!
 //! The threads are spawned once a level is first wide enough for them, and stay for the rest of
@@ -8,54 +8,69 @@
 //! level's end. New states stay with the thread that reached them for the next level, and it
 //! reuses the rest.
 //!
-//! The pass keeps no way into any state. Where it stops, the caller searches again on one
-//! thread, keeping them, so a trace and every reported count are the one-thread search's own.
+//! The pass keeps no way into any state. Where it stops, the caller [searches again](record),
+//! keeping them, so a trace and every reported count are the one-thread search's own.
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::ops::Deref;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
-use std::thread::{self, Thread};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, SHARDS, Visited, part};
 use crate::step::Taken;
-use crate::{Machine, Mode, Parallel, Run, Stats};
+use crate::{Check, Machine, Mode, Parallel, Run, Stats};
+
+mod crew;
+mod record;
+
+use crew::{Crew, Halt, Padded, lock, try_lock};
 
 /// How a pass ended.
 pub(crate) enum Pass {
-	/// Every reachable state visited, with no rule broken and no goal met.
+	/// Every reachable state visited, with no rule broken.
 	Done(Stats),
 	Stopped(Stop),
 }
 
 /// Where a pass stopped.
 pub(crate) struct Stop {
-	/// The level being expanded when a rule broke, the goal held, a step reached past a bound,
+	/// The level being expanded when a rule broke, a step reached past a bound,
 	/// or a thread panicked; 0 for the initial state.
 	pub(crate) level: usize,
 	/// The first panic of a thread, which one thread need not reach: it may stop first at a
 	/// state of the level that comes earlier in its order.
 	pub(crate) panic: Option<Panic>,
+	/// Whether the goal is what panicked.
+	pub(crate) observing: bool,
+}
+
+impl Stop {
+	fn initial(panic: Option<Panic>) -> Self {
+		Self {
+			level: 0,
+			panic,
+			observing: false,
+		}
+	}
 }
 
 /// What a thread panicked with.
 pub(crate) type Panic = Box<dyn Any + Send>;
 
-impl<M, C, D> Run<'_, M, C, D>
+impl<M, C> Run<'_, M, C, Check>
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
 	C::Key: Send,
-	D: Mode + Sync,
 {
 	/// Visit every reachable state level by level on up to the threads of `workers`, a level
 	/// getting a thread for each `spread` states, matching states by their canonical keys, until
-	/// the [`Mode`] or a bound stops the search.
-	pub(crate) fn pass<K>(self, workers: Parallel, goal: &(impl Fn(&Offer<'_, M>, usize) -> bool + Sync)) -> Pass
+	/// a broken rule or a bound stops the search.
+	pub(crate) fn pass<K>(self, workers: Parallel, goal: &(impl Fn(&Offer<'_, M>, usize) + Sync)) -> Pass
 	where
 		K: Matching<C::Key>,
 		K::Small: Send,
@@ -63,7 +78,7 @@ where
 	{
 		let Parallel { threads, spread } = workers;
 		if self.bounds.full(0).is_some() {
-			return Pass::Stopped(Stop { level: 0, panic: None });
+			return Pass::Stopped(Stop::initial(None));
 		}
 		let engine = Engine::detect();
 		let mut visited = Visited::<C::Key, K>::default();
@@ -78,12 +93,9 @@ where
 		}));
 		match admit {
 			Ok(true) => {}
-			Ok(false) => return Pass::Stopped(Stop { level: 0, panic: None }),
+			Ok(false) => return Pass::Stopped(Stop::initial(None)),
 			Err(panic) => {
-				return Pass::Stopped(Stop {
-					level: 0,
-					panic: Some(panic),
-				});
+				return Pass::Stopped(Stop::initial(Some(panic)));
 			}
 		}
 		// A part past the last shard would hold none.
@@ -96,8 +108,8 @@ where
 			level: Padded(Level::default()),
 			unclaimed: Padded(AtomicUsize::new(1)),
 			admitted: Padded(AtomicUsize::new(1)),
-			end: Padded(End::default()),
-			stop: Padded(AtomicBool::new(false)),
+			reached: Padded::default(),
+			crew: Crew::new(threads),
 			panic: Mutex::new(None),
 		};
 		*lock(&shared.stations[0].visited) = visited;
@@ -106,7 +118,7 @@ where
 		let mut stats = Stats::START;
 		let done = thread::scope(|scope| {
 			// Release the other threads however this one leaves, or the scope would wait forever.
-			let halt = Halt(&shared);
+			let halt = Halt(&shared.crew);
 			let mut handles = Vec::new();
 			let mut own = Worker::new(&shared, 0);
 			let mut parts = 1;
@@ -123,10 +135,10 @@ where
 				}
 				shared.start(stats.depth, len, active);
 				own.level();
-				if shared.stopped() {
+				if shared.crew.stopped() {
 					return false;
 				}
-				len = shared.end.reached.swap(0, Ordering::Relaxed);
+				len = shared.reached.swap(0, Ordering::Relaxed);
 				if len == 0 {
 					break;
 				}
@@ -150,9 +162,12 @@ where
 		if done {
 			return Pass::Done(stats);
 		}
+		let panic = shared.panic.into_inner().unwrap_or_else(PoisonError::into_inner);
+		let (panic, observing) = panic.unzip();
 		Pass::Stopped(Stop {
 			level: stats.depth,
-			panic: shared.panic.into_inner().unwrap_or_else(PoisonError::into_inner),
+			panic,
+			observing: observing.unwrap_or(false),
 		})
 	}
 }
@@ -177,11 +192,6 @@ const AHEAD: usize = 2;
 
 /// How many states a thread keeps to clone over.
 const SPARES: usize = 4 * BIN;
-
-/// How often a waiting thread looks for what it waits for before it parks: tens of
-/// microseconds, about what waking a parked thread costs, so a wait never costs much over twice
-/// the better choice.
-const SPINS: usize = 2_000;
 
 /// Successors to look up in one part of the visited set together.
 struct Bin<M, C: Canonical<M>, K: Matching<C::Key>> {
@@ -226,27 +236,13 @@ impl<M, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 	}
 }
 
-/// The pass must stop: a rule broke, the goal held, a step reached past a bound, or another
+/// The pass must stop: a rule broke, a step reached past a bound, or another
 /// thread stopped it.
 struct Stopped;
 
-/// A value on cache lines of its own, so writing it does not slow threads reading its
-/// neighbors. Two 64-byte lines, as some processors fetch them in pairs.
-#[repr(align(128))]
-#[derive(Default)]
-struct Padded<T>(T);
-
-impl<T> Deref for Padded<T> {
-	type Target = T;
-
-	fn deref(&self) -> &T {
-		&self.0
-	}
-}
-
 /// What every thread of a pass shares, each part they write often on cache lines of its own.
-struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, D, G> {
-	run: Run<'a, M, C, D>,
+struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, G> {
+	run: Run<'a, M, C, Check>,
 	engine: Engine,
 	goal: &'a G,
 	/// One for each thread, the calling one's first.
@@ -256,11 +252,12 @@ struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, D, G> {
 	unclaimed: Padded<AtomicUsize>,
 	/// The states marked visited, counting any past the state bound, if there is one.
 	admitted: Padded<AtomicUsize>,
-	end: Padded<End>,
-	/// Whether the pass is over, set by the thread that stops it or once every level is done.
-	stop: Padded<AtomicBool>,
-	/// The first panic of a thread.
-	panic: Mutex<Option<Panic>>,
+	/// The states of the next level, counted by each thread as it finishes.
+	reached: Padded<AtomicUsize>,
+	/// Takes a level a turn, halted by the thread that stops the pass or once every level is done.
+	crew: Crew,
+	/// The first panic of a thread, and whether the goal is what panicked.
+	panic: Mutex<Option<(Panic, bool)>>,
 }
 
 /// The level being expanded, set before any thread starts it and left alone until all are done.
@@ -272,23 +269,9 @@ struct Level {
 	active: AtomicUsize,
 }
 
-/// How far the level is from its end.
-#[derive(Default)]
-struct End {
-	/// The states of the next level, counted by each thread as it finishes.
-	reached: AtomicUsize,
-	/// The threads with nothing left to expand or look up.
-	finished: AtomicUsize,
-	/// How many levels every thread finished.
-	levels: AtomicUsize,
-}
-
 /// One thread's side of what it shares with the others.
 #[repr(align(128))]
 struct Station<M, C: Canonical<M>, K: Matching<C::Key>> {
-	/// How many levels deep the thread was last told to go: 1 for the initial state's.
-	start: AtomicUsize,
-	bell: Bell,
 	/// A part of the visited set, for any thread to use. Every probe belongs to one of the parts
 	/// of the threads expanding the level, dealt again between two.
 	visited: Padded<Mutex<Visited<C::Key, K>>>,
@@ -300,88 +283,13 @@ struct Station<M, C: Canonical<M>, K: Matching<C::Key>> {
 impl<M, C: Canonical<M>, K: Matching<C::Key>> Default for Station<M, C, K> {
 	fn default() -> Self {
 		Self {
-			start: AtomicUsize::new(0),
-			bell: Bell::default(),
 			visited: Padded::default(),
 			frontier: [Mutex::default(), Mutex::default()],
 		}
 	}
 }
 
-/// Lock `mutex`, though a thread panicked holding it: the pass then stops, reading nothing more.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-	mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// As [`lock`], or `None` if another thread holds it.
-fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-	match mutex.try_lock() {
-		Ok(guard) => Some(guard),
-		Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-		Err(TryLockError::WouldBlock) => None,
-	}
-}
-
-/// Wakes one thread, which spins a while before it parks.
-#[derive(Default)]
-struct Bell {
-	parked: AtomicBool,
-	/// The thread that waits, set before it first parks.
-	thread: OnceLock<Thread>,
-}
-
-impl Bell {
-	/// Wait until `ready`, which whoever makes it so must [`ring`](Bell::ring) after.
-	fn wait(&self, ready: impl Fn() -> bool) {
-		for _ in 0..SPINS {
-			if ready() {
-				return;
-			}
-			std::hint::spin_loop();
-		}
-		self.thread.get_or_init(thread::current);
-		self.parked.store(true, Ordering::Release);
-		loop {
-			// Paired with the fence in `ring`: either this sees what made it ready, or the
-			// ringer sees it parked.
-			fence(Ordering::SeqCst);
-			if ready() {
-				break;
-			}
-			thread::park();
-		}
-		self.parked.store(false, Ordering::Relaxed);
-	}
-
-	fn ring(&self) {
-		fence(Ordering::SeqCst);
-		if self.parked.load(Ordering::Acquire) {
-			self.thread.get().expect("set before parking").unpark();
-		}
-	}
-}
-
-/// Ends the pass when dropped, releasing every waiting thread.
-struct Halt<'s, 'a, M, C: Canonical<M>, K: Matching<C::Key>, D, G>(&'s Shared<'a, M, C, K, D, G>);
-
-impl<M, C: Canonical<M>, K: Matching<C::Key>, D, G> Drop for Halt<'_, '_, M, C, K, D, G> {
-	fn drop(&mut self) {
-		self.0.halt();
-	}
-}
-
-impl<M, C: Canonical<M>, K: Matching<C::Key>, D, G> Shared<'_, M, C, K, D, G> {
-	fn halt(&self) {
-		self.stop.store(true, Ordering::Release);
-		for station in &self.stations {
-			station.bell.ring();
-		}
-	}
-
-	fn stopped(&self) -> bool {
-		self.stop.load(Ordering::Acquire)
-	}
-
+impl<M, C: Canonical<M>, K: Matching<C::Key>, G> Shared<'_, M, C, K, G> {
 	/// Split the visited set, in `from` parts, into `to`, between two levels.
 	fn deal(&self, from: usize, to: usize) {
 		let whole = Visited::join(
@@ -399,10 +307,7 @@ impl<M, C: Canonical<M>, K: Matching<C::Key>, D, G> Shared<'_, M, C, K, D, G> {
 		self.level.depth.store(depth, Ordering::Relaxed);
 		self.level.len.store(len, Ordering::Relaxed);
 		self.level.active.store(active, Ordering::Relaxed);
-		for station in &self.stations[1..active] {
-			station.start.store(depth + 1, Ordering::Release);
-			station.bell.ring();
-		}
+		self.crew.start(active);
 	}
 }
 
@@ -414,11 +319,13 @@ const NONE: Stats = Stats {
 };
 
 /// One thread, with what it reuses from state to state and level to level.
-struct Worker<'s, 'a, M: Machine, C: Canonical<M>, K: Matching<C::Key>, D, G> {
-	shared: &'s Shared<'a, M, C, K, D, G>,
+struct Worker<'s, 'a, M: Machine, C: Canonical<M>, K: Matching<C::Key>, G> {
+	shared: &'s Shared<'a, M, C, K, G>,
 	index: usize,
 	/// The steps it took, the offered events refused, and the quiet states it expanded.
 	stats: Stats,
+	/// Whether it is asking the goal.
+	observing: bool,
 	/// The states it claimed and has yet to expand.
 	claimed: Vec<M>,
 	/// The new states it reached, for the next level.
@@ -447,19 +354,19 @@ struct Turn<'v, M, K: Matching<M>> {
 	visited: Option<&'v mut Visited<M, K>>,
 }
 
-impl<'s, 'a, M, C, K, D, G> Worker<'s, 'a, M, C, K, D, G>
+impl<'s, 'a, M, C, K, G> Worker<'s, 'a, M, C, K, G>
 where
 	M: Machine,
 	C: Canonical<M>,
 	K: Matching<C::Key>,
-	D: Mode,
-	G: Fn(&Offer<'_, M>, usize) -> bool,
+	G: Fn(&Offer<'_, M>, usize),
 {
-	fn new(shared: &'s Shared<'a, M, C, K, D, G>, index: usize) -> Self {
+	fn new(shared: &'s Shared<'a, M, C, K, G>, index: usize) -> Self {
 		Self {
 			shared,
 			index,
 			stats: NONE,
+			observing: false,
 			claimed: Vec::new(),
 			next: Vec::new(),
 			bins: Vec::new(),
@@ -477,18 +384,9 @@ where
 
 	/// Expand each level this thread is told to until the pass is over, returning the steps taken.
 	fn run(mut self) -> Stats {
-		let station = self.station();
-		let mut levels = 0;
-		loop {
-			station
-				.bell
-				.wait(|| self.shared.stopped() || station.start.load(Ordering::Acquire) != levels);
-			if self.shared.stopped() {
-				return self.stats;
-			}
-			levels = station.start.load(Ordering::Acquire);
-			self.level();
-		}
+		let crew = &self.shared.crew;
+		crew.work(self.index, || self.level());
+		self.stats
 	}
 
 	/// Expand the current level with the other threads until all are done or the pass must stop.
@@ -496,12 +394,12 @@ where
 		// The pass stops once a thread panics, so no broken invariant is observed.
 		match std::panic::catch_unwind(AssertUnwindSafe(|| self.expand())) {
 			Ok(Ok(())) => {}
-			Ok(Err(Stopped)) => self.shared.halt(),
+			Ok(Err(Stopped)) => self.shared.crew.halt(),
 			Err(panic) => {
 				// The thread's own panic, so its message can reach the caller as a one-thread
 				// search's would.
-				lock(&self.shared.panic).get_or_insert(panic);
-				self.shared.halt();
+				lock(&self.shared.panic).get_or_insert((panic, self.observing));
+				self.shared.crew.halt();
 			}
 		}
 	}
@@ -527,7 +425,7 @@ where
 		let mut source = self.index;
 		while self.claim(depth, grain, &mut source) {
 			while let Some(state) = self.claimed.pop() {
-				if shared.stopped() {
+				if shared.crew.stopped() {
 					return Err(Stopped);
 				}
 				self.step(&state, turn)?;
@@ -542,7 +440,8 @@ where
 			}
 		}
 		self.look_up(0, turn)?;
-		self.finish(turn)
+		self.finish(turn);
+		Ok(())
 	}
 
 	/// Claim up to `grain` states of the level at `depth`, looking from thread `source`'s on;
@@ -563,8 +462,7 @@ where
 		false
 	}
 
-	/// Expand `state`, adding each successor to its part's bin; `Err` once a rule breaks or the
-	/// goal holds.
+	/// Expand `state`, adding each successor to its part's bin; `Err` once a rule breaks.
 	fn step(&mut self, state: &M, turn: &mut Turn<'_, C::Key, K>) -> Result<(), Stopped> {
 		let shared = self.shared;
 		let mode = shared.run.mode;
@@ -586,9 +484,9 @@ where
 			// Asked before the next state is looked up, so it may yet turn out to break the
 			// invariant, which the goals of a check must not see: they look themselves.
 			let offer = Offer::step(state, &event, taken.next.unwrap_or(state));
-			if (shared.goal)(&offer, turn.depth + 1) && mode.found().is_some() {
-				return Err(Stopped);
-			}
+			self.observing = true;
+			(shared.goal)(&offer, turn.depth + 1);
+			self.observing = false;
 			let Some(next) = taken.next else {
 				// Still in `state`, which is visited.
 				continue;
@@ -624,8 +522,10 @@ where
 		}
 		self.events = events;
 		self.stats.quiet += usize::from(quiet);
-		let found = (shared.goal)(&Offer::State { state, quiet }, turn.depth) && mode.found().is_some();
-		if found || quiet && mode.rule(|| state.quiet()).is_some() {
+		self.observing = true;
+		(shared.goal)(&Offer::State { state, quiet }, turn.depth);
+		self.observing = false;
+		if quiet && mode.rule(|| state.quiet()).is_some() {
 			return Err(Stopped);
 		}
 		Ok(())
@@ -658,7 +558,7 @@ where
 			}
 		}
 		while self.full.len() > ahead {
-			if shared.stopped() {
+			if shared.crew.stopped() {
 				return Err(Stopped);
 			}
 			let mut bin = self.full.pop().expect("more than `ahead`");
@@ -716,29 +616,17 @@ where
 		Ok(())
 	}
 
-	/// Hand over the next level's states, then wait until every thread is done.
-	fn finish(&mut self, turn: &mut Turn<'_, C::Key, K>) -> Result<(), Stopped> {
+	/// Hand over the next level's states, then wait on the first thread until every one is done.
+	fn finish(&mut self, turn: &mut Turn<'_, C::Key, K>) {
 		let shared = self.shared;
-		let station = self.station();
-		let end = &shared.end;
 		let reached = self.next.len();
-		std::mem::swap(&mut *lock(&station.frontier[(turn.depth + 1) % 2]), &mut self.next);
+		std::mem::swap(
+			&mut *lock(&self.station().frontier[(turn.depth + 1) % 2]),
+			&mut self.next,
+		);
 		debug_assert!(self.next.is_empty(), "a state left unclaimed");
-		end.reached.fetch_add(reached, Ordering::Relaxed);
-		if end.finished.fetch_add(1, Ordering::AcqRel) + 1 == turn.active {
-			end.finished.store(0, Ordering::Relaxed);
-			end.levels.store(turn.depth + 1, Ordering::Release);
-			for (i, station) in shared.stations[..turn.active].iter().enumerate() {
-				if i != self.index {
-					station.bell.ring();
-				}
-			}
-			return Ok(());
-		}
-		let depth = turn.depth;
-		let over = || end.levels.load(Ordering::Acquire) > depth;
-		station.bell.wait(|| over() || shared.stopped());
-		if shared.stopped() { Err(Stopped) } else { Ok(()) }
+		shared.reached.fetch_add(reached, Ordering::Relaxed);
+		shared.crew.finish(self.index, turn.active);
 	}
 }
 

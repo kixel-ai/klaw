@@ -4,7 +4,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use super::{Bell, Pass, active};
+use super::crew::Bell;
+use super::{Pass, active};
 use crate::coverage::Offer;
 use crate::matching::{Canonical, Exact, Matching, Wide};
 use crate::{Bounds, Check, Disabled, Identity, Machine, Parallel, Run, Stats, Step, Symmetry, checker};
@@ -81,7 +82,7 @@ where
 		canonical,
 		mode: Check,
 	};
-	match run.pass::<K>(workers(threads), &|_, _| false) {
+	match run.pass::<K>(workers(threads), &|_, _| {}) {
 		Pass::Done(stats) => Ok(stats),
 		Pass::Stopped(stop) => {
 			assert!(stop.panic.is_none(), "a thread panicked");
@@ -146,7 +147,6 @@ fn threads_stay_for_the_whole_pass() {
 	let goal = |_: &Offer<'_, Web>, depth| {
 		seen.lock().unwrap().insert(thread::current().id());
 		levels.fetch_max(depth, Ordering::Relaxed);
-		false
 	};
 	let run = Run {
 		init: &web,

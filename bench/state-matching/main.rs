@@ -68,6 +68,44 @@ enum Search {
 	Live,
 	/// `check` on this many threads.
 	Threads(NonZeroUsize),
+	/// A search that builds a trace, on this many threads if given.
+	Traced(Traced, Option<NonZeroUsize>),
+}
+
+/// A search that builds a trace, at or near its end unless it finds none.
+#[derive(Clone, Copy)]
+enum Traced {
+	/// `check` with a quiet state to cover, then read its witness.
+	Cover,
+	/// Find a quiet state.
+	Find,
+	/// Find what no state is.
+	Exhaust,
+	/// `check` with this many states, one too few.
+	Bounded(usize),
+}
+
+/// Run a traced search on either kind of checker, returning its verdict and the trace's length.
+macro_rules! traced {
+	($checker:expr, $search:expr) => {
+		match $search {
+			Traced::Cover => {
+				let report = $checker.cover_quiet("quiet", |_| true).check().unwrap();
+				("covered", report.witness("quiet").unwrap().events.len())
+			}
+			Traced::Find => ("found", $checker.find_quiet(|_| true).unwrap().unwrap().events.len()),
+			Traced::Exhaust => {
+				assert!($checker.find(|_| false).unwrap().is_none());
+				("none", 0)
+			}
+			Traced::Bounded(states) => {
+				let Err(klaw::Error::Exceeded(exceeded)) = $checker.max_states(states).check() else {
+					panic!("within {states} states");
+				};
+				("bounded", exceeded.trace.events.len())
+			}
+		}
+	};
 }
 
 fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, properties: &[Property<'_, M>]) {
@@ -81,6 +119,19 @@ fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, properti
 		Search::Check => checker.check().unwrap(),
 		Search::Live => checker.live(properties).unwrap(),
 		Search::Threads(n) => checker.threads(n).check().unwrap(),
+		Search::Traced(search, threads) => {
+			let (verdict, steps) = match threads {
+				None => traced!(checker, search),
+				Some(n) => traced!(checker.threads(n), search),
+			};
+			let seconds = start.elapsed().as_secs_f64();
+			println!(
+				"{verdict},0,{steps},{},{seconds:.9},{}",
+				std::mem::size_of::<M>(),
+				peak_rss()
+			);
+			return;
+		}
 	};
 	let seconds = start.elapsed().as_secs_f64();
 	let peak = peak_rss();
@@ -121,16 +172,25 @@ const CAPACITY: usize = 4;
 
 fn main() {
 	let args: Vec<_> = std::env::args().skip(1).collect();
-	let [case, checker, matching] = args.as_slice() else {
-		panic!("expected: <case> <check|live|threads-N> <128|exact>");
+	let [case, checker, matching, states @ ..] = args.as_slice() else {
+		panic!("expected: <case> <check|live|threads-N|[cover|find|exhaust|bounded][-N]> <128|exact> [<states>]");
 	};
-	let search = match checker.as_str() {
-		"check" => Search::Check,
-		"live" => Search::Live,
-		_ => match checker.strip_prefix("threads-").map(str::parse) {
-			Some(Ok(n)) => Search::Threads(n),
-			_ => panic!("unknown checker {checker}"),
-		},
+	let (name, threads) = match checker.split_once('-') {
+		Some((name, n)) => (name, Some(n.parse().expect("a number of threads"))),
+		None => (checker.as_str(), None),
+	};
+	let search = match (name, threads) {
+		("check", None) => Search::Check,
+		("live", None) => Search::Live,
+		("threads", Some(n)) => Search::Threads(n),
+		("cover", n) => Search::Traced(Traced::Cover, n),
+		("find", n) => Search::Traced(Traced::Find, n),
+		("exhaust", n) => Search::Traced(Traced::Exhaust, n),
+		("bounded", n) => {
+			let states: usize = states.first().expect("the model's states").parse().expect("a number");
+			Search::Traced(Traced::Bounded(states - 1), n)
+		}
+		_ => panic!("unknown checker {checker}"),
 	};
 	let exact = match matching.as_str() {
 		"128" => false,
