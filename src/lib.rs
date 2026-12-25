@@ -145,7 +145,7 @@ pub mod tasks;
 
 pub use history::{Broken, Histories, History, HistoryGoals, Unreached, history};
 pub use liveness::{Fair, Property};
-pub use tasks::{TaskId, TaskState, Tasks};
+pub use tasks::{TaskId, TaskState, TaskStep, Tasks};
 
 use std::cell::Cell;
 use std::collections::VecDeque;

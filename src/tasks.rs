@@ -14,13 +14,32 @@ use std::task::{Context, Poll, Wake, Waker};
 use crate::Disabled;
 
 /// Identifier of a task spawned into [`Tasks`], numbered from `0` in spawn order.
+///
+/// An ID names a spawn position, not one pool: IDs recorded in one [`History`](crate::History)
+/// replay stay valid in the next replay's fresh pool as long as it spawns tasks in the same order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TaskId(pub usize);
+pub struct TaskId(usize);
+
+impl TaskId {
+	/// Spawn position of this task, starting at `0`.
+	pub fn index(self) -> usize {
+		self.0
+	}
+}
 
 impl fmt::Display for TaskId {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(f, "task {}", self.0)
 	}
+}
+
+/// One schedule choice for a [`Tasks`] pool, usable as a [`History::Event`](crate::History::Event).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskStep {
+	/// Poll a ready task once, as [`Tasks::poll`].
+	Poll(TaskId),
+	/// Drop an active task's future, as [`Tasks::cancel`].
+	Cancel(TaskId),
 }
 
 /// Lifecycle state of one task in [`Tasks`].
@@ -94,6 +113,12 @@ impl<T> Slot<'_, T> {
 			Self::Done(_) => TaskState::Done,
 			Self::Cancelled => TaskState::Cancelled,
 		}
+	}
+
+	/// Whether this task is parked and no [`Waker`] clone survives outside the pool.
+	fn is_orphaned(&self) -> bool {
+		// The slot itself holds exactly two references: `signal` and the one inside `waker`.
+		matches!(self, Self::Active { signal, .. } if !signal.is_ready() && Arc::strong_count(signal) == 2)
 	}
 }
 
@@ -173,8 +198,10 @@ impl<'a, T> Tasks<'a, T> {
 		self.tasks.get(id.0).map(|task| &task.slot)
 	}
 
-	fn slot_mut(&mut self, id: TaskId) -> Option<&mut Slot<'a, T>> {
-		self.tasks.get_mut(id.0).map(|task| &mut task.slot)
+	/// Panics on an unspawned `id`: a model bug must not pass as a refused step.
+	fn slot_mut(&mut self, id: TaskId) -> &mut Slot<'a, T> {
+		assert!(id.0 < self.tasks.len(), "{id} was not spawned in this pool");
+		&mut self.tasks[id.0].slot
 	}
 
 	fn foreground(&self) -> impl Iterator<Item = &Slot<'a, T>> {
@@ -187,12 +214,13 @@ impl<'a, T> Tasks<'a, T> {
 	/// Poll a [`TaskState::Ready`] task once with its own [`Waker`].
 	///
 	/// Clears the task's wakeup flag before polling so a future that wakes itself during `poll`
-	/// stays [`TaskState::Ready`]. Returns [`Disabled`] if `id` is parked, done, cancelled, or
-	/// not spawned.
+	/// stays [`TaskState::Ready`]. Returns [`Disabled`] if `id` is parked, done, or cancelled.
+	///
+	/// # Panics
+	///
+	/// Panics if `id` was not spawned in this pool.
 	pub fn poll(&mut self, id: TaskId) -> Result<Poll<&T>, Disabled> {
-		let Some(slot) = self.slot_mut(id) else {
-			return Err(Disabled);
-		};
+		let slot = self.slot_mut(id);
 		let Slot::Active { future, signal, waker } = slot else {
 			return Err(Disabled);
 		};
@@ -214,16 +242,51 @@ impl<'a, T> Tasks<'a, T> {
 
 	/// Drop an active task's future immediately and mark it [`TaskState::Cancelled`].
 	///
-	/// Returns [`Disabled`] if `id` is already done, cancelled, or not spawned.
+	/// Returns [`Disabled`] if `id` is already done or cancelled.
+	///
+	/// # Panics
+	///
+	/// Panics if `id` was not spawned in this pool.
 	pub fn cancel(&mut self, id: TaskId) -> Result<(), Disabled> {
-		let Some(slot) = self.slot_mut(id) else {
-			return Err(Disabled);
-		};
+		let slot = self.slot_mut(id);
 		if !matches!(slot, Slot::Active { .. }) {
 			return Err(Disabled);
 		}
 		*slot = Slot::Cancelled;
 		Ok(())
+	}
+
+	/// Run one [`TaskStep`], discarding any poll result (read it from [`Tasks::output`]).
+	///
+	/// Returns [`Disabled`] or panics exactly as [`Tasks::poll`] and [`Tasks::cancel`] do.
+	pub fn apply(&mut self, step: TaskStep) -> Result<(), Disabled> {
+		match step {
+			TaskStep::Poll(id) => self.poll(id).map(|_| ()),
+			TaskStep::Cancel(id) => self.cancel(id),
+		}
+	}
+
+	/// [`Tasks::apply`] every step in order, stopping at the first [`Disabled`] one.
+	pub fn replay(&mut self, steps: &[TaskStep]) -> Result<(), Disabled> {
+		steps.iter().try_for_each(|&step| self.apply(step))
+	}
+
+	/// Push a [`TaskStep::Poll`] for every [`Tasks::ready`] task.
+	pub fn offer(&self, out: &mut Vec<TaskStep>) {
+		out.extend(self.ready().map(TaskStep::Poll));
+	}
+
+	/// [`Tasks::offer`], plus a [`TaskStep::Cancel`] for every [`Tasks::active`] task while
+	/// `history` holds fewer than `max_cancels` cancellations.
+	pub fn offer_with_cancels(&self, history: &[TaskStep], max_cancels: usize, out: &mut Vec<TaskStep>) {
+		self.offer(out);
+		let cancels = history
+			.iter()
+			.filter(|step| matches!(step, TaskStep::Cancel(_)))
+			.count();
+		if cancels < max_cancels {
+			out.extend(self.active().map(TaskStep::Cancel));
+		}
 	}
 
 	/// Current lifecycle state of `id`, or `None` if `id` was not spawned in this pool.
@@ -282,15 +345,43 @@ impl<'a, T> Tasks<'a, T> {
 		self.foreground().all(|slot| !matches!(slot, Slot::Active { .. }))
 	}
 
-	/// Whether a foreground task is still active and no task, background included, is ready (a
-	/// lost wakeup or deadlock).
+	/// First parked foreground task, in spawn order, that nothing can ever wake again because no
+	/// clone of its [`Waker`] survives outside the pool.
+	///
+	/// Catches a future that returned [`Poll::Pending`] without registering its waker, or whose
+	/// registered waker was later dropped unfired. This is a bug even while other tasks are ready or
+	/// external events remain, so any model can check it in
+	/// [`History::invariant`](crate::History::invariant). A waker leaked or kept by the future itself
+	/// still counts as surviving.
+	///
+	/// [`Tasks::spawn_background`] tasks are excluded: a driver may park forever on purpose, such as
+	/// on [`std::future::pending`].
+	pub fn orphaned(&self) -> Option<TaskId> {
+		self.tasks
+			.iter()
+			.position(|task| task.role == Role::Foreground && task.slot.is_orphaned())
+			.map(TaskId)
+	}
+
+	/// Whether a foreground task is [`Tasks::orphaned`], or is still active while no task,
+	/// background included, is ready (a lost wakeup or deadlock).
 	///
 	/// Check this in [`History::invariant`](crate::History::invariant) when no external event can
-	/// wake a parked task. If your model also offers [`Tasks::cancel`] for parked tasks, checking
-	/// only [`History::quiet`](crate::History::quiet) will miss lost wakeups because cancelling the
-	/// stuck task keeps the history non-terminal.
+	/// wake a parked task; otherwise check only [`Tasks::orphaned`] there. If your model also offers
+	/// [`Tasks::cancel`] for parked tasks, checking only [`History::quiet`](crate::History::quiet)
+	/// will miss lost wakeups because cancelling the stuck task keeps the history non-terminal.
 	pub fn is_stuck(&self) -> bool {
-		!self.is_settled() && self.ready().next().is_none()
+		self.orphaned().is_some() || (!self.is_settled() && self.ready().next().is_none())
+	}
+
+	/// `Err("LostWakeup")` when [`Tasks::is_stuck`], for [`History::invariant`](crate::History::invariant).
+	pub fn check_stuck(&self) -> Result<(), &'static str> {
+		if self.is_stuck() { Err("LostWakeup") } else { Ok(()) }
+	}
+
+	/// `Err("Unsettled")` unless [`Tasks::is_settled`], for [`History::quiet`](crate::History::quiet).
+	pub fn check_settled(&self) -> Result<(), &'static str> {
+		if self.is_settled() { Ok(()) } else { Err("Unsettled") }
 	}
 
 	/// Whether every foreground task ran to [`TaskState::Done`].

@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use klaw::{Disabled, History, TaskId, TaskState, Tasks};
+use klaw::{Disabled, History, TaskId, TaskState, TaskStep, Tasks};
 
 struct Waiter {
 	id: usize,
@@ -158,12 +158,6 @@ async fn yield_once() {
 	.await;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Op {
-	Poll(TaskId),
-	Cancel(TaskId),
-}
-
 struct Observed {
 	tasks: Tasks<'static>,
 	permits: usize,
@@ -175,24 +169,16 @@ struct Model {
 }
 
 impl History for Model {
-	type Event = Op;
+	type Event = TaskStep;
 	type Observation = Observed;
 
-	fn events(&self, history: &[Op], obs: &Observed, out: &mut Vec<Op>) {
-		for id in obs.tasks.ready() {
-			out.push(Op::Poll(id));
-		}
+	fn events(&self, history: &[TaskStep], obs: &Observed, out: &mut Vec<TaskStep>) {
 		// Allow at most one cancellation per history so depth stays small while hitting every
 		// cancel point, including cancelling a waiter right after it is woken.
-		let cancelled = history.iter().any(|op| matches!(op, Op::Cancel(_)));
-		if !cancelled {
-			for id in obs.tasks.active() {
-				out.push(Op::Cancel(id));
-			}
-		}
+		obs.tasks.offer_with_cancels(history, 1, out);
 	}
 
-	fn replay(&self, history: &[Op]) -> Result<Observed, Disabled> {
+	fn replay(&self, history: &[TaskStep]) -> Result<Observed, Disabled> {
 		let sem = Semaphore::new(1, self.forward_on_drop);
 		let mut tasks = Tasks::new();
 		for _ in 0..3 {
@@ -203,14 +189,7 @@ impl History for Model {
 			});
 		}
 
-		for &op in history {
-			match op {
-				Op::Poll(id) => {
-					let _ = tasks.poll(id)?;
-				}
-				Op::Cancel(id) => tasks.cancel(id)?,
-			}
-		}
+		tasks.replay(history)?;
 
 		let (permits, forwarded_on_cancel) = {
 			let inner = sem.0.borrow();
@@ -228,16 +207,11 @@ impl History for Model {
 			return Err("PermitOverflow");
 		}
 		// No external event can wake a parked task here, so a stuck pool is a lost wakeup.
-		if obs.tasks.is_stuck() {
-			return Err("LostWakeup");
-		}
-		Ok(())
+		obs.tasks.check_stuck()
 	}
 
 	fn quiet(&self, obs: &Observed) -> Result<(), &'static str> {
-		if !obs.tasks.is_settled() {
-			return Err("Unsettled");
-		}
+		obs.tasks.check_settled()?;
 		if obs.permits != 1 {
 			return Err("LeakedPermit");
 		}
@@ -281,7 +255,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let obs = Model { forward_on_drop: false }.replay(&broken.events).unwrap();
 	assert_eq!(obs.permits, 1);
 	assert!(obs.tasks.is_stuck());
-	assert_eq!(obs.tasks.state(TaskId(1)), Some(TaskState::Cancelled));
-	assert_eq!(obs.tasks.state(TaskId(2)), Some(TaskState::Parked));
+	let Some(&TaskStep::Cancel(cancelled)) = broken.events.last() else {
+		panic!("the lost wakeup must follow a cancellation");
+	};
+	assert_eq!(cancelled.index(), 1);
+	assert_eq!(obs.tasks.state(cancelled), Some(TaskState::Cancelled));
+	assert_eq!(obs.tasks.active().map(TaskId::index).collect::<Vec<_>>(), [2]);
 	Ok(())
 }

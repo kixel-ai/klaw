@@ -178,28 +178,200 @@ fn cancel_drops_future_immediately_and_can_wake_peers() {
 	assert!(!tasks.all_done());
 }
 
+/// The ID of the second task of a larger pool, which a one-task pool never spawned.
+fn ghost() -> TaskId {
+	let mut larger = Tasks::new();
+	larger.spawn(async {});
+	larger.spawn(async {})
+}
+
 #[test]
-fn out_of_bounds_task_id_is_disabled() {
-	let mut tasks: Tasks<'_> = Tasks::new();
-	let ghost = TaskId(0);
-	assert_eq!(ghost.0, 0);
-	assert_eq!(ghost.to_string(), "task 0");
+fn unspawned_task_id_has_no_state() {
+	let mut tasks = Tasks::new();
+	tasks.spawn(async {});
+	let ghost = ghost();
+	assert_eq!(ghost.index(), 1);
+	assert_eq!(ghost.to_string(), "task 1");
 	assert_eq!(tasks.state(ghost), None);
 	assert_eq!(tasks.output(ghost), None);
 	assert!(!tasks.is_ready(ghost));
 	assert!(!tasks.is_active(ghost));
-	assert_eq!(tasks.poll(ghost), Err(Disabled));
-	assert_eq!(tasks.cancel(ghost), Err(Disabled));
+}
+
+#[test]
+#[should_panic(expected = "task 1 was not spawned in this pool")]
+fn poll_panics_on_unspawned_task_id() {
+	let mut tasks = Tasks::new();
+	tasks.spawn(async {});
+	let _ = tasks.poll(ghost());
+}
+
+#[test]
+#[should_panic(expected = "task 1 was not spawned in this pool")]
+fn cancel_panics_on_unspawned_task_id() {
+	let mut tasks = Tasks::new();
+	tasks.spawn(async {});
+	let _ = tasks.cancel(ghost());
+}
+
+#[test]
+fn schedule_helpers_offer_and_apply_steps() {
+	let mut tasks = Tasks::new();
+	let parked = tasks.spawn(std::future::pending::<()>());
+	let ready = tasks.spawn(async {});
+	let poll = TaskStep::Poll(parked);
+	assert_eq!(tasks.apply(poll), Ok(()));
+
+	let offered = |history: &[TaskStep], max_cancels| {
+		let mut out = Vec::new();
+		tasks.offer_with_cancels(history, max_cancels, &mut out);
+		out
+	};
+	let polls = [TaskStep::Poll(ready)];
+	let with_cancels = [TaskStep::Poll(ready), TaskStep::Cancel(parked), TaskStep::Cancel(ready)];
+	let mut out = Vec::new();
+	tasks.offer(&mut out);
+	assert_eq!(out, polls);
+	assert_eq!(offered(&[poll], 0), polls);
+	assert_eq!(offered(&[poll], 1), with_cancels);
+	assert_eq!(offered(&[poll, TaskStep::Cancel(parked)], 1), polls);
+	assert_eq!(offered(&[poll, TaskStep::Cancel(parked)], 2), with_cancels);
+
+	// Replay stops at the first refused step: the parked task cannot be polled again.
+	assert_eq!(
+		tasks.replay(&[TaskStep::Poll(ready), poll, TaskStep::Cancel(parked)]),
+		Err(Disabled)
+	);
+	assert_eq!(tasks.state(ready), Some(TaskState::Done));
+	assert_eq!(tasks.state(parked), Some(TaskState::Parked));
+	assert_eq!(tasks.check_settled(), Err("Unsettled"));
+	assert_eq!(tasks.replay(&[TaskStep::Cancel(parked)]), Ok(()));
+	assert_eq!(tasks.check_settled(), Ok(()));
+	assert_eq!(tasks.check_stuck(), Ok(()));
+}
+
+/// Which pool the orphan models below build.
+#[derive(Clone, Copy)]
+enum Orphan {
+	/// Task 0 parks without registering its waker, beside an independent task.
+	Unregistered,
+	/// Task 0 registers its waker in a slot that task 1 then clears without waking it.
+	DroppedByPeer,
+	/// As `DroppedByPeer`, but task 1 wakes it: the correct implementation.
+	WokenByPeer,
+	/// A background task parks without registering its waker, beside an independent task.
+	Background,
+}
+
+impl Orphan {
+	fn spawn(self) -> Tasks<'static> {
+		let slot: Rc<RefCell<Option<Waker>>> = Rc::default();
+		let mut tasks = Tasks::new();
+		match self {
+			Self::Unregistered => {
+				tasks.spawn(std::future::pending());
+				tasks.spawn(async {});
+			}
+			Self::DroppedByPeer | Self::WokenByPeer => {
+				let sent = Rc::new(Cell::new(false));
+				let (s, done) = (Rc::clone(&slot), Rc::clone(&sent));
+				tasks.spawn(poll_fn(move |cx| {
+					if done.get() {
+						return Poll::Ready(());
+					}
+					*s.borrow_mut() = Some(cx.waker().clone());
+					Poll::Pending
+				}));
+				tasks.spawn(async move {
+					sent.set(true);
+					let waker = slot.borrow_mut().take();
+					if let Some(waker) = waker
+						&& matches!(self, Self::WokenByPeer)
+					{
+						waker.wake();
+					}
+				});
+				// A bystander stays ready, so only the orphan check can fire on the drop step.
+				tasks.spawn(async {});
+			}
+			Self::Background => {
+				tasks.spawn_background(std::future::pending());
+				tasks.spawn(async {});
+			}
+		}
+		tasks
+	}
+}
+
+impl History for Orphan {
+	type Event = TaskStep;
+	type Observation = Tasks<'static>;
+
+	fn events(&self, history: &[TaskStep], tasks: &Tasks<'static>, out: &mut Vec<TaskStep>) {
+		// Cancelling the waking peer would strand task 0 for real, so that model offers only polls.
+		let max_cancels = usize::from(!matches!(self, Self::WokenByPeer));
+		tasks.offer_with_cancels(history, max_cancels, out);
+	}
+
+	fn replay(&self, history: &[TaskStep]) -> Result<Tasks<'static>, Disabled> {
+		let mut tasks = self.spawn();
+		tasks.replay(history)?;
+		Ok(tasks)
+	}
+
+	fn invariant(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
+		tasks.check_stuck()
+	}
+
+	fn quiet(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
+		tasks.check_settled()
+	}
+}
+
+#[test]
+fn orphaned_waker_is_caught_on_the_step_that_loses_it() {
+	let first = TaskId(0);
+	let second = TaskId(1);
+	for (model, steps) in [
+		(Orphan::Unregistered, vec![TaskStep::Poll(first)]),
+		(
+			Orphan::DroppedByPeer,
+			vec![TaskStep::Poll(first), TaskStep::Poll(second)],
+		),
+	] {
+		// Every proper prefix is healthy and the last step loses the only waker.
+		for len in 0..steps.len() {
+			assert_eq!(model.replay(&steps[..len]).unwrap().orphaned(), None);
+		}
+		let tasks = model.replay(&steps).unwrap();
+		assert_eq!(tasks.orphaned(), Some(first));
+		assert!(tasks.is_stuck());
+		assert!(tasks.ready().next().is_some(), "another task is still ready");
+
+		// The checker reports the same shortest trace while `Cancel` is on offer.
+		let err = history(model, 5).audit().check().unwrap_err();
+		assert_eq!(err.rule(), Some("LostWakeup"));
+		assert_eq!(err.broken().unwrap().events, steps);
+	}
+}
+
+#[test]
+fn surviving_or_background_wakers_are_not_orphaned() {
+	for model in [Orphan::WokenByPeer, Orphan::Background] {
+		let covered = history(model, 7)
+			.audit()
+			.cover("parked", |_, tasks, _| {
+				tasks.state(TaskId(0)) == Some(TaskState::Parked)
+			})
+			.cover("all_done", |_, tasks, _| tasks.all_done())
+			.check()
+			.unwrap();
+		assert_eq!(covered.stats.refused, 0);
+	}
 }
 
 #[test]
 fn history_model_catches_lost_wakeup_on_cancel() {
-	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-	enum Op {
-		Poll(TaskId),
-		Cancel(TaskId),
-	}
-
 	struct LockModel {
 		wake_on_drop: bool,
 	}
@@ -242,19 +414,14 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 	}
 
 	impl History for LockModel {
-		type Event = Op;
+		type Event = TaskStep;
 		type Observation = Tasks<'static>;
 
-		fn events(&self, _: &[Op], tasks: &Tasks<'static>, out: &mut Vec<Op>) {
-			for id in tasks.ready() {
-				out.push(Op::Poll(id));
-			}
-			for id in tasks.active() {
-				out.push(Op::Cancel(id));
-			}
+		fn events(&self, history: &[TaskStep], tasks: &Tasks<'static>, out: &mut Vec<TaskStep>) {
+			tasks.offer_with_cancels(history, usize::MAX, out);
 		}
 
-		fn replay(&self, history: &[Op]) -> Result<Tasks<'static>, Disabled> {
+		fn replay(&self, history: &[TaskStep]) -> Result<Tasks<'static>, Disabled> {
 			let lock = Rc::new(RefCell::new(Lock {
 				held: false,
 				waiter: None,
@@ -295,25 +462,18 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 			tasks.spawn(acquire(Rc::clone(&lock)));
 			tasks.spawn(acquire(lock));
 
-			for &op in history {
-				match op {
-					Op::Poll(id) => {
-						let _ = tasks.poll(id)?;
-					}
-					Op::Cancel(id) => tasks.cancel(id)?,
-				}
-			}
+			tasks.replay(history)?;
 			Ok(tasks)
 		}
 
 		fn invariant(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
 			// No external event can wake a parked task here, so any stuck state is a lost
 			// wakeup even though `Cancel` is still offered on active tasks.
-			if tasks.is_stuck() { Err("LostWakeup") } else { Ok(()) }
+			tasks.check_stuck()
 		}
 
 		fn quiet(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
-			if tasks.is_settled() { Ok(()) } else { Err("Unsettled") }
+			tasks.check_settled()
 		}
 	}
 
@@ -338,7 +498,11 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 	assert_eq!(err.rule(), Some("LostWakeup"));
 	assert_eq!(
 		err.broken().unwrap().events,
-		[Op::Poll(TaskId(0)), Op::Poll(TaskId(1)), Op::Cancel(TaskId(0))]
+		[
+			TaskStep::Poll(TaskId(0)),
+			TaskStep::Poll(TaskId(1)),
+			TaskStep::Cancel(TaskId(0))
+		]
 	);
 }
 
@@ -404,22 +568,32 @@ fn background_driver_does_not_block_settling() {
 }
 
 /// Brute-force every role and state combination of up to three tasks against the documented
-/// definitions of `is_settled`, `all_done`, and `is_stuck`.
+/// definitions of `is_settled`, `all_done`, `orphaned`, and `is_stuck`.
 #[test]
 fn foreground_predicates_match_definition() {
-	const STATES: [TaskState; 4] = [
-		TaskState::Ready,
-		TaskState::Parked,
-		TaskState::Done,
-		TaskState::Cancelled,
+	/// Task state, and whether a waker clone survives outside the pool.
+	const STATES: [(TaskState, bool); 5] = [
+		(TaskState::Ready, false),
+		(TaskState::Parked, true),
+		(TaskState::Parked, false),
+		(TaskState::Done, false),
+		(TaskState::Cancelled, false),
 	];
 
-	fn build(spec: &[(bool, TaskState)]) -> Tasks<'static> {
+	type Spec = (bool, (TaskState, bool));
+
+	fn build(spec: &[Spec], wakers: &Rc<RefCell<Vec<Waker>>>) -> Tasks<'static> {
 		let mut tasks = Tasks::new();
-		for &(background, state) in spec {
-			let future = poll_fn(move |_| match state {
-				TaskState::Done => Poll::Ready(()),
-				_ => Poll::Pending,
+		for &(background, (state, registered)) in spec {
+			let wakers = Rc::clone(wakers);
+			let future = poll_fn(move |cx| {
+				if registered {
+					wakers.borrow_mut().push(cx.waker().clone());
+				}
+				match state {
+					TaskState::Done => Poll::Ready(()),
+					_ => Poll::Pending,
+				}
 			});
 			let id = if background {
 				tasks.spawn_background(future)
@@ -440,27 +614,36 @@ fn foreground_predicates_match_definition() {
 
 	let mut checked = 0;
 	for len in 0..=3u32 {
-		for code in 0..8usize.pow(len) {
-			let spec: Vec<(bool, TaskState)> = (0..len)
+		for code in 0..10usize.pow(len) {
+			let spec: Vec<Spec> = (0..len)
 				.map(|i| {
-					let digit = code / 8usize.pow(i) % 8;
-					(digit >= 4, STATES[digit % 4])
+					let digit = code / 10usize.pow(i) % 10;
+					(digit >= 5, STATES[digit % 5])
 				})
 				.collect();
-			let tasks = build(&spec);
+			let wakers = Rc::default();
+			let tasks = build(&spec, &wakers);
 			let foreground = || {
 				spec.iter()
 					.filter(|(background, _)| !background)
-					.map(|&(_, state)| state)
+					.map(|&(_, (state, _))| state)
 			};
 			let settled = foreground().all(|state| matches!(state, TaskState::Done | TaskState::Cancelled));
 			let all_done = foreground().all(|state| state == TaskState::Done);
-			let any_ready = spec.iter().any(|&(_, state)| state == TaskState::Ready);
+			let any_ready = spec.iter().any(|&(_, (state, _))| state == TaskState::Ready);
+			let orphaned = spec
+				.iter()
+				.position(|&(background, state)| !background && state == (TaskState::Parked, false));
+			assert_eq!(tasks.orphaned().map(TaskId::index), orphaned, "{spec:?}");
 			assert_eq!(tasks.is_settled(), settled, "{spec:?}");
 			assert_eq!(tasks.all_done(), all_done, "{spec:?}");
-			assert_eq!(tasks.is_stuck(), !settled && !any_ready, "{spec:?}");
+			assert_eq!(
+				tasks.is_stuck(),
+				orphaned.is_some() || (!settled && !any_ready),
+				"{spec:?}"
+			);
 			checked += 1;
 		}
 	}
-	assert_eq!(checked, 1 + 8 + 64 + 512);
+	assert_eq!(checked, 1 + 10 + 100 + 1000);
 }
