@@ -23,6 +23,23 @@ At these sizes, a single table that never moves peaked lower than the shards did
 
 The rest of the oracle test's time goes mostly to the parallel passes. Their threads split the visited set by shard, so each one still builds a sharded `Seen` for every search a second thread joins.
 
+That was before a shard was set up only once a state reaches it, [below](#compact-shards).
+
+## Compact shards
+
+A shard now keeps fingerprints in [quotient filters, and exact states apart from their index](../state-matching/README.md#compact-visited-set), and is set up once a state reaches it. These results compare base a43369d, from before AES fingerprints, with that change, using 5 alternating trials on Linux arm64 (a shared host) with Rust 1.100. Peak RSS is left out below 21 MiB, which is the runner's own.
+
+| Case | Base | Head | Peak RSS MiB (base / head) |
+| --- | ---: | ---: | ---: |
+| `oracle::safety_verdicts_match_tiny_graphs` (debug) | 5.499 s (4.400-9.740) | 5.356 s (4.157-7.148) | - |
+| 20,000 searches of 8 states | 12.9 ms (12.9-12.9) | 12.9 ms (12.8-13.0) | - |
+| 1,000,000 states, fingerprint | 168.4 ms (153.1-182.5) | 326.8 ms (321.5-347.4) | 40.6 / - |
+| 1,000,000 states, exact | 170.5 ms (166.3-183.8) | 174.3 ms (171.3-194.4) | 22.6 / 32.6 |
+| 512,000 states, fingerprint | 80.6 ms (75.1-87.2) | 151.1 ms (143.6-155.6) | 22.6 / - |
+| 512,000 states, exact | 85.1 ms (82.2-89.3) | 89.6 ms (83.6-93.0) | - |
+
+Tiny searches cost the same. A grid state steps in a few nanoseconds, so its fingerprint searches mostly measure the visited set, and take about twice as long in return for its memory. An exact grid state is 8 bytes, less than its 8-byte index entry and tag, so keeping the two apart costs memory there; at a hash table's average load, it saves memory once a state is over about 24 bytes.
+
 ## Downstream dev builds
 
 A crate checking models compiles klaw's generic code itself, at its own `opt-level`, so `[profile.dev.package.klaw] opt-level = 3` alone leaves that code slow. Fingerprint matching never reads the state, so its table operations are concrete functions compiled once inside klaw, at klaw's `opt-level`. Exact matching compares states, so it stays generic.

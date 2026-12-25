@@ -58,7 +58,8 @@ where
 	pub(crate) fn pass<K>(self, workers: Parallel, goal: &(impl Fn(&Offer<'_, M>, usize) -> bool + Sync)) -> Pass
 	where
 		K: Matching<C::Key>,
-		K::Key: Send,
+		K::Small: Send,
+		K::Shard: Send,
 	{
 		let Parallel { threads, spread } = workers;
 		if self.bounds.full(0).is_some() {

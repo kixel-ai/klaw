@@ -6,11 +6,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
 use super::store::{Chunks, Index, Tag};
+use crate::hash::Engine;
 use crate::matching::{Canonical, Exact, Matching, Visited, Wide};
 use crate::{Bounds, Find, Machine, Record, Run, Search};
 
 /// Matching by keys, `Q`s, each naming one state of the graph.
 pub(super) trait Recall<Q>: Matching<Q> {
+	/// What its index keeps of each key.
+	type Key;
 	/// What its index keeps of each hash.
 	type Tag: Tag;
 	/// What is kept of the visited states while the graph is analyzed.
@@ -20,6 +23,9 @@ pub(super) trait Recall<Q>: Matching<Q> {
 	fn number(index: &mut Index<Self::Key, Self::Tag>, key: &Q, probe: Self::Probe) -> Result<u32, u32>;
 
 	fn find(index: &Index<Self::Key, Self::Tag>, key: &Q, probe: Self::Probe) -> Option<u32>;
+
+	/// Whether `kept` was kept of `key`, whose probe is `probe`.
+	fn matches(kept: &Self::Key, key: &Q, probe: Self::Probe) -> bool;
 
 	/// Free the tables.
 	fn keep(index: Index<Self::Key, Self::Tag>) -> Self::Kept;
@@ -37,15 +43,28 @@ pub(super) trait Recall<Q>: Matching<Q> {
 
 /// The keys themselves, compared by `Eq`.
 impl<Q: Clone + Eq + Hash> Recall<Q> for Exact {
+	type Key = Q;
 	type Tag = u32;
 	type Kept = Chunks<Q>;
 
 	fn number(index: &mut Index<Q, u32>, key: &Q, probe: u64) -> Result<u32, u32> {
-		insert::<Q, Self, _>(index, key, probe)
+		let rehash = |kept: &Q| Self::probe(Engine::detect(), kept);
+		index.insert(
+			probe,
+			<Self as Matching<Q>>::shard(probe),
+			|kept| kept == key,
+			rehash,
+			|kept| <Self as Matching<Q>>::shard(rehash(kept)),
+			|| key.clone(),
+		)
 	}
 
 	fn find(index: &Index<Q, u32>, key: &Q, probe: u64) -> Option<u32> {
-		find::<Q, Self, _>(index, key, probe)
+		index.find(probe, <Self as Matching<Q>>::shard(probe), |kept| kept == key)
+	}
+
+	fn matches(kept: &Q, key: &Q, _: u64) -> bool {
+		kept == key
 	}
 
 	fn keep(index: Index<Q, u32>) -> Chunks<Q> {
@@ -66,6 +85,7 @@ impl<Q: Clone + Eq + Hash> Recall<Q> for Exact {
 /// A digest of every fingerprint in the order visited. Recalling any searches again, which must
 /// visit the same.
 impl<Q: Hash> Recall<Q> for Wide {
+	type Key = [u64; 2];
 	type Tag = ();
 	type Kept = Digest;
 
@@ -75,6 +95,10 @@ impl<Q: Hash> Recall<Q> for Wide {
 
 	fn find(index: &Index<[u64; 2], ()>, _: &Q, probe: [u64; 2]) -> Option<u32> {
 		find_wide(index, probe)
+	}
+
+	fn matches(kept: &[u64; 2], _: &Q, probe: [u64; 2]) -> bool {
+		*kept == probe
 	}
 
 	fn keep(index: Index<[u64; 2], ()>) -> Digest {
@@ -114,12 +138,19 @@ impl<Q: Hash> Recall<Q> for Wide {
 // machine's.
 #[inline(never)]
 fn insert_wide(index: &mut Index<[u64; 2], ()>, probe: [u64; 2]) -> Result<u32, u32> {
-	insert::<(), Wide, _>(index, &(), probe)
+	index.insert(
+		probe[0],
+		<Wide as Matching<()>>::shard(probe),
+		|key| *key == probe,
+		|key| key[0],
+		|key| <Wide as Matching<()>>::shard(*key),
+		|| probe,
+	)
 }
 
 #[inline(never)]
 fn find_wide(index: &Index<[u64; 2], ()>, probe: [u64; 2]) -> Option<u32> {
-	find::<(), Wide, _>(index, &(), probe)
+	index.find(probe[0], <Wide as Matching<()>>::shard(probe), |key| *key == probe)
 }
 
 #[inline(never)]
@@ -129,22 +160,6 @@ fn digest(keys: Chunks<[u64; 2]>) -> Digest {
 		digest.add(*key);
 	}
 	digest
-}
-
-#[inline]
-fn insert<M, K: Matching<M>, H: Tag>(index: &mut Index<K::Key, H>, state: &M, probe: K::Probe) -> Result<u32, u32> {
-	index.insert(
-		K::hash(probe),
-		K::shard(probe),
-		|key| K::matches(key, state, probe),
-		K::rehash,
-		|key| K::shard(K::reprobe(key)),
-		|| K::key(state, probe),
-	)
-}
-
-fn find<M, K: Matching<M>, H: Tag>(index: &Index<K::Key, H>, state: &M, probe: K::Probe) -> Option<u32> {
-	index.find(K::hash(probe), K::shard(probe), |key| K::matches(key, state, probe))
 }
 
 /// A digest of a sequence of fingerprints, as wide as each.

@@ -1,0 +1,53 @@
+use std::cell::Cell;
+use std::panic::AssertUnwindSafe;
+
+use super::{CHUNK, Dense};
+
+const STATES: u32 = 10 * CHUNK as u32 + 1;
+
+/// A hash shared by every eighth state, which `Eq` alone tells apart.
+fn hash(state: u32) -> u64 {
+	u64::from(state % 8).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[test]
+fn states_with_equal_hashes_stay_apart() {
+	let mut dense = Dense::default();
+	for state in 0..STATES {
+		assert!(!dense.contains(&state, hash(state)));
+		assert!(dense.insert(&state, hash(state)));
+		assert!(!dense.insert(&state, hash(state)));
+	}
+	for state in 0..STATES {
+		assert!(dense.contains(&state, hash(state)));
+	}
+	assert_eq!(dense.len(), STATES as usize);
+	assert!(dense.into_states().eq(0..STATES));
+}
+
+/// Panics when cloned if told to.
+#[derive(PartialEq, Eq)]
+struct Fragile<'a>(u32, &'a Cell<bool>);
+
+impl Clone for Fragile<'_> {
+	fn clone(&self) -> Self {
+		assert!(!self.1.get(), "told to");
+		Self(self.0, self.1)
+	}
+}
+
+#[test]
+fn a_panicking_clone_adds_nothing() {
+	let broken = Cell::new(false);
+	let mut dense = Dense::default();
+	for state in 0..STATES {
+		let state = Fragile(state, &broken);
+		broken.set(true);
+		let insert = AssertUnwindSafe(|| dense.insert(&state, hash(state.0)));
+		assert!(std::panic::catch_unwind(insert).is_err());
+		broken.set(false);
+		assert!(!dense.contains(&state, hash(state.0)));
+		assert!(dense.insert(&state, hash(state.0)));
+		assert!(dense.contains(&state, hash(state.0)));
+	}
+}

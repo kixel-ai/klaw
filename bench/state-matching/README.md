@@ -9,8 +9,9 @@ same breadth-first search, rules, and liveness analysis.
 | 128-bit | One fixed-key 128-bit digest ([AES or SipHash](#aes-fingerprints)), with both words compared | None |
 | Exact (default) | The digest's first 64 bits and an `Eq` comparison | One clone per distinct state |
 
-The exact table clones only on insertion. On growth it recomputes every stored state's hash,
-trading extra work for an entry that omits the cached hash. Liveness keeps its own index of
+The exact table clones only on insertion, into chunks that never move. Its index keeps half of
+each state's hash, so growing it hashes and moves no state. Only a search's first
+states, at most 16,384, are hashed and moved again, once, from one table into the shards. Liveness keeps its own index of
 visited states, [described below](#compact-liveness).
 
 ## Workloads
@@ -330,6 +331,54 @@ the alternating bit (5,013-5,166 before, 4,800-4,846 after) do not overlap.
 The AES rounds themselves are now a few percent of a search. The rest of hashing is walking a
 state's fields, so states of many small fields gain least, and the table and the model's own
 steps bound what a faster hash can save.
+
+## Compact visited set
+
+A safety search's visited set used to be a hash table a shard, each with an eighth to over half
+of its slots empty, and all 1,024 doubling at about the same time. Now, in 128-bit mode:
+
+- A shard keeps its fingerprints in a quotient filter. The shard and the slot a fingerprint
+  belongs in fix some of its bits, so only the rest are stored, with 3 bits a slot that recover
+  where each belongs. Every one of the 128 bits still counts.
+- A full filter is frozen, and a second takes the rest: a quarter of its size, then half, until
+  the two merge into one twice the first's size. So a shard of thousands takes about 15 to 21 bytes a
+  state at any count, where a hash table took 19.4 to 38.9.
+
+In exact mode a shard keeps its states end to end in chunks, and a hash table only of their
+indices, 8 bytes each.
+
+Medians on one Linux host with 64 Neoverse-V3 cores shared with other work, in 128-bit / exact
+order, before and after, both with [AES fingerprints](#aes-fingerprints) and
+[batched lookups](#batched-lookups). Every run passed with the same counts. A `check` ran three
+times (alternating bit and four groups) or five, both builds and modes at once so they shared the
+same load, and its time is in user-space cycles. Eight threads ran five times, alternating
+between builds, and are timed by the clock. See the individual runs in [compact.csv](compact.csv).
+
+| Workload | Checker | Peak bytes/state before | After | Time, after over before |
+| --- | --- | ---: | ---: | ---: |
+| Alternating bit | `check` | 39.0 / 266.2 | 36.7 / 247.9 | 1.29 / 1.01 |
+| Alternating bit | 8 threads | 58.6 / 291.0 | 58.2 / 268.8 | 1.20 / 1.02 |
+| SendCreditStreams | `check` | 59.0 / 130.1 | 45.2 / 101.1 | 1.19 / 0.89 |
+| SendCreditStreams | 8 threads | 108.7 / 182.9 | 72.9 / 147.0 | 1.29 / 1.03 |
+| SendCreditStreams, four groups | `check` | 39.2 / 105.7 | 31.3 / 83.4 | 1.14 / 1.05 |
+| SendCreditStreams, four groups | 8 threads | 51.3 / 114.2 | 44.5 / 96.6 | 1.30 / 0.92 |
+| Grid, 1,000,000 states of 8 bytes | `check` | 41.3 / 18.6 | 21.4 / 31.1 | 2.20 / 1.10 |
+
+Before AES made hashing cheap, exact matching took up to 19% fewer cycles than before on one thread,
+as it no longer hashes states again to grow. It now takes from 11% fewer to 5% more on these
+models; an earlier run of four groups measured 10% more. States of a few bytes take more memory in exact
+mode, as each has an index entry as large as itself.
+
+The rest of a 128-bit check's peak is its frontier, the allocator's slack, and the process.
+
+The filter costs 14 to 30% more time in 128-bit mode: finding a run takes more
+instructions than probing a hash table, and there may be two filters to look in. On alternating
+bit and four groups it mispredicts 1.6 to 1.8 times as many branches, and misses the L2 cache 1.8
+to 2.2 times as often. A model whose steps cost almost nothing is the worst case: the 1,000,000-state grid of
+[the visited benchmark](../visited/README.md#compact-shards) takes twice as long.
+
+Two other layouts were no faster: marks that count how far each block's values spill, as in a
+counting quotient filter, and a single filter that grows by a quarter to a third at a time.
 
 ## Reproduce
 

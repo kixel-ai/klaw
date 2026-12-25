@@ -61,7 +61,7 @@
 //!
 //! A model too large for that asks for [`fingerprint`](Checker::fingerprint) matching: like TLC,
 //! the checker then keeps a fingerprint of each visited state, here 128 bits, which on moq's
-//! largest model took 1.4 to 2.8 times less memory and 1.4 to 1.9 times less time.
+//! largest model took 1.8 to 2.7 times less memory in about the same time.
 //! "Every reachable state" then holds up to collisions, because the checker expands
 //! only the first state with a given fingerprint. For `n` states the chance of any collision
 //! is about `n² / 2¹²⁹`, about 10⁻²³ at 100 M states, where TLC's 64 bits give about 1 in
@@ -829,7 +829,8 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	}
 
 	/// Tell visited states apart by a 128-bit fingerprint of their `Hash`, rather than by `Eq`,
-	/// keeping a clone of each: 1.4 to 2.8 times less memory on moq's largest model. A
+	/// keeping a clone of each: 1.8 to 2.7 times less memory on moq's largest model. A search of
+	/// tiny states whose steps cost almost nothing can take longer than by `Eq`. A
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) search fingerprints
 	/// each state's key.
 	///
@@ -1456,7 +1457,8 @@ where
 	) -> Result<Stats, Error<Trace<M>>>
 	where
 		K: Matching<C::Key>,
-		K::Key: Send,
+		K::Small: Send,
+		K::Shard: Send,
 	{
 		let goal = |offer: &Offer<'_, M>, depth| {
 			observe(offer, depth);
@@ -1488,7 +1490,8 @@ where
 	) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>>
 	where
 		K: Matching<C::Key>,
-		K::Key: Send,
+		K::Small: Send,
+		K::Shard: Send,
 	{
 		let goal = |offer: &Offer<'_, M>, _| goal(offer);
 		let stop = match self.pass::<K>(workers, &goal) {
@@ -1757,7 +1760,9 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		} else {
 			What::Canonical
 		};
-		let mut queue: VecDeque<(M, u32)> = VecDeque::new();
+		// The states to expand, whose indices run on from the last one expanded: only a state that
+		// breaks an invariant is left out, and nothing is admitted after it.
+		let mut queue: VecDeque<M> = VecDeque::new();
 		let mut stats = Stats::START;
 		let root = || End {
 			index: 0,
@@ -1782,11 +1787,12 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		let engine = Engine::detect();
 		let _ = record.visit(&key, K::probe(engine, &key), 0);
 		tree.add(0, 0);
-		queue.push_back((init.clone(), 0));
+		queue.push_back(init.clone());
 
 		let mut events = Vec::new();
 		// What a step builds its next state in, taken once that state is admitted.
 		let mut spare = None;
+		let mut expanded = 0;
 		// The index of the first state a level deeper than the one being expanded.
 		let mut level_end = 1;
 		// The states admitted at each depth up to the one being expanded, each counted once its
@@ -1799,8 +1805,10 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		// admitted state is checked without a verdict. A step out of a deeper level breaking a rule
 		// is ignored, since a state left out may break one with a shorter trace.
 		let mut passed: Option<(Bound, usize, End<M>)> = None;
-		while let Some((state, index)) = queue.pop_front() {
-			if index as usize >= level_end {
+		while let Some(state) = queue.pop_front() {
+			// Admitting a state checked that its index fits.
+			let index = expanded as u32;
+			if expanded == level_end {
 				if let Some((hit, end)) = deeper {
 					return Search::Hit(hit, stats, end);
 				}
@@ -1812,6 +1820,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				levels.push(stats.distinct - level_end);
 				level_end = stats.distinct;
 			}
+			expanded += 1;
 			at.state(index, None);
 			mark(What::Property);
 			record.expand(&state);
@@ -1915,7 +1924,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				if mode.found().is_none() {
 					ask(&Offer::step(&state, &event, &next), stats.depth + 1, index);
 				}
-				queue.push_back((next, child));
+				queue.push_back(next);
 			}
 			stats.queue = stats.queue.max(queue.len());
 			stats.quiet += usize::from(quiet);

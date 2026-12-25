@@ -1,12 +1,29 @@
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
-use super::{Exact, Matching, SPLIT, Tables, Visited, Wide, part};
+use super::{Exact, Matching, SPLIT, Small, Tables, Visited, Wide, part};
 use crate::hash::Engine;
+
+/// A state sharing its hash with three others, which `Eq` tells apart.
+#[derive(Clone, PartialEq, Eq)]
+struct Colliding(u64);
+
+impl From<u64> for Colliding {
+	fn from(state: u64) -> Self {
+		Self(state)
+	}
+}
+
+impl Hash for Colliding {
+	fn hash<H: Hasher>(&self, hasher: &mut H) {
+		(self.0 / 4).hash(hasher);
+	}
+}
 
 /// Insert a stream with repeats running well past the move into shards, checking every answer
 /// against a plain set before and after it.
-fn matches_a_set<K: Matching<u64>>() {
-	let mut visited = Visited::<u64, K>::default();
+fn matches_a_set<M: From<u64>, K: Matching<M>>() {
+	let mut visited = Visited::<M, K>::default();
 	let mut set = HashSet::new();
 	let engine = Engine::detect();
 	let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -15,58 +32,86 @@ fn matches_a_set<K: Matching<u64>>() {
 		seed ^= seed >> 7;
 		seed ^= seed << 17;
 		// Drawn from three times the states kept at the move, so about a third repeat.
-		let state = seed % (3 * SPLIT as u64);
+		let id = seed % (3 * SPLIT as u64);
+		let state = M::from(id);
 		let probe = K::probe(engine, &state);
-		assert_eq!(visited.contains(&state, probe), set.contains(&state), "{state}");
-		assert_eq!(visited.insert(&state, probe), set.insert(state), "{state}");
+		assert_eq!(visited.contains(&state, probe), set.contains(&id), "{id}");
+		assert_eq!(visited.insert(&state, probe), set.insert(id), "{id}");
 		assert!(visited.contains(&state, probe));
 	}
 	assert!(matches!(visited.0, Tables::Sharded(_)), "never sharded");
-	for state in 0..3 * SPLIT as u64 {
+	for id in 0..3 * SPLIT as u64 {
+		let state = M::from(id);
 		assert_eq!(
 			visited.contains(&state, K::probe(engine, &state)),
-			set.contains(&state),
-			"{state}"
+			set.contains(&id),
+			"{id}"
 		);
 	}
 }
 
 #[test]
 fn visited_matches_a_set_by_fingerprint() {
-	matches_a_set::<Wide>();
+	matches_a_set::<u64, Wide>();
 }
 
 #[test]
 fn visited_matches_a_set_exactly() {
-	matches_a_set::<Exact>();
+	matches_a_set::<u64, Exact>();
+}
+
+#[test]
+fn visited_matches_a_set_of_states_with_equal_hashes() {
+	matches_a_set::<Colliding, Exact>();
+}
+
+#[test]
+fn every_bit_of_a_fingerprint_counts() {
+	// In shards, as one table compares whole fingerprints.
+	let shards = <Wide as Matching<()>>::shards(Tables::One(Small::default()));
+	let mut seen = Visited::<(), Wide>(Tables::Sharded(shards));
+	let fingerprint = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+	assert!(seen.insert(&(), fingerprint));
+	for bit in 0..64 {
+		for word in 0..2 {
+			let mut other = fingerprint;
+			other[word] ^= 1 << bit;
+			assert!(!seen.contains(&(), other), "bit {bit} of word {word}");
+			assert!(seen.insert(&(), other), "bit {bit} of word {word}");
+		}
+	}
+	assert!(seen.contains(&(), fingerprint));
 }
 
 /// Split into any number of parts, whether or not it was sharded yet, each part answers for
 /// the states it holds, takes new ones, and joins back into every state.
-fn splits_and_joins<K: Matching<u64>>() {
+fn splits_and_joins<M: From<u64>, K: Matching<M>>() {
 	let engine = Engine::detect();
 	for states in [10, 2 * SPLIT as u64] {
-		let mut visited = Visited::<u64, K>::default();
-		for state in 0..states {
+		let mut visited = Visited::<M, K>::default();
+		for id in 0..states {
+			let state = M::from(id);
 			visited.insert(&state, K::probe(engine, &state));
 		}
 		for (round, count) in [1, 2, 3, 64, 1000, 1024, 5, 1].into_iter().enumerate() {
 			let mut parts = visited.split(count);
 			assert_eq!(parts.len(), count);
 			let added = states + round as u64;
-			for state in 0..=added {
+			for id in 0..=added {
+				let state = M::from(id);
 				let probe = K::probe(engine, &state);
-				let held = &mut parts[part::<u64, K>(probe, count)];
-				assert_eq!(held.contains(&state, probe), state != added, "{state} of {count}");
-				assert_eq!(held.insert(&state, probe), state == added, "{state} of {count}");
+				let held = &mut parts[part::<M, K>(probe, count)];
+				assert_eq!(held.contains(&state, probe), id != added, "{id} of {count}");
+				assert_eq!(held.insert(&state, probe), id == added, "{id} of {count}");
 			}
 			visited = Visited::join(parts);
 		}
-		for state in 0..states + 20 {
+		for id in 0..states + 20 {
+			let state = M::from(id);
 			assert_eq!(
 				visited.contains(&state, K::probe(engine, &state)),
-				state < states + 8,
-				"{state}"
+				id < states + 8,
+				"{id}"
 			);
 		}
 	}
@@ -74,10 +119,15 @@ fn splits_and_joins<K: Matching<u64>>() {
 
 #[test]
 fn visited_splits_and_joins_by_fingerprint() {
-	splits_and_joins::<Wide>();
+	splits_and_joins::<u64, Wide>();
 }
 
 #[test]
 fn visited_splits_and_joins_exactly() {
-	splits_and_joins::<Exact>();
+	splits_and_joins::<u64, Exact>();
+}
+
+#[test]
+fn visited_splits_and_joins_states_with_equal_hashes() {
+	splits_and_joins::<Colliding, Exact>();
 }
