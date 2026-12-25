@@ -28,7 +28,7 @@ pub struct Threaded<H> {
 impl<H: History> Histories<'_, H> {
 	/// [Check](Threaded::check) on as many threads as the host runs at once
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
-	/// unknown), as [`threads`](Histories::threads) does.
+	/// unknown, as on WASM), as [`threads`](Histories::threads) does.
 	///
 	/// Inside `cargo test`, those threads compete with the other tests it runs at once, so they
 	/// may slow those by as much as they speed up this check.
@@ -115,11 +115,18 @@ impl<H: History> Histories<'_, H> {
 	///
 	/// If [`cover`](Histories::cover) or [`cover_quiet`](Histories::cover_quiet) registered a
 	/// goal, which this would not check.
+	///
+	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
 	pub fn threads(self, n: NonZeroUsize) -> Threaded<H> {
 		assert!(
 			self.goals.is_empty(),
 			"a history check on several threads does not check registered `.cover*()` goals: check \
 			 them on one thread"
+		);
+		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+		assert!(
+			n.get() == 1,
+			"this WASM target cannot start threads: check on one, as `.parallel()` does here, not {n}"
 		);
 		Threaded {
 			model: self.model,

@@ -5,6 +5,11 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+### Added
+
+- `wasm32-unknown-unknown` is a checked target, listed on docs.rs. Without WASM threads, `.parallel()` runs on one
+  thread and `.threads(n)` panics at once for more, rather than when a level grows wide enough to spread.
+
 ## [0.7.0] - 2026-12-25
 
 One breaking release that makes the sound choice the default: states match exactly, a history says what its depth

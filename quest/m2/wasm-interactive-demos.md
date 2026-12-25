@@ -54,7 +54,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Gate wasm32-unknown-unknown target in CI and docs.rs](/quest/m2/wasm32-target-support.md) - provides verified `wasm32-unknown-unknown` target support, fail-loud WASM thread guards, and toolchain/CI wiring
 - [Canonical klaw.trace.v1 JSON exporter and shared trace viewer](/quest/m2/canonical-trace-json-and-viewer.md) - provides `klaw-trace` JSON export and the shared `viewer.js` explorer mounted by the playground
 
 ## Related

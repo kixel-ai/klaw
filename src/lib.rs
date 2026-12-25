@@ -151,6 +151,19 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # WebAssembly
+//!
+//! klaw builds for `wasm32-unknown-unknown` and visits states in the same order there, for the
+//! same verdicts and traces. What differs:
+//!
+//! - Without the `atomics` target feature there are no threads, so [`parallel`](Checker::parallel)
+//!   searches on one, and [`threads`](Checker::threads) panics if asked for more.
+//! - [`fingerprint`](Checker::fingerprint) hashes with SipHash-1-3-128 rather than AES, and a
+//!   `usize` feeds it four bytes rather than eight, so fingerprints differ from another target's.
+//! - A panic aborts by default, so one in the model, or from [`audit`](Checker::audit), traps
+//!   rather than unwinding, before klaw can name the events that led to it. A broken rule, an
+//!   exceeded bound, or an uncovered goal still returns its [`Error`].
 
 #![doc(
 	html_logo_url = "https://klaw.kixel.me/klaw.svg",
@@ -1110,7 +1123,7 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// Search on as many threads as the host runs at once
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
-	/// unknown), as [`threads`](Checker::threads) does.
+	/// unknown, as on WASM), as [`threads`](Checker::threads) does.
 	///
 	/// ```
 	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
@@ -1192,11 +1205,18 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	///
 	/// If [`cover`](Checker::cover) or its variants already registered a goal, which the
 	/// threads could not share unless it were `Sync`. Register goals after this call.
+	///
+	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
 	pub fn threads(self, n: NonZeroUsize) -> Checker<'a, M, Parallel, C> {
 		assert!(
 			self.goals.is_empty() && self.shared.is_empty(),
 			"call `.parallel()` or `.threads()` before registering `.cover*()` goals, as in \
 			 `.parallel().cover(...)`"
+		);
+		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+		assert!(
+			n.get() == 1,
+			"this WASM target cannot start threads: check on one, as `.parallel()` does here, not {n}"
 		);
 		Checker {
 			init: self.init,

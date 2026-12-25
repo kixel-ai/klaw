@@ -45,6 +45,5 @@ Public API: additive (adds `Progress`, `SearchPhase`, `ViolationKind`, `Bound::S
 
 ## Related
 
-- [Gate wasm32-unknown-unknown target in CI and docs.rs](/quest/m2/wasm32-target-support.md) - runs in parallel; combines with this quest to unblock live WASM execution
 - [Canonical klaw.trace.v1 JSON exporter and shared trace viewer](/quest/m2/canonical-trace-json-and-viewer.md) - exports `ViolationKind`, violation `Stats`, and `Bound::Stopped` into `klaw.trace.v1`
 - [Build live WASM playground and trace explorer on klaw.kixel.me](/quest/m2/wasm-interactive-demos.md) - streams live `states/sec` and enforces browser tab budgets via `on_progress`

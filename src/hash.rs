@@ -4,6 +4,9 @@
 //! Keys are fixed, so a run is reproducible, and a digest depends only on the bytes fed, however
 //! they are split across writes.
 //!
+//! Digests are not comparable across targets: WASM always takes SipHash, and a `usize` feeds as
+//! many bytes as the target's pointers have. No search order depends on them.
+//!
 //! The AES hash splits its input into 16-byte blocks `m` and keeps the last two values of
 //! `b[i] = b[i-1] ^ P(b[i-2] ^ m[i])`, where `P` is four AES rounds under fixed keys. `P` is a
 //! permutation, so inputs differing in one block differ after it, and later blocks bring both
