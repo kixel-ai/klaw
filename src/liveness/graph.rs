@@ -1,6 +1,7 @@
 //! The state graph of a liveness search, with what each property reads of it, none of it
 //! generic over the machine. What the search and the analysis call for each edge is inlined, as
-//! codegen units would otherwise part it from them.
+//! codegen units would otherwise part it from them. A dev build optimizing only this crate keeps
+//! out of line what the search, compiled unoptimized with the machine, calls for each edge.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -122,21 +123,24 @@ impl StateGraph {
 	}
 
 	/// Begin the next state, whose edges follow.
-	#[inline]
+	#[cfg_attr(not(debug_assertions), inline)]
+	#[cfg_attr(debug_assertions, inline(never))]
 	pub(super) fn state(&mut self) {
 		self.offsets.push(self.to.len());
 	}
 
 	/// Add an edge of the last state begun, taking `classes`, which ascend and are all in
 	/// [`strong`](Self::strong).
-	#[inline]
+	#[cfg_attr(not(debug_assertions), inline)]
+	#[cfg_attr(debug_assertions, inline(never))]
 	pub(super) fn edge(&mut self, to: u32, classes: &[usize]) {
 		self.to.push(to);
 		self.take(classes);
 	}
 
 	/// Add the classes of the next edge without them, returning its label.
-	#[inline]
+	#[cfg_attr(not(debug_assertions), inline)]
+	#[cfg_attr(debug_assertions, inline(never))]
 	pub(super) fn take(&mut self, classes: &[usize]) -> u32 {
 		let label = self.sets.label(classes, self.strong.len());
 		self.labels.push(label);

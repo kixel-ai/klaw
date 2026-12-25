@@ -78,7 +78,9 @@ struct Buffer<C> {
 macro_rules! buffer {
 	($core:ty) => {
 		impl Buffer<$core> {
+			// Small enough that rustc would inline it into the caller's crate unasked.
 			#[cfg_attr(not(debug_assertions), inline)]
+			#[cfg_attr(debug_assertions, inline(never))]
 			fn new(core: $core) -> Self {
 				Self {
 					core,

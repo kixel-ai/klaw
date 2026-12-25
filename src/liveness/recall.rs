@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
 use super::store::{Chunks, Index, Tag};
+use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Exact, Matching, Numbered, Visited, Wide};
 use crate::parallel::record::Ledger;
@@ -126,7 +127,7 @@ impl<Q: Hash> Recall<Q> for Wide {
 			canonical,
 			mode: Find,
 		};
-		let done = run.search(|_, _, _| false, &mut again, &mut ());
+		let done = run.search(Some(|_: &Offer<'_, M>, _, _| false), &mut again, &mut ());
 		assert!(
 			matches!(done, Search::Done(_)) && again.digest == kept,
 			"a second search visited different states: `events` or `step` is not deterministic"

@@ -248,7 +248,9 @@ where
 			Ok(ended) => return ended,
 			Err(resume) => *resume,
 		};
-		let search = self.blame(nodes, |nodes, at| self.explore(level, goal, &mut record, nodes, at));
+		let search = self.blame(nodes, |nodes, at| {
+			self.explore(level, Some(goal), &mut record, nodes, at)
+		});
 		// One thread asks a check's goal nothing once it is reached, so may pass where it panicked.
 		if let Search::Done(_) = search
 			&& !(observing && self.mode.found().is_none())

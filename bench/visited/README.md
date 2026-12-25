@@ -75,3 +75,15 @@ Before that, only packing words and the AES rounds were out of line. Medians and
 | `threads(2)` | 26.7 ms (26.2-27.8) | 45.8 ms (44.8-47.2) | 32.0 ms (31.1-32.9) |
 | `live` | 33.7 ms (33.4-34.1) | 50.1 ms (49.9-50.2) | 36.5 ms (36.2-36.6) |
 | `check`, 27,000 states of 37 small fields | 36.5 ms (36.3-36.7) | 65.6 ms (65.3-65.6) | 24.8 ms (24.8-24.9) |
+
+What was left of a dev build's search outside the hash was mostly klaw's own code compiled unoptimized with the model. Now a check without goals offers its steps to nothing, a liveness search's graph is written by code compiled inside klaw, and the hash starts from a constant. rustc inlines a small function into other crates unasked, so those that must stay in klaw say `inline(never)` where debug assertions are on. Medians and ranges of 5 alternating trials on Linux aarch64 (shared), one model, against 7dded9c:
+
+| Case | Base | Head |
+| --- | ---: | ---: |
+| `check` | 69.1 ms (68.9-69.3) | 39.4 ms (39.3-40.4) |
+| `threads(2)` | 44.7 ms (44.5-44.7) | 35.0 ms (34.9-35.1) |
+| `live` | 107.2 ms (107.1-107.6) | 51.6 ms (51.5-51.7) |
+
+Build times overlap, and binaries are no larger. The quotient filters, already optimized inside klaw, take about a sixth of what `check` has left, the price of their memory. The rest is mostly the model's code and the search loop generic over it.
+
+In release, the [state-matching](../state-matching/README.md) searches overlap in time. Counting instructions, `grid` takes 1% to 5% fewer, but `abp`'s `check` depends on how rustc splits the benchmark into codegen units, which decides whether its `Hash` is inlined: from 6% fewer at 8 units to 4% more at the default 16, and up to 0.6% fewer at 1.

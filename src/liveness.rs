@@ -156,6 +156,15 @@ pub enum Fairness<C = ()> {
 }
 
 impl<C> Fairness<C> {
+	/// The same promise of a borrowed class.
+	fn as_ref(&self) -> Fairness<&C> {
+		match self {
+			Self::Unfair => Fairness::Unfair,
+			Self::Weak(class) => Fairness::Weak(class),
+			Self::Strong(class) => Fairness::Strong(class),
+		}
+	}
+
 	/// The class promised, if any, and whether strongly.
 	pub(crate) fn promise(self) -> Option<(C, bool)> {
 		match self {
@@ -949,8 +958,7 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 			}
 			false
 		};
-		let (stats, nodes) =
-			matching!(self.fingerprint, K => search::<M, F, C, K>(self.run(Check), properties, observe))?;
+		let (stats, nodes) = matching!(self.fingerprint, K => search::<M, F, C, K>(self.run(Check), properties, (!goals.is_empty()).then_some(observe)))?;
 		let names = self.goals.names();
 		let depths = hits.iter().map(|hit| hit.as_ref().map(|(depth, _)| *depth));
 		require(stats, names.iter().copied().zip(depths)).map_err(Error::Uncovered)?;
@@ -965,7 +973,7 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
-	observe: impl FnMut(&Offer<'_, M>, usize, u32) -> bool,
+	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
 	let Recorded {
 		stats,
@@ -996,7 +1004,7 @@ struct Recorded<C, V> {
 fn record<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
-	observe: impl FnMut(&Offer<'_, M>, usize, u32) -> bool,
+	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
 ) -> Result<Recorded<F::Class, Index<K::Key, K::Tag>>, Error<Trace<M>>> {
 	let mut recorder = Recorder::<M, F, C::Key, K>::new(properties);
 	let mut nodes = Vec::new();
@@ -1116,6 +1124,8 @@ const TOLD_APART: &str = "a step led back to an equal state that was told apart:
 /// What a liveness search records of each state visited and step taken.
 struct Recorder<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> {
 	properties: &'p [Property<'p, M, F>],
+	/// Which properties have a step predicate.
+	judges: Vec<usize>,
 	/// Each visited state's index, by its key.
 	index: Index<K::Key, K::Tag>,
 	graph: StateGraph,
@@ -1180,23 +1190,13 @@ impl<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> Recorder<'p, M, F, Q, K> {
 	fn new(properties: &'p [Property<'p, M, F>]) -> Self {
 		Self {
 			properties,
+			judges: judges(properties),
 			index: Index::new(),
 			graph: StateGraph::new(properties.len()),
 			classes: Classes::new(),
 			promised: Vec::new(),
 			taken: Vec::new(),
 		}
-	}
-
-	/// The index of `class`, added on first sight, which must keep its strength.
-	fn class(&mut self, class: F::Class, strong: bool) -> usize {
-		if let Some(index) = self.classes.known(&class, strong, &self.graph.strong) {
-			return index;
-		}
-		let index = self.graph.strong.len();
-		self.graph.strong.push(strong);
-		self.classes.add(class, index);
-		index
 	}
 }
 
@@ -1239,20 +1239,33 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: u32) {
 		F::promise(state, event, next, &mut self.promised);
 		self.taken.clear();
-		let mut promised = std::mem::take(&mut self.promised);
-		for (class, strong) in promised.drain(..).filter_map(Fairness::promise) {
-			let class = self.class(class, strong);
-			self.taken.push(class);
-		}
-		self.promised = promised;
-		canonical(&mut self.taken);
-		self.graph.edge(to, &self.taken);
-		for (property, steps) in self.properties.iter().zip(&mut self.graph.steps) {
-			if let Some(holds) = property.holds(state, next) {
-				steps.push(u32::from(holds));
+		// Borrowed rather than drained, and only the properties that judge steps visited, as a dev
+		// build compiles this unoptimized, where each iterator adapter costs calls a step.
+		for promise in &self.promised {
+			if let Some((class, strong)) = promise.as_ref().promise() {
+				let strengths = &mut self.graph.strong;
+				let index = self.classes.known(class, strong, strengths).unwrap_or_else(|| {
+					let index = strengths.len();
+					strengths.push(strong);
+					self.classes.add(class.clone(), index);
+					index
+				});
+				self.taken.push(index);
 			}
 		}
+		self.promised.clear();
+		canonical(&mut self.taken);
+		self.graph.edge(to, &self.taken);
+		for &i in &self.judges {
+			let holds = self.properties[i].holds(state, next).expect("a step predicate");
+			self.graph.steps[i].push(u32::from(holds));
+		}
 	}
+}
+
+/// Which of `properties` have a step predicate.
+fn judges<M: Machine, F: Scope<M>>(properties: &[Property<'_, M, F>]) -> Vec<usize> {
+	(0..properties.len()).filter(|&i| properties[i].judges()).collect()
 }
 
 /// Order the classes one step takes, each once.

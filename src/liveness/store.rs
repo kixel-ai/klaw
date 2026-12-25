@@ -140,7 +140,9 @@ impl Packed {
 		}
 	}
 
-	#[inline]
+	// Out of line in dev builds, as `graph` says.
+	#[cfg_attr(not(debug_assertions), inline)]
+	#[cfg_attr(debug_assertions, inline(never))]
 	pub(super) fn push(&mut self, value: u32) {
 		if self.width == 0 {
 			if self.len == 0 {

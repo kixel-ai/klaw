@@ -394,7 +394,8 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 	pub fn check(self) -> Result<Report<'a, M>, Error<Trace<M>>> {
 		self.validate(true, &self.goals.0, None);
 		let depths = self.goals.unreached();
-		let stats = self.safety(|offer, depth| self.goals.observe(&depths, offer, depth))?;
+		let observe = |offer: &Offer<'_, M>, depth: usize| self.goals.observe(&depths, offer, depth);
+		let stats = self.safety((!self.goals.is_empty()).then_some(observe))?;
 		report(stats, self.goals.names(), depths, move |depths| self.witnesses(depths))
 	}
 }
@@ -407,7 +408,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 		let run = self.run(Find).until(first.limit());
 		matching!(self.fingerprint, K => {
 			run.search(
-				|offer, depth, index| first.observe(offer, depth, index),
+				Some(|offer: &Offer<'_, M>, depth, index| first.observe(offer, depth, index)),
 				&mut Visited::<C::Key, K>::default(),
 				&mut nodes,
 			)

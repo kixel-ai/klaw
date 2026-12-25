@@ -483,7 +483,7 @@ where
 		canonical,
 		mode: Check,
 	};
-	let one = record::<_, _, _, K>(run, properties, |_, _, _| false)
+	let one = record::<_, _, _, K>(run, properties, Some(|_: &Offer<'_, Maze>, _, _| false))
 		.map_err(|_| ())
 		.expect("no rule");
 	for &threads in threads {
@@ -617,7 +617,7 @@ fn analyzes_as_one_thread_does(shard: usize) {
 				canonical: &Identity,
 				mode: Check,
 			};
-			let one = record::<_, _, _, Exact>(run, &properties, |_, _, _| false)
+			let one = record::<_, _, _, Exact>(run, &properties, Some(|_: &Offer<'_, Maze>, _, _| false))
 				.map_err(|_| ())
 				.expect("no rule");
 			let graph = &one.graph;

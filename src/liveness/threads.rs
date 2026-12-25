@@ -20,7 +20,7 @@ use super::gather::{Page, Ranks, Run as Span, gather};
 use super::graph::StateGraph;
 use super::recall::{Digest, Share};
 use super::store::Chunks;
-use super::{Classes, Fairness, Property, Recorded, Scope, TOLD_APART, broken, canonical, same_strength};
+use super::{Classes, Fairness, Property, Recorded, Scope, TOLD_APART, broken, canonical, judges, same_strength};
 use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::LiveCanonical;
@@ -47,7 +47,7 @@ where
 	K: Share<C::Key>,
 {
 	let Some(recorded) = record::<M, F, C, K>(run, workers, properties, goal, steps)? else {
-		return super::search::<M, F, C, K>(run, properties, goal);
+		return super::search::<M, F, C, K>(run, properties, Some(goal));
 	};
 	let Recorded {
 		stats,
@@ -94,7 +94,7 @@ where
 	let ledger = Recording::<M, F, K::Stamp> {
 		properties,
 		matched: &matched,
-		judges: (0..properties.len()).filter(|&i| properties[i].judges()).collect(),
+		judges: judges(properties),
 		classes: Mutex::default(),
 		stamp: PhantomData,
 	};

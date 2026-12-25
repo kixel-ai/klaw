@@ -1225,7 +1225,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 }
 
 impl<M: Machine, C: Canonical<M>> Checker<'_, M, Full, C> {
-	fn safety(&self, observe: impl Fn(&Offer<'_, M>, usize)) -> Result<Stats, Error<Trace<M>>> {
+	fn safety(&self, observe: Option<impl Fn(&Offer<'_, M>, usize)>) -> Result<Stats, Error<Trace<M>>> {
 		matching!(self.fingerprint, K => self.run(Check).check::<K>(observe))
 	}
 
@@ -1268,7 +1268,7 @@ impl<M: Machine, C: Canonical<M>> Checker<'_, M, Full, C> {
 		let mut nodes = Vec::new();
 		let run = self.run(Find);
 		let found = matching!(self.fingerprint, K => {
-			run.search(|offer, _, _| goal(offer), &mut Visited::<C::Key, K>::default(), &mut nodes)
+			run.search(Some(|offer: &Offer<'_, M>, _, _| goal(offer)), &mut Visited::<C::Key, K>::default(), &mut nodes)
 		});
 		run.witness(&nodes, found)
 	}
@@ -1407,11 +1407,17 @@ impl<M, C, D> Run<'_, M, C, D> {
 }
 
 impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
-	fn check<K: Matching<C::Key>>(self, observe: impl Fn(&Offer<'_, M>, usize)) -> Result<Stats, Error<Trace<M>>> {
-		let goal = |offer: &Offer<'_, M>, depth, _| {
-			observe(offer, depth);
-			false
-		};
+	/// Search, giving `observe`, unless `None`, each state or step offered and the events to there.
+	fn check<K: Matching<C::Key>>(
+		self,
+		observe: Option<impl Fn(&Offer<'_, M>, usize)>,
+	) -> Result<Stats, Error<Trace<M>>> {
+		let goal = observe.as_ref().map(|observe| {
+			move |offer: &Offer<'_, M>, depth, _| {
+				observe(offer, depth);
+				false
+			}
+		});
 		// The visited set is a temporary, so it and the frontier are freed before a replay
 		// allocates its own.
 		let first = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1431,7 +1437,7 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 		};
 		let mut nodes = Vec::new();
 		let replay = self.until(ReplayLimit::Verdict(depth)).search(
-			|_, _, _| false,
+			Some(|_: &Offer<'_, M>, _, _| false),
 			&mut Visited::<C::Key, K>::default(),
 			&mut nodes,
 		);
@@ -1746,12 +1752,13 @@ impl What {
 impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	/// Visit every reachable state until the [`Mode`] stops the search, matching states by
 	/// their canonical keys, and keeping each state's way in in `tree`. `goal` is given each state
-	/// or step offered, the events to there, and the index of the state it is in or leaves.
+	/// or step offered, the events to there, and the index of the state it is in or leaves; `None`
+	/// spares offering any.
 	///
 	/// If the model panics, panic again naming the events to where it did, if `tree` keeps them.
 	fn search<K: Matching<C::Key>>(
 		self,
-		goal: impl FnMut(&Offer<'_, M>, usize, u32) -> bool,
+		goal: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
 		record: &mut impl Record<M, C::Key, K>,
 		tree: &mut impl Tree,
 	) -> Search<M, D::Hit> {
@@ -1817,7 +1824,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	fn explore<K: Matching<C::Key>>(
 		self,
 		level: Level<M>,
-		mut goal: impl FnMut(&Offer<'_, M>, usize, u32) -> bool,
+		mut goal: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
 		record: &mut impl Record<M, C::Key, K>,
 		tree: &mut impl Tree,
 		at: &At,
@@ -1829,9 +1836,14 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 			..
 		} = self;
 		let mark = |what| at.what.set(what);
-		let mut ask = |offer: &Offer<'_, M>, depth, index| {
-			mark(What::Goal);
-			goal(offer, depth, index)
+		// Whether a check offers each step once its next state is known to keep the invariant.
+		let observed = goal.is_some() && mode.found().is_none();
+		let mut ask = |offer: &Offer<'_, M>, depth, index| match &mut goal {
+			Some(goal) => {
+				mark(What::Goal);
+				goal(offer, depth, index)
+			}
+			None => false,
 		};
 		let keying = What::keying::<M, C>();
 		let engine = Engine::detect();
@@ -1895,17 +1907,17 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				}
 				let after = taken.next.unwrap_or(&state);
 				if passed.as_ref().is_none_or(|(_, depth, _)| *depth == stats.depth) {
-					let offer = Offer::step(&state, &event, after);
 					mark(What::Transition);
 					if let Some(hit) = mode.rule(|| taken.check(&state, &event)) {
-						deeper = Some((hit, offer.end(index)));
+						deeper = Some((hit, Offer::step(&state, &event, after).end(index)));
 						continue;
 					}
 					// A check asks below instead, once `next` is known to keep the invariant.
-					if let Some(hit) = mode.found()
-						&& ask(&offer, stats.depth + 1, index)
-					{
-						return Search::Hit(hit, stats, offer.end(index));
+					if let Some(hit) = mode.found() {
+						let offer = Offer::step(&state, &event, after);
+						if ask(&offer, stats.depth + 1, index) {
+							return Search::Hit(hit, stats, offer.end(index));
+						}
 					}
 				}
 				if passed.is_some() {
@@ -1914,7 +1926,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				}
 				let Some(next) = taken.next else {
 					// Still in `state`, which is visited, and a stutter, which `record` ignores.
-					if mode.found().is_none() {
+					if observed {
 						ask(&Offer::step(&state, &event, after), stats.depth + 1, index);
 					}
 					continue;
@@ -1940,7 +1952,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 							mark(What::Fairness);
 							record.step(&state, &event, next, to);
 						}
-						if mode.found().is_none() {
+						if observed {
 							ask(&Offer::step(&state, &event, next), stats.depth + 1, index);
 						}
 						continue;
@@ -1979,7 +1991,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					mark(What::Fairness);
 					record.step(&state, &event, &next, to);
 				}
-				if mode.found().is_none() {
+				if observed {
 					ask(&Offer::step(&state, &event, &next), stats.depth + 1, index);
 				}
 				queue.push_back(next);
@@ -2396,10 +2408,11 @@ mod tests {
 			assert_eq!((violation.rule, path(violation.trace())), (rule, vec![1, 3]));
 
 			let init = Graph::new(FORK, broken);
-			let search =
-				checker(init)
-					.run(Check)
-					.search(|_, _, _| false, &mut Visited::<Graph, Wide>::default(), &mut ());
+			let search = checker(init).run(Check).search(
+				Some(|_: &Offer<'_, _>, _, _| false),
+				&mut Visited::<Graph, Wide>::default(),
+				&mut (),
+			);
 			let Search::Hit(_, stats, _) = search else {
 				panic!("passed instead of breaking a rule");
 			};
@@ -2677,7 +2690,11 @@ mod tests {
 			canonical: &Identity,
 			mode: Check,
 		};
-		let done = run.search(|_, _, _| false, &mut Visited::<Net, K>::default(), &mut nodes);
+		let done = run.search(
+			Some(|_: &Offer<'_, _>, _, _| false),
+			&mut Visited::<Net, K>::default(),
+			&mut nodes,
+		);
 		outcome(run.verdict(&nodes, done))
 	}
 

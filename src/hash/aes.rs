@@ -21,6 +21,12 @@ pub(super) const KEYS: [Block; 3] = [
 	[0x9216_d5d9_8979_fb1b, 0xd131_0ba6_98df_b5ac],
 ];
 
+/// [`START`] in vectors, made at compile time, as loading them costs a dev build, which compiles
+/// [`digest`] unoptimized, several calls a hash.
+// SAFETY: a block has a vector's size and any bits are a vector. Its words lie in memory as a
+// vector's do, since this is compiled only for little-endian targets.
+const LOADED: [Vector; 2] = unsafe { std::mem::transmute(START) };
+
 /// Proof that this CPU has AES instructions.
 #[derive(Clone, Copy)]
 pub(crate) struct Detected(());
@@ -44,7 +50,7 @@ impl Detected {
 /// Hash `value` where the compiler may inline both its `Hash` and the AES instructions.
 #[target_feature(enable = "aes")]
 fn digest<T: Hash + ?Sized>(value: &T) -> [u64; 2] {
-	let mut buffer = Buffer::<Aes>::new(Aes(START.map(|block| load(block))));
+	let mut buffer = Buffer::<Aes>::new(Aes(LOADED));
 	value.hash(&mut buffer);
 	buffer.digest()
 }
