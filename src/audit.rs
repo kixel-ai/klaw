@@ -86,7 +86,12 @@ fn step<M: Explore>(state: &M, event: &M::Event, here: impl Fn() -> String) -> O
 
 impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 	pub(crate) fn validate(&self, rules: bool, goals: impl Fn(&M, bool) -> Answers) {
-		if !self.audit || self.bounds.states == Some(0) {
+		let limit = match self.audit {
+			Audit::Off => return,
+			Audit::Full => None,
+			Audit::Limit(n) => Some(n),
+		};
+		if limit == Some(0) || self.bounds.states == Some(0) {
 			return;
 		}
 		let key = |state: &M| {
@@ -149,7 +154,10 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 						path(&links, index)
 					);
 				}
-				let full = |count| self.bounds.states == Some(count) || self.bounds.depth.is_some_and(|d| depth >= d);
+				// These bound every concrete state, since one key may cover infinitely many;
+				// `max_states` instead counts keys, so it never cuts a class short.
+				let past = self.bounds.depth.is_some_and(|d| depth >= d) || limit == Some(seen.len());
+				let full = |count| self.bounds.states == Some(count);
 				// Only symmetry needs successor keys past the frontier. Identity
 				// matching discards excluded machines immediately.
 				let id = if C::REDUCED {
@@ -159,15 +167,13 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 					if rules && verdict.is_err() {
 						continue;
 					}
-					if !admitted.contains(&id) {
-						if full(admitted.len()) {
-							continue;
-						}
-						admitted.insert(id);
+					if past || !admitted.contains(&id) && full(admitted.len()) {
+						continue;
 					}
+					admitted.insert(id);
 					id
 				} else {
-					if full(seen.len()) {
+					if past || full(seen.len()) {
 						continue;
 					}
 					links.len() + 1

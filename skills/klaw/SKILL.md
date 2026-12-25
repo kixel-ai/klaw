@@ -14,7 +14,7 @@ Work in order of production impact:
 1. **Name the rule** in one sentence against production behavior. Skip what the type system enforces.
 2. **Pick a mode** and call the shipped code directly (`cargo add --dev klaw`); never reimplement it. Reach `pub(super)` internals with `#[cfg(test)] #[path = "..."] mod`; prefer `#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]` on a production type over copying it.
 3. **Prove reachability** with `.cover(name, pred).check()` for every precondition a rule depends on (or `.find(...)` for one-off witnesses). Inspect each witness trace to verify it hits the real interleaving, not trivial setup. A `find` or `cover` stopped by `Exceeded` is inconclusive, not proof a goal is unreachable.
-4. **Audit** with `.audit()` on a small instance while developing and fix every panic before trusting a verdict.
+4. **Audit** with `.audit()` on a small instance while developing and fix every panic before trusting a verdict. On a large `checker` model, keep `.audit_limit(n)` on: it audits only the first `n` concrete states and never bounds the search.
 5. **Classify counterexamples**: first verify whether an outer protocol/type/caller contract forbids the sequence (if so, gate it with `Disabled` as a named assumption). Otherwise fix the root cause and keep the trace as a plain `#[test]` regression.
 6. **Report** verdict, bounds, assumptions, witnesses, any committed negative tests, `.audit()` scope, and what stays unchecked.
 
@@ -31,7 +31,7 @@ Work in order of production impact:
 - Treat `Error::Exceeded` as inconclusive (`levels` and `stats.refused` show what grows the graph). `Explore::events` may skip only events `step` always refuses.
 - Avoid storing ghost witness booleans in `Machine` state — they multiply reachable states.
 - Default 128-bit fingerprints assume no collisions (`~n² / 2¹²⁹`); use `.exact()` to compare by `Eq`.
-- `.canonical(|s| key)` collapses interchangeable parts (workers, peers, streams): every state sharing `key` must agree on invariants, `quiet`, goals, and renamed enabled transitions (`.audit()` checks concrete states within bounds).
+- `.canonical(|s| key)` collapses interchangeable parts (workers, peers, streams): every state sharing `key` must agree on invariants, `quiet`, goals, and renamed enabled transitions (`.audit()` checks concrete states; `max_states` counts keys, so a key covering infinitely many needs `max_depth` or `.audit_limit(n)`).
 
 ## Bounded histories (`history`)
 

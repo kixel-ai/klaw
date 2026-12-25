@@ -59,7 +59,8 @@
 //! search: it repeats `events`, `step`, rules and goals and panics where they disagree, where a refused step
 //! changed the machine, where unequal states share a fingerprint, or where states sharing a
 //! [`canonical`](Checker::canonical) key behave differently. It keeps every concrete state, so run it on a
-//! small instance while developing the model. [`Histories::audit`] instead repeats `events` and `replay`
+//! small instance while developing the model, or cap it with [`audit_limit`](Checker::audit_limit).
+//! [`Histories::audit`] instead repeats `events` and `replay`
 //! during the search and panics where acceptance or a rule or goal result differs. Neither can prove
 //! purity.
 //!
@@ -565,7 +566,7 @@ impl<M: Machine + fmt::Debug> std::error::Error for Exceeded<M> {}
 pub fn checker<M: Machine>(init: M) -> Checker<M> {
 	Checker {
 		init,
-		audit: false,
+		audit: Audit::Off,
 		exact: false,
 		bounds: Bounds::default(),
 		searches: Full,
@@ -583,7 +584,7 @@ pub fn checker<M: Machine>(init: M) -> Checker<M> {
 pub struct Checker<M, S = Full, C = Identity, G = ()> {
 	goals: G,
 	pub(crate) init: M,
-	audit: bool,
+	audit: Audit,
 	pub(crate) exact: bool,
 	pub(crate) bounds: Bounds,
 	searches: S,
@@ -612,6 +613,16 @@ pub struct Safety {
 /// The states in a level worth another thread: fewer cost more to spawn it than it saves.
 const SPREAD: usize = 128;
 
+/// How much of the model to audit before a search.
+#[derive(Clone, Copy, Debug)]
+enum Audit {
+	Off,
+	/// Every concrete state within the search's bounds.
+	Full,
+	/// As `Full`, but at most this many concrete states.
+	Limit(usize),
+}
+
 /// The bounds a search stops at.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Bounds {
@@ -630,8 +641,12 @@ enum ReplayLimit {
 
 impl<M: Machine, S, C, G> Checker<M, S, C, G> {
 	/// Audit model contracts before the search, retaining every concrete state by equality.
-	/// Bounds count canonical keys as usual. Even a bounded audit needs finitely many
-	/// concrete states per admitted key. A witness does not stop this extra traversal.
+	/// A witness does not stop this extra traversal.
+	///
+	/// [`max_depth`](Checker::max_depth) bounds every concrete state audited, but
+	/// [`max_states`](Checker::max_states) counts [`canonical`](Checker::canonical) keys, so
+	/// that every state sharing an admitted key is audited. Where infinitely many share one,
+	/// the audit ends only under `max_depth` or [`audit_limit`](Checker::audit_limit).
 	///
 	/// # Panics
 	///
@@ -640,7 +655,26 @@ impl<M: Machine, S, C, G> Checker<M, S, C, G> {
 	/// need stable Debug output for comparison. Repeating calls can expose nondeterminism
 	/// but cannot prove purity.
 	pub fn audit(self) -> Self {
-		Self { audit: true, ..self }
+		Self {
+			audit: Audit::Full,
+			..self
+		}
+	}
+
+	/// [`audit`](Checker::audit) only the first `max_concrete_states` states breadth-first,
+	/// counting each concrete state rather than its [`canonical`](Checker::canonical) key,
+	/// and leave the search that follows unbounded. This keeps a large model's audit cheap
+	/// enough to leave on, but says nothing of the states past the limit. With zero, nothing
+	/// is audited. The later of this and `audit` wins.
+	///
+	/// # Panics
+	///
+	/// As [`audit`](Checker::audit) does, within the limit.
+	pub fn audit_limit(self, max_concrete_states: usize) -> Self {
+		Self {
+			audit: Audit::Limit(max_concrete_states),
+			..self
+		}
 	}
 
 	/// Tell visited states apart by `Eq`, keeping a clone of each, rather than by a 128-bit
@@ -2365,7 +2399,7 @@ mod tests {
 			for exact in [false, true] {
 				let checker = Checker {
 					init: init.clone(),
-					audit: false,
+					audit: Audit::Off,
 					exact,
 					bounds,
 					searches: Full,
@@ -2476,7 +2510,7 @@ mod tests {
 				fn checker<S>(init: &Net, exact: bool, bounds: Bounds, searches: S) -> Checker<Net, S> {
 					Checker {
 						init: init.clone(),
-						audit: false,
+						audit: Audit::Off,
 						exact,
 						bounds,
 						searches,
@@ -2642,7 +2676,7 @@ mod tests {
 	fn fan(deadlock: bool) -> Checker<Fan, Safety> {
 		Checker {
 			init: Fan { at: 0, deadlock },
-			audit: false,
+			audit: Audit::Off,
 			exact: false,
 			bounds: Bounds::default(),
 			searches: Safety {
@@ -3109,7 +3143,7 @@ mod tests {
 				let one = one(bug);
 				Checker {
 					init: one.init,
-					audit: false,
+					audit: Audit::Off,
 					exact: one.exact,
 					bounds: one.bounds,
 					searches: Safety {

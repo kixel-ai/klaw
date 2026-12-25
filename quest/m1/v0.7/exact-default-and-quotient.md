@@ -40,7 +40,3 @@ Public API: breaking (`.exact()` replaced by exact-by-default + opt-in `.fingerp
 ## Required
 
 - [Redesign Fair with Fairness enum, audit liveness contracts, and forbid empty live()](/quest/m1/v0.7/fair-and-liveness-audit.md) - `audit.rs` fair-bisimulation checks build on `Fairness<C>` and liveness auditing
-
-## Related
-
-- [Fix audit() unbounded canonical loop and add bounded audit](/quest/m0/audit-canonical-bounds.md) - ensures bounded `.quotient().audit()` terminates on infinite concrete fibers

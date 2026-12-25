@@ -37,6 +37,5 @@ Public API: breaking (`Fairness<C>` added; `Fair::strong` removed; `Fair::fairne
 
 ## Related
 
-- [Fix audit() unbounded canonical loop and add bounded audit](/quest/m0/audit-canonical-bounds.md) - shared `src/audit.rs` preflight
 - [Default to exact matching and add fair bisimulation .quotient()](/quest/m1/v0.7/exact-default-and-quotient.md) - builds fair-bisimulation audit on `Fairness<C>`
 - [Graph properties without fairness](/quest/m2/graph-properties/README.md) - extends `Property<'a, M, F>` after `0.7`

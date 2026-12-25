@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -299,4 +300,199 @@ fn opaque_histories() {
 	rejects("events", || {
 		let _ = history(Drift, 1).audit().check();
 	});
+}
+
+/// A clock that never stops, whose concrete states past the horizon all share a key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Clock {
+	now: u64,
+	/// The reading that breaks the invariant, if any.
+	odd: Option<u64>,
+	fault: Fault,
+}
+
+impl Clock {
+	fn new(fault: Fault) -> Self {
+		Self {
+			now: 0,
+			odd: None,
+			fault,
+		}
+	}
+
+	fn odd(at: u64) -> Self {
+		Self {
+			odd: Some(at),
+			..Self::new(Fault::None)
+		}
+	}
+}
+
+impl Machine for Clock {
+	type Event = ();
+	type Output = ();
+	fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+		// Fail rather than run out of memory if the audit escapes its bound.
+		assert!(self.now < 100, "the audit escaped its bound");
+		self.now += 1 + u64::from(self.fault == Fault::Next && flip());
+		Ok(())
+	}
+	fn invariant(&self) -> Result<(), &'static str> {
+		if self.odd == Some(self.now) { Err("odd") } else { Ok(()) }
+	}
+}
+
+impl Explore for Clock {
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+}
+
+fn horizon(clock: &Clock) -> u64 {
+	clock.now.min(2)
+}
+
+#[test]
+fn bounds_infinite_fibers() {
+	let run = |clock| checker(clock).canonical(horizon);
+	let plain = format!("{:?}", run(Clock::new(Fault::None)).check().unwrap());
+	for audited in [
+		run(Clock::new(Fault::None)).max_depth(3).audit().check(),
+		run(Clock::new(Fault::None)).audit_limit(10).check(),
+	] {
+		assert_eq!(plain, format!("{:?}", audited.unwrap()));
+	}
+
+	for bound in [
+		(|c| c.max_depth(3).audit()) as fn(klaw::Checker<Clock>) -> klaw::Checker<Clock>,
+		|c| c.audit_limit(10),
+	] {
+		rejects("unequal states", || {
+			let _ = bound(checker(Clock::new(Fault::Next))).canonical(horizon).check();
+		});
+		rejects("Hash collision", || {
+			let _ = bound(checker(Clock::new(Fault::None)))
+				.canonical(|c| Model(horizon(c) as u8, Fault::Hash))
+				.check();
+		});
+		rejects("canonical key", || {
+			let _ = bound(checker(Clock::odd(3))).canonical(horizon).check();
+		});
+	}
+
+	// Each bound audits exactly the states within it: depth `d` is the clock reading `d`, and
+	// `n` states are the readings below `n`.
+	for bound in 3..10 {
+		let depth = |odd| run(Clock::odd(odd)).max_depth(bound as usize).audit().check().is_ok();
+		rejects("canonical key", || _ = depth(bound));
+		assert!(depth(bound + 1));
+
+		let limit = |odd| run(Clock::odd(odd)).audit_limit(bound as usize + 1).check().is_ok();
+		rejects("canonical key", || _ = limit(bound));
+		assert!(limit(bound + 1));
+	}
+	assert!(run(Clock::odd(3)).audit_limit(0).check().is_ok());
+}
+
+/// Three interchangeable workers counting to two, but for a rule only the given state breaks.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Pool([u8; 3], Option<[u8; 3]>);
+
+impl Machine for Pool {
+	type Event = usize;
+	type Output = ();
+	fn step(&mut self, worker: usize, _: &mut Vec<()>) -> Result<(), Disabled> {
+		if self.0[worker] == 2 {
+			return Err(Disabled);
+		}
+		self.0[worker] += 1;
+		Ok(())
+	}
+	fn invariant(&self) -> Result<(), &'static str> {
+		if self.1 == Some(self.0) { Err("odd") } else { Ok(()) }
+	}
+}
+
+impl Explore for Pool {
+	fn events(&self, out: &mut Vec<usize>) {
+		out.extend(0..3);
+	}
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+fn sorted(pool: &Pool) -> [u8; 3] {
+	let mut counts = pool.0;
+	counts.sort();
+	counts
+}
+
+#[test]
+fn max_states_counts_keys() {
+	let audited = RefCell::new(HashSet::new());
+	let found = checker(Pool([0; 3], None))
+		.canonical(sorted)
+		.max_states(10)
+		.audit()
+		.find(|pool, _| {
+			audited.borrow_mut().insert(pool.0);
+			false
+		});
+	assert!(found.unwrap().is_none());
+	assert_eq!(audited.borrow().len(), 27);
+
+	// Five steps in, so past the tenth concrete state, and not the member the search visits.
+	let late = || checker(Pool([0; 3], Some([1, 2, 2]))).canonical(sorted).max_states(10);
+	assert!(late().check().is_ok());
+	rejects("canonical key", || drop(late().audit().check()));
+}
+
+#[test]
+fn limit_never_changes_the_search() {
+	let bounds = [(None, None), (Some(4), None), (None, Some(2))];
+	for limit in 0..=28 {
+		for (states, depth) in bounds {
+			for odd in [None, Some([1, 2, 2]), Some([2, 1, 0])] {
+				let run = || {
+					let mut checker = checker(Pool([0; 3], odd));
+					if let Some(n) = states {
+						checker = checker.max_states(n);
+					}
+					if let Some(d) = depth {
+						checker = checker.max_depth(d);
+					}
+					checker
+				};
+				let covered = || run().cover("full", |pool, _| pool.0 == [2; 3]);
+				assert_eq!(
+					format!("{:?}", covered().check()),
+					format!("{:?}", covered().audit_limit(limit).check())
+				);
+				let find = |pool: &Pool, _| pool.0 == [0, 1, 1];
+				assert_eq!(
+					format!("{:?}", run().find(find)),
+					format!("{:?}", run().audit_limit(limit).find(find))
+				);
+				assert_eq!(
+					format!("{:?}", run().parallel().check()),
+					format!("{:?}", run().parallel().audit_limit(limit).check())
+				);
+				if odd.is_none() {
+					assert_eq!(
+						format!("{:?}", run().canonical(sorted).check()),
+						format!("{:?}", run().canonical(sorted).audit_limit(limit).check())
+					);
+				}
+			}
+		}
+		for goal in [3, 9] {
+			let live = [Property::eventually("goal", move |s: &Model| s.0 == goal)];
+			let run = || checker(Model(0, Fault::None));
+			assert_eq!(
+				format!("{:?}", run().live(&live)),
+				format!("{:?}", run().audit_limit(limit).live(&live))
+			);
+		}
+	}
 }
