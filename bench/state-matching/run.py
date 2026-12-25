@@ -64,12 +64,8 @@ def add_spans(work, runner):
 impl klaw::Fair for Spans {
 	type Class = ();
 
-	fn fairness(&self, _: &Self::Event) -> Option<()> {
-		None
-	}
-
-	fn strong((): &()) -> bool {
-		false
+	fn fairness(&self, _: &Self::Event) -> klaw::Fairness {
+		klaw::Fairness::Unfair
 	}
 }
 """, encoding="utf-8")

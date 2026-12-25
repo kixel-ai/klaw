@@ -8,14 +8,10 @@ use super::*;
 use crate::tests::{Colliding, violation};
 use crate::{Disabled, Machine, checker};
 
-/// A fair class of [`Walk`] steps, carrying its strength.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Promise {
-	Weak(u8),
-	Strong(u8),
-}
+/// What a [`Walk`] step is promised, by numbered class.
+type Promise = Fairness<u16>;
 
-type WalkStep = (u8, u8, Option<Promise>);
+type WalkStep = (u8, u8, Promise);
 
 /// A directed graph whose events are its steps, each with the promise it carries.
 struct Spec {
@@ -77,26 +73,18 @@ impl Explore for Walk {
 }
 
 impl Fair for Walk {
-	type Class = Promise;
+	type Class = u16;
 
-	fn fairness(&self, step: &usize) -> Option<Promise> {
-		self.spec.steps[*step].2.clone()
-	}
-
-	fn strong(class: &Promise) -> bool {
-		matches!(class, Promise::Strong(_))
+	fn fairness(&self, step: &usize) -> Promise {
+		self.spec.steps[*step].2
 	}
 }
 
 impl Fair for Colliding {
 	type Class = ();
 
-	fn fairness(&self, _: &u8) -> Option<()> {
-		Some(())
-	}
-
-	fn strong((): &()) -> bool {
-		false
+	fn fairness(&self, _: &u8) -> Fairness {
+		Fairness::Weak(())
 	}
 }
 
@@ -126,11 +114,11 @@ enum Prop {
 }
 
 impl Prop {
-	fn property(self) -> Property<Walk> {
+	fn property(self) -> Property<'static, Walk> {
 		self.named("prop")
 	}
 
-	fn named(self, name: &'static str) -> Property<Walk> {
+	fn named(self, name: &'static str) -> Property<'static, Walk> {
 		match self {
 			Prop::Eventually(p) => Property::eventually(name, move |w: &Walk| has(p, w.at)),
 			Prop::Settles(p) => Property::settles(name, move |w: &Walk| has(p, w.at)),
@@ -176,11 +164,12 @@ fn distances(spec: &Spec, from: u8, within: u64) -> Vec<Option<usize>> {
 }
 
 /// Whether `class` is owed a step by a behavior visiting `nodes` infinitely often.
-fn owed(spec: &Spec, class: &Promise, nodes: &[u8]) -> bool {
+fn owed(spec: &Spec, class: Promise, nodes: &[u8]) -> bool {
 	let mut enabled = nodes
 		.iter()
-		.map(|&s| moves(spec).any(|(a, _, c)| *a == s && c.as_ref() == Some(class)));
+		.map(|&s| moves(spec).any(|&(a, _, c)| a == s && c == class));
 	match class {
+		Promise::Unfair => false,
 		Promise::Weak(_) => enabled.all(|e| e),
 		Promise::Strong(_) => enabled.any(|e| e),
 	}
@@ -210,8 +199,8 @@ fn oracle(spec: &Spec, prop: Prop) -> Option<usize> {
 		}
 		let nodes: Vec<u8> = (0..spec.nodes).filter(|&s| has(set, s)).collect();
 		let inside = |&&(a, b, _): &&WalkStep| has(set, a) && has(set, b);
-		let fair = moves(spec).filter_map(|(_, _, c)| c.as_ref()).all(|class| {
-			!owed(spec, class, &nodes) || moves(spec).filter(inside).any(|(_, _, c)| c.as_ref() == Some(class))
+		let fair = moves(spec).all(|&(_, _, class)| {
+			!owed(spec, class, &nodes) || moves(spec).filter(inside).any(|&(_, _, c)| c == class)
 		});
 		let connected = nodes.iter().all(|&s| {
 			let dist = distances(spec, s, set);
@@ -265,8 +254,8 @@ fn validate(init: &Walk, prop: Prop, violation: &Violation<Walk>) {
 		.map(|&event| &spec.steps[event])
 		.filter(|(a, b, _)| a != b)
 		.collect();
-	for class in moves(spec).filter_map(|(_, _, c)| c.as_ref()) {
-		let starved = owed(spec, class, looped) && !taken.iter().any(|(_, _, c)| c.as_ref() == Some(class));
+	for &(_, _, class) in moves(spec) {
+		let starved = owed(spec, class, looped) && !taken.iter().any(|&&(_, _, c)| c == class);
 		assert!(!starved, "{class:?} starved");
 	}
 
@@ -288,6 +277,13 @@ fn run(init: &Walk, prop: Prop) -> Option<(Vec<u8>, Vec<u8>)> {
 	let fingerprint = lasso(checker(init.clone()), init, prop);
 	let exact = lasso(checker(init.clone()).exact(), init, prop);
 	assert_eq!(exact, fingerprint, "exact matching disagrees on {prop:?}");
+	for audited in [checker(init.clone()).audit(), checker(init.clone()).audit_limit(2)] {
+		assert_eq!(
+			lasso(audited, init, prop),
+			fingerprint,
+			"an audit disagrees on {prop:?}"
+		);
+	}
 	fingerprint
 }
 
@@ -304,21 +300,22 @@ fn lasso(checker: Checker<Walk>, init: &Walk, prop: Prop) -> Option<(Vec<u8>, Ve
 	Some((nodes, cycle))
 }
 
-const W: Option<Promise> = Some(Promise::Weak(0));
-const S: Option<Promise> = Some(Promise::Strong(0));
+const N: Promise = Promise::Unfair;
+const W: Promise = Promise::Weak(0);
+const S: Promise = Promise::Strong(0);
 
 #[test]
 fn weak_fairness_forbids_stopping() {
 	let at_one = Prop::Eventually(0b10);
 	// Unpromised, the walk may stop at 0 forever.
-	assert_eq!(run(&walk(2, &[(0, 1, None)]), at_one), Some((vec![], vec![])));
+	assert_eq!(run(&walk(2, &[(0, 1, N)]), at_one), Some((vec![], vec![])));
 	assert_eq!(run(&walk(2, &[(0, 1, W)]), at_one), None);
 }
 
 #[test]
 fn strong_fairness_outlasts_flapping_where_weak_starves() {
 	// 0 and 1 flap; only 1 may step to 2, so the step is enabled every other state.
-	let flap = |fair| walk(3, &[(0, 1, Some(Promise::Weak(1))), (1, 0, None), (1, 2, fair)]);
+	let flap = |fair| walk(3, &[(0, 1, Promise::Weak(1)), (1, 0, N), (1, 2, fair)]);
 	let at_two = Prop::Eventually(0b100);
 	assert_eq!(run(&flap(W), at_two), Some((vec![], vec![1, 0])));
 	assert_eq!(run(&flap(S), at_two), None);
@@ -331,11 +328,11 @@ fn strong_fairness_keeps_the_subcycle_that_never_enables_it() {
 	let init = walk(
 		4,
 		&[
-			(0, 1, None),
-			(1, 0, None),
+			(0, 1, N),
+			(1, 0, N),
 			(1, 2, S),
-			(0, 3, Some(Promise::Weak(1))),
-			(3, 0, Some(Promise::Weak(1))),
+			(0, 3, Promise::Weak(1)),
+			(3, 0, Promise::Weak(1)),
 		],
 	);
 	assert_eq!(run(&init, Prop::Eventually(0b100)), Some((vec![], vec![3, 0])));
@@ -345,17 +342,9 @@ fn strong_fairness_keeps_the_subcycle_that_never_enables_it() {
 fn reports_a_flapping_choice_that_never_settles() {
 	// A relay fed through 0 or 2 keeps switching, unfed at 1 and 3, as WarmSettle's
 	// `Pick` livelock does; both steps are the system's own, so weakly fair.
-	let react = Some(Promise::Weak(0));
-	let deliver = Some(Promise::Weak(1));
-	let flap = walk(
-		4,
-		&[
-			(0, 1, react.clone()),
-			(1, 2, deliver.clone()),
-			(2, 3, react),
-			(3, 0, deliver),
-		],
-	);
+	let react = Promise::Weak(0);
+	let deliver = Promise::Weak(1);
+	let flap = walk(4, &[(0, 1, react), (1, 2, deliver), (2, 3, react), (3, 0, deliver)]);
 	let fed = Prop::Settles(0b0101);
 	assert_eq!(run(&flap, fed), Some((vec![], vec![1, 2, 3, 0])));
 	// Each switch changes the route, so the routes never settle either.
@@ -363,7 +352,7 @@ fn reports_a_flapping_choice_that_never_settles() {
 	assert_eq!(run(&flap, switch), Some((vec![], vec![1, 2, 3, 0])));
 
 	// Once fed through 2 the relay stays.
-	let settled = walk(4, &[(0, 1, Some(Promise::Weak(0))), (1, 2, Some(Promise::Weak(1)))]);
+	let settled = walk(4, &[(0, 1, Promise::Weak(0)), (1, 2, Promise::Weak(1))]);
 	assert_eq!(run(&settled, fed), None);
 	assert_eq!(run(&settled, switch), None);
 }
@@ -371,10 +360,10 @@ fn reports_a_flapping_choice_that_never_settles() {
 #[test]
 fn leads_to_reports_a_shortest_stem_to_the_trigger() {
 	// 1 and 3 trigger, and 2 answers.
-	let answered = walk(4, &[(0, 1, W), (1, 2, Some(Promise::Weak(1))), (2, 3, W), (3, 2, W)]);
+	let answered = walk(4, &[(0, 1, W), (1, 2, Promise::Weak(1)), (2, 3, W), (3, 2, W)]);
 	assert_eq!(run(&answered, Prop::LeadsTo(0b1010, 0b100)), None);
 	// An unpromised step to the dead end 3 leaves 1 unanswered; stopping at 1 is unfair.
-	let detour = walk(4, &[(0, 1, W), (1, 2, Some(Promise::Weak(1))), (1, 3, None)]);
+	let detour = walk(4, &[(0, 1, W), (1, 2, Promise::Weak(1)), (1, 3, N)]);
 	assert_eq!(run(&detour, Prop::LeadsTo(0b10, 0b100)), Some((vec![1, 3], vec![])));
 	// `[]<>Q`, no livelock away from 2: the answer keeps coming back, unless the walk
 	// may stop at 3.
@@ -422,12 +411,8 @@ fn checks_rules_before_properties() {
 	impl Fair for Capped {
 		type Class = ();
 
-		fn fairness(&self, (): &()) -> Option<()> {
-			None
-		}
-
-		fn strong((): &()) -> bool {
-			false
+		fn fairness(&self, (): &()) -> Fairness {
+			Fairness::Unfair
 		}
 	}
 
@@ -440,9 +425,53 @@ fn checks_rules_before_properties() {
 		Property::eventually("never", within),
 		Property::steps_settle("still", move |a, b| within(a) || within(b)),
 	];
-	let violation = violation(checker(Capped(0)).live(&properties));
-	assert_eq!(violation.rule, "cap");
-	assert!(violation.cycle.is_none());
+	for run in [checker(Capped(0)), checker(Capped(0)).audit()] {
+		let violation = violation(run.live(&properties));
+		assert_eq!(violation.rule, "cap");
+		assert!(violation.cycle.is_none());
+	}
+}
+
+#[test]
+fn replay_names_fairness_that_changed() {
+	thread_local!(static CALLS: Cell<u32> = const { Cell::new(0) });
+
+	/// Two states stepping to each other, whose every step takes a class of its own.
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct Drift(bool);
+
+	impl Machine for Drift {
+		type Event = ();
+		type Output = ();
+
+		fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+			self.0 = !self.0;
+			Ok(())
+		}
+	}
+
+	impl Explore for Drift {
+		fn events(&self, out: &mut Vec<()>) {
+			out.push(());
+		}
+	}
+
+	impl Fair for Drift {
+		type Class = u32;
+
+		fn fairness(&self, (): &()) -> Fairness<u32> {
+			Fairness::Weak(CALLS.replace(CALLS.get() + 1))
+		}
+	}
+
+	let panic =
+		std::panic::catch_unwind(|| drop(checker(Drift(false)).live(&[Property::eventually("never", |_| false)])))
+			.unwrap_err();
+	let message = panic.downcast_ref::<String>().unwrap();
+	assert!(
+		message.contains("takes class 2, which the search never saw"),
+		"{message}"
+	);
 }
 
 #[test]
@@ -498,10 +527,10 @@ fn matches_brute_force_on_random_graphs() {
 		let steps: Vec<WalkStep> = (0..next(11))
 			.map(|_| {
 				let class = match next(5) {
-					0 | 1 => None,
-					2 => Some(Promise::Weak(next(2) as u8)),
-					3 => Some(Promise::Strong(next(2) as u8)),
-					_ => Some(Promise::Weak(9)),
+					0 | 1 => Promise::Unfair,
+					2 => Promise::Weak(next(2) as u16),
+					3 => Promise::Strong(2 + next(2) as u16),
+					_ => Promise::Weak(9),
 				};
 				(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, class)
 			})
@@ -560,9 +589,9 @@ fn matches_brute_force_with_several_properties() {
 		let steps: Vec<WalkStep> = (0..next(12))
 			.map(|_| {
 				let class = match next(4) {
-					0 => None,
-					1 | 2 => Some(Promise::Weak(next(3) as u8)),
-					_ => Some(Promise::Strong(next(2) as u8)),
+					0 => Promise::Unfair,
+					1 | 2 => Promise::Weak(next(3) as u16),
+					_ => Promise::Strong(3 + next(2) as u16),
 				};
 				let (from, to) = (next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8);
 				// Every other graph is acyclic but for stutters.
@@ -614,12 +643,13 @@ fn matches_brute_force_with_many_classes() {
 			let unfair = if case % 2 == 0 { 0 } else { 1 + next(4) };
 			let steps: Vec<WalkStep> = (0..classes + unfair)
 				.map(|i| {
-					let class = if i < 256 {
-						Promise::Weak(i as u8)
+					let class = if i >= classes {
+						Promise::Unfair
+					} else if i < 256 {
+						Promise::Weak(i as u16)
 					} else {
-						Promise::Strong((i - 256) as u8)
+						Promise::Strong(i as u16)
 					};
-					let class = (i < classes).then_some(class);
 					(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, class)
 				})
 				.collect();
@@ -770,12 +800,8 @@ impl Explore for Line {
 impl Fair for Line {
 	type Class = bool;
 
-	fn fairness(&self, (): &()) -> Option<bool> {
-		Some(self.0 >= Self::RING)
-	}
-
-	fn strong(_: &bool) -> bool {
-		true
+	fn fairness(&self, (): &()) -> Fairness<bool> {
+		Fairness::Strong(self.0 >= Self::RING)
 	}
 }
 
@@ -842,12 +868,8 @@ impl Explore for Drifting {
 impl Fair for Drifting {
 	type Class = ();
 
-	fn fairness(&self, (): &()) -> Option<()> {
-		Some(())
-	}
-
-	fn strong((): &()) -> bool {
-		false
+	fn fairness(&self, (): &()) -> Fairness {
+		Fairness::Weak(())
 	}
 }
 
@@ -996,8 +1018,8 @@ fn numbers_keys_as_a_map_does() {
 #[test]
 fn coverage_uses_the_live_graph_after_checking_properties() {
 	let ring = || checker(walk(3, &[(0, 1, W), (1, 2, W), (2, 0, W)])).cover("two", |s, _| s.at == 2);
-	let reached = Prop::Eventually(0b100).property();
-	let report = ring().exact().live(&[reached]).unwrap();
+	let reached = || Prop::Eventually(0b100).property();
+	let report = ring().exact().live(&[reached()]).unwrap();
 	assert_eq!(report.witness("two").unwrap().events, [0, 1]);
 	assert_eq!((report.stats.generated, report.stats.refused), (3, 3 * 3 - 3));
 	let missing = || ring().cover("never", |_, _| false);
@@ -1005,8 +1027,11 @@ fn coverage_uses_the_live_graph_after_checking_properties() {
 		missing().live(&[Prop::Eventually(0).property()]),
 		Err(Error::Violation(_))
 	));
-	assert!(matches!(missing().max_states(1).live(&[]), Err(Error::Exceeded(_))));
-	let Err(Error::Uncovered(e)) = missing().live(&[]) else {
+	assert!(matches!(
+		missing().max_states(1).live(&[reached()]),
+		Err(Error::Exceeded(_))
+	));
+	let Err(Error::Uncovered(e)) = missing().live(&[reached()]) else {
 		panic!()
 	};
 	assert_eq!(e.reached[0].path.events, [0, 1]);

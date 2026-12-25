@@ -25,7 +25,8 @@ def build(side, tree, models):
 		f"[profile.dev]\nincremental = false\n\n{optimized}\n[workspace]\n"
 	)
 	searches = ", ".join(f"search::<{tag}>" for tag in range(models))
-	source = (ROOT / "bench" / "visited" / "dev.rs").read_text()
+	# Each side's own probe, since their APIs may differ.
+	source = (tree / "bench" / "visited" / "dev.rs").read_text()
 	# A constant new to every build, so no compiler cache answers it.
 	source += f"\nconst SEARCHES: [fn(&str) -> usize; {models}] = [{searches}];\n"
 	source += f"#[used]\nstatic NONCE: u64 = {time.time_ns()};\n"

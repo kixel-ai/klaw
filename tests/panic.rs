@@ -4,7 +4,7 @@
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 
-use klaw::{Disabled, Explore, Fair, History, Machine, Property, ReplayCx, checker, history};
+use klaw::{Disabled, Explore, Fair, Fairness, History, Machine, Property, ReplayCx, checker, history};
 
 /// What a model panicked with, which must be a string.
 fn message(run: impl FnOnce()) -> String {
@@ -28,6 +28,7 @@ enum Fault {
 	Quiet,
 	Events,
 	Goal,
+	Fairness,
 	Payload,
 }
 
@@ -89,12 +90,9 @@ impl Explore for Counter {
 impl Fair for Counter {
 	type Class = ();
 
-	fn fairness(&self, _: &Add) -> Option<()> {
-		None
-	}
-
-	fn strong((): &()) -> bool {
-		false
+	fn fairness(&self, _: &Add) -> Fairness {
+		assert!(!(self.1 == Fault::Fairness && self.0 == 2), "fairness boom");
+		Fairness::Unfair
 	}
 }
 
@@ -127,7 +125,7 @@ fn checker_names_the_shortest_panicking_trace() {
 	let two = NonZeroUsize::new(2).unwrap();
 	for (fault, expected) in CHECKER {
 		let init = || Counter(0, fault);
-		let runs: [Run<'_>; 7] = [
+		let runs: [Run<'_>; 8] = [
 			("check", Box::new(|| drop(checker(init()).check()))),
 			("audit", Box::new(|| drop(checker(init()).audit().check()))),
 			("find", Box::new(|| drop(checker(init()).find(|_, _| false)))),
@@ -139,6 +137,16 @@ fn checker_names_the_shortest_panicking_trace() {
 			(
 				"live",
 				Box::new(|| drop(checker(init()).live(&[Property::eventually("three", |c: &Counter| c.0 == 3)]))),
+			),
+			(
+				"audited live",
+				Box::new(|| {
+					drop(
+						checker(init())
+							.audit()
+							.live(&[Property::eventually("three", |c: &Counter| c.0 == 3)]),
+					);
+				}),
 			),
 			(
 				"cover",
@@ -175,6 +183,48 @@ fn checker_names_a_panicking_goal() {
 	assert_eq!(
 		message(|| drop(checker(init()).threads(two).cover("two", goal).check())),
 		expected
+	);
+}
+
+#[test]
+fn live_names_panicking_fairness_and_properties() {
+	fn boom(c: &Counter) -> bool {
+		assert!(c.0 != 2, "property boom");
+		false
+	}
+	let live = |fault, property: fn() -> Property<'static, Counter>, audit| {
+		message(|| {
+			let run = checker(Counter(0, fault));
+			let run = if audit { run.audit() } else { run };
+			drop(run.live(&[property()]));
+		})
+	};
+	let still = || Property::steps_settle("still", |_, _| true);
+	assert_eq!(
+		live(Fault::Fairness, still, false),
+		"klaw: `fairness` or a property panicked on One after events [Two]: fairness boom"
+	);
+	assert_eq!(
+		live(Fault::Fairness, still, true),
+		"klaw: `fairness` panicked on One after events [Two]: fairness boom"
+	);
+	let state = || Property::eventually("state", boom);
+	assert_eq!(
+		live(Fault::Goal, state, false),
+		"klaw: a property panicked after events [Two]: property boom"
+	);
+	assert_eq!(
+		live(Fault::Goal, state, true),
+		"klaw: property \"state\" panicked after events [Two]: property boom"
+	);
+	let step = || Property::steps_settle("step", |c, _| boom(c));
+	assert_eq!(
+		live(Fault::Goal, step, false),
+		"klaw: `fairness` or a property panicked on One after events [Two]: property boom"
+	);
+	assert_eq!(
+		live(Fault::Goal, step, true),
+		"klaw: property \"step\" panicked on One after events [Two]: property boom"
 	);
 }
 

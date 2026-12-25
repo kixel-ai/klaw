@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use klaw::{Disabled, Explore, Fair, History, Machine, Property, ReplayCx, checker, history};
+use klaw::{Disabled, Explore, Fair, Fairness, History, Machine, Property, ReplayCx, checker, history};
 
 fn rejects(operation: &str, run: impl FnOnce()) {
 	let error = catch_unwind(AssertUnwindSafe(run)).expect_err("audit accepted a broken model");
@@ -32,6 +32,8 @@ enum Fault {
 	AsymmetricEdge,
 	AsymmetricQuiet,
 	AsymmetricNext,
+	Fairness,
+	Strength,
 }
 
 thread_local!(static FLIP: Cell<bool> = const { Cell::new(false) });
@@ -107,12 +109,18 @@ impl Explore for Model {
 
 impl Fair for Model {
 	type Class = ();
-	fn fairness(&self, _: &u8) -> Option<()> {
-		None
+	fn fairness(&self, event: &u8) -> Fairness {
+		match self.1 {
+			Fault::Fairness if flip() => Fairness::Weak(()),
+			Fault::Strength if *event == 1 => Fairness::Weak(()),
+			Fault::Strength => Fairness::Strong(()),
+			_ => Fairness::Unfair,
+		}
 	}
-	fn strong(_: &()) -> bool {
-		false
-	}
+}
+
+fn never() -> Property<'static, Model> {
+	Property::eventually("never", |_| false)
 }
 
 fn group(s: &Model) -> u8 {
@@ -143,7 +151,7 @@ fn machine_contracts() {
 			.check();
 	});
 	rejects("events", || {
-		let _ = checker(Model(0, Fault::Events)).audit().live(&[]);
+		let _ = checker(Model(0, Fault::Events)).audit().live(&[never()]);
 	});
 	rejects("find", || {
 		let _ = checker(Model(0, Fault::None)).audit().find(|_, _| flip());
@@ -152,7 +160,76 @@ fn machine_contracts() {
 		let _ = checker(Model(0, Fault::None))
 			.cover("unstable", |_, _| flip())
 			.audit()
-			.live(&[]);
+			.live(&[never()]);
+	});
+}
+
+#[test]
+fn liveness_contracts() {
+	rejects("fairness for 1 after []", || {
+		let _ = checker(Model(0, Fault::Fairness)).audit().live(&[never()]);
+	});
+	// The audit names the steps promising each strength.
+	rejects("both weak and strong fairness, by the steps to [1] and [2]", || {
+		let _ = checker(Model(0, Fault::Strength)).audit().live(&[never()]);
+	});
+	// A mixed class is refused unaudited too.
+	rejects("class () both weak and strong fairness", || {
+		let _ = checker(Model(0, Fault::Strength)).live(&[never()]);
+	});
+	for property in [
+		Property::eventually("shaky", |_| flip()),
+		Property::settles("shaky", |_| flip()),
+		Property::leads_to("shaky", |_| flip(), |_| false),
+		Property::leads_to("shaky", |_| false, |_| flip()),
+	] {
+		// Every property is audited, not only the first.
+		rejects("property \"shaky\" after []", || {
+			let _ = checker(Model(0, Fault::None)).audit().live(&[never(), property]);
+		});
+	}
+	rejects("property \"shaky\" for 1 after []", || {
+		let shaky = Property::steps_settle("shaky", |_, _| flip());
+		let _ = checker(Model(0, Fault::None)).audit().live(&[never(), shaky]);
+	});
+	// Every state and step is audited, past the first and under coverage too.
+	rejects("property \"late\" after [2, 4]", || {
+		let late = Property::settles("late", |s: &Model| s.0 != 4 || flip());
+		let _ = checker(Model(0, Fault::None))
+			.cover("any", |_, _| true)
+			.audit()
+			.live(&[late]);
+	});
+	rejects("property \"late\" for 4 after [2]", || {
+		let late = Property::steps_settle("late", |s: &Model, _| s.0 != 2 || flip());
+		let _ = checker(Model(0, Fault::None)).audit().live(&[late]);
+	});
+	// A limited audit covers the states and steps within it, and no more: 4 is the fifth state.
+	let state = || Property::settles("late", |s: &Model| s.0 != 4 || flip());
+	let step = || Property::steps_settle("late", |s: &Model, _| s.0 != 2 || flip());
+	for (late, at) in [
+		(&state as &dyn Fn() -> Property<'static, Model>, "after [2, 4]"),
+		(&step, "for 4 after [2]"),
+	] {
+		let run = |limit| drop(checker(Model(0, Fault::None)).audit_limit(limit).live(&[late()]));
+		run(4);
+		rejects(&format!("property \"late\" {at}"), || run(5));
+	}
+	// The names of the steps show that the audit refuses the mixed class, not the search.
+	rejects("by the steps to [1] and [2]", || {
+		drop(checker(Model(0, Fault::Strength)).audit_limit(3).live(&[never()]));
+	});
+}
+
+#[test]
+fn live_needs_a_property() {
+	rejects("no properties", || drop(checker(Model(0, Fault::None)).live(&[])));
+	// Even where the search would visit nothing.
+	rejects("no properties", || {
+		drop(checker(Model(0, Fault::None)).max_states(0).live(&[]));
+	});
+	rejects("no properties", || {
+		drop(checker(Model(0, Fault::None)).cover("any", |_, _| true).live(&[]));
 	});
 }
 
@@ -209,7 +286,7 @@ fn preserves_results() {
 			format!("{:?}", bounded().audit().check())
 		);
 	}
-	let live = [Property::eventually("never", |_| false)];
+	let live = [never()];
 	assert_eq!(
 		format!("{:?}", run().live(&live)),
 		format!("{:?}", run().audit().live(&live))

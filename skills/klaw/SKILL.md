@@ -48,11 +48,11 @@ Work in order of production impact:
 
 ## Soundness, differential checks & liveness
 
-- **Pure & deterministic**: no clocks, sleeps, OS RNG, threads, or I/O in `step`/`events`/`replay`; inject time/randomness as events; iterate `BTreeMap`/`Vec`, never `HashMap`/`HashSet`. `.audit()` checks repeated calls, refusal purity, fingerprints, and canonical keys (comparing `Debug` output for `Event`/`Output`, which must be stable), but cannot prove purity.
+- **Pure & deterministic**: no clocks, sleeps, OS RNG, threads, or I/O in `step`/`events`/`replay`; inject time/randomness as events; iterate `BTreeMap`/`Vec`, never `HashMap`/`HashSet`. `.audit()` checks repeated calls (fairness and property predicates too under `.live()`), refusal purity, fingerprints, and canonical keys (comparing `Debug` output for `Event`/`Output`, which must be stable), but cannot prove purity.
 - **`Eq`/`Hash` completeness**: both must cover every field read by steps or rules; prefer derives (neither `.audit()` nor `.exact()` catches a field both skip).
 - **Small finite domains**: 2–3 peers/ids/messages, capped arrivals/retries, saturating counters; use `max_states`/`max_depth` only as a backstop.
 - **Differential checking**: wrap both implementations in one `Machine`/`History` and record divergences (including accept/refuse mismatches) in state rather than returning `Disabled`.
-- **Liveness**: implement `Fair` (`fairness` classes; weak = taken if enabled continuously, `strong` = infinitely often) and run `.live(&[Property::eventually("name", |s| ...)])` (also `settles`, `leads_to`, `steps_settle`), returning a stem+cycle lasso on violation. Justify every fairness class from the real environment and verify dropping a needed class breaks the property.
+- **Liveness**: implement `Fair::fairness` returning `Fairness::{Unfair, Weak(class), Strong(class)}` (weak = taken if enabled continuously, strong = if enabled infinitely often; a class keeps one strength) and run `.live(&[Property::eventually("name", |s| ...)])` (also `settles`, `leads_to`, `steps_settle`), returning a stem+cycle lasso on violation. Justify every fairness class from the real environment and verify dropping a needed class breaks the property.
 
 ## Report
 

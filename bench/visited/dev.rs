@@ -4,7 +4,7 @@
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-use klaw::{Disabled, Explore, Fair, Machine, checker};
+use klaw::{Disabled, Explore, Fair, Fairness, Machine, Property, checker};
 
 /// Three counters, each stepping up to `SIDE - 1`, so `SIDE^3` distinct states.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -38,12 +38,8 @@ impl<const TAG: usize> Explore for Grid<TAG> {
 impl<const TAG: usize> Fair for Grid<TAG> {
 	type Class = ();
 
-	fn fairness(&self, _: &usize) -> Option<()> {
-		Some(())
-	}
-
-	fn strong((): &()) -> bool {
-		false
+	fn fairness(&self, _: &usize) -> Fairness {
+		Fairness::Weak(())
 	}
 }
 
@@ -53,7 +49,7 @@ fn search<const TAG: usize>(mode: &str) -> usize {
 	let stats = match mode {
 		"check" => grid.check(),
 		"threads" => grid.threads(NonZeroUsize::new(2).expect("nonzero")).check(),
-		"live" => grid.live(&[]),
+		"live" => grid.live(&[Property::settles("Any", |_| true)]),
 		mode => panic!("unknown mode {mode}"),
 	};
 	stats.expect("passes").distinct

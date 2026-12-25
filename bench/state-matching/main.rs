@@ -6,20 +6,16 @@ use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use grid::Grid;
-use klaw::{Explore, Fair, Machine, Property};
+use klaw::{Explore, Fair, Fairness, Machine, Property};
 use moq_net::matching_spans::Spans;
 use send_credit::world::{Action, World, configs};
 
 impl<const S: usize, const G: usize> Fair for World<S, G> {
 	type Class = ();
 
-	fn fairness(&self, _: &Action) -> Option<()> {
+	fn fairness(&self, _: &Action) -> Fairness {
 		// SendCredit.tla promises WF_vars(System), one class for the whole disjunction.
-		Some(())
-	}
-
-	fn strong((): &()) -> bool {
-		false
+		Fairness::Weak(())
 	}
 }
 
@@ -68,7 +64,7 @@ enum Search {
 	Threads(NonZeroUsize),
 }
 
-fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, properties: &[Property<M>]) {
+fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, properties: &[Property<'_, M>]) {
 	let start = Instant::now();
 	let checker = if run.exact {
 		klaw::checker(model).exact()

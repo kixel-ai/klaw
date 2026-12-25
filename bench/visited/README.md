@@ -29,7 +29,7 @@ A crate checking models compiles klaw's generic code itself, at its own `opt-lev
 
 `quest gate python3 bench/visited/dev.py [--base REF]` (POSIX only) builds [dev.rs](dev.rs), with 1 and then 8 models, at `opt-level = 0` against klaw, hashbrown and siphasher at 3. It times rebuilding that crate alone, then one model's 64,000-state searches, each run reporting its fastest of 3.
 
-These results compare base 0aab911 with the concrete operations, using 5 alternating trials on Linux arm64 (a shared host) with Rust 1.100. Each row gives the median and range.
+These results compare base 0aab911 with the concrete operations, using 5 alternating trials on Linux arm64 (a shared host) with Rust 1.100. Each row gives the median and range. `live` then ran without a property, which it now requires.
 
 | Case | Base | Head |
 | --- | ---: | ---: |

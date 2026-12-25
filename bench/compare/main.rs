@@ -6,20 +6,16 @@ use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-use klaw::{Explore, Fair, Machine, Property};
+use klaw::{Explore, Fair, Fairness, Machine, Property};
 use send_credit::world::{Action, World, configs};
 use stateright::{Checker as _, Model};
 
 impl<const S: usize, const G: usize> Fair for World<S, G> {
 	type Class = ();
 
-	fn fairness(&self, _: &Action) -> Option<()> {
+	fn fairness(&self, _: &Action) -> Fairness {
 		// SendCredit.tla promises WF_vars(System), one class for the whole disjunction.
-		Some(())
-	}
-
-	fn strong((): &()) -> bool {
-		false
+		Fairness::Weak(())
 	}
 }
 
@@ -60,7 +56,7 @@ where
 	}
 }
 
-fn measure_klaw<M: Fair + Debug + Send + Sync>(mode: &str, model: M, property: Property<M>) {
+fn measure_klaw<M: Fair + Debug + Send + Sync>(mode: &str, model: M, property: Property<'_, M>) {
 	let start = Instant::now();
 	let stats = match mode {
 		"klaw-check-1" => klaw::checker(model).check().unwrap(),

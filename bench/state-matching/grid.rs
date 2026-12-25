@@ -1,7 +1,7 @@
 //! Three counters stepping up to a limit: the smallest state with the widest levels, and no
 //! cycle, so nearly all a check takes is klaw's own.
 
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Fairness, Machine, Property};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Grid {
@@ -46,17 +46,13 @@ impl Explore for Grid {
 impl Fair for Grid {
 	type Class = ();
 
-	fn fairness(&self, _: &usize) -> Option<()> {
-		Some(())
-	}
-
-	fn strong((): &()) -> bool {
-		false
+	fn fairness(&self, _: &usize) -> Fairness {
+		Fairness::Weak(())
 	}
 }
 
 /// One property of each kind, all of which hold.
-pub fn properties() -> Vec<Property<Grid>> {
+pub fn properties() -> Vec<Property<'static, Grid>> {
 	vec![
 		Property::eventually("Done", Grid::done),
 		Property::settles("StaysDone", Grid::done),

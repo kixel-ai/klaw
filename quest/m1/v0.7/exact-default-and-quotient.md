@@ -36,7 +36,3 @@ Implementation:
    - Audit negative-control tests in `tests/audit.rs` proving `.quotient(f).audit().live(&props)` catches: (a) quotient merging states with different fairness classes (including intra-class steps), (b) quotient merging states with different property predicates or `steps_settle` verdicts, (c) quotient merging states with different successor quotient keys; and `compile_fail` doctest confirming `.canonical(f).live(&props)` still fails to compile.
 
 Public API: breaking (`.exact()` replaced by exact-by-default + opt-in `.fingerprint()`; adds `Checker::quotient`). Wire: none.
-
-## Required
-
-- [Redesign Fair with Fairness enum, audit liveness contracts, and forbid empty live()](/quest/m1/v0.7/fair-and-liveness-audit.md) - `audit.rs` fair-bisimulation checks build on `Fairness<C>` and liveness auditing

@@ -27,6 +27,7 @@ use lasso::{Form, Levels};
 use recall::Recall;
 use store::Index;
 
+use crate::audit::{Answers, Promises};
 use crate::matching::{Exact, Wide};
 use crate::{Bounds, Checker, Error, Explore, Identity, Node, Record, Stats, Trace, Violation, path, search, verdict};
 
@@ -35,33 +36,86 @@ pub trait Fair: Explore {
 	/// Names the class of events one promise covers, such as every step of one stream.
 	type Class: Clone + fmt::Debug + Eq + Hash;
 
-	/// The fair class `event` offered in `self` belongs to, if any. A class is enabled where
-	/// one of its events steps to another state, and taken by such a step.
-	fn fairness(&self, event: &Self::Event) -> Option<Self::Class>;
-
-	/// Whether `class` is strongly fair (`SF`: enabled infinitely often, it is taken infinitely
-	/// often) rather than weakly fair (`WF`: enabled in every state from some point on, it is
-	/// taken infinitely often).
-	fn strong(class: &Self::Class) -> bool;
+	/// The promise covering `event` offered in `self`. A class is enabled where one of its
+	/// events steps to another state, and taken by such a step. One class must keep one
+	/// strength in every state, or [`live`](Checker::live) panics.
+	fn fairness(&self, event: &Self::Event) -> Fairness<Self::Class>;
 }
 
-type Predicate<M> = Box<dyn Fn(&M) -> bool>;
-type StepPredicate<M> = Box<dyn Fn(&M, &M) -> bool>;
-
-/// A temporal property of every fair behavior, named in a [`Violation`] as a rule is.
-pub struct Property<M> {
-	name: &'static str,
-	kind: Kind<M>,
+/// What the environment promises an event, with the class `C` a promise covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fairness<C = ()> {
+	/// Nothing: the event may never be taken, however often it is enabled.
+	Unfair,
+	/// `WF`: a class enabled in every state from some point on is taken infinitely often.
+	Weak(C),
+	/// `SF`: a class enabled infinitely often is taken infinitely often.
+	Strong(C),
 }
 
-enum Kind<M> {
-	Eventually(Predicate<M>),
-	Settles(Predicate<M>),
-	LeadsTo(Predicate<M>, Predicate<M>),
-	StepsSettle(StepPredicate<M>),
+impl<C> Fairness<C> {
+	/// The class promised, if any, and whether strongly.
+	pub(crate) fn promise(self) -> Option<(C, bool)> {
+		match self {
+			Self::Unfair => None,
+			Self::Weak(class) => Some((class, false)),
+			Self::Strong(class) => Some((class, true)),
+		}
+	}
 }
 
-impl<M> Property<M> {
+type Predicate<'a, M> = Box<dyn Fn(&M) -> bool + 'a>;
+type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + 'a>;
+
+/// A temporal property of every fair behavior, named in a [`Violation`] as a rule is. Its
+/// predicates may borrow for `'a`:
+///
+/// ```
+/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine, Property};
+/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// # struct Counter(u8);
+/// # impl Machine for Counter {
+/// #     type Event = ();
+/// #     type Output = ();
+/// #     fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+/// #         if self.0 == 3 {
+/// #             return Err(Disabled);
+/// #         }
+/// #         self.0 += 1;
+/// #         Ok(())
+/// #     }
+/// # }
+/// # impl Explore for Counter {
+/// #     fn events(&self, out: &mut Vec<()>) {
+/// #         out.push(());
+/// #     }
+/// #     fn quiet(&self) -> Result<(), &'static str> {
+/// #         Ok(())
+/// #     }
+/// # }
+/// # impl Fair for Counter {
+/// #     type Class = ();
+/// #     fn fairness(&self, (): &()) -> Fairness {
+/// #         Fairness::Weak(())
+/// #     }
+/// # }
+/// let last = vec![3];
+/// let done = Property::settles("Done", |c: &Counter| last.contains(&c.0));
+/// klaw::checker(Counter(0)).live(&[done]).unwrap();
+/// ```
+pub struct Property<'a, M> {
+	pub(crate) name: &'static str,
+	kind: Kind<'a, M>,
+}
+
+enum Kind<'a, M> {
+	Eventually(Predicate<'a, M>),
+	Settles(Predicate<'a, M>),
+	LeadsTo(Predicate<'a, M>, Predicate<'a, M>),
+	StepsSettle(StepPredicate<'a, M>),
+}
+
+impl<'a, M> Property<'a, M> {
 	fn form(&self) -> Form {
 		match self.kind {
 			Kind::Eventually(_) => Form::Eventually,
@@ -72,7 +126,7 @@ impl<M> Property<M> {
 	}
 
 	/// `<>P`: every behavior reaches a state `p` holds in.
-	pub fn eventually(name: &'static str, p: impl Fn(&M) -> bool + 'static) -> Self {
+	pub fn eventually(name: &'static str, p: impl Fn(&M) -> bool + 'a) -> Self {
 		Self {
 			name,
 			kind: Kind::Eventually(Box::new(p)),
@@ -80,7 +134,7 @@ impl<M> Property<M> {
 	}
 
 	/// `<>[]P`: every behavior reaches a point from which `p` holds in every state.
-	pub fn settles(name: &'static str, p: impl Fn(&M) -> bool + 'static) -> Self {
+	pub fn settles(name: &'static str, p: impl Fn(&M) -> bool + 'a) -> Self {
 		Self {
 			name,
 			kind: Kind::Settles(Box::new(p)),
@@ -89,7 +143,7 @@ impl<M> Property<M> {
 
 	/// `[](P => <>Q)`: every behavior through a state `p` holds in reaches one `q` holds in.
 	/// With `p` always true it says `q` keeps coming back (`[]<>Q`): no livelock away from it.
-	pub fn leads_to(name: &'static str, p: impl Fn(&M) -> bool + 'static, q: impl Fn(&M) -> bool + 'static) -> Self {
+	pub fn leads_to(name: &'static str, p: impl Fn(&M) -> bool + 'a, q: impl Fn(&M) -> bool + 'a) -> Self {
 		Self {
 			name,
 			kind: Kind::LeadsTo(Box::new(p), Box::new(q)),
@@ -102,10 +156,27 @@ impl<M> Property<M> {
 	/// A step back into the same state is a stutter that `a` never sees, whatever outputs it
 	/// emits, as in TLA+, where outputs are part of the state. A machine whose outputs must
 	/// settle too records what it emits in its state.
-	pub fn steps_settle(name: &'static str, a: impl Fn(&M, &M) -> bool + 'static) -> Self {
+	pub fn steps_settle(name: &'static str, a: impl Fn(&M, &M) -> bool + 'a) -> Self {
 		Self {
 			name,
 			kind: Kind::StepsSettle(Box::new(a)),
+		}
+	}
+
+	/// What the state predicates say of `state`: bit 0 the first, bit 1 the second.
+	pub(crate) fn mark(&self, state: &M) -> u32 {
+		match &self.kind {
+			Kind::Eventually(p) | Kind::Settles(p) => u32::from(p(state)),
+			Kind::LeadsTo(p, q) => u32::from(p(state)) | u32::from(q(state)) << 1,
+			Kind::StepsSettle(_) => 0,
+		}
+	}
+
+	/// What the step predicate, if this has one, says of the step from `state` to `next`.
+	pub(crate) fn holds(&self, state: &M, next: &M) -> Option<bool> {
+		match &self.kind {
+			Kind::StepsSettle(a) => Some(a(state, next)),
+			Kind::Eventually(_) | Kind::Settles(_) | Kind::LeadsTo(..) => None,
 		}
 	}
 }
@@ -122,13 +193,15 @@ impl<M: Fair> Checker<M> {
 	///
 	/// # Panics
 	///
-	/// If [`step`](crate::Machine::step) changes a machine it refuses an event in, or if the
-	/// second search or the replay ends somewhere else because [`events`](Explore::events) or
-	/// `step` is not deterministic. Also if the graph would hold more than 2^32 - 2 states, or
+	/// If `properties` is empty, as [`check`](Checker::check) checks the rules alone. If
+	/// [`fairness`](Fair::fairness) promises one class both weak and strong fairness. If
+	/// [`step`](crate::Machine::step) changes a machine it refuses an event in, or if the
+	/// second search or the replay ends somewhere else because [`events`](Explore::events),
+	/// `step` or `fairness` is not deterministic. Also if the graph would hold more than 2^32 - 2 states, or
 	/// a shortest stem would take 2^32 - 1 steps or more.
 	///
 	/// ```
-	/// use klaw::{Disabled, Explore, Fair, Machine, Property};
+	/// use klaw::{Disabled, Explore, Fair, Fairness, Machine, Property};
 	///
 	/// /// A sender retrying until the peer acknowledges, over a link that may drop each try.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -170,25 +243,20 @@ impl<M: Fair> Checker<M> {
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// enum Class {
 	///     Send,
-	///     WeakAck,
-	///     StrongAck,
+	///     Ack,
 	/// }
 	///
 	/// impl Fair for Link {
 	///     type Class = Class;
 	///
-	///     fn fairness(&self, event: &Event) -> Option<Class> {
+	///     fn fairness(&self, event: &Event) -> Fairness<Class> {
 	///         match event {
-	///             Event::Send => Some(Class::Send),
-	///             Event::Ack if self.strong => Some(Class::StrongAck),
-	///             Event::Ack => Some(Class::WeakAck),
+	///             Event::Send => Fairness::Weak(Class::Send),
+	///             Event::Ack if self.strong => Fairness::Strong(Class::Ack),
+	///             Event::Ack => Fairness::Weak(Class::Ack),
 	///             // The link promises nothing about drops.
-	///             Event::Drop => None,
+	///             Event::Drop => Fairness::Unfair,
 	///         }
-	///     }
-	///
-	///     fn strong(class: &Class) -> bool {
-	///         matches!(class, Class::StrongAck)
 	///     }
 	/// }
 	///
@@ -204,16 +272,25 @@ impl<M: Fair> Checker<M> {
 	/// assert!(violation.trace.events.is_empty());
 	/// assert_eq!(violation.cycle.unwrap().len(), 2);
 	/// ```
-	pub fn live(self, properties: &[Property<M>]) -> Result<Stats, Error<M>> {
-		self.validate(true, |_, _| Vec::new());
+	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Stats, Error<M>> {
+		self.validate_live(properties, |_, _| Vec::new());
 		self.run_live(properties, |_, _, _, _| false).map(|(stats, _)| stats)
 	}
 }
 
 impl<M: Fair, G> Checker<M, crate::Full, Identity, G> {
+	/// Audit the model if asked, before a [`run_live`](Self::run_live) of `properties`.
+	pub(crate) fn validate_live(&self, properties: &[Property<'_, M>], goals: impl Fn(&M, bool) -> Answers) {
+		assert!(
+			!properties.is_empty(),
+			"`live` was given no properties: use `check` to check the rules alone"
+		);
+		self.validate(true, goals, Some(&mut Promises::new(properties)));
+	}
+
 	pub(crate) fn run_live(
 		&self,
-		properties: &[Property<M>],
+		properties: &[Property<'_, M>],
 		observe: impl FnMut(&M, bool, usize, u32) -> bool,
 	) -> Result<(Stats, Vec<Node>), Error<M>> {
 		if self.exact {
@@ -227,16 +304,13 @@ impl<M: Fair, G> Checker<M, crate::Full, Identity, G> {
 fn live<M: Fair, K: Recall<M>>(
 	init: &M,
 	bounds: Bounds,
-	properties: &[Property<M>],
+	properties: &[Property<'_, M>],
 	observe: impl FnMut(&M, bool, usize, u32) -> bool,
 ) -> Result<(Stats, Vec<Node>), Error<M>> {
 	let mut recorder = Recorder::<M, K>::new(properties);
 	let mut nodes = Vec::new();
 	let done = search(init, bounds, true, observe, &Identity, &mut recorder, &mut nodes);
 	let stats = verdict(init, &nodes, done)?;
-	if properties.is_empty() {
-		return Ok((stats, nodes));
-	}
 
 	let Recorder {
 		index,
@@ -275,13 +349,14 @@ fn live<M: Fair, K: Recall<M>>(
 				cycle: hops(lasso.cycle),
 			};
 			// Free the graph too before recalling the states may search again.
+			let strong = std::mem::take(&mut graph.strong);
 			drop((graph, shared, levels));
 			let states = K::recall(states, init, bounds, replay.states());
 			return Err(Error::Violation(replay.run::<M, K>(
 				init,
 				&nodes,
 				&states,
-				&classes,
+				|class, promised| classes.known(class, promised, &strong),
 				property.name,
 			)));
 		}
@@ -291,45 +366,63 @@ fn live<M: Fair, K: Recall<M>>(
 
 /// What a liveness search records of each state visited and step taken.
 struct Recorder<'p, M: Fair, K: Recall<M>> {
-	properties: &'p [Property<M>],
+	properties: &'p [Property<'p, M>],
 	/// Each visited state's index.
 	index: Index<K::Key, K::Tag>,
 	graph: Graph,
-	/// Each class's index into `Graph::strong`.
-	classes: HashMap<M::Class, usize>,
+	classes: Classes<M::Class>,
+}
+
+/// Each class's index into `Graph::strong`.
+struct Classes<C> {
+	index: HashMap<C, usize>,
 	/// The first classes by index, which comparing finds sooner than hashing. Most machines
 	/// have no more.
-	few: Vec<M::Class>,
+	few: Vec<C>,
 }
 
 /// How many classes a [`Recorder`] compares before hashing.
 const FEW: usize = 8;
 
+impl<C: fmt::Debug + Eq + Hash> Classes<C> {
+	/// The index of `class`, if seen, whose strength in `strong` must be the one `promised`.
+	fn known(&self, class: &C, promised: bool, strong: &[bool]) -> Option<usize> {
+		let index = match self.few.iter().position(|few| few == class) {
+			Some(index) => index,
+			None => *self.index.get(class)?,
+		};
+		assert!(
+			strong[index] == promised,
+			"`fairness` promises class {class:?} both weak and strong fairness"
+		);
+		Some(index)
+	}
+}
+
 impl<'p, M: Fair, K: Recall<M>> Recorder<'p, M, K> {
-	fn new(properties: &'p [Property<M>]) -> Self {
+	fn new(properties: &'p [Property<'p, M>]) -> Self {
 		Self {
 			properties,
 			index: Index::new(),
 			graph: Graph::new(properties.len()),
-			classes: HashMap::new(),
-			few: Vec::new(),
+			classes: Classes {
+				index: HashMap::new(),
+				few: Vec::new(),
+			},
 		}
 	}
 
-	/// The index of `class`, added on first sight.
-	fn class(&mut self, class: M::Class) -> usize {
-		if let Some(index) = self.few.iter().position(|few| *few == class) {
-			return index;
-		}
-		if let Some(&index) = self.classes.get(&class) {
+	/// The index of `class`, added on first sight, which must keep its strength.
+	fn class(&mut self, class: M::Class, strong: bool) -> usize {
+		if let Some(index) = self.classes.known(&class, strong, &self.graph.strong) {
 			return index;
 		}
 		let index = self.graph.strong.len();
 		if index < FEW {
-			self.few.push(class.clone());
+			self.classes.few.push(class.clone());
 		}
-		self.graph.strong.push(M::strong(&class));
-		self.classes.insert(class, index);
+		self.graph.strong.push(strong);
+		self.classes.index.insert(class, index);
 		index
 	}
 }
@@ -353,11 +446,7 @@ impl<M: Fair, K: Recall<M>> Record<M, M, K> for Recorder<'_, M, K> {
 	fn expand(&mut self, state: &M) {
 		self.graph.state();
 		for (property, marks) in self.properties.iter().zip(&mut self.graph.marks) {
-			marks.push(match &property.kind {
-				Kind::Eventually(p) | Kind::Settles(p) => u32::from(p(state)),
-				Kind::LeadsTo(p, q) => u32::from(p(state)) | u32::from(q(state)) << 1,
-				Kind::StepsSettle(_) => 0,
-			});
+			marks.push(property.mark(state));
 		}
 	}
 
@@ -365,11 +454,14 @@ impl<M: Fair, K: Recall<M>> Record<M, M, K> for Recorder<'_, M, K> {
 		if to as usize + 1 == self.graph.begun() {
 			return;
 		}
-		let class = state.fairness(event).map(|class| self.class(class));
+		let class = state
+			.fairness(event)
+			.promise()
+			.map(|(class, strong)| self.class(class, strong));
 		self.graph.edge(to, class);
 		for (property, steps) in self.properties.iter().zip(&mut self.graph.steps) {
-			if let Kind::StepsSettle(a) = &property.kind {
-				steps.push(u32::from(a(state, next)));
+			if let Some(holds) = property.holds(state, next) {
+				steps.push(u32::from(holds));
 			}
 		}
 	}
@@ -399,13 +491,13 @@ impl Replay {
 
 	/// Replay from `init`, finding each hop's event by stepping into its state, whose key
 	/// `states` recalls, with its class, so the violation holds the events alone and replays
-	/// without the graph.
+	/// without the graph. `known` numbers a class the search saw, given whether it is strong.
 	fn run<M: Fair, K: Recall<M>>(
 		self,
 		init: &M,
 		nodes: &[Node],
 		states: &HashMap<u32, K::Key>,
-		classes: &HashMap<M::Class, usize>,
+		known: impl Fn(&M::Class, bool) -> Option<usize>,
 		rule: &'static str,
 	) -> Violation<M> {
 		let is = |state: &M, index: u32| K::matches(&states[&index], state, K::probe(state));
@@ -425,7 +517,14 @@ impl Replay {
 				if next.step(event.clone(), &mut outputs).is_err() || !is(&next, hop.to) {
 					continue;
 				}
-				if state.fairness(&event).map(|class| classes.get(&class).copied()) == hop.class.map(Some) {
+				let class = state.fairness(&event).promise().map(|(class, strong)| {
+					known(&class, strong).unwrap_or_else(|| {
+						panic!(
+							"a replayed step by {event:?} takes class {class:?}, which the search never saw: `fairness` is not deterministic"
+						)
+					})
+				});
+				if class == hop.class {
 					state = next;
 					return event;
 				}

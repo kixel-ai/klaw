@@ -57,8 +57,8 @@
 //! memory and 1.4 to 1.9 times as long.
 //!
 //! [`audit`](Checker::audit) checks the model's side of the bargain before the
-//! search: it repeats `events`, `step`, rules and goals and panics where they disagree, where a refused step
-//! changed the machine, where unequal states share a fingerprint, or where states sharing a
+//! search: it repeats `events`, `step`, rules, goals, fairness and properties, and panics where
+//! they disagree, where a refused step changed the machine, where unequal states share a fingerprint, or where states sharing a
 //! [`canonical`](Checker::canonical) key behave differently. It keeps every concrete state, so run it on a
 //! small instance while developing the model, or cap it with [`audit_limit`](Checker::audit_limit).
 //! [`Histories::audit`] instead repeats `events` and `replay`
@@ -146,7 +146,7 @@ mod parallel;
 pub mod tasks;
 
 pub use history::{Broken, Histories, History, HistoryGoals, ReplayCx, history};
-pub use liveness::{Fair, Property};
+pub use liveness::{Fair, Fairness, Property};
 pub use tasks::{TaskId, TaskState, TaskStep, Tasks};
 
 use std::cell::Cell;
@@ -660,7 +660,9 @@ impl<M: Machine, S, C, G> Checker<M, S, C, G> {
 	/// # Panics
 	///
 	/// On unequal keys sharing a fingerprint (unless exact), inconsistent events, steps,
-	/// rules or goals, or differing behavior within a canonical class. Events and outputs
+	/// rules or goals, or differing behavior within a canonical class. Under
+	/// [`live`](Checker::live), also on inconsistent fairness or property predicates, or a
+	/// class promised both weak and strong fairness. Events and outputs
 	/// need stable Debug output for comparison. Repeating calls can expose nondeterminism
 	/// but cannot prove purity.
 	pub fn audit(self) -> Self {
@@ -780,7 +782,7 @@ impl<M: Machine, S, G> Checker<M, S, Identity, G> {
 	/// offered:
 	///
 	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Explore, Fair, Machine};
+	/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine};
 	/// # #[derive(Clone, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
@@ -795,11 +797,8 @@ impl<M: Machine, S, G> Checker<M, S, Identity, G> {
 	/// # }
 	/// # impl Fair for Idle {
 	/// #     type Class = ();
-	/// #     fn fairness(&self, (): &()) -> Option<()> {
-	/// #         None
-	/// #     }
-	/// #     fn strong((): &()) -> bool {
-	/// #         false
+	/// #     fn fairness(&self, (): &()) -> Fairness {
+	/// #         Fairness::Unfair
 	/// #     }
 	/// # }
 	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).live(&[]);
@@ -827,7 +826,7 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 	/// unknown), as [`threads`](Checker::threads) does.
 	///
 	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Explore, Fair, Machine};
+	/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine};
 	/// # #[derive(Clone, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
@@ -842,11 +841,8 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 	/// # }
 	/// # impl Fair for Idle {
 	/// #     type Class = ();
-	/// #     fn fairness(&self, (): &()) -> Option<()> {
-	/// #         None
-	/// #     }
-	/// #     fn strong((): &()) -> bool {
-	/// #         false
+	/// #     fn fairness(&self, (): &()) -> Fairness {
+	/// #         Fairness::Unfair
 	/// #     }
 	/// # }
 	/// // Liveness runs on one thread only.
@@ -872,7 +868,7 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 	/// [`live`](Checker::live) runs on one thread only, so it is not offered here:
 	///
 	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Explore, Fair, Machine};
+	/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine};
 	/// # #[derive(Clone, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
@@ -887,11 +883,8 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 	/// # }
 	/// # impl Fair for Idle {
 	/// #     type Class = ();
-	/// #     fn fairness(&self, (): &()) -> Option<()> {
-	/// #         None
-	/// #     }
-	/// #     fn strong((): &()) -> bool {
-	/// #         false
+	/// #     fn fairness(&self, (): &()) -> Fairness {
+	/// #         Fairness::Unfair
 	/// #     }
 	/// # }
 	/// let threads = std::num::NonZeroUsize::new(4).unwrap();
@@ -901,7 +894,7 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 	/// while a check of the same machine runs on several threads:
 	///
 	/// ```
-	/// # use klaw::{Disabled, Explore, Fair, Machine};
+	/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine};
 	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
@@ -919,17 +912,15 @@ impl<M: Machine + Send + Sync, S, C, G> Checker<M, S, C, G> {
 	/// # }
 	/// # impl Fair for Idle {
 	/// #     type Class = ();
-	/// #     fn fairness(&self, (): &()) -> Option<()> {
-	/// #         None
-	/// #     }
-	/// #     fn strong((): &()) -> bool {
-	/// #         false
+	/// #     fn fairness(&self, (): &()) -> Fairness {
+	/// #         Fairness::Unfair
 	/// #     }
 	/// # }
 	/// let threads = std::num::NonZeroUsize::new(4).unwrap();
 	/// klaw::checker(Idle).threads(threads).check().unwrap();
 	/// klaw::checker(Idle).parallel().check().unwrap();
-	/// klaw::checker(Idle).live(&[]).unwrap();
+	/// let idle = klaw::Property::settles("Idle", |_: &Idle| true);
+	/// klaw::checker(Idle).live(&[idle]).unwrap();
 	/// ```
 	pub fn threads(self, n: NonZeroUsize) -> Checker<M, Safety, C, G> {
 		Checker {
@@ -974,7 +965,7 @@ impl<M: Explore, C: Canonical<M>> Checker<M, Full, C> {
 	/// string is resumed after printing them. The model must be deterministic for the events to
 	/// be named, since only a second search keeps them.
 	pub fn check(self) -> Result<Stats, Error<M>> {
-		self.validate(true, |_, _| Vec::new());
+		self.validate(true, |_, _| Vec::new(), None);
 		self.run(|_, _, _| {})
 	}
 
@@ -990,7 +981,7 @@ impl<M: Explore, C: Canonical<M>> Checker<M, Full, C> {
 	/// ends somewhere else because [`events`](Explore::events) or `step` is not deterministic.
 	/// If the model or `goal` panics, as for [`check`](Checker::check).
 	pub fn find(self, goal: impl Fn(&M, bool) -> bool) -> Result<Option<Trace<M>>, Exceeded<M>> {
-		self.validate(false, |s, q| vec![("find", goal(s, q))]);
+		self.validate(false, |s, q| vec![("find", goal(s, q))], None);
 		let mut nodes = Vec::new();
 		let found = self.paths(self.bounds, |s, q, _, _| goal(s, q), &mut nodes);
 		witness(&self.init, &nodes, found)
@@ -1061,7 +1052,7 @@ where
 	/// deterministic or `Hash` skips a field that `Eq` compares. Unlike on one thread, it does
 	/// not check that the second search stops for the same reason as the first.
 	pub fn check(self) -> Result<Stats, Error<M>> {
-		self.validate(true, |_, _| Vec::new());
+		self.validate(true, |_, _| Vec::new(), None);
 		self.run(|_, _, _| {})
 	}
 
@@ -1073,7 +1064,7 @@ where
 	///
 	/// As [`check`](Checker::check) on several threads.
 	pub fn find(self, goal: impl Fn(&M, bool) -> bool + Sync) -> Result<Option<Trace<M>>, Exceeded<M>> {
-		self.validate(false, |s, q| vec![("find", goal(s, q))]);
+		self.validate(false, |s, q| vec![("find", goal(s, q))], None);
 		let Safety { threads, spread } = self.searches;
 		let canonical = &self.canonical;
 		if self.exact {
@@ -3224,11 +3215,8 @@ mod tests {
 		}
 		impl Fair for Stuck {
 			type Class = ();
-			fn fairness(&self, (): &()) -> Option<()> {
-				None
-			}
-			fn strong((): &()) -> bool {
-				false
+			fn fairness(&self, (): &()) -> Fairness {
+				Fairness::Unfair
 			}
 		}
 		let reaches_done = Property::eventually("ReachesDone", |s: &Stuck| s.0);

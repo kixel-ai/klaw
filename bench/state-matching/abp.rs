@@ -9,7 +9,7 @@
 //! before the property holds. The channels live on the heap, as a production machine's queues
 //! do, so cloning a state allocates.
 
-use klaw::{Disabled, Explore, Fair, Machine};
+use klaw::{Disabled, Explore, Fair, Fairness, Machine};
 
 /// How many messages the sender cycles through.
 const DATA: u8 = 3;
@@ -171,26 +171,21 @@ pub enum Kind {
 impl<const N: usize, const C: usize> Fair for Abp<N, C> {
 	type Class = Class;
 
-	fn fairness(&self, &(link, step): &Event) -> Option<Class> {
-		let kind = match step {
-			Step::Send => Kind::Send,
-			Step::Ack => Kind::Ack,
-			Step::Receive => Kind::Receive,
-			Step::ReceiveAck => Kind::ReceiveAck,
-			Step::LoseMessage(_) | Step::LoseAck(_) => return None,
-		};
-		Some((link, kind))
-	}
-
-	/// Losses can disable a receive infinitely often, so only strong fairness makes it happen.
-	fn strong((_, kind): &Class) -> bool {
-		matches!(kind, Kind::Receive | Kind::ReceiveAck)
+	fn fairness(&self, &(link, step): &Event) -> Fairness<Class> {
+		match step {
+			Step::Send => Fairness::Weak((link, Kind::Send)),
+			Step::Ack => Fairness::Weak((link, Kind::Ack)),
+			// Losses can disable a receive infinitely often, so only strong fairness makes it happen.
+			Step::Receive => Fairness::Strong((link, Kind::Receive)),
+			Step::ReceiveAck => Fairness::Strong((link, Kind::ReceiveAck)),
+			Step::LoseMessage(_) | Step::LoseAck(_) => Fairness::Unfair,
+		}
 	}
 }
 
 /// The first link's receiver keeps advancing: each time it waits for the first message, it
 /// gets it.
-pub fn progress<const N: usize, const C: usize>() -> klaw::Property<Abp<N, C>> {
+pub fn progress<const N: usize, const C: usize>() -> klaw::Property<'static, Abp<N, C>> {
 	let expect = |s: &Abp<N, C>| s.links[0].expect;
 	klaw::Property::leads_to("Progress", move |s| expect(s) == 0, move |s| expect(s) == 1)
 }
