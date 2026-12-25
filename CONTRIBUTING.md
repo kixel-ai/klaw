@@ -20,6 +20,7 @@ Have at least these sections:
 
 CI runs no checks on pull requests; `queue.yml` runs `just ci` on each merge candidate before landing to `main`.
 `just ci` runs `quest.toml`'s gate tests, reusing a test's cached pass when the files it reads are unchanged; `just ci --no-cache` reruns them all.
+`just tlc-oracle` compares klaw's verdicts with TLC's on random graphs. It is in the nightly tier, as it fetches a JVM, so run it after changing what a search or property means.
 Dependabot runs nothing locally, so run `just ci` on its PR's head before landing it.
 The admin bypass of `main`'s rulesets is for emergencies.
 

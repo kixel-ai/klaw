@@ -49,4 +49,3 @@ Public API: breaking change to `Fair::fairness` (adds `next: &Self` and `out: &m
 ## Related
 
 - [Unlock .parallel().live() with parallel deterministic CSR construction](/quest/m1/engine-scaling/parallel-live.md) - parallel CSR edge annotation will consume `Fair::fairness`'s sink (one reusable scratch `Vec` per worker) and multi-class `StateGraph`
-- [Automated TLC differential oracle](/quest/m1/tlc-differential-oracle.md) - cross-checks overlapping `WF`/`SF` fairness directly against TLC

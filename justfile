@@ -21,6 +21,16 @@ test *args:
 bench *args:
     python3 bench/state-matching/run.py {{ args }}
 
+# Compare klaw's verdicts against TLC's on small random graphs, with `TLC_JAR` or `tlc` if installed, else from nixpkgs.
+tlc-oracle:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    oracle=(cargo test --locked --test tlc_oracle -- --ignored --nocapture)
+    if [[ -z "${TLC_JAR:-}" ]] && ! command -v tlc >/dev/null; then
+        oracle=(nix shell --inputs-from . nixpkgs#tlaplus -c "${oracle[@]}")
+    fi
+    "${oracle[@]}"
+
 # Assemble klaw.kixel.me and isolate the vector mascot from the shared logo.
 site:
     python3 site/build.py

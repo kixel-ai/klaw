@@ -103,3 +103,10 @@ run = "quest check"
 tier = "nightly"
 cache = false
 run = "cargo deny --locked check advisories"
+
+# klaw's verdicts against TLC's, which `just tlc-oracle` fetches from the locked nixpkgs, so the dev shell needs no JVM.
+[tests.tlc-oracle]
+tier = "nightly"
+paths = ["src/", "tests/tlc_oracle.rs", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
+caches = ["mbx"]
+run = "just tlc-oracle"
