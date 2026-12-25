@@ -9,7 +9,7 @@ use super::super::recall::{Digest, Share};
 use super::super::threads;
 use super::*;
 use crate::matching::{Exact, LiveCanonical, Wide};
-use crate::tests::spread;
+use crate::tests::{SHARDS, shards, spread};
 use crate::{Bounds, Checker, Full, Identity, Quotient, Report};
 
 /// A walk along a random graph, told apart by node alone.
@@ -330,21 +330,42 @@ macro_rules! ends {
 	}};
 }
 
-#[test]
-fn every_end_is_one_threads() {
-	every_end(false);
+/// Which search [`every_end`] compares across threads.
+#[derive(Clone, Copy)]
+enum Way {
+	Live,
+	Properties,
 }
 
-#[test]
-fn every_end_by_a_quotient_key_is_one_threads() {
-	every_end(true);
+fn every_end_is_one_threads(shard: usize) {
+	every_end(false, Way::Live, shard);
 }
+
+shards!(every_end_is_one_threads);
+
+fn every_properties_end_is_one_threads(shard: usize) {
+	every_end(false, Way::Properties, shard);
+}
+
+shards!(every_properties_end_is_one_threads);
+
+fn every_end_by_a_quotient_key_is_one_threads(shard: usize) {
+	every_end(true, Way::Live, shard);
+}
+
+shards!(every_end_by_a_quotient_key_is_one_threads);
+
+fn every_properties_end_by_a_quotient_key_is_one_threads(shard: usize) {
+	every_end(true, Way::Properties, shard);
+}
+
+shards!(every_properties_end_by_a_quotient_key_is_one_threads);
 
 /// Random graphs under random bounds, with several faults: on 1 to 8 threads `live` and
 /// `properties` end as on one, by the same verdict, lasso, counts, witnesses, or panic, naming the
 /// same events. So they do by a quotient key, whether or not it is a bisimulation, or tells a
 /// state from its equal: the least step into a key is what picks its state on any threads.
-fn every_end(quotient: bool) {
+fn every_end(quotient: bool, way: Way, shard: usize) {
 	let rounds = if cfg!(miri) { 4 } else { 4_000 };
 	let mut seen = HashMap::<String, usize>::new();
 	let mut next = random(0x9e37_79b9_7f4a_7c15);
@@ -366,50 +387,45 @@ fn every_end(quotient: bool) {
 		if properties.is_empty() {
 			properties.push(Property::settles("true", |_| true));
 		}
+		let threads = 1 + round % 8;
+		let graph = graph_properties(next(1 << 32) as u32);
+		let by = 1 + next(4) as u32;
+		// Drawn for every shard, so each round is identical; grouped in eights so every shard
+		// covers every count of threads.
+		if round / 8 % SHARDS != shard {
+			continue;
+		}
 		let one = || -> Checker<'_, Maze> {
 			let mut one = checker(init.clone());
 			one.fingerprint = !exact;
 			one.bounds = bounds;
 			one
 		};
-		let threads = 1 + round % 8;
-		let graph = graph_properties(next(1 << 32) as u32);
-		let by = 1 + next(4) as u32;
 		// One key in four reads what `Eq` skips.
 		let key = move |maze: &Maze| match by {
 			1 => (maze.at, maze.from),
 			by => (maze.at / by, 0),
 		};
 		let quotiented = || one().quotient(key);
-		let ends = if quotient {
-			[
-				("live", ends!(quotiented, threads, goal, live, &properties)),
-				("properties", ends!(quotiented, threads, goal, properties, &graph)),
-			]
-		} else {
-			[
-				("live", ends!(one, threads, goal, live, &properties)),
-				("properties", ends!(one, threads, goal, properties, &graph)),
-			]
+		let (label, (got, expected)) = match (quotient, way) {
+			(true, Way::Live) => ("live", ends!(quotiented, threads, goal, live, &properties)),
+			(true, Way::Properties) => ("properties", ends!(quotiented, threads, goal, properties, &graph)),
+			(false, Way::Live) => ("live", ends!(one, threads, goal, live, &properties)),
+			(false, Way::Properties) => ("properties", ends!(one, threads, goal, properties, &graph)),
 		};
-		for (way, (got, expected)) in &ends {
-			assert_eq!(
-				got, expected,
-				"{way} by {by}, {threads} threads, exact {exact}, goal {goal}, {bounds:?}, {:?}",
-				init.spec
-			);
-		}
-		let expected = ends
-			.iter()
-			.flat_map(|(way, (_, ends))| ends.iter().map(move |end| (way, end)));
-		for (way, end) in expected {
+		assert_eq!(
+			got, expected,
+			"{label} by {by}, {threads} threads, exact {exact}, goal {goal}, {bounds:?}, {:?}",
+			init.spec
+		);
+		for end in &expected {
 			let mut kind: Vec<_> = end.split([' ', '(']).take(3).collect();
 			if !matches!(kind[0], "panic" | "lasso" | "trace") {
 				kind.truncate(1);
 			} else if kind[0] != "panic" {
 				kind.truncate(2);
 			}
-			*seen.entry(format!("{way}: {}", kind.join(" "))).or_default() += 1;
+			*seen.entry(kind.join(" ")).or_default() += 1;
 		}
 	}
 	if cfg!(miri) {
@@ -451,11 +467,13 @@ fn every_end(quotient: bool) {
 		true => &["panic klaw: `Hash`", "panic a recorded"],
 		false => &[],
 	};
-	for (way, own) in [("live", &live[..]), ("properties", &graph)] {
-		for kind in both.iter().chain(own).chain(unsound) {
-			let kind = format!("{way}: {kind}");
-			assert!(seen.get(&kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
-		}
+	let own: &[_] = match way {
+		Way::Live => &live,
+		Way::Properties => &graph,
+	};
+	// Each shard runs 1/SHARDS of the 4,000 rounds; rare kinds with ~20 total hits have ~4+ per shard.
+	for kind in both.iter().chain(own).chain(unsound) {
+		assert!(seen.get(*kind).is_some_and(|&n| n >= 4), "{kind}: {seen:?}");
 	}
 }
 
@@ -526,8 +544,7 @@ where
 	(one.graph.first(one.graph.len()), one.graph.sets.len())
 }
 
-#[test]
-fn small_graphs_are_one_threads() {
+fn small_graphs_are_one_threads(shard: usize) {
 	let mut next = random(0x6a09_e667_f3bc_c908);
 	let mut overlapping = 0;
 	for round in 0..if cfg!(miri) { 2 } else { 500 } {
@@ -535,6 +552,11 @@ fn small_graphs_are_one_threads() {
 		let overlaps = OVERLAPS[next(4) as usize];
 		let init = maze(&mut next, nodes, 5, classes, overlaps, Vec::new());
 		let properties = properties(next(3) as u32 * 0x1234_5677);
+		// Drawn for every shard, so each round is identical; grouped in eights so every shard
+		// covers every count of threads.
+		if round / 8 % SHARDS != shard {
+			continue;
+		}
 		let threads = [1, 1 + round % 8];
 		let (_, sets) = same_graph::<Exact, _>(&init, &Identity, &properties, &threads);
 		same_graph::<Wide, _>(&init, &Identity, &properties, &threads);
@@ -544,8 +566,13 @@ fn small_graphs_are_one_threads() {
 		same_graph::<Wide, _>(&init, &halves, &properties, &threads);
 		overlapping += usize::from(sets > 0);
 	}
-	assert!(cfg!(miri) || (100..400).contains(&overlapping), "{overlapping} overlap");
+	assert!(
+		cfg!(miri) || (100 / SHARDS..400 / SHARDS).contains(&overlapping),
+		"{overlapping} overlap"
+	);
 }
+
+shards!(small_graphs_are_one_threads);
 
 /// Levels wide enough to fill bins, and graphs large enough to split the tables and fill several
 /// chunks and blocks of each array.

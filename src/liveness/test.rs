@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::fair::{self, SEARCHED};
 use super::store::{Chunks, Id, Offsets, Packed, Tag};
 use super::*;
-use crate::tests::{Colliding, spread, violation};
+use crate::tests::{Colliding, SHARDS, shards, spread, violation};
 use crate::{Disabled, Step, checker, step};
 
 /// What a [`Walk`] step is promised, by numbered class.
@@ -816,8 +816,7 @@ fn matches_oracle_together(init: &Walk, props: &[Prop]) -> Option<usize> {
 }
 
 /// Several properties sharing one graph, on graphs with and without cycles.
-#[test]
-fn matches_brute_force_with_several_properties() {
+fn matches_brute_force_with_several_properties(shard: usize) {
 	let mut next = random(0x6a09_e667_f3bc_c908);
 	// How often each position was the first broken, and how often none was.
 	let mut first = [0; 6];
@@ -839,7 +838,6 @@ fn matches_brute_force_with_several_properties() {
 				(from, to, promises)
 			})
 			.collect();
-		let init = walk(nodes, &steps);
 		// Some trivially true, so later ones are often reached.
 		let props: Vec<Prop> = (0..1 + next(5))
 			.map(|_| match next(8) {
@@ -850,14 +848,21 @@ fn matches_brute_force_with_several_properties() {
 				_ => Prop::random(&mut next, nodes),
 			})
 			.collect();
+		// Drawn for every shard, so each case is identical; paired by two so every shard gets
+		// an even split of acyclic and cyclic graphs.
+		if case / 2 % SHARDS != shard {
+			continue;
+		}
+		let init = walk(nodes, &steps);
 		first[matches_oracle_together(&init, &props).unwrap_or(5)] += 1;
 	}
-	assert!(first.iter().all(|&n| n >= 50), "{first:?}");
+	assert!(first.iter().all(|&n| n >= 50 / SHARDS), "{first:?}");
 }
 
+shards!(matches_brute_force_with_several_properties);
+
 /// As many classes as each width a packed label takes, up to past a byte, alone and overlapping.
-#[test]
-fn matches_brute_force_with_many_classes() {
+fn matches_brute_force_with_many_classes(shard: usize) {
 	let mut next = random(0xbb67_ae85_84ca_a73b);
 	let mut broken = 0;
 	// Fewer of the large ones, whose brute force takes time quadratic in the classes.
@@ -892,11 +897,17 @@ fn matches_brute_force_with_many_classes() {
 				})
 				.collect();
 			let props = [Prop::random(&mut next, nodes), Prop::random(&mut next, nodes)];
+			// Drawn for every shard, so each case is identical; each count is a multiple of SHARDS.
+			if case % SHARDS != shard {
+				continue;
+			}
 			broken += usize::from(matches_oracle_together(&walk(nodes, &steps), &props).is_some());
 		}
 	}
-	assert!((100..350).contains(&broken), "{broken} broken");
+	assert!((100 / SHARDS..350 / SHARDS).contains(&broken), "{broken} broken");
 }
+
+shards!(matches_brute_force_with_many_classes);
 
 /// The states of the fair components left of `within`, by repeatedly closing reachability
 /// over what is left and dropping what cannot be on a fair cycle: each state's component.

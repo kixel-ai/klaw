@@ -4,6 +4,7 @@ use super::deadline::Deadline;
 use super::past::Rule;
 use super::recover::Reach;
 use super::*;
+use crate::tests::{SHARDS, shards};
 use crate::{Graph, Quotient, Report, Stats};
 
 /// A walk whose nodes are copies of a smaller graph's, `key` mapping each to the one it copies.
@@ -499,17 +500,20 @@ fn ended(result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> String {
 /// `live` by a quotient key, and `properties` by one and by the states alone, end on 1 to 4
 /// threads as on one, which [`mixed_properties_match_the_whole_graph`] checks against brute force:
 /// by the same verdict, trace, cycle, witnesses, and counts.
-#[test]
-fn threads_end_as_one_does() {
+fn threads_end_as_one_does(shard: usize) {
 	let mut next = random(0x428a_2f98_d728_ae22);
 	let mut seen = std::collections::BTreeMap::<_, usize>::new();
-	for _ in 0..if cfg!(miri) { 2 } else { 600 } {
+	for round in 0..if cfg!(miri) { 2 } else { 600 } {
 		let (lifted, mixed) = mixed(&mut next);
+		let at = next(4) as u8;
+		// Drawn for every shard, so each round is identical.
+		if round % SHARDS != shard {
+			continue;
+		}
 		let live = named(&lifted, &mixed);
 		let graph: Vec<Property<'_, Walk, Graph>> = (mixed.iter().zip(NAMES))
 			.filter_map(|(kind, name)| kind.graph(name, lifted.init.spec.nodes))
 			.collect();
-		let at = next(4) as u8;
 		let key = lifted.key;
 		let within = move |a: &Walk, _: &usize, b: &Walk| a.at != b.at && key[a.at as usize] == key[b.at as usize];
 		let at = move |w: &Walk| key[w.at as usize] == at;
@@ -548,10 +552,12 @@ fn threads_end_as_one_does() {
 		same!("properties", checker(lifted.init.clone()), properties, &graph);
 	}
 	assert!(
-		cfg!(miri) || seen.len() == 9 && seen.values().all(|&n| n >= 100),
+		cfg!(miri) || seen.len() == 9 && seen.values().all(|&n| n >= 100 / SHARDS),
 		"{seen:?}"
 	);
 }
+
+shards!(threads_end_as_one_does);
 
 #[test]
 fn coverage_and_bounds_count_keys() {
