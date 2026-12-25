@@ -33,7 +33,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#124](https://github.com/kixel-ai/klaw/issues/124)
-
-## Related
-
-- [Schedule nightly CI workflow and adopt setup-nix](/quest/m0/nightly-workflow-and-setup-nix.md) - adds `Nightly` to `.github/workflows/alert.yml`

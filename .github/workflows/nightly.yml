@@ -1,0 +1,57 @@
+name: Nightly
+
+# Runs quest.toml's nightly tier on main. Kixel Quest gets the result, and alert.yml sends failures.
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  nightly:
+    if: github.repository == 'kixel-ai/klaw' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # signs in to the mbx cache, quest's task cache, and quest ci post
+    steps:
+      - id: start
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      # mbx seeds a new Cargo.lock's manifest from Git history when this run may write its cache.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: kixel-ai/quest/.github/actions/setup-nix@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
+      # The dev shell leaves quest to the host, so a hosted runner builds the one flake.lock pins.
+      - name: Install quest
+        run: |
+          nix build --inputs-from . quest --out-link "$RUNNER_TEMP/quest"
+          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
+        with:
+          auth: oidc
+      # GitHub cancels a job at its limit, which alert.yml skips. A step at its limit fails.
+      - id: run
+        timeout-minutes: 20
+        run: nix develop --command quest test --tier nightly --all --report "$RUNNER_TEMP/quest-report"
+      - name: Post to Kixel Quest
+        if: ${{ always() && steps.run.outcome != 'skipped' }}
+        continue-on-error: true
+        env:
+          QUEST_INGEST_URL: https://kixel.quest
+          STATUS: ${{ job.status }}
+          STARTED: ${{ steps.start.outputs.at }}
+        run: |
+          args=(--job nightly --status "$STATUS" --started-at "$STARTED")
+          # quest test writes no reports when it stops before running anything.
+          if [ -d "$RUNNER_TEMP/quest-report" ]; then args+=(--report "$RUNNER_TEMP/quest-report"); fi
+          nix develop --command quest ci post "${args[@]}"
