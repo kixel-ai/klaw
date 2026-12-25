@@ -37,7 +37,3 @@ Measured baseline (`--release`, isolated-process peak RSS): default 128-bit safe
 - `just ci`.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Persistent worker pool and owner-partitioned (BSP) parallel BFS](/quest/m1/engine-scaling/bsp-parallel-bfs.md) - runs these shard tables under worker-owned lock-free BSP partitioning

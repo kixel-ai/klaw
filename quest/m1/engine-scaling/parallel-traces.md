@@ -19,7 +19,8 @@ Measured baseline (`--release`, Neoverse-V3):
 
 1. **Deterministic parallel parent-rank theorem**:
    - In level-synchronous BFS, if level `d` is ordered by its exact 1-thread visiting rank `r in 0..|level_d|`, then the exact 1-thread parent of every newly discovered state `s` in level `d+1` is uniquely the incoming edge minimizing `(parent_rank, event_pos)`.
-   - In the BSP dedup subphase (`/quest/m1/engine-scaling/bsp-parallel-bfs.md`), tag candidate entries with `(parent_rank: u32, event_pos: u32)` when recording parents:
+   - `src/parallel.rs` has no subphases within a level: the thread that reached a bin of successors looks them up itself, locking their part of the visited set once, and keeps the new states. A later bin can carry a smaller parent, so settle each new state's winner at the level's end, before its thread keeps it for the next level.
+   - Where a bin is looked up, tag candidate entries with `(parent_rank: u32, event_pos: u32)` when recording parents:
      - When two incoming edges in level `d` target the same newly discovered state `s`, keep the one with smaller `(parent_rank, event_pos)` (already-visited states from levels `< d` are ignored as usual).
      - At level end, assign exact 1-thread indices to level `d+1` via a parallel counting/radix sort of admitted `(parent_rank, event_pos)` entries (putting level `d+1` in exact 1-thread order for level `d+2` and appending `Node { parent, event }` in index order).
    - For `bounds.states` crossings in parallel parent-recording mode, truncate level `d+1` at exact `max_states` in `(parent_rank, event_pos)` order so `Exceeded`, `Stats`, and `levels` match 1-thread identically.
@@ -41,7 +42,3 @@ Measured baseline (`--release`, Neoverse-V3):
 - After `klaw` ships this, file a follow-up in `moq-dev/moq` to replace the `RefCell` workaround in `rs/moq-net/src/model/resume/test/stale_model.rs:823` with `.cover()`.
 
 Public API: none (behavior matches existing documented contracts). Wire: none.
-
-## Required
-
-- [Persistent worker pool and owner-partitioned (BSP) parallel BFS](/quest/m1/engine-scaling/bsp-parallel-bfs.md) - provides the persistent BSP worker pool and owner-partitioned shards that resolve same-level parent ties without locks

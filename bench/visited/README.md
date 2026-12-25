@@ -21,7 +21,7 @@ Sampling the base oracle test showed most of its time in `Seen::default` and its
 
 At these sizes, a single table that never moves peaked lower than the shards did. But at 11 million states the shards cut peak memory, because a growing single table holds its old and new copies at once. Keeping 1,024 lock-free shards in place of `Seen` took 5.3 s on the oracle test, and ran exact matching about 15% slower at 1,000,000 states.
 
-The rest of the oracle test's time goes mostly to the parallel passes. Their threads share the visited set, so each one still builds a sharded `Seen` for every search.
+The rest of the oracle test's time goes mostly to the parallel passes. Their threads split the visited set by shard, so each one still builds a sharded `Seen` for every search a second thread joins.
 
 ## Downstream dev builds
 

@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::hash::Hasher;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 use crate::tests::spread;
@@ -245,21 +245,24 @@ fn a_check_asks_no_goal_past_a_broken_rule() {
 		}
 	}
 
+	// Noted rather than panicked with, since a panic on several threads only starts the replay.
+	let broken = AtomicBool::new(false);
 	let within = |c: &Capped| {
-		assert!(c.0 <= 2, "saw a state breaking the invariant");
+		broken.fetch_or(c.0 > 2, Ordering::Relaxed);
 		false
 	};
 	let one = || {
 		checker(Capped(0))
 			.cover("state", within)
-			.cover_step("step", move |before, (), after| within(before) || within(after))
+			.cover_step("step", |before, (), after| within(before) || within(after))
 	};
 	let many = spread(checker(Capped(0)), 3)
 		.cover("state", within)
-		.cover_step("step", move |before, (), after| within(before) || within(after));
+		.cover_step("step", |before, (), after| within(before) || within(after));
 	for result in [one().check(), one().audit().check(), many.check()] {
 		assert_eq!(result.unwrap_err().rule(), Some("cap"));
 	}
+	assert!(!broken.into_inner(), "a goal saw a state breaking the invariant");
 }
 
 /// The message `run` panics with.

@@ -162,8 +162,9 @@ for the search to that point twice, and its second search keeps less than the fi
 
 ## Parallel safety search
 
-`check` and `find` run on several threads through `.threads(n)` or `.parallel()`. Every thread
-expands states of the same level, claimed in small batches, and marks the states they reach in
+This section measures the first parallel search, whose locked shards
+[batched lookups](#batched-lookups) replaced. `check` and `find` run on several threads through
+`.threads(n)` or `.parallel()`. Every thread expands states of the same level, claimed in small batches, and marks the states they reach in
 one visited set split into 1,024 shards, each behind its own lock. One thread moves its states
 into the same sharded set once it holds 16,384, then inserts without locking. A shard grows on its own, so a growing set holds two copies of one
 shard rather than of the whole table, which is what cut one thread's peak memory below. A search
@@ -198,6 +199,66 @@ runs on the shared host, where the locking one-thread parallel search ran as fas
 search keeps two whole levels at the switch between them, where the serial one queues about one,
 so it peaks a little higher than one-thread `check`, still below `check` before. Larger thread
 counts were left unmeasured to keep the shared host's load down.
+
+## Batched lookups
+
+The parallel search used to spawn its threads for every level, lock a shard for every step, and
+count every new state on one shared atomic. Now its threads stay for the whole search, and the
+1,024 shards are dealt into one part for each thread expanding a level. A thread collects the
+states it steps into in bins of 64, one for each part, and locks a part once to look a whole bin
+up, setting the bin aside while another thread holds the part. A level too narrow for a second
+thread runs on the calling one, looking each state up in place.
+
+Median milliseconds before / after on Linux aarch64 with Rust 1.100.1 and 64 Neoverse-V3 cores,
+shared with other work at a load average of 40 to 100. The builds, on klaw at `2ae7731`, alternate
+for 15 runs of the 20×20×600 grid and 5 of the rest. Every run passed with the same states and
+steps. See each run in [batched.csv](batched.csv).
+
+Exact matching:
+
+| Workload | `check` | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Grid 20×20×600 | 33 / 33 | 39 / 36 | 100 / 28 | 93 / 24 | 90 / 24 | 92 / 24 | 93 / 24 | 90 / 24 |
+| Grid 100³ | 174 / 177 | 262 / 184 | 284 / 113 | 211 / 75 | 189 / 55 | 265 / 116 | 351 / 166 | 439 / 131 |
+| Grid 200³ | 1,932 / 1,964 | 3,127 / 2,124 | 2,551 / 1,064 | 1,664 / 618 | 1,265 / 349 | 1,394 / 359 | 2,116 / 497 | 2,264 / 446 |
+| SendCreditStreams | 262 / 246 | 275 / 248 | 174 / 132 | 95 / 67 | 69 / 39 | 58 / 20 | 60 / 15 | 77 / 38 |
+| SendCreditStreams, four groups | 11,557 / 11,521 | 14,593 / 12,564 | 8,270 / 6,680 | 4,737 / 3,345 | 2,814 / 1,765 | 2,255 / 983 | 2,183 / 1,089 | 2,156 / 872 |
+| Alternating bit | 2,305 / 2,473 | 2,846 / 2,634 | 2,148 / 2,009 | 1,446 / 1,228 | 984 / 846 | 858 / 638 | 803 / 631 | 870 / 699 |
+
+128-bit fingerprints:
+
+| Workload | `check` | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Grid 20×20×600 | 31 / 30 | 44 / 32 | 98 / 27 | 90 / 23 | 96 / 23 | 94 / 25 | 92 / 23 | 92 / 24 |
+| Grid 100³ | 182 / 183 | 293 / 188 | 299 / 124 | 210 / 82 | 208 / 64 | 270 / 80 | 362 / 107 | 716 / 128 |
+| Grid 200³ | 2,045 / 2,045 | 3,090 / 2,049 | 2,494 / 1,163 | 1,615 / 673 | 1,365 / 478 | 1,643 / 547 | 1,737 / 469 | 2,587 / 475 |
+| SendCreditStreams | 177 / 175 | 201 / 177 | 139 / 94 | 83 / 50 | 60 / 31 | 58 / 14 | 59 / 12 | 77 / 22 |
+| SendCreditStreams, four groups | 10,456 / 9,894 | 11,337 / 10,552 | 6,836 / 4,349 | 3,985 / 2,185 | 2,369 / 1,126 | 2,027 / 608 | 2,018 / 418 | 2,206 / 554 |
+| Alternating bit | 1,535 / 1,532 | 1,682 / 1,598 | 1,180 / 1,044 | 711 / 541 | 489 / 298 | 421 / 218 | 430 / 175 | 586 / 358 |
+
+Every median on several threads improved, and none of `check`'s moved past its range. Past 32
+threads little improved, though 64 threads never had 64 idle cores.
+
+A search often has fewer cores than threads, as when several tests search at once. Held to 4 cores
+by `taskset`, 5 runs each in [batched-pinned.csv](batched-pinned.csv):
+
+| Workload | Matching | 4 | 8 | 16 |
+| --- | --- | ---: | ---: | ---: |
+| Grid 100³ | Exact | 156 / 56 | 177 / 76 | 200 / 102 |
+| Grid 100³ | 128-bit | 147 / 53 | 172 / 75 | 209 / 102 |
+| SendCreditStreams | Exact | 103 / 81 | 90 / 67 | 92 / 73 |
+| SendCreditStreams | 128-bit | 74 / 47 | 84 / 52 | 81 / 54 |
+| Alternating bit | Exact | 1,283 / 1,108 | 1,277 / 1,218 | 1,276 / 1,377 |
+| Alternating bit | 128-bit | 759 / 619 | 690 / 626 | 701 / 719 |
+
+On 16 threads the alternating bit's runs overlap, so neither build is faster there. An earlier
+version had each thread alone look up its own part, answering the bins others sent it. It was as
+fast with cores to spare, but held to 4 cores it took 2.2 and 5.1 seconds for the alternating bit on
+8 and 16 threads, against 0.9 and 1.2 before, as each thread the host suspended stopped the rest.
+
+Bins and each thread's allocator arena cost memory where states are large and threads many. The
+alternating bit peaked at 282 MB, up from 211, on 32 threads in exact matching and at 345, up from
+224, on 64. Four groups peaked at most 11% higher.
 
 ## Compact liveness
 
@@ -287,8 +348,10 @@ quest gate python bench/state-matching/run.py
 The runner builds one release binary against this checkout's klaw, in
 `.tmp/klaw-state-matching`, after pulling the pinned upstream models. It runs each sample in a
 fresh process and rotates the leading mode across sequential repeats. `--case` selects an
-individual workload, `--runs` changes the repeat count, and `--checker` selects `check`, `live`,
-or `threads-N`, by default `check` and `live`.
+individual workload, `--runs` changes the repeat count, `--matching` selects one mode, and
+`--checker` selects `check`, `live`, or `threads-N`, by default `check` and `live`. `--base REF`
+alternates each sample with a build of klaw at `REF`. The `grid-*` cases, in [grid.rs](grid.rs),
+step three counters, so nearly all their time is the search's own; they run only when named.
 
 Throughput divides distinct states by in-process time for the full search and verdict. Peak RSS
 comes from `VmHWM` in `/proc/self/status` on Linux and the peak working set on Windows. It

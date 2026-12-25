@@ -1,30 +1,31 @@
-//! Three counters stepping up to a limit: the smallest state with the widest levels, and no
-//! cycle, so nearly all a check takes is klaw's own.
+//! Three counters stepping up to limits that set how wide the levels get: the smallest state
+//! with the widest levels, and no cycle, so nearly all a check takes is klaw's own.
 
 use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Grid {
-	counts: [u8; 3],
-	limit: u8,
+pub struct Grid<const X: u16, const Y: u16, const Z: u16> {
+	counts: [u16; 3],
 }
 
-impl Grid {
-	pub fn new(limit: u8) -> Self {
-		Self { counts: [0; 3], limit }
+impl<const X: u16, const Y: u16, const Z: u16> Grid<X, Y, Z> {
+	const LIMITS: [u16; 3] = [X, Y, Z];
+
+	pub fn new() -> Self {
+		Self { counts: [0; 3] }
 	}
 
 	fn done(&self) -> bool {
-		self.counts == [self.limit; 3]
+		self.counts == Self::LIMITS
 	}
 }
 
-impl Machine for Grid {
+impl<const X: u16, const Y: u16, const Z: u16> Machine for Grid<X, Y, Z> {
 	/// The counter to step.
 	type Event = usize;
 
 	fn step(&self, counter: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		if self.counts[counter] == self.limit {
+		if self.counts[counter] == Self::LIMITS[counter] {
 			return Err(Disabled);
 		}
 		cx.mutate().counts[counter] += 1;
@@ -40,7 +41,7 @@ impl Machine for Grid {
 	}
 }
 
-impl Fair for Grid {
+impl<const X: u16, const Y: u16, const Z: u16> Fair for Grid<X, Y, Z> {
 	type Class = ();
 
 	fn fairness(&self, _: &usize) -> Fairness {
@@ -49,11 +50,15 @@ impl Fair for Grid {
 }
 
 /// One property of each kind, all of which hold.
-pub fn properties() -> Vec<Property<'static, Grid>> {
+pub fn properties<const X: u16, const Y: u16, const Z: u16>() -> Vec<Property<'static, Grid<X, Y, Z>>> {
 	vec![
-		Property::eventually("Done", Grid::done),
-		Property::settles("StaysDone", Grid::done),
-		Property::leads_to("Leads", |grid| grid.counts[0] == 1, Grid::done),
+		Property::eventually("Done", Grid::<X, Y, Z>::done),
+		Property::settles("StaysDone", Grid::<X, Y, Z>::done),
+		Property::leads_to(
+			"Leads",
+			|grid: &Grid<X, Y, Z>| grid.counts[0] == 1,
+			Grid::<X, Y, Z>::done,
+		),
 		Property::steps_settle("Stops", |_, _| false),
 	]
 }

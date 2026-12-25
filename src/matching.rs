@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::hash::Hash;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
@@ -86,14 +85,14 @@ pub(crate) trait Matching<M>: Sized {
 	/// What a table keeps of each visited state.
 	type Key;
 	/// What a lookup computes of a state, once for every table it consults.
-	type Probe: Copy;
+	type Probe: Copy + Send;
 
 	fn probe(engine: Engine, state: &M) -> Self::Probe;
 
 	/// Where a probe looks in a table.
 	fn hash(probe: Self::Probe) -> u64;
 
-	/// Which shard of a [`Seen`] a probe looks in, in its top bits, which must be independent
+	/// Which shard of [`Shards`] a probe looks in, in its top bits, which must be independent
 	/// of the bits a table uses from [`hash`](Matching::hash).
 	fn shard(probe: Self::Probe) -> u64;
 
@@ -118,19 +117,9 @@ pub(crate) trait Matching<M>: Sized {
 		tables.contains::<M, Self>(state, probe)
 	}
 
-	/// The shards of an empty [`Seen`].
-	fn shards() -> Shards<Self::Key> {
-		Shards::new()
-	}
-
-	/// [`Seen::insert`].
-	fn insert_locked(shards: &Shards<Self::Key>, state: &M, probe: Self::Probe) -> bool {
-		shards.insert::<M, Self>(state, probe)
-	}
-
-	/// [`Seen::contains`].
-	fn contains_locked(shards: &Shards<Self::Key>, state: &M, probe: Self::Probe) -> bool {
-		shards.contains::<M, Self>(state, probe)
+	/// The shards `tables` keep, or move into.
+	fn shards(tables: Tables<Self::Key>) -> Shards<Self::Key> {
+		tables.shards::<M, Self>()
 	}
 }
 
@@ -177,16 +166,8 @@ impl<M: Hash> Matching<M> for Wide {
 		wide::contains(tables, probe)
 	}
 
-	fn shards() -> Shards<[u64; 2]> {
-		wide::shards()
-	}
-
-	fn insert_locked(shards: &Shards<[u64; 2]>, _: &M, probe: [u64; 2]) -> bool {
-		wide::insert_locked(shards, probe)
-	}
-
-	fn contains_locked(shards: &Shards<[u64; 2]>, _: &M, probe: [u64; 2]) -> bool {
-		wide::contains_locked(shards, probe)
+	fn shards(tables: Tables<[u64; 2]>) -> Shards<[u64; 2]> {
+		wide::shards(tables)
 	}
 }
 
@@ -207,18 +188,8 @@ mod wide {
 	}
 
 	#[inline(never)]
-	pub(super) fn shards() -> Shards<[u64; 2]> {
-		Shards::new()
-	}
-
-	#[inline(never)]
-	pub(super) fn insert_locked(shards: &Shards<[u64; 2]>, probe: [u64; 2]) -> bool {
-		shards.insert::<(), Wide>(&(), probe)
-	}
-
-	#[inline(never)]
-	pub(super) fn contains_locked(shards: &Shards<[u64; 2]>, probe: [u64; 2]) -> bool {
-		shards.contains::<(), Wide>(&(), probe)
+	pub(super) fn shards(tables: Tables<[u64; 2]>) -> Shards<[u64; 2]> {
+		tables.shards::<(), Wide>()
 	}
 }
 
@@ -261,64 +232,44 @@ impl<M: Clone + Eq + Hash> Matching<M> for Exact {
 	}
 }
 
-/// How many shards a [`Seen`] splits into, a power of two.
-const SHARDS: usize = 1 << 10;
+/// How many shards the visited states of a large search split into, a power of two.
+pub(crate) const SHARDS: usize = 1 << 10;
 
-/// The visited states of a safety search, split by probe into shards, each behind its own lock,
-/// so threads mark states concurrently and rarely wait on each other. Each shard grows on its
-/// own, so a growing table holds two copies of one shard rather than of the whole table.
-pub(crate) struct Seen<M, K: Matching<M>>(Shards<K::Key>);
-
-impl<M, K: Matching<M>> Default for Seen<M, K> {
-	fn default() -> Self {
-		Self(K::shards())
-	}
+/// Which of the `parts` a [`Visited`] splits into holds the shard `probe` looks in.
+pub(crate) fn part<M, K: Matching<M>>(probe: K::Probe, parts: usize) -> usize {
+	// The last run starting at or before the shard, inverting `first`.
+	((shard_index::<M, K>(probe) + 1) * parts - 1) / SHARDS
 }
 
-impl<M, K: Matching<M>> Seen<M, K> {
-	/// Mark `state` visited, returning whether it is new.
-	pub(crate) fn insert(&self, state: &M, probe: K::Probe) -> bool {
-		K::insert_locked(&self.0, state, probe)
-	}
-
-	/// Whether `state` was visited, marking nothing.
-	pub(crate) fn contains(&self, state: &M, probe: K::Probe) -> bool {
-		K::contains_locked(&self.0, state, probe)
-	}
+/// The first shard of the `i`th of `parts` consecutive runs of shards.
+fn first(i: usize, parts: usize) -> usize {
+	i * SHARDS / parts
 }
 
-/// The locked tables of a [`Seen`].
-pub(crate) struct Shards<T>(Box<[Shard<T>]>);
+/// Tables split by probe, each growing on its own, so a growing set holds two copies of one
+/// shard rather than of the whole.
+pub(crate) struct Shards<T> {
+	/// The index of the first shard held, 0 unless this is a part.
+	first: usize,
+	tables: Vec<HashTable<T>>,
+}
 
-/// A cache line each, so threads locking neighboring shards do not contend for one.
-#[repr(align(64))]
-struct Shard<T>(Mutex<HashTable<T>>);
-
-// A poisoned lock is taken anyway: the panic that poisoned it is what the search reports, and
-// hashbrown leaves a table valid when a `Hash` or `Clone` it calls panics.
 impl<T> Shards<T> {
 	fn new() -> Self {
-		Self((0..SHARDS).map(|_| Shard(Mutex::new(HashTable::new()))).collect())
+		Self {
+			first: 0,
+			tables: (0..SHARDS).map(|_| HashTable::new()).collect(),
+		}
 	}
 
 	/// The shard `probe` looks in.
-	fn shard<M, K: Matching<M, Key = T>>(&self, probe: K::Probe) -> MutexGuard<'_, HashTable<T>> {
-		let shard = &self.0[shard_index::<M, K>(probe)];
-		shard.0.lock().unwrap_or_else(PoisonError::into_inner)
+	fn shard<M, K: Matching<M, Key = T>>(&self, probe: K::Probe) -> &HashTable<T> {
+		&self.tables[shard_index::<M, K>(probe) - self.first]
 	}
 
-	/// The shard `probe` looks in, without locking.
+	/// As [`shard`](Shards::shard), to change.
 	fn shard_mut<M, K: Matching<M, Key = T>>(&mut self, probe: K::Probe) -> &mut HashTable<T> {
-		let shard = &mut self.0[shard_index::<M, K>(probe)];
-		shard.0.get_mut().unwrap_or_else(PoisonError::into_inner)
-	}
-
-	fn insert<M, K: Matching<M, Key = T>>(&self, state: &M, probe: K::Probe) -> bool {
-		insert::<M, K>(&mut self.shard::<M, K>(probe), state, probe)
-	}
-
-	fn contains<M, K: Matching<M, Key = T>>(&self, state: &M, probe: K::Probe) -> bool {
-		contains::<M, K>(&self.shard::<M, K>(probe), state, probe)
+		&mut self.tables[shard_index::<M, K>(probe) - self.first]
 	}
 }
 
@@ -329,7 +280,7 @@ fn shard_index<M, K: Matching<M>>(probe: K::Probe) -> usize {
 /// How many states a [`Visited`] keeps in one table before moving them into shards.
 pub(crate) const SPLIT: usize = 1 << 14;
 
-/// The visited states of a search on one thread.
+/// The visited states of a search, or a part of them.
 pub(crate) struct Visited<M, K: Matching<M>>(Tables<K::Key>);
 
 impl<M, K: Matching<M>> Default for Visited<M, K> {
@@ -348,11 +299,49 @@ impl<M, K: Matching<M>> Visited<M, K> {
 	pub(crate) fn contains(&self, state: &M, probe: K::Probe) -> bool {
 		K::contains(&self.0, state, probe)
 	}
+
+	/// Split into `count` parts, each holding the states whose probe is of that [`part`].
+	pub(crate) fn split(self, count: usize) -> Vec<Self> {
+		if count == 1 {
+			return vec![self];
+		}
+		let mut tables = K::shards(self.0).tables;
+		assert_eq!(tables.len(), SHARDS, "split a part");
+		let mut parts: Vec<_> = (0..count)
+			.rev()
+			.map(|i| {
+				let first = first(i, count);
+				let tables = tables.split_off(first);
+				Self(Tables::Sharded(Shards { first, tables }))
+			})
+			.collect();
+		parts.reverse();
+		parts
+	}
+
+	/// Undo a [`split`](Visited::split), given every part in order.
+	pub(crate) fn join(parts: impl IntoIterator<Item = Self>) -> Self {
+		let mut parts = parts.into_iter();
+		let whole = parts.next().expect("a part");
+		let Tables::Sharded(mut whole) = whole.0 else {
+			assert!(parts.next().is_none(), "joined an unsplit table");
+			return whole;
+		};
+		for part in parts {
+			let Tables::Sharded(mut part) = part.0 else {
+				panic!("joined an unsplit table");
+			};
+			assert_eq!(part.first, whole.tables.len(), "joined parts out of order");
+			whole.tables.append(&mut part.tables);
+		}
+		assert_eq!((whole.first, whole.tables.len()), (0, SHARDS), "joined some parts");
+		Self(Tables::Sharded(whole))
+	}
 }
 
 /// The tables of a [`Visited`]: one while small, as setting up every shard costs more than a
-/// short search, then [`Shards`] marked without locking, so a large search grows one shard at a
-/// time.
+/// short search, then [`Shards`], so a large search grows one shard at a time and splits into
+/// parts for several threads.
 pub(crate) enum Tables<T> {
 	One(HashTable<T>),
 	Sharded(Shards<T>),
@@ -362,7 +351,7 @@ impl<T> Tables<T> {
 	fn insert<M, K: Matching<M, Key = T>>(&mut self, state: &M, probe: K::Probe) -> bool {
 		match self {
 			Self::One(table) if table.len() == SPLIT => {
-				*self = Self::Sharded(Self::split::<M, K>(std::mem::take(table)));
+				*self = Self::Sharded(Self::One(std::mem::take(table)).shards::<M, K>());
 				self.insert::<M, K>(state, probe)
 			}
 			Self::One(table) => insert::<M, K>(table, state, probe),
@@ -372,7 +361,11 @@ impl<T> Tables<T> {
 
 	#[cold]
 	#[inline(never)]
-	fn split<M, K: Matching<M, Key = T>>(table: HashTable<T>) -> Shards<T> {
+	fn shards<M, K: Matching<M, Key = T>>(self) -> Shards<T> {
+		let table = match self {
+			Self::One(table) => table,
+			Self::Sharded(shards) => return shards,
+		};
 		let mut shards = Shards::new();
 		for key in table {
 			let probe = K::reprobe(&key);
@@ -386,7 +379,7 @@ impl<T> Tables<T> {
 	fn contains<M, K: Matching<M, Key = T>>(&self, state: &M, probe: K::Probe) -> bool {
 		match self {
 			Self::One(table) => contains::<M, K>(table, state, probe),
-			Self::Sharded(shards) => shards.contains::<M, K>(state, probe),
+			Self::Sharded(shards) => contains::<M, K>(shards.shard::<M, K>(probe), state, probe),
 		}
 	}
 }

@@ -736,7 +736,8 @@ pub struct Parallel {
 	spread: usize,
 }
 
-/// The states in a level worth another thread: fewer cost more to spawn it than it saves.
+/// The states in a level worth another thread: with fewer, handing states over costs more than
+/// the thread saves.
 const SPREAD: usize = 128;
 
 /// How much of the model to audit before a search.
@@ -1444,6 +1445,7 @@ impl<M, C> Run<'_, M, C, Check>
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
+	C::Key: Send,
 {
 	/// Search on several threads keeping no way into any state, then, if that stops, on one
 	/// thread keeping them up to where it stopped.
@@ -1476,6 +1478,7 @@ impl<M, C> Run<'_, M, C, Find>
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
+	C::Key: Send,
 {
 	/// As [`check_parallel`](Run::check_parallel), for a goal rather than the rules.
 	fn find_parallel<K>(

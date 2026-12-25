@@ -45,6 +45,10 @@ fn abp_settles<const N: usize, const C: usize>(run: Run) {
 	measure(run, abp::Abp::<N, C>::new(), &properties);
 }
 
+fn grid<const X: u16, const Y: u16, const Z: u16>(run: Run) {
+	measure(run, Grid::<X, Y, Z>::new(), &grid::properties());
+}
+
 fn spans(run: Run) {
 	// A bounded history can take only finitely many accepted calls, then stutters.
 	let property = Property::steps_settle("CallsStop", |_, _| false);
@@ -138,7 +142,9 @@ fn main() {
 		"spans" => spans(run),
 		"abp" => abp::<LINKS, CAPACITY>(run),
 		"abp-settles" => abp_settles::<LINKS, CAPACITY>(run),
-		"grid" => measure(run, Grid::new(99), &grid::properties()),
+		"grid" => grid::<99, 99, 99>(run),
+		"grid-wide" => grid::<199, 199, 199>(run),
+		"grid-deep" => grid::<19, 19, 599>(run),
 		"credit-live" => credit(run, configs::live(None)),
 		"credit-streams" => credit(run, configs::streams(None)),
 		"credit-four" => credit::<_, 4>(run, World::new(configs::streams(None).session.shape, [None, None])),

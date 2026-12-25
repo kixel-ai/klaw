@@ -365,6 +365,9 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Parallel, C> {
 
 	/// As [`cover_step`](Checker::cover_step) on one thread, with a goal the threads can share.
 	pub fn cover_step(mut self, name: &'static str, pred: impl Fn(&M, &M::Event, &M) -> bool + Sync + 'a) -> Self {
+		// The threads ask before they look the state reached up, so before a new one's invariant.
+		let pred =
+			move |before: &M, event: &M::Event, after: &M| after.invariant().is_ok() && pred(before, event, after);
 		self.shared.add(name, Box::new(step(pred)));
 		self
 	}
