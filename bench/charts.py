@@ -251,7 +251,7 @@ def make_vs_stateright(compare, t):
 		f'<text x="24" y="34" font-family="{FONT}" font-size="17" font-weight="700" fill="{t["text"]}">'
 		f"klaw vs. Stateright 0.31.0 on identical Rust models (safety BFS)</text>",
 		f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{t["muted"]}">'
-		f"Exact same Explore state machines and transitions. klaw uses 128-bit fingerprints vs. Stateright's 64-bit hashes.</text>",
+		f"Exact same state machines and transitions. klaw uses 128-bit fingerprints vs. Stateright's 64-bit hashes.</text>",
 		f'<rect x="706" y="21" width="12" height="12" rx="3" fill="{t["klaw"]}"/>',
 		f'<text x="724" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">klaw 0.4</text>',
 		f'<rect x="786" y="21" width="12" height="12" rx="3" fill="{t["other"]}"/>',

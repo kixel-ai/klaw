@@ -12,7 +12,8 @@ use std::thread;
 use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Seen};
-use crate::{Explore, Mode, Run, Safety, Stats, Stepper};
+use crate::step::Taken;
+use crate::{Machine, Mode, Run, Safety, Stats};
 
 /// How a pass ended.
 pub(crate) enum Pass {
@@ -36,7 +37,7 @@ pub(crate) type Panic = Box<dyn Any + Send>;
 
 impl<M, C, D> Run<'_, M, C, D>
 where
-	M: Explore + Send + Sync,
+	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
 	D: Mode + Sync,
 {
@@ -169,18 +170,19 @@ const NONE: Stats = Stats {
 };
 
 /// What one thread reuses from state to state.
-struct Scratch<M: Explore> {
+struct Scratch<M: Machine> {
 	/// The new states it reached, for the next level.
 	next: Vec<M>,
 	/// The steps it took, the offered events refused, and the quiet states it expanded.
 	stats: Stats,
 	events: Vec<M::Event>,
-	out: Vec<M::Output>,
+	/// What a step builds its next state in, taken once that state is admitted.
+	spare: Option<M>,
 }
 
 impl<M, C, K, D, G> Shared<'_, M, C, K, D, G>
 where
-	M: Explore + Send + Sync,
+	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
 	K: Matching<C::Key>,
 	K::Key: Send,
@@ -236,7 +238,7 @@ where
 			next: Vec::new(),
 			stats: NONE,
 			events: Vec::new(),
-			out: Vec::new(),
+			spare: None,
 		};
 		loop {
 			let start = cursor.fetch_add(grain, Ordering::Relaxed);
@@ -268,34 +270,43 @@ where
 		let last = bounds.deepest(self.depth).is_some();
 		scratch.events.clear();
 		state.events(&mut scratch.events);
-		let mut stepper = Stepper::new(state, &mut scratch.out);
+		let mut quiet = true;
 		let ask = |event: &M::Event, after: &M| (self.goal)(&Offer::step(state, event, after), self.depth + 1);
 		// As in the one-thread search, a check asks only once `next` keeps the invariant.
 		let finding = mode.found().is_some();
 		for event in scratch.events.drain(..) {
-			let Some(stepped) = stepper.step(&event, &mut scratch.stats) else {
+			let Some(taken) = Taken::counted(state, &event, &mut scratch.spare, &mut scratch.stats) else {
 				continue;
 			};
-			if mode.rule(|| stepped.transition(&event)).is_some() {
+			quiet = false;
+			if mode.rule(|| taken.check(state, &event)).is_some() {
 				return false;
 			}
-			if finding && ask(&event, stepped.next()) {
+			let after = taken.next.unwrap_or(state);
+			if finding && ask(&event, after) {
 				return false;
 			}
-			let key = canonical.key(stepped.next());
+			let Some(next) = taken.next else {
+				// Still in `state`, which is visited.
+				if !finding {
+					ask(&event, after);
+				}
+				continue;
+			};
+			let key = canonical.key(next);
 			let probe = K::probe(self.engine, &key);
 			if last {
 				if !self.seen.contains(&key, probe) {
 					return false;
 				}
 				if !finding {
-					ask(&event, stepped.next());
+					ask(&event, next);
 				}
 				continue;
 			}
 			if !self.seen.insert(&key, probe) {
 				if !finding {
-					ask(&event, stepped.next());
+					ask(&event, next);
 				}
 				continue;
 			}
@@ -304,7 +315,7 @@ where
 			if bounds.full(admitted).is_some() {
 				return false;
 			}
-			let next = stepped.keep();
+			let next = scratch.spare.take().expect("stepped");
 			if mode.rule(|| next.invariant()).is_some() {
 				return false;
 			}
@@ -313,7 +324,6 @@ where
 			}
 			scratch.next.push(next);
 		}
-		let quiet = stepper.quiet;
 		scratch.stats.quiet += usize::from(quiet);
 		let found = (self.goal)(&Offer::State { state, quiet }, self.depth) && finding;
 		!(found || quiet && mode.rule(|| state.quiet()).is_some())

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use klaw::{Bound, Disabled, Error, Explore, Machine, Report, Trace, checker};
+use klaw::{Bound, Disabled, Error, Machine, Report, Step, Trace, checker};
 
 use Event::{Complete, ConfirmCancel, RequestCancel, Start};
 
@@ -28,24 +28,35 @@ struct Job<const FIXED: bool> {
 	completed: bool,
 }
 
-impl<const FIXED: bool> Machine for Job<FIXED> {
-	type Event = Event;
-	type Output = ();
-
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+impl<const FIXED: bool> Job<FIXED> {
+	fn next(&self, event: Event) -> Result<Self, Disabled> {
+		let mut job = self.clone();
 		match event {
-			Start if !self.running && !self.ended() => self.running = true,
-			RequestCancel if !self.cancel_req => self.cancel_req = true,
-			ConfirmCancel if self.cancel_req && !self.ended() => self.canceled = true,
-			Complete if self.running => {
-				self.running = false;
+			Start if !job.running && !job.ended() => job.running = true,
+			RequestCancel if !job.cancel_req => job.cancel_req = true,
+			ConfirmCancel if job.cancel_req && !job.ended() => job.canceled = true,
+			Complete if job.running => {
+				job.running = false;
 				// The fix skips this for a canceled job.
-				if !FIXED || !self.canceled {
-					self.completed = true;
+				if !FIXED || !job.canceled {
+					job.completed = true;
 				}
 			}
 			_ => return Err(Disabled),
 		}
+		Ok(job)
+	}
+}
+
+impl<const FIXED: bool> Machine for Job<FIXED> {
+	type Event = Event;
+
+	fn events(&self, out: &mut Vec<Event>) {
+		out.extend([Start, RequestCancel, ConfirmCancel, Complete]);
+	}
+
+	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		cx.replace(self.next(event)?);
 		Ok(())
 	}
 
@@ -54,12 +65,6 @@ impl<const FIXED: bool> Machine for Job<FIXED> {
 			return Err("CompletedAfterCancel");
 		}
 		Ok(())
-	}
-}
-
-impl<const FIXED: bool> Explore for Job<FIXED> {
-	fn events(&self, out: &mut Vec<Event>) {
-		out.extend([Start, RequestCancel, ConfirmCancel, Complete]);
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -137,10 +142,9 @@ impl<const FIXED: bool> Graph<FIXED> {
 			state.events(&mut events);
 			let steps = graph.edges.len();
 			for event in events {
-				let mut next = state.clone();
-				if next.step(event, &mut Vec::new()).is_err() {
+				let Ok(next) = state.next(event) else {
 					continue;
-				}
+				};
 				let new = graph.nodes.len();
 				let to = *index.entry(next.clone()).or_insert(new);
 				if to == new {

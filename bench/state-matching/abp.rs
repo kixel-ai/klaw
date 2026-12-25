@@ -9,7 +9,7 @@
 //! before the property holds. The channels live on the heap, as a production machine's queues
 //! do, so cloning a state allocates.
 
-use klaw::{Disabled, Explore, Fair, Fairness, Machine};
+use klaw::{Disabled, Fair, Fairness, Machine};
 
 /// How many messages the sender cycles through.
 const DATA: u8 = 3;
@@ -25,19 +25,8 @@ impl<T: Copy, const C: usize> Channel<T, C> {
 		Self { items: Vec::new() }
 	}
 
-	fn push(&mut self, item: T) -> Result<(), Disabled> {
-		if self.items.len() == C {
-			return Err(Disabled);
-		}
-		self.items.push(item);
-		Ok(())
-	}
-
-	fn remove(&mut self, index: usize) -> Result<T, Disabled> {
-		if index >= self.items.len() {
-			return Err(Disabled);
-		}
-		Ok(self.items.remove(index))
+	fn full(&self) -> bool {
+		self.items.len() == C
 	}
 }
 
@@ -96,47 +85,70 @@ pub enum Step {
 	LoseAck(usize),
 }
 
-impl<const N: usize, const C: usize> Machine for Abp<N, C> {
-	type Event = Event;
-	/// Each message a receiver delivers.
-	type Output = u8;
-
-	fn step(&mut self, (link, step): Event, out: &mut Vec<u8>) -> Result<(), Disabled> {
-		self.links[link].step(step, out)
+impl<const N: usize, const C: usize> Abp<N, C> {
+	/// Take an event in the copy `next` gives, asked for only once the event is enabled, and
+	/// return the rule it breaks, if any. Every checker compared steps through here.
+	pub fn take<'a>(
+		&'a self,
+		(link, step): Event,
+		next: impl FnOnce() -> &'a mut Self,
+	) -> Result<Result<(), &'static str>, Disabled> {
+		let from = &self.links[link];
+		if !from.enables(step) {
+			return Err(Disabled);
+		}
+		Ok(match next().links[link].take(step) {
+			Some(data) if data != from.expect => Err("InOrder"),
+			_ => Ok(()),
+		})
 	}
 }
 
 impl<const C: usize> Link<C> {
-	fn step(&mut self, step: Step, out: &mut Vec<u8>) -> Result<(), Disabled> {
+	fn enables(&self, step: Step) -> bool {
 		match step {
-			Step::Send => self.messages.push((self.send_bit, self.sending))?,
+			Step::Send => !self.messages.full(),
+			Step::Receive => !self.messages.items.is_empty(),
+			Step::Ack => !self.acks.full(),
+			Step::ReceiveAck => !self.acks.items.is_empty(),
+			Step::LoseMessage(index) => index < self.messages.items.len(),
+			Step::LoseAck(index) => index < self.acks.items.len(),
+		}
+	}
+
+	/// Take an enabled step, returning the message the receiver delivers, if any.
+	fn take(&mut self, step: Step) -> Option<u8> {
+		match step {
+			Step::Send => self.messages.items.push((self.send_bit, self.sending)),
 			Step::Receive => {
-				let (bit, data) = self.messages.remove(0)?;
+				let (bit, data) = self.messages.items.remove(0);
 				if bit == self.expect_bit {
-					out.push(data);
 					self.expect = (self.expect + 1) % DATA;
 					self.expect_bit = !bit;
+					return Some(data);
 				}
 			}
-			Step::Ack => self.acks.push(!self.expect_bit)?,
+			Step::Ack => self.acks.items.push(!self.expect_bit),
 			Step::ReceiveAck => {
-				if self.acks.remove(0)? == self.send_bit {
+				if self.acks.items.remove(0) == self.send_bit {
 					self.sending = (self.sending + 1) % DATA;
 					self.send_bit = !self.send_bit;
 				}
 			}
 			Step::LoseMessage(index) => {
-				self.messages.remove(index)?;
+				self.messages.items.remove(index);
 			}
 			Step::LoseAck(index) => {
-				self.acks.remove(index)?;
+				self.acks.items.remove(index);
 			}
 		}
-		Ok(())
+		None
 	}
 }
 
-impl<const N: usize, const C: usize> Explore for Abp<N, C> {
+impl<const N: usize, const C: usize> Machine for Abp<N, C> {
+	type Event = Event;
+
 	fn events(&self, out: &mut Vec<Event>) {
 		for link in 0..N {
 			// Every loss at every slot, most refused, as the channels are rarely full.
@@ -147,12 +159,10 @@ impl<const N: usize, const C: usize> Explore for Abp<N, C> {
 		}
 	}
 
-	fn transition(&self, &(link, _): &Event, _: &Self, out: &[u8]) -> Result<(), &'static str> {
-		if out.iter().all(|&data| data == self.links[link].expect) {
-			Ok(())
-		} else {
-			Err("InOrder")
-		}
+	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
+		let rule = self.take(event, || cx.mutate())?;
+		cx.rule(rule);
+		Ok(())
 	}
 }
 

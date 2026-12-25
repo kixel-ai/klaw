@@ -1,6 +1,6 @@
 //! Safety verdicts checked against every small graph, independently of klaw's search: a plain
-//! breadth-first walk of each graph's edge list orders its nodes, and the verdict, trace length,
-//! first excluded step, and counts each search mode must report follow from that order alone.
+//! breadth-first walk of each graph's edge list orders its nodes, and the verdict, broken rule,
+//! trace, first excluded step, and counts each search mode must report follow from that order alone.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::tests::spread;
 use crate::{
-	Bound, Counterexample, Disabled, Error, Exceeded, Explore, Fair, Fairness, Machine, Property, Report, Stats, Trace,
+	Bound, Counterexample, Disabled, Error, Exceeded, Fair, Fairness, Machine, Property, Report, Stats, Step, Trace,
 	checker,
 };
 
@@ -19,7 +19,7 @@ use crate::{
 const NODES: u8 = 3;
 const EDGES: usize = 3;
 const TAGS: u8 = 2;
-/// The output whose step breaks the transition rule, where a graph sets that rule.
+/// The output whose step breaks the step's own rule and the transition rule, where a graph sets each.
 const BAD: u8 = 1;
 /// Rules, goals, and bounds drawn for each graph.
 const VARIANTS: usize = 2;
@@ -30,8 +30,10 @@ struct Graph {
 	edges: Vec<(u8, u8, u8)>,
 	invariant: u8,
 	quiet: u8,
+	/// Whether a step emitting [`BAD`] breaks a rule itself.
+	step: bool,
 	/// Whether a step emitting [`BAD`] breaks the transition rule.
-	bad: bool,
+	transition: bool,
 	goal: u8,
 }
 
@@ -59,6 +61,15 @@ impl Graph {
 			.enumerate()
 			.filter(move |(_, edge)| edge.0 == node)
 			.map(|(index, _)| index)
+	}
+
+	/// The rule taking `edge` breaks, the step's own before the transition rule.
+	fn breaks(&self, edge: usize) -> Option<&'static str> {
+		match self.edges[edge].2 == BAD {
+			true if self.step => Some("step"),
+			true if self.transition => Some("transition"),
+			_ => None,
+		}
 	}
 
 	fn stuck(&self, node: u8) -> bool {
@@ -100,15 +111,25 @@ impl Hash for Walk {
 
 impl Machine for Walk {
 	type Event = usize;
-	type Output = u8;
 
-	fn step(&mut self, edge: usize, out: &mut Vec<u8>) -> Result<(), Disabled> {
+	fn step(&self, edge: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		let (from, to, tag) = self.graph.edges[edge];
 		if from != self.at {
 			return Err(Disabled);
 		}
-		self.at = to;
-		out.push(tag);
+		// Every way to say where a step leads, a self-loop also by changing nothing.
+		match edge % 3 {
+			0 if from == to => {}
+			1 => cx.replace(Self {
+				at: to,
+				graph: self.graph.clone(),
+			}),
+			_ => cx.mutate().at = to,
+		}
+		cx.emit(|| tag);
+		cx.require(!self.graph.step || tag != BAD, "step");
+		// Only the first broken rule counts.
+		cx.require(!self.graph.step || tag != BAD, "step again");
 		Ok(())
 	}
 
@@ -119,15 +140,15 @@ impl Machine for Walk {
 			Ok(())
 		}
 	}
-}
 
-impl Explore for Walk {
 	fn events(&self, out: &mut Vec<usize>) {
 		out.extend(0..self.graph.edges.len());
 	}
 
-	fn transition(&self, _: &usize, _: &Self, out: &[u8]) -> Result<(), &'static str> {
-		if self.graph.bad && out == [BAD] {
+	fn transition(&self, &edge: &usize, next: &Self) -> Result<(), &'static str> {
+		let (from, to, tag) = self.graph.edges[edge];
+		assert_eq!((self.at, next.at), (from, to));
+		if self.graph.transition && tag == BAD {
 			Err("transition")
 		} else {
 			Ok(())
@@ -314,10 +335,10 @@ enum Expected {
 		stats: Stats,
 		widest: usize,
 	},
-	/// A shortest trace of `len` steps breaking one of `rules`.
+	/// Exactly this rule, by the first of the shortest traces in breadth-first order.
 	Broken {
-		len: usize,
-		rules: Vec<&'static str>,
+		rule: &'static str,
+		events: Vec<usize>,
 	},
 	/// Exactly the first shortest trace to a goal, in offer order.
 	Found(Vec<usize>),
@@ -363,39 +384,37 @@ fn expect_check(graph: &Graph, order: &Order, limits: Limits) -> Expected {
 		return nothing_admitted();
 	}
 	let Admitted { count, past } = Admitted::new(graph, order, limits);
-	// Each broken rule's trace length, and whether a step or new state breaks it rather than a
-	// quiet node.
+	// Each broken rule's trace length; whether a quiet node breaks it, which at one length is
+	// checked after every step out of the level above; and the edge breaking it, as its source's
+	// place in the order then its own, where a step's rules come before the state it admits.
 	let mut broken = Vec::new();
-	for &node in &order.nodes[..count] {
+	for (position, &node) in order.nodes[..count].iter().enumerate() {
 		let depth = order.depth(node);
 		if bit(graph.invariant, node) {
-			broken.push((depth, true, "invariant"));
+			let via = order.via[node as usize].map(|edge| (order.position(graph.edges[edge].0), edge));
+			broken.push(((depth, false, via, true), "invariant", order.path(graph, node)));
 		}
 		if graph.stuck(node) && bit(graph.quiet, node) {
-			broken.push((depth, false, "quiet"));
+			broken.push((
+				(depth, true, Some((position, 0)), false),
+				"quiet",
+				order.path(graph, node),
+			));
 		}
 		// Steps out of the level that passes a bound are checked, even into nodes left out;
 		// those out of a deeper level are not, as a node left out may break a rule sooner.
 		if past.as_ref().is_none_or(|past| depth <= past.level) {
 			for edge in graph.out(node) {
-				if graph.bad && graph.edges[edge].2 == BAD {
-					broken.push((depth + 1, true, "transition"));
+				if let Some(rule) = graph.breaks(edge) {
+					let mut events = order.path(graph, node);
+					events.push(edge);
+					broken.push(((depth + 1, false, Some((position, edge)), false), rule, events));
 				}
 			}
 		}
 	}
-	if let Some(len) = broken.iter().map(|&(len, ..)| len).min() {
-		// At one length, a step out of the level above or a node it admits is checked before
-		// the level's quiet nodes.
-		let step = broken.iter().any(|&(l, step, _)| l == len && step);
-		let mut rules: Vec<_> = broken
-			.iter()
-			.filter(|&&(l, s, _)| l == len && s == step)
-			.map(|&(.., rule)| rule)
-			.collect();
-		rules.sort_unstable();
-		rules.dedup();
-		return Expected::Broken { len, rules };
+	if let Some((_, rule, events)) = broken.into_iter().min_by_key(|&(key, ..)| key) {
+		return Expected::Broken { rule, events };
 	}
 	match past {
 		Some(past) => exceeded(graph, order, count, past),
@@ -485,9 +504,8 @@ impl fmt::Debug for Got {
 }
 
 /// Walk `trace` along the graph, checking each step is an edge out of the node it is at and
-/// that klaw's replay reaches the same nodes with the edges' outputs; the node reached and the
-/// last edge taken.
-fn walk(graph: &Graph, trace: &Trace<Walk>) -> (u8, Option<usize>) {
+/// that klaw's replay reaches the same nodes with the edges' outputs; the node reached.
+fn walk(graph: &Graph, trace: &Trace<Walk>) -> u8 {
 	assert_eq!(trace.init.at, 0);
 	let mut at = 0;
 	let steps = trace.replay().steps();
@@ -496,9 +514,12 @@ fn walk(graph: &Graph, trace: &Trace<Walk>) -> (u8, Option<usize>) {
 		let (from, to, tag) = graph.edges[edge];
 		assert_eq!(from, at, "edge {edge} does not leave {at}");
 		at = to;
-		assert_eq!((step.event, step.state.at, &step.outputs[..]), (edge, to, &[tag][..]));
+		assert_eq!(
+			(step.event, step.state.at, &step.outputs[..]),
+			(edge, to, &[tag.to_string()][..])
+		);
 	}
-	(at, trace.events.last().copied())
+	at
 }
 
 /// Assert a search on several threads (`threaded`) or one reported `expected`.
@@ -508,17 +529,9 @@ fn compare(graph: &Graph, expected: &Expected, got: Got, threaded: bool) {
 			let queue = if threaded { *widest } else { stats.queue };
 			assert_eq!(*got, Stats { queue, ..*stats });
 		}
-		(Expected::Broken { len, rules }, Got::Broken(rule, trace)) => {
-			assert!(rules.contains(rule), "{rule} is not one of {rules:?}");
-			assert_eq!(trace.events.len(), *len, "not a shortest trace");
-			let (at, last) = walk(graph, trace);
-			let breaks = match *rule {
-				"invariant" => bit(graph.invariant, at),
-				"quiet" => graph.stuck(at) && bit(graph.quiet, at),
-				"transition" => last.is_some_and(|edge| graph.bad && graph.edges[edge].2 == BAD),
-				rule => panic!("unknown rule {rule}"),
-			};
-			assert!(breaks, "the trace does not break {rule}");
+		(Expected::Broken { rule, events }, Got::Broken(got, trace)) => {
+			assert_eq!((got, &trace.events), (rule, events));
+			walk(graph, trace);
 		}
 		(Expected::Found(events), Got::Found(trace)) => {
 			assert_eq!(&trace.events, events, "not the first shortest witness");
@@ -571,8 +584,8 @@ fn edge_lists() -> Vec<Vec<(u8, u8, u8)>> {
 fn kind(expected: &Expected, past: bool) -> String {
 	let kind = match expected {
 		Expected::Pass { .. } => "pass".to_string(),
-		Expected::Broken { len: 0, rules } => format!("{} at 0", rules[0]),
-		Expected::Broken { rules, .. } => rules[0].to_string(),
+		Expected::Broken { rule, events } if events.is_empty() => format!("{rule} at 0"),
+		Expected::Broken { rule, .. } => rule.to_string(),
 		Expected::Found(events) if events.is_empty() => "found at 0".to_string(),
 		Expected::Found(_) => "found".to_string(),
 		Expected::Unreachable => "unreachable".to_string(),
@@ -602,12 +615,14 @@ fn safety_verdicts_match_tiny_graphs() {
 					.filter(|_| next(one_in) == 0)
 					.fold(0, |mask, node| mask | 1 << node)
 			};
-			let (invariant, quiet, goal) = (mask(5), mask(2), mask(3));
+			// Quiet breaks most often, as only a node with no edge out shows it.
+			let (invariant, quiet, goal) = (mask(8), !mask(4), mask(3));
 			let graph = Arc::new(Graph {
 				edges: edges.clone(),
 				invariant,
 				quiet,
-				bad: next(2) == 0,
+				step: next(4) == 0,
+				transition: next(4) == 0,
 				goal,
 			});
 			// Spawning threads costs far more than the search, so several threads find one kind.
@@ -686,9 +701,11 @@ fn safety_verdicts_match_tiny_graphs() {
 		"invariant at 0",
 		"quiet at 0",
 		"invariant",
+		"step",
 		"transition",
 		"quiet",
 		"invariant past a bound",
+		"step past a bound",
 		"transition past a bound",
 		"quiet past a bound",
 		"States",
@@ -716,8 +733,8 @@ fn safety_verdicts_match_tiny_graphs() {
 /// A graph as its edges and rule masks, for a failure message.
 fn graph_context(graph: &Graph) -> String {
 	format!(
-		"edges {:?} invariant {:#b} quiet {:#b} bad {} goal {:#b}",
-		graph.edges, graph.invariant, graph.quiet, graph.bad, graph.goal
+		"edges {:?} invariant {:#b} quiet {:#b} step {} transition {} goal {:#b}",
+		graph.edges, graph.invariant, graph.quiet, graph.step, graph.transition, graph.goal
 	)
 }
 
@@ -733,7 +750,8 @@ fn coverage_matches_offer_order() {
 			edges,
 			invariant: 0,
 			quiet: 0,
-			bad: false,
+			step: false,
+			transition: false,
 			goal: 0,
 		});
 		let order = Order::new(&graph);

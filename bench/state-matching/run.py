@@ -16,6 +16,7 @@ from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+LEGACY = ROOT / "bench" / "legacy.rs"
 KIO = "83330d603dbf330eee226e95672456e012776d57"
 MOQ = "6287d5a4e501103ea420583381a78dd3e3da0389"
 CASES = {
@@ -48,20 +49,19 @@ def add_spans(work, runner):
 	model = moq / "src" / "model"
 	spans = (model / "spans_model.rs").read_text(encoding="utf-8")
 	spans, _ = spans.split("/// Every history of four calls", 1)
-	spans = spans.replace("use kio::model::{self, Disabled, Explore, Machine};", "use klaw::{Disabled, Explore, Machine};")
+	spans = spans.replace(
+		"use kio::model::{self, Disabled, Explore, Machine};",
+		'#[path = "matching_legacy.rs"]\nmod legacy;\npub use legacy::Legacy;\nuse legacy::{Disabled, Explore, Machine};',
+	)
 	spans = spans.replace("struct Spans {", "pub struct Spans {")
-	# A bounded history stops once full, which klaw otherwise reports as a deadlock.
-	explore = "impl Explore for Spans {\n"
-	if spans.count(explore) != 1:
-		raise ValueError("spans_model.rs: expected one Explore impl to accept quiet states")
-	spans = spans.replace(explore, explore + "\tfn quiet(&self) -> Result<(), &'static str> {\n\t\tOk(())\n\t}\n\n")
 	spans = spans.replace("\tfn new(depth:", "\tpub fn new(depth:")
 	spans = spans.replace("enum Op {", "pub enum Op {")
 	spans = spans.replace(
 		"track::Info::timed()", "track::Info::default().with_timescale(crate::Timescale::MILLI).with_max_age(None)",
 	)
+	shutil.copyfile(LEGACY, model / "matching_legacy.rs")
 	(model / "matching_spans.rs").write_text(spans + """
-impl klaw::Fair for Spans {
+impl klaw::Fair for Legacy<Spans> {
 	type Class = ();
 
 	fn fairness(&self, _: &Self::Event) -> klaw::Fairness {
@@ -96,14 +96,8 @@ def prepare(work):
 		path = runner / "src" / name
 		path.parent.mkdir(parents=True, exist_ok=True)
 		with urlopen(f"{source}/{name}") as response:
-			source_text = response.read().replace(b"kio::model", b"klaw")
-		if name == "send_credit/world.rs":
-			# The pinned model predates the step rule's event and outputs.
-			old = b"fn transition(&self, next: &Self)"
-			if source_text.count(old) != 1:
-				raise ValueError("world.rs: expected one transition rule to update")
-			source_text = source_text.replace(old, b"fn transition(&self, _: &Self::Event, next: &Self, _: &[Self::Output])")
-		path.write_bytes(source_text)
+			path.write_bytes(response.read().replace(b"kio::model", b"crate::legacy"))
+	shutil.copyfile(LEGACY, runner / "src" / "legacy.rs")
 	for name in ("main.rs", "abp.rs", "grid.rs"):
 		shutil.copyfile(HERE / name, runner / "src" / name)
 	(runner / "Cargo.toml").write_text(

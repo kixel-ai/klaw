@@ -56,19 +56,16 @@ enum Move {
 
 impl Machine for Ring {
 	type Event = Move;
-	type Output = ();
 
-	fn step(&mut self, event: Move, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Move, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		self.calls.steps.fetch_add(1, Ordering::Relaxed);
-		self.at = match event {
+		cx.mutate().at = match event {
 			Move::Next => (self.at + 1) % self.size,
 			Move::Reset => 0,
 		};
 		Ok(())
 	}
-}
 
-impl Explore for Ring {
 	fn events(&self, out: &mut Vec<Move>) {
 		self.calls.events.fetch_add(1, Ordering::Relaxed);
 		out.extend([Move::Next, Move::Reset]);
@@ -233,19 +230,16 @@ fn a_check_asks_no_goal_past_a_broken_rule() {
 
 	impl Machine for Capped {
 		type Event = ();
-		type Output = ();
 
-		fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
-			self.0 += 1;
+		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().0 += 1;
 			Ok(())
 		}
 
 		fn invariant(&self) -> Result<(), &'static str> {
 			if self.0 > 2 { Err("cap") } else { Ok(()) }
 		}
-	}
 
-	impl Explore for Capped {
 		fn events(&self, out: &mut Vec<()>) {
 			out.push(());
 		}

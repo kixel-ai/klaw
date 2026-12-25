@@ -1,4 +1,5 @@
 mod abp;
+mod legacy;
 mod send_credit;
 
 use std::fmt::Debug;
@@ -6,11 +7,12 @@ use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-use klaw::{Explore, Fair, Fairness, Machine, Property};
+use klaw::{Fair, Fairness, Machine, Property};
+use legacy::{Explore, Legacy, Machine as _};
 use send_credit::world::{Action, World, configs};
 use stateright::{Checker as _, Model};
 
-impl<const S: usize, const G: usize> Fair for World<S, G> {
+impl<const S: usize, const G: usize> Fair for Legacy<World<S, G>> {
 	type Class = ();
 
 	fn fairness(&self, _: &Action) -> Fairness {
@@ -19,13 +21,37 @@ impl<const S: usize, const G: usize> Fair for World<S, G> {
 	}
 }
 
-/// Adapts any `klaw::Explore` machine to `stateright::Model` with identical states, transitions,
-/// invariant checks, and transition checks.
+/// One step outside klaw, by the code klaw steps, panicking if it breaks a rule.
+trait Next: Machine {
+	fn next(&self, event: Self::Event) -> Option<Self>;
+}
+
+impl<const S: usize, const G: usize> Next for Legacy<World<S, G>> {
+	fn next(&self, action: Action) -> Option<Self> {
+		let mut next = self.0;
+		next.step(action, &mut Vec::new()).ok()?;
+		self.0.transition(&next).expect("transition rule violated");
+		Some(Self(next))
+	}
+}
+
+impl<const N: usize, const C: usize> Next for abp::Abp<N, C> {
+	fn next(&self, event: abp::Event) -> Option<Self> {
+		let mut next = None;
+		self.take(event, || next.insert(self.clone()))
+			.ok()?
+			.expect("step rule violated");
+		next
+	}
+}
+
+/// Adapts a machine to `stateright::Model` with identical states, transitions, invariant checks,
+/// and step checks.
 struct StaterightAdapter<M>(M);
 
 impl<M> Model for StaterightAdapter<M>
 where
-	M: Explore + Debug + Send + Sync + 'static,
+	M: Next + Debug + Send + Sync + 'static,
 	M::Event: Clone + Debug + PartialEq + Eq + Hash + Send + Sync + 'static,
 {
 	type State = M;
@@ -40,13 +66,7 @@ where
 	}
 
 	fn next_state(&self, last_state: &Self::State, action: Self::Action) -> Option<Self::State> {
-		let mut next = last_state.clone();
-		let mut out = Vec::new();
-		next.step(action.clone(), &mut out).ok()?;
-		last_state
-			.transition(&action, &next, &out)
-			.expect("transition rule violated");
-		Some(next)
+		last_state.next(action)
 	}
 
 	fn properties(&self) -> Vec<stateright::Property<Self>> {
@@ -80,7 +100,7 @@ fn measure_klaw<M: Fair + Debug + Send + Sync>(mode: &str, model: M, property: P
 
 fn measure_stateright<M>(threads: usize, model: M)
 where
-	M: Explore + Debug + Send + Sync + 'static,
+	M: Next + Debug + Send + Sync + 'static,
 	M::Event: Clone + Debug + PartialEq + Eq + Hash + Send + Sync + 'static,
 {
 	let start = Instant::now();
@@ -93,7 +113,7 @@ where
 }
 
 fn run_credit<const S: usize, const G: usize>(tool: &str, world: World<S, G>) {
-	let quiet = |world: &World<S, G>| {
+	let quiet = |Legacy(world): &Legacy<World<S, G>>| {
 		let mut actions = Vec::new();
 		world.events(&mut actions);
 		!actions.into_iter().any(|action| {
@@ -102,9 +122,9 @@ fn run_credit<const S: usize, const G: usize>(tool: &str, world: World<S, G>) {
 		})
 	};
 	match tool {
-		"stateright-1" => measure_stateright(1, world),
-		"stateright-8" => measure_stateright(8, world),
-		other => measure_klaw(other, world, Property::eventually("Quiet", quiet)),
+		"stateright-1" => measure_stateright(1, Legacy(world)),
+		"stateright-8" => measure_stateright(8, Legacy(world)),
+		other => measure_klaw(other, Legacy(world), Property::eventually("Quiet", quiet)),
 	}
 }
 

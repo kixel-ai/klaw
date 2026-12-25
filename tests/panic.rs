@@ -4,7 +4,7 @@
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 
-use klaw::{Disabled, Explore, Fair, Fairness, History, Machine, Property, ReplayCx, checker, history};
+use klaw::{Disabled, Fair, Fairness, History, Machine, Property, ReplayCx, Step, checker, history};
 
 /// What a model panicked with, which must be a string.
 fn message(run: impl FnOnce()) -> String {
@@ -44,9 +44,8 @@ enum Add {
 
 impl Machine for Counter {
 	type Event = Add;
-	type Output = ();
 
-	fn step(&mut self, event: Add, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, event: Add, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		let next = self.0
 			+ match event {
 				Add::One => 1,
@@ -60,7 +59,7 @@ impl Machine for Counter {
 			Fault::Payload if self.0 == 2 => panic_any(Boom(self.0)),
 			_ => {}
 		}
-		self.0 = next;
+		cx.mutate().0 = next;
 		Ok(())
 	}
 
@@ -68,15 +67,13 @@ impl Machine for Counter {
 		assert!(!(self.1 == Fault::Invariant && self.0 == 2), "invariant boom");
 		Ok(())
 	}
-}
 
-impl Explore for Counter {
 	fn events(&self, out: &mut Vec<Add>) {
 		assert!(!(self.1 == Fault::Events && self.0 == 2), "events boom");
 		out.extend([Add::One, Add::Two]);
 	}
 
-	fn transition(&self, _: &Add, next: &Self, _: &[()]) -> Result<(), &'static str> {
+	fn transition(&self, _: &Add, next: &Self) -> Result<(), &'static str> {
 		assert!(!(self.1 == Fault::Transition && next.0 == 3), "transition boom");
 		Ok(())
 	}

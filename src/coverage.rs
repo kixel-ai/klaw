@@ -64,24 +64,21 @@ type Witnesses<M> = Vec<Witness<Trace<M>>>;
 /// ```
 /// use std::cell::Cell;
 ///
-/// use klaw::{Disabled, Explore, Machine};
+/// use klaw::{Disabled, Machine, Step};
 ///
 /// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 /// struct Toggle(bool);
 ///
 /// impl Machine for Toggle {
 ///     type Event = ();
-///     type Output = ();
 ///
-///     fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
-///         self.0 = !self.0;
-///         Ok(())
-///     }
-/// }
-///
-/// impl Explore for Toggle {
 ///     fn events(&self, out: &mut Vec<()>) {
 ///         out.push(());
+///     }
+///
+///     fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+///         cx.mutate().0 = !self.0;
+///         Ok(())
 ///     }
 /// }
 ///
@@ -318,7 +315,7 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Full, C> {
 	}
 
 	/// As [`cover`](Checker::cover), for a state where no event is enabled. The goal passes only
-	/// where [`quiet`](Explore::quiet) accepts such a state.
+	/// where [`quiet`](Machine::quiet) accepts such a state.
 	pub fn cover_quiet(mut self, name: &'static str, pred: impl Fn(&M) -> bool + 'a) -> Self {
 		self.goals.add(name, Box::new(quiet(pred)));
 		self
@@ -337,18 +334,15 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Safety, C> {
 	/// As [`cover`](Checker::cover) on one thread, with a goal the threads can share.
 	///
 	/// ```compile_fail,E0277
-	/// # use klaw::{Disabled, Explore, Machine};
+	/// # use klaw::{Disabled, Machine, Step};
 	/// # #[derive(Clone, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
-	/// #     type Output = ();
-	/// #     fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
 	/// #         Err(Disabled)
 	/// #     }
-	/// # }
-	/// # impl Explore for Idle {
-	/// #     fn events(&self, _: &mut Vec<()>) {}
 	/// # }
 	/// let asked = std::cell::Cell::new(false);
 	/// let _ = klaw::checker(Idle).parallel().cover("asked", |_| asked.replace(true));
@@ -375,7 +369,7 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Safety, C> {
 	}
 }
 
-impl<'a, M: Explore + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
+impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 	/// Visit every reachable state, checking every rule, and stop at the first broken one.
 	/// A pass also requires every [`cover`](Checker::cover) goal, and its [`Report`] replays
 	/// their witnesses only if asked.
@@ -385,8 +379,8 @@ impl<'a, M: Explore + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 	///
 	/// # Panics
 	///
-	/// If [`step`](Machine::step) changes a machine it refuses an event in, or if the second
-	/// search or the replay ends somewhere else because [`events`](Explore::events) or `step`
+	/// If [`step`](Machine::step) acts on an event it refuses, or if the second
+	/// search or the replay ends somewhere else because [`events`](Machine::events) or `step`
 	/// is not deterministic.
 	///
 	/// If the model or a goal panics, such as by a `debug_assert!`, again with a `String` naming
@@ -443,7 +437,7 @@ impl<'a, M: Explore + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 
 impl<'a, M, C> Checker<'a, M, Safety, C>
 where
-	M: Explore + Send + Sync + 'a,
+	M: Machine + Send + Sync + 'a,
 	C: Canonical<M> + Sync + 'a,
 	C::Key: Send,
 {
@@ -453,7 +447,7 @@ where
 	/// # Panics
 	///
 	/// As on one thread, or if the search on one thread finds no verdict where the one on
-	/// several stopped, because [`events`](Explore::events) or [`step`](Machine::step) is not
+	/// several stopped, because [`events`](Machine::events) or [`step`](Machine::step) is not
 	/// deterministic, or `Hash` skips a field that `Eq` compares under
 	/// [`fingerprint`](Checker::fingerprint). Unlike on one thread, it does
 	/// not check that the second search stops for the same reason as the first.

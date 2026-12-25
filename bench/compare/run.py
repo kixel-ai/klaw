@@ -60,17 +60,9 @@ def prepare_rust(work):
 	for name in ("send_credit.rs", "send_credit/world.rs"):
 		path = runner / "src" / name
 		path.parent.mkdir(parents=True, exist_ok=True)
-		if not path.exists():
-			with urlopen(f"{source}/{name}") as response:
-				source_text = response.read().replace(b"kio::model", b"klaw")
-			if name == "send_credit/world.rs":
-				old = b"fn transition(&self, next: &Self)"
-				if source_text.count(old) != 1:
-					raise ValueError("world.rs: expected one transition rule to update")
-				source_text = source_text.replace(
-					old, b"fn transition(&self, _: &Self::Event, next: &Self, _: &[Self::Output])"
-				)
-			path.write_bytes(source_text)
+		with urlopen(f"{source}/{name}") as response:
+			path.write_bytes(response.read().replace(b"kio::model", b"crate::legacy"))
+	shutil.copyfile(ROOT / "bench" / "legacy.rs", runner / "src" / "legacy.rs")
 	shutil.copyfile(HERE / "main.rs", runner / "src" / "main.rs")
 	shutil.copyfile(ROOT / "bench" / "state-matching" / "abp.rs", runner / "src" / "abp.rs")
 	(runner / "Cargo.toml").write_text(

@@ -4,7 +4,7 @@
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-use klaw::{Disabled, Explore, Fair, Fairness, Machine, Property, checker};
+use klaw::{Disabled, Fair, Fairness, Machine, Property, Step, checker};
 
 /// Three counters, each stepping up to `SIDE - 1`, so `SIDE^3` distinct states.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -14,18 +14,15 @@ const SIDE: u16 = 40;
 
 impl<const TAG: usize> Machine for Grid<TAG> {
 	type Event = usize;
-	type Output = ();
 
-	fn step(&mut self, counter: usize, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, counter: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		if self.0[counter] + 1 >= SIDE {
 			return Err(Disabled);
 		}
-		self.0[counter] += 1;
+		cx.mutate().0[counter] += 1;
 		Ok(())
 	}
-}
 
-impl<const TAG: usize> Explore for Grid<TAG> {
 	fn events(&self, out: &mut Vec<usize>) {
 		out.extend(0..3);
 	}

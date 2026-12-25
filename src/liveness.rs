@@ -33,13 +33,14 @@ use crate::audit::Promises;
 use crate::coverage::{Offer, require};
 use crate::hash::Engine;
 use crate::matching::{LiveCanonical, matching};
+use crate::step::Taken;
 use crate::{
-	Check, Checker, Counterexample, End, Error, Explore, Node, Record, Report, Run, Stats, Trace, Violation, path,
+	Check, Checker, Counterexample, End, Error, Machine, Node, Record, Report, Run, Stats, Trace, Violation, path,
 	trace,
 };
 
 /// A machine whose environment promises some of its events fairness.
-pub trait Fair: Explore {
+pub trait Fair: Machine {
 	/// Names the class of events one promise covers, such as every step of one stream.
 	type Class: Clone + fmt::Debug + Eq + Hash;
 
@@ -78,23 +79,20 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + 'a>;
 /// predicates may borrow for `'a`:
 ///
 /// ```
-/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine, Property};
+/// # use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 /// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 /// # struct Counter(u8);
 /// # impl Machine for Counter {
 /// #     type Event = ();
-/// #     type Output = ();
-/// #     fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+/// #     fn events(&self, out: &mut Vec<()>) {
+/// #         out.push(());
+/// #     }
+/// #     fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 /// #         if self.0 == 3 {
 /// #             return Err(Disabled);
 /// #         }
-/// #         self.0 += 1;
+/// #         cx.mutate().0 += 1;
 /// #         Ok(())
-/// #     }
-/// # }
-/// # impl Explore for Counter {
-/// #     fn events(&self, out: &mut Vec<()>) {
-/// #         out.push(());
 /// #     }
 /// #     fn quiet(&self) -> Result<(), &'static str> {
 /// #         Ok(())
@@ -205,13 +203,13 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	///
 	/// If `properties` is empty, as [`check`](Checker::check) checks the rules alone. If
 	/// [`fairness`](Fair::fairness) promises one class both weak and strong fairness. If
-	/// [`step`](crate::Machine::step) changes a machine it refuses an event in, or if the
-	/// second search or the replay ends somewhere else because [`events`](Explore::events),
-	/// `step` or `fairness` is not deterministic. Also if the graph would hold more than 2^32 - 2 states, or
-	/// a shortest stem would take 2^32 - 1 steps or more.
+	/// [`step`](Machine::step) acts on an event it refuses, or if the second search or the
+	/// replay ends somewhere else because [`events`](Machine::events), `step` or `fairness` is
+	/// not deterministic. Also if the graph would hold more than 2^32 - 2 states, or a shortest
+	/// stem would take 2^32 - 1 steps or more.
 	///
 	/// ```
-	/// use klaw::{Disabled, Explore, Fair, Fairness, Machine, Property};
+	/// use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 	///
 	/// /// A sender retrying until the peer acknowledges, over a link that may drop each try.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -231,22 +229,19 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	///
 	/// impl Machine for Link {
 	///     type Event = Event;
-	///     type Output = ();
 	///
-	///     fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	///     fn events(&self, out: &mut Vec<Event>) {
+	///         out.extend([Event::Send, Event::Drop, Event::Ack]);
+	///     }
+	///
+	///     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 	///         match event {
-	///             Event::Send if !self.sent && !self.acked => self.sent = true,
-	///             Event::Drop if self.sent && !self.acked => self.sent = false,
-	///             Event::Ack if self.sent => self.acked = true,
+	///             Event::Send if !self.sent && !self.acked => cx.mutate().sent = true,
+	///             Event::Drop if self.sent && !self.acked => cx.mutate().sent = false,
+	///             Event::Ack if self.sent => cx.mutate().acked = true,
 	///             _ => return Err(Disabled),
 	///         }
 	///         Ok(())
-	///     }
-	/// }
-	///
-	/// impl Explore for Link {
-	///     fn events(&self, out: &mut Vec<Event>) {
-	///         out.extend([Event::Send, Event::Drop, Event::Ack]);
 	///     }
 	/// }
 	///
@@ -526,14 +521,16 @@ impl Replay {
 			"a replayed path reached a different state: `events` or `step` is not deterministic"
 		);
 		let mut offered = Vec::new();
-		let mut outputs = Vec::new();
+		let mut spare = None;
 		let mut hop = |state: &mut M, hop: Hop| {
 			offered.clear();
 			state.events(&mut offered);
 			for event in offered.drain(..) {
-				let mut next = state.clone();
-				outputs.clear();
-				if next.step(event.clone(), &mut outputs).is_err() || next == *state || !is(&next, hop.to) {
+				// A step that leaves the machine in `state` is a stutter, so no edge records it.
+				let Ok(Taken { next: Some(next), .. }) = Taken::new(state, &event, &mut spare, None) else {
+					continue;
+				};
+				if *next == *state || !is(next, hop.to) {
 					continue;
 				}
 				let class = state.fairness(&event).promise().map(|(class, strong)| {
@@ -543,8 +540,8 @@ impl Replay {
 						)
 					})
 				});
-				if class == hop.class && property.holds(state, &next) == hop.holds {
-					*state = next;
+				if class == hop.class && property.holds(state, next) == hop.holds {
+					*state = spare.take().expect("stepped");
 					return event;
 				}
 			}

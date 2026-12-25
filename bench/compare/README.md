@@ -26,7 +26,7 @@ Matching counts alone cannot establish that two graphs have the same states and 
   fresh process.
 - Rust binaries (`klaw` and `stateright`) run in `--release` and report in-process search time and
   Linux `VmHWM` peak RSS.
-- `stateright` adapts the exact same `Explore` machine via `stateright::Model` with identical
+- `stateright` adapts the exact same machine via `stateright::Model` with identical
   `invariant()` and `transition()` checks, using default `checker().threads(n).spawn_bfs().join()`.
 - `TLC` runs with `-deadlock -cleanup -nowarning -workers N` on both a safety-only config
   (`PROPERTIES Progress` removed) and the full liveness config; time is wall-clock process time

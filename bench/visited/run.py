@@ -40,7 +40,8 @@ def probe(side, tree):
 	(crate / "Cargo.toml").write_text(
 		f'[package]\nname = "probe"\nedition = "2024"\n\n[dependencies]\nklaw = {{ path = {json.dumps(str(tree))} }}\n\n[workspace]\n'
 	)
-	(crate / "src" / "main.rs").write_text((ROOT / "bench" / "visited" / "probe.rs").read_text())
+	# Each tree's own probe, written against its klaw's API.
+	(crate / "src" / "main.rs").write_text((tree / "bench" / "visited" / "probe.rs").read_text())
 	run("cargo", "build", "--release", "--quiet", cwd=crate)
 	return crate / "target" / "release" / "probe"
 

@@ -7,11 +7,12 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use klaw::{Disabled, Explore, History, Machine, ReplayCx};
+use klaw::{Disabled, History, ReplayCx};
 use klaw_history_baseline::{
 	Case, Counters, Model, Replayed, SEARCHES, Search, Tree, Variant, Verdict, Visit, VisitHistory, cases,
 	gaps_replayed, run, search, search_history, spans_replayed,
 };
+use moq_net::legacy::{Explore, Machine};
 
 /// What one enumeration of a tree saw, keyed by each history's formatted calls.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

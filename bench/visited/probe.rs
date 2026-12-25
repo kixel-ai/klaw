@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use klaw::{Disabled, Explore, Machine, checker};
+use klaw::{Disabled, Machine, Step, checker};
 
 /// Three counters, each stepping up to `side - 1`, so `side^3` distinct states, and `PAD` bytes
 /// that never change.
@@ -12,20 +12,17 @@ struct Grid<const PAD: usize>([u16; 3], u16, [u8; PAD]);
 
 impl<const PAD: usize> Machine for Grid<PAD> {
 	type Event = usize;
-	type Output = ();
 
-	fn step(&mut self, counter: usize, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn events(&self, out: &mut Vec<usize>) {
+		out.extend(0..3);
+	}
+
+	fn step(&self, counter: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		if self.0[counter] + 1 >= self.1 {
 			return Err(Disabled);
 		}
-		self.0[counter] += 1;
+		cx.mutate().0[counter] += 1;
 		Ok(())
-	}
-}
-
-impl<const PAD: usize> Explore for Grid<PAD> {
-	fn events(&self, out: &mut Vec<usize>) {
-		out.extend(0..3);
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {

@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::*;
-use crate::{Bound, Explore, Machine, Uncovered, checker};
+use crate::{Bound, Machine, Step, Uncovered, checker};
 
 type Broken = Violation<Vec<u8>>;
 
@@ -580,20 +580,14 @@ impl<P: Probe> Hash for Graphed<P> {
 
 impl<P: Probe> Machine for Graphed<P> {
 	type Event = u8;
-	type Output = ();
 
-	fn step(&mut self, event: u8, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.history.push(event);
-		match judge(&*self.model, &self.history) {
-			Ok((observation, invariant)) => {
-				self.observe(&observation, invariant);
-				Ok(())
-			}
-			Err(Disabled) => {
-				self.history.pop();
-				Err(Disabled)
-			}
-		}
+	fn step(&self, event: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let mut next = self.clone();
+		next.history.push(event);
+		let (observation, invariant) = judge(&*self.model, &next.history)?;
+		next.observe(&observation, invariant);
+		cx.replace(next);
+		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -606,9 +600,7 @@ impl<P: Probe> Machine for Graphed<P> {
 			Variant::Exact | Variant::Merge => self.invariant,
 		}
 	}
-}
 
-impl<P: Probe> Explore for Graphed<P> {
 	fn events(&self, out: &mut Vec<u8>) {
 		out.extend_from_slice(&self.offers);
 	}

@@ -1,16 +1,18 @@
 mod abp;
 mod grid;
+mod legacy;
 mod send_credit;
 
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use grid::Grid;
-use klaw::{Explore, Fair, Fairness, Machine, Property};
-use moq_net::matching_spans::Spans;
+use klaw::{Fair, Fairness, Property};
+use legacy::{Explore, Legacy, Machine};
+use moq_net::matching_spans::{self, Spans};
 use send_credit::world::{Action, World, configs};
 
-impl<const S: usize, const G: usize> Fair for World<S, G> {
+impl<const S: usize, const G: usize> Fair for Legacy<World<S, G>> {
 	type Class = ();
 
 	fn fairness(&self, _: &Action) -> Fairness {
@@ -20,7 +22,7 @@ impl<const S: usize, const G: usize> Fair for World<S, G> {
 }
 
 fn credit<const S: usize, const G: usize>(run: Run, world: World<S, G>) {
-	let quiet = |world: &World<S, G>| {
+	let quiet = |Legacy(world): &Legacy<World<S, G>>| {
 		let mut actions = Vec::new();
 		world.events(&mut actions);
 		!actions.into_iter().any(|action| {
@@ -28,7 +30,7 @@ fn credit<const S: usize, const G: usize>(run: Run, world: World<S, G>) {
 			next.step(action, &mut Vec::new()).is_ok()
 		})
 	};
-	measure(run, world, &[Property::eventually("Quiet", quiet)]);
+	measure(run, Legacy(world), &[Property::eventually("Quiet", quiet)]);
 }
 
 fn abp<const N: usize, const C: usize>(run: Run) {
@@ -46,7 +48,7 @@ fn abp_settles<const N: usize, const C: usize>(run: Run) {
 fn spans(run: Run) {
 	// A bounded history can take only finitely many accepted calls, then stutters.
 	let property = Property::steps_settle("CallsStop", |_, _| false);
-	measure(run, Spans::new(4, false), &[property]);
+	measure(run, matching_spans::Legacy(Spans::new(4, false)), &[property]);
 }
 
 /// Which checker runs, and whether it matches states exactly.

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use klaw::{Disabled, Explore, Fair, Fairness, History, Machine, Property, ReplayCx, checker, history};
+use klaw::{Disabled, Fair, Fairness, History, Machine, Property, ReplayCx, Step, checker, history};
 
 fn rejects(operation: &str, run: impl FnOnce()) {
 	let error = catch_unwind(AssertUnwindSafe(run)).expect_err("audit accepted a broken model");
@@ -23,11 +23,11 @@ enum Fault {
 	Enabled,
 	Next,
 	Output,
+	Rule,
 	Transition,
 	Invariant,
 	Quiet,
 	Replay,
-	Rule,
 	AsymmetricRule,
 	AsymmetricEdge,
 	AsymmetricQuiet,
@@ -56,13 +56,13 @@ impl Hash for Model {
 
 impl Machine for Model {
 	type Event = u8;
-	type Output = bool;
-	fn step(&mut self, event: u8, out: &mut Vec<bool>) -> Result<(), Disabled> {
+	fn step(&self, event: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		if event == 0 || self.1 == Fault::Enabled && flip() {
 			return Err(Disabled);
 		}
-		self.0 = event + u8::from(self.1 == Fault::Next && flip());
-		out.push(self.1 == Fault::Output && flip());
+		cx.mutate().0 = event + u8::from(self.1 == Fault::Next && flip());
+		cx.emit(|| self.1 == Fault::Output && flip());
+		cx.require(self.1 != Fault::Rule || flip(), "step");
 		Ok(())
 	}
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -72,9 +72,7 @@ impl Machine for Model {
 			Ok(())
 		}
 	}
-}
 
-impl Explore for Model {
 	fn events(&self, out: &mut Vec<u8>) {
 		assert!(
 			!(self.0 == 4 && matches!(self.1, Fault::AsymmetricRule | Fault::AsymmetricEdge)),
@@ -91,7 +89,7 @@ impl Explore for Model {
 			_ => {}
 		}
 	}
-	fn transition(&self, _: &u8, _: &Self, _: &[bool]) -> Result<(), &'static str> {
+	fn transition(&self, _: &u8, _: &Self) -> Result<(), &'static str> {
 		if self.1 == Fault::Transition && flip() || self.1 == Fault::AsymmetricEdge && self.0 == 2 {
 			Err("edge")
 		} else {
@@ -135,6 +133,7 @@ fn machine_contracts() {
 		(Fault::Enabled, "step enabledness"),
 		(Fault::Next, "unequal states"),
 		(Fault::Output, "step outputs"),
+		(Fault::Rule, "step rule"),
 		(Fault::Transition, "transition"),
 		(Fault::Invariant, "invariant"),
 		(Fault::Quiet, "quiet"),
@@ -469,19 +468,15 @@ impl Clock {
 
 impl Machine for Clock {
 	type Event = ();
-	type Output = ();
-	fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		// Fail rather than run out of memory if the audit escapes its bound.
 		assert!(self.now < 100, "the audit escaped its bound");
-		self.now += 1 + u64::from(self.fault == Fault::Next && flip());
+		cx.mutate().now += 1 + u64::from(self.fault == Fault::Next && flip());
 		Ok(())
 	}
 	fn invariant(&self) -> Result<(), &'static str> {
 		if self.odd == Some(self.now) { Err("odd") } else { Ok(()) }
 	}
-}
-
-impl Explore for Clock {
 	fn events(&self, out: &mut Vec<()>) {
 		out.push(());
 	}
@@ -546,20 +541,16 @@ struct Pool([u8; 3], Option<[u8; 3]>);
 
 impl Machine for Pool {
 	type Event = usize;
-	type Output = ();
-	fn step(&mut self, worker: usize, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, worker: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		if self.0[worker] == 2 {
 			return Err(Disabled);
 		}
-		self.0[worker] += 1;
+		cx.mutate().0[worker] += 1;
 		Ok(())
 	}
 	fn invariant(&self) -> Result<(), &'static str> {
 		if self.1 == Some(self.0) { Err("odd") } else { Ok(()) }
 	}
-}
-
-impl Explore for Pool {
 	fn events(&self, out: &mut Vec<usize>) {
 		out.extend(0..3);
 	}
@@ -665,9 +656,8 @@ enum Split {
 
 impl Machine for Twins {
 	type Event = u8;
-	type Output = ();
-	fn step(&mut self, event: u8, _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0 = match (self.0, event) {
+	fn step(&self, event: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let next = match (self.0, event) {
 			(0, 0 | 1) => 1 + event,
 			(2, 2) if self.1 == Split::Idle => 2,
 			(2, 0) if self.1 == Split::Stutter => 2,
@@ -677,11 +667,9 @@ impl Machine for Twins {
 			(3, 1) => 4,
 			_ => return Err(Disabled),
 		};
+		cx.mutate().0 = next;
 		Ok(())
 	}
-}
-
-impl Explore for Twins {
 	fn events(&self, out: &mut Vec<u8>) {
 		out.extend([0, 1, 2]);
 	}

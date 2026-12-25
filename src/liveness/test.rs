@@ -8,7 +8,7 @@ use super::fair::{self, SEARCHED};
 use super::store::{Chunks, Id, Offsets, Packed, Tag};
 use super::*;
 use crate::tests::{Colliding, violation};
-use crate::{Disabled, Machine, checker};
+use crate::{Disabled, Step, checker, step};
 
 /// What a [`Walk`] step is promised, by numbered class.
 type Promise = Fairness<u16>;
@@ -51,20 +51,19 @@ impl Hash for Walk {
 impl Machine for Walk {
 	/// The step's index in the spec.
 	type Event = usize;
-	type Output = usize;
 
-	fn step(&mut self, step: usize, out: &mut Vec<usize>) -> Result<(), Disabled> {
+	fn step(&self, step: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		let (from, to, _) = self.spec.steps[step];
 		if from != self.at {
 			return Err(Disabled);
 		}
-		self.at = to;
-		out.push(step);
+		// A stutter by an even step leaves the state alone, and by an odd one rewrites it.
+		if from != to || step % 2 == 1 {
+			cx.mutate().at = to;
+		}
 		Ok(())
 	}
-}
 
-impl Explore for Walk {
 	fn events(&self, out: &mut Vec<usize>) {
 		out.extend(0..self.spec.steps.len());
 	}
@@ -244,7 +243,7 @@ fn validate(init: &Walk, prop: Prop, violation: &Violation<Trace<Walk>>) {
 	assert_eq!(violation.trace().init, at);
 	let mut path = vec![at.at];
 	for &event in violation.trace().events.iter().chain(cycle) {
-		at.step(event, &mut Vec::new()).expect("replays");
+		step::advance(&mut at, &event, &mut None, None).expect("replays");
 		path.push(at.at);
 	}
 	let stem = violation.trace().events.len();
@@ -401,19 +400,16 @@ fn checks_rules_before_properties() {
 
 	impl Machine for Capped {
 		type Event = ();
-		type Output = ();
 
-		fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
-			self.0 += 1;
+		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().0 += 1;
 			Ok(())
 		}
 
 		fn invariant(&self) -> Result<(), &'static str> {
 			if self.0 > 2 { Err("cap") } else { Ok(()) }
 		}
-	}
 
-	impl Explore for Capped {
 		fn events(&self, out: &mut Vec<()>) {
 			out.push(());
 		}
@@ -453,15 +449,12 @@ fn replay_names_fairness_that_changed() {
 
 	impl Machine for Drift {
 		type Event = ();
-		type Output = ();
 
-		fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
-			self.0 = !self.0;
+		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().0 = !self.0;
 			Ok(())
 		}
-	}
 
-	impl Explore for Drift {
 		fn events(&self, out: &mut Vec<()>) {
 			out.push(());
 		}
@@ -790,19 +783,16 @@ impl Line {
 
 impl Machine for Line {
 	type Event = ();
-	type Output = ();
 
-	fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
-		self.0 = if self.0 + 1 == Self::LEN {
+	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0 = if self.0 + 1 == Self::LEN {
 			Self::RING
 		} else {
 			self.0 + 1
 		};
 		Ok(())
 	}
-}
 
-impl Explore for Line {
 	fn events(&self, out: &mut Vec<()>) {
 		out.push(());
 	}
@@ -860,17 +850,14 @@ impl Hash for Drifting {
 
 impl Machine for Drifting {
 	type Event = ();
-	type Output = ();
 
-	fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		let left = self.calls.get().checked_sub(1);
 		self.calls.set(left.unwrap_or(0));
-		self.at = (self.at + 1) % 3 + if left.is_some() { 0 } else { 3 };
+		cx.mutate().at = (self.at + 1) % 3 + if left.is_some() { 0 } else { 3 };
 		Ok(())
 	}
-}
 
-impl Explore for Drifting {
 	fn events(&self, out: &mut Vec<()>) {
 		out.push(());
 	}

@@ -21,12 +21,12 @@ struct Behavior {
 	/// What each liveness property marks the state.
 	marks: Vec<u32>,
 	// Key indices let diagnostics name even keys without Debug.
-	successors: HashSet<(usize, Verdict, Answers, Option<Taken>)>,
+	successors: HashSet<(usize, Verdict, Answers, Option<Observed>)>,
 }
 
 /// What a liveness search reads of a step into another state.
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Taken {
+pub(crate) struct Observed {
 	/// The class it takes, if fair, numbered as first seen, since `Debug` need not tell two apart.
 	class: Option<(usize, String)>,
 	/// What each property's step predicate, if it has one, says of it.
@@ -34,7 +34,7 @@ pub(crate) struct Taken {
 }
 
 /// What [`Checker::live`] asks of a model beyond what every search does.
-pub(crate) trait Temporal<M: Explore> {
+pub(crate) trait Temporal<M: Machine> {
 	/// Audit `state`, which keeps the invariant, reached by the events `here` names, returning
 	/// what each property marks it.
 	fn state(&self, state: &M, here: &dyn Fn() -> String) -> Vec<u32>;
@@ -49,7 +49,7 @@ pub(crate) trait Temporal<M: Explore> {
 		next: &M,
 		here: &dyn Fn() -> String,
 		there: &dyn Fn() -> String,
-	) -> Option<Taken>;
+	) -> Option<Observed>;
 }
 
 /// The fairness and properties a liveness search reads.
@@ -87,7 +87,7 @@ impl<M: Fair> Temporal<M> for Promises<'_, M> {
 		next: &M,
 		here: &dyn Fn() -> String,
 		there: &dyn Fn() -> String,
-	) -> Option<Taken> {
+	) -> Option<Observed> {
 		// The search reads nothing of a step into a state breaking the invariant.
 		if guard("`invariant`", there, None, || next.invariant()).is_err() {
 			return None;
@@ -114,7 +114,7 @@ impl<M: Fair> Temporal<M> for Promises<'_, M> {
 			first
 		};
 		let holds = self.properties.iter().map(holds).collect();
-		Some(Taken { class, holds })
+		Some(Observed { class, holds })
 	}
 }
 
@@ -135,16 +135,25 @@ fn debug_items<T: fmt::Debug>(items: &[T]) -> Vec<String> {
 	items.iter().map(|item| format!("{item:?}")).collect()
 }
 
-fn step<M: Explore>(state: &M, event: &M::Event, here: impl Fn() -> String) -> Option<(M, Verdict)> {
+fn step<M: Machine>(state: &M, event: &M::Event, here: impl Fn() -> String) -> Option<(M, Verdict)> {
 	let step = || {
-		let mut next = state.clone();
-		let mut out = Vec::new();
-		let enabled = guard("`step`", &here, Some(event), || next.step(event.clone(), &mut out));
-		(enabled, next, out)
+		let mut spare = None;
+		let mut outputs = Vec::new();
+		let broken = guard("`step`", &here, Some(event), || {
+			Taken::new(state, event, &mut spare, Some(&mut outputs)).map(|taken| taken.broken)
+		});
+		broken.map(|broken| (spare.unwrap_or_else(|| state.clone()), broken, outputs))
 	};
-	let (enabled, next, out) = step();
-	let (repeat, other, outputs) = step();
-	assert_eq!(enabled, repeat, "step enabledness for {event:?} after {}", here());
+	let (first, second) = (step(), step());
+	assert_eq!(
+		first.is_ok(),
+		second.is_ok(),
+		"step enabledness for {event:?} after {}",
+		here()
+	);
+	let (Ok((next, broken, out)), Ok((other, again, outputs))) = (first, second) else {
+		return None;
+	};
 	assert!(
 		next == other,
 		"step for {event:?} after {} produced unequal states {:?} and {:?}",
@@ -152,36 +161,21 @@ fn step<M: Explore>(state: &M, event: &M::Event, here: impl Fn() -> String) -> O
 		Wide::probe(Engine::detect(), &next),
 		Wide::probe(Engine::detect(), &other)
 	);
-	assert_eq!(
-		debug_items(&out),
-		debug_items(&outputs),
-		"step outputs for {event:?} after {}",
-		here()
-	);
-	if enabled.is_err() {
-		assert!(
-			next == *state && out.is_empty(),
-			"step refused {event:?} after {} but changed the machine or its outputs",
-			here()
-		);
-		return None;
-	}
-	let transition = |next, out| {
-		guard("`transition`", &here, Some(event), || {
-			state.transition(event, next, out)
-		})
+	assert_eq!(broken, again, "step rule for {event:?} after {}", here());
+	assert_eq!(out, outputs, "step outputs for {event:?} after {}", here());
+	let check = |next: &M| {
+		let taken = Taken {
+			next: Some(next),
+			broken,
+		};
+		guard("`transition`", &here, Some(event), || taken.check(state, event))
 	};
-	let verdict = transition(&next, &out);
-	assert_eq!(
-		verdict,
-		transition(&other, &outputs),
-		"transition for {event:?} after {}",
-		here()
-	);
+	let verdict = check(&next);
+	assert_eq!(verdict, check(&other), "transition for {event:?} after {}", here());
 	Some((next, verdict))
 }
 
-impl<M: Explore, S, C: Canonical<M>> Checker<'_, M, S, C> {
+impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 	/// Audit the model if asked, and what `live` says a liveness search reads of it.
 	pub(crate) fn validate<P: Fn(&Offer<'_, M>) -> bool + ?Sized>(
 		&self,

@@ -88,7 +88,7 @@ pub trait History {
 
 	/// Check a terminal history, which no event extends, naming the rule it breaks, or `Ok(())`
 	/// where it may legitimately end there. Like
-	/// [`Explore::quiet`](crate::Explore::quiet), it defaults to `"Deadlock"`.
+	/// [`Machine::quiet`](crate::Machine::quiet), it defaults to `"Deadlock"`.
 	/// [`max_depth`](Histories::max_depth) proves every branch ends in one, while
 	/// [`up_to`](Histories::up_to) never asks about a history it cuts off at the depth. Without
 	/// [audit](Histories::audit), only these terminal histories are replayed a second time, to

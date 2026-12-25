@@ -5,7 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use klaw::{Disabled, Error, Explore, Machine, Trace};
+use klaw::{Disabled, Error, Machine, Step, Trace};
 
 /// The system allocator, counting the bytes the calling thread holds and the most it held.
 struct Counting;
@@ -61,16 +61,13 @@ struct Log(Vec<u64>);
 
 impl Machine for Log {
 	type Event = ();
-	type Output = usize;
 
-	fn step(&mut self, (): (), out: &mut Vec<usize>) -> Result<(), Disabled> {
-		self.0.push(self.0.len() as u64);
-		out.push(self.0.len());
+	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0.push(self.0.len() as u64);
+		cx.emit(|| self.0.len() + 1);
 		Ok(())
 	}
-}
 
-impl Explore for Log {
 	fn events(&self, out: &mut Vec<()>) {
 		out.push(());
 	}
@@ -146,9 +143,10 @@ fn errors_stay_small() {
 
 	impl Machine for Wide {
 		type Event = ();
-		type Output = ();
 
-		fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+		fn events(&self, _: &mut Vec<()>) {}
+
+		fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
 			Err(Disabled)
 		}
 	}

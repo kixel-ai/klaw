@@ -7,7 +7,7 @@ use std::hash::Hash;
 
 use super::store::{Chunks, Index, Tag};
 use crate::matching::{Canonical, Exact, Matching, Visited, Wide};
-use crate::{Bounds, Explore, Find, Record, Run, Search};
+use crate::{Bounds, Find, Machine, Record, Run, Search};
 
 /// Matching by keys, `Q`s, each naming one state of the graph.
 pub(super) trait Recall<Q>: Matching<Q> {
@@ -26,7 +26,7 @@ pub(super) trait Recall<Q>: Matching<Q> {
 
 	/// What was kept of the key of each of the visited `states`, which a search from `init`
 	/// matched by `canonical` keys.
-	fn recall<M: Explore, C: Canonical<M, Key = Q>>(
+	fn recall<M: Machine, C: Canonical<M, Key = Q>>(
 		kept: Self::Kept,
 		init: &M,
 		bounds: Bounds,
@@ -52,7 +52,7 @@ impl<Q: Clone + Eq + Hash> Recall<Q> for Exact {
 		index.keys
 	}
 
-	fn recall<M: Explore, C: Canonical<M, Key = Q>>(
+	fn recall<M: Machine, C: Canonical<M, Key = Q>>(
 		kept: Chunks<Q>,
 		_: &M,
 		_: Bounds,
@@ -81,7 +81,7 @@ impl<Q: Hash> Recall<Q> for Wide {
 		digest(index.keys)
 	}
 
-	fn recall<M: Explore, C: Canonical<M, Key = Q>>(
+	fn recall<M: Machine, C: Canonical<M, Key = Q>>(
 		kept: Digest,
 		init: &M,
 		bounds: Bounds,
@@ -173,7 +173,7 @@ struct Again<Q: Hash> {
 	found: HashMap<u32, [u64; 2]>,
 }
 
-impl<M: Explore, Q: Hash> Record<M, Q, Wide> for Again<Q> {
+impl<M: Machine, Q: Hash> Record<M, Q, Wide> for Again<Q> {
 	type Id = ();
 
 	fn visit(&mut self, key: &Q, probe: [u64; 2], index: u32) -> Result<(), ()> {

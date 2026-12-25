@@ -5,8 +5,12 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use klaw::{Explore, History, Stats};
-use moq_net::{gaps_model as gaps, spans_model as spans};
+use klaw::{History, Stats};
+use moq_net::{
+	gaps_model as gaps,
+	legacy::{Explore, Legacy},
+	spans_model as spans,
+};
 
 /// A history model: a state is the calls it accepted, replayed through MoQ's real producers.
 pub trait Model: Explore<Event: Copy + Eq + Hash + Send + Sync> + fmt::Debug + Send + Sync {
@@ -270,9 +274,9 @@ pub struct Outcome {
 /// Search from `root`, as a case does.
 pub fn search<M: Model>(root: M, search: Search, exact: bool) -> Verdict {
 	let checker = if exact {
-		klaw::checker(root)
+		klaw::checker(Legacy(root))
 	} else {
-		klaw::checker(root).fingerprint()
+		klaw::checker(Legacy(root)).fingerprint()
 	};
 	let calls = |events: &[M::Event]| events.iter().map(|event| format!("{event:?}")).collect();
 	match search {
@@ -283,7 +287,7 @@ pub fn search<M: Model>(root: M, search: Search, exact: bool) -> Verdict {
 			}
 			Err(err) => panic!("unexpected verdict: {err:?}"),
 		},
-		Search::Find(rule) => match checker.find(|state| state.invariant() == Err(rule)) {
+		Search::Find(rule) => match checker.find(|Legacy(state)| state.invariant() == Err(rule)) {
 			Ok(Some(trace)) => Verdict::Found(calls(&trace.events)),
 			Ok(None) => panic!("no history breaks {rule}"),
 			Err(err) => panic!("unexpected bound: {err:?}"),

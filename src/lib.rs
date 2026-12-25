@@ -1,19 +1,19 @@
 //! An exhaustive, breadth-first model checker for pure state machines.
 //!
-//! A [`Machine`] is a value advanced one event at a time by [`Machine::step`], which
-//! appends what it asks of its environment to an output list and never blocks, sleeps,
-//! or reads a clock. Close it with an abstract environment that lists every event it
-//! may offer ([`Explore`]). A [`checker`] from an initial state then searches every state
-//! reachable from it. [`Checker::check`] checks the machine's
-//! [invariant](Machine::invariant), its [step rule](Explore::transition), and its
-//! [quiet-state rule](Explore::quiet) on each, and returns the shortest trace to the first
-//! rule broken. As in TLC, a state where no event is enabled is a deadlock unless the machine
-//! says what such a state may look like. [`Checker::find`] returns the shortest trace to a state a goal holds in
-//! instead, a witness that the search reaches the behavior a rule is about, and
-//! [`Checker::cover`] registers named goals that `check` requires while it checks the rules, whose shortest
-//! witnesses its [`Report`] replays if asked. [`cover_quiet`](Checker::cover_quiet) and
-//! [`cover_step`](Checker::cover_step) do so for a state where no event is enabled and for a step, as
-//! [`find_quiet`](Checker::find_quiet) and [`find_step`](Checker::find_step) do.
+//! A [`Machine`] is a value advanced one event at a time by [`Machine::step`], which acts
+//! through a [`Step`] and never blocks, sleeps, or reads a clock, closed by an abstract
+//! environment that lists [every event it may offer](Machine::events). A [`checker`] from an
+//! initial state then searches every state reachable from it. [`Checker::check`] checks the
+//! machine's [invariant](Machine::invariant), the rules each step [requires](Step::require) or its
+//! [step rule](Machine::transition) names, and its [quiet-state rule](Machine::quiet), and returns
+//! the shortest trace to the first rule broken. As in TLC, a state where no event is enabled is a
+//! deadlock unless the machine says what such a state may look like. [`Checker::find`] returns the
+//! shortest trace to a state a goal holds in instead, a witness that the search reaches the
+//! behavior a rule is about, and [`Checker::cover`] registers named goals that `check` requires
+//! while it checks the rules, whose shortest witnesses its [`Report`] replays if asked.
+//! [`cover_quiet`](Checker::cover_quiet) and [`cover_step`](Checker::cover_step) do so for a state
+//! where no event is enabled and for a step, as [`find_quiet`](Checker::find_quiet) and
+//! [`find_step`](Checker::find_step) do.
 //! [`Checker::live`] checks the rules too, then temporal
 //! [properties](Property) of whole behaviors, such as "every behavior eventually settles", under
 //! the weak and strong fairness a [`Fair`] machine promises its events, and returns a lasso,
@@ -27,8 +27,8 @@
 //! [`Histories::cover`] requires named witnesses as [`Checker::cover`] does. Pair [`history()`] with
 //! [`Tasks`] to poll and cancel real Rust futures with coalescing wakers and no async runtime.
 //!
-//! The checker needs only `Clone + Eq + Hash` state, so the machine production runs, with
-//! `Vec`, `BTreeMap`, and `u64` fields, checks as it is. The environment bounds the
+//! The checker needs only `Clone + Eq + Hash` state, so the state production keeps, with
+//! `Vec`, `BTreeMap`, and `u64` fields, checks as it is, stepped by the methods production calls. The environment bounds the
 //! search: offer events that keep the reachable states finite, such as a cap on
 //! arrivals, or the search never ends. [`max_states`](Checker::max_states) and
 //! [`max_depth`](Checker::max_depth) stop a search that outgrows what it was meant to cover
@@ -63,7 +63,7 @@
 //!
 //! [`audit`](Checker::audit) checks the model's side of the bargain before the
 //! search: it repeats `events`, `step`, rules, goals, fairness and properties, and panics where
-//! they disagree, where a refused step changed the machine, where unequal states share a fingerprint, or where states sharing a
+//! they disagree, where unequal states share a fingerprint, or where states sharing a
 //! [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key behave differently. It keeps every concrete state, so run it on a
 //! small instance while developing the model, or cap it with [`audit_limit`](Checker::audit_limit).
 //! [`Histories::audit`] instead repeats `events` and `replay`
@@ -71,7 +71,7 @@
 //! purity.
 //!
 //! ```
-//! use klaw::{Checker, Disabled, Explore, Machine};
+//! use klaw::{Checker, Disabled, Machine, Step};
 //!
 //! /// A counter that a reset sends back to zero.
 //! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -88,25 +88,22 @@
 //!
 //! impl Machine for Counter {
 //!     type Event = Event;
-//!     type Output = ();
 //!
-//!     fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+//!     fn events(&self, out: &mut Vec<Event>) {
+//!         out.extend([Event::Inc, Event::Reset]);
+//!     }
+//!
+//!     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 //!         match event {
 //!             Event::Inc if self.n == self.cap => return Err(Disabled),
-//!             Event::Inc => self.n += 1,
-//!             Event::Reset => self.n = 0,
+//!             Event::Inc => cx.mutate().n += 1,
+//!             Event::Reset => cx.mutate().n = 0,
 //!         }
 //!         Ok(())
 //!     }
 //!
 //!     fn invariant(&self) -> Result<(), &'static str> {
 //!         if self.n > 3 { Err("AtMostThree") } else { Ok(()) }
-//!     }
-//! }
-//!
-//! impl Explore for Counter {
-//!     fn events(&self, out: &mut Vec<Event>) {
-//!         out.extend([Event::Inc, Event::Reset]);
 //!     }
 //! }
 //!
@@ -151,10 +148,12 @@ mod matching;
 mod oracle;
 mod panic;
 mod parallel;
+mod step;
 pub mod tasks;
 
 pub use history::{Histories, History, ReplayCx, history};
 pub use liveness::{Fair, Fairness, Property};
+pub use step::Step;
 pub use tasks::{TaskId, TaskState, TaskStep, Tasks};
 
 use std::cell::Cell;
@@ -168,8 +167,10 @@ use coverage::{Goals, Local, Offer, Shared, quiet, state, step};
 use hash::Engine;
 use matching::{Canonical, Matching, Visited, Wide, matching};
 use parallel::{Pass, Stop};
+use step::Taken;
 
-/// A pure state machine: a value advanced one event at a time.
+/// A pure state machine, a value advanced one event at a time, with the environment offering its
+/// events, so the checker can enumerate every step.
 ///
 /// Its `Eq` must compare every field that steps or rules read. Its `Hash` may skip some, at the
 /// cost of slower lookups, unless the checker matches by [`fingerprint`](Checker::fingerprint),
@@ -177,36 +178,32 @@ use parallel::{Pass, Stop};
 pub trait Machine: Clone + Eq + Hash {
 	/// What the environment tells the machine.
 	type Event: Clone + fmt::Debug;
-	/// What the machine asks of the environment.
-	type Output: fmt::Debug;
 
-	/// Apply `event`, appending the machine's requests to `out`, or refuse it, leaving the
-	/// machine and `out` as they were, where it cannot happen. The checker offers the next
-	/// event to the same refused copy rather than cloning the state again, and panics if a
-	/// refusal changed it.
-	fn step(&mut self, event: Self::Event, out: &mut Vec<Self::Output>) -> Result<(), Disabled>;
+	/// Push every event that may be enabled here; [`step`](Machine::step) refuses the rest. A
+	/// refusal costs a step attempt and no clone, so offering a superset is cheap where refusing
+	/// is. Equal states must push the same events in the same order: a trace replays each step by
+	/// its event's position here, and the checker panics where a replay goes another way.
+	fn events(&self, out: &mut Vec<Self::Event>);
+
+	/// Take `event` by changing the next state through `cx`, or refuse it where it cannot happen.
+	///
+	/// Refuse before acting: the checker panics where a step returns [`Disabled`] after
+	/// [changing](Step::mutate) the machine, breaking a [rule](Step::rule), or
+	/// [emitting](Step::emit) an output. Where only taking the event tells whether it can happen,
+	/// take it on a clone and [`replace`](Step::replace) the machine with that.
+	///
+	/// Only klaw makes a [`Step`], so production code and tests that drive the machine themselves
+	/// should share an inherent method that this calls.
+	fn step(&self, event: Self::Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled>;
 
 	/// Check the rules every reachable state keeps, naming the first one broken.
 	fn invariant(&self) -> Result<(), &'static str> {
 		Ok(())
 	}
-}
 
-/// An event that cannot happen in the state it was offered to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Disabled;
-
-/// A machine composed with its environment, closed so the checker can enumerate its steps.
-pub trait Explore: Machine {
-	/// Push every event that may be enabled here; [`Machine::step`] refuses the rest. A refusal
-	/// costs a step attempt and no clone in a release build, so offering a superset is cheap
-	/// where refusing is. Equal states must push the same events in the same order: a trace
-	/// replays each step by its event's position here, and the checker panics where a replay
-	/// goes another way.
-	fn events(&self, out: &mut Vec<Self::Event>);
-
-	/// Check a rule about an enabled `event`, the state it reaches, and the outputs it emits.
-	fn transition(&self, _event: &Self::Event, _next: &Self, _out: &[Self::Output]) -> Result<(), &'static str> {
+	/// Check a rule about an enabled `event` and the state it reaches, once
+	/// [`step`](Machine::step) broke none itself.
+	fn transition(&self, _event: &Self::Event, _next: &Self) -> Result<(), &'static str> {
 		Ok(())
 	}
 
@@ -217,6 +214,10 @@ pub trait Explore: Machine {
 		Err("Deadlock")
 	}
 }
+
+/// An event that cannot happen in the state it was offered to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Disabled;
 
 /// What a complete search covered.
 #[non_exhaustive]
@@ -236,7 +237,7 @@ pub struct Stats {
 	/// [`Disabled`].
 	pub refused: usize,
 	/// Quiet states reached, each with no enabled event, on which a check runs the
-	/// [quiet rule](Explore::quiet); for a [history search](mod@crate::history), the terminal
+	/// [quiet rule](Machine::quiet); for a [history search](mod@crate::history), the terminal
 	/// histories, never one at an [`up_to`](Histories::up_to) depth, which a check runs
 	/// [`History::quiet`] on.
 	/// A `find` counts them too, though it checks no rule. Zero where no state is quiet, so the
@@ -274,12 +275,13 @@ impl<M: Machine> Trace<M> {
 	}
 }
 
-/// A cursor replaying a path one step at a time, holding only the state it is at and the
-/// outputs of the step that reached it.
+/// A cursor replaying a path one step at a time, holding the state it is at, the outputs of the
+/// step that reached it, and one spare state to step into.
 pub struct Replay<'a, M: Machine> {
 	events: std::iter::Chain<std::slice::Iter<'a, M::Event>, std::slice::Iter<'a, M::Event>>,
 	state: M,
-	outputs: Vec<M::Output>,
+	spare: Option<M>,
+	outputs: Vec<String>,
 	taken: usize,
 }
 
@@ -288,6 +290,7 @@ impl<'a, M: Machine> Replay<'a, M> {
 		Self {
 			events: stem.iter().chain(cycle),
 			state: init.clone(),
+			spare: None,
 			outputs: Vec::new(),
 			taken: 0,
 		}
@@ -301,8 +304,7 @@ impl<'a, M: Machine> Replay<'a, M> {
 	pub fn step(&mut self) -> Option<&'a M::Event> {
 		let event = self.events.next()?;
 		self.outputs.clear();
-		self.state
-			.step(event.clone(), &mut self.outputs)
+		step::advance(&mut self.state, event, &mut self.spare, Some(&mut self.outputs))
 			.expect("a recorded step replays: `step` is not deterministic");
 		self.taken += 1;
 		Some(event)
@@ -313,8 +315,9 @@ impl<'a, M: Machine> Replay<'a, M> {
 		&self.state
 	}
 
-	/// The outputs of the last step taken, in emission order; empty before the first.
-	pub fn outputs(&self) -> &[M::Output] {
+	/// What the last step taken [emitted](Step::emit), formatted by `Debug`, in emission order;
+	/// empty before the first.
+	pub fn outputs(&self) -> &[String] {
 		&self.outputs
 	}
 
@@ -330,11 +333,11 @@ impl<'a, M: Machine> Replay<'a, M> {
 	}
 
 	/// The steps left, each with a clone of the state it reaches: memory grows with the path's
-	/// length times its states' size, where [`step`](Replay::step) holds one state.
-	pub fn steps(mut self) -> Vec<Step<M>> {
+	/// length times its states' size, where [`step`](Replay::step) holds two.
+	pub fn steps(mut self) -> Vec<TraceStep<M>> {
 		let mut steps = Vec::new();
 		while let Some(event) = self.step() {
-			steps.push(Step {
+			steps.push(TraceStep {
 				event: event.clone(),
 				state: self.state.clone(),
 				outputs: std::mem::take(&mut self.outputs),
@@ -347,13 +350,13 @@ impl<'a, M: Machine> Replay<'a, M> {
 /// One event, the state it reached, and the outputs it emitted, as
 /// [`Replay::steps`] materializes them.
 #[non_exhaustive]
-pub struct Step<M: Machine> {
+pub struct TraceStep<M: Machine> {
 	/// The event applied to the machine.
 	pub event: M::Event,
 	/// The machine's state after the event.
 	pub state: M,
-	/// The outputs emitted by this event, in order.
-	pub outputs: Vec<M::Output>,
+	/// What the step [emitted](Step::emit), formatted by `Debug`, in order.
+	pub outputs: Vec<String>,
 }
 
 /// The steps a formatted trace shows from its start and its end; it elides those between,
@@ -380,7 +383,7 @@ fn write_steps<M: Machine + fmt::Debug>(
 		}
 		writeln!(f, "{index}: {event:?}\n   {:?}", replay.state())?;
 		if !replay.outputs().is_empty() {
-			writeln!(f, "   outputs: {:?}", replay.outputs())?;
+			writeln!(f, "   outputs: [{}]", replay.outputs().join(", "))?;
 		}
 	}
 	Ok(())
@@ -572,10 +575,10 @@ pub enum Bound {
 ///   admitted state, and no rules. [`find_step`](Checker::find_step) ran its goal on the steps
 ///   a check runs `transition` on.
 /// - [`check`](Checker::check) and [`live`](Checker::live) ran the invariant on every admitted
-///   state, [`quiet`](Explore::quiet) on every admitted state with no enabled event, and
-///   [`transition`](Explore::transition) on every step out of the level whose step first
-///   reached past the bound, including steps into states left out. They ran
-///   `transition` on no step out of a deeper level, even between two admitted states: a state
+///   state, [`quiet`](Machine::quiet) on every admitted state with no enabled event, and
+///   the step rules, [`transition`](Machine::transition) and [`Step::rule`], on every step out of
+///   the level whose step first reached past the bound, including steps into states left out. They
+///   ran them on no step out of a deeper level, even between two admitted states: a state
 ///   left out could break a rule with a shorter trace, so they cannot tell whether such a
 ///   violation is a shortest one. A violation the unbounded search reports may therefore not
 ///   appear here. `live` reached no temporal verdict, though it may have evaluated property
@@ -780,7 +783,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	/// On inconsistent events, steps, rules or goals, differing behavior among states sharing a
 	/// key, or, under [`fingerprint`](Checker::fingerprint), unequal states sharing one. Under
 	/// [`live`](Checker::live), also on inconsistent fairness or property predicates, or a
-	/// class promised both weak and strong fairness. Events and outputs
+	/// class promised both weak and strong fairness. Events and [emitted](Step::emit) outputs
 	/// need stable Debug output for comparison. Repeating calls can expose nondeterminism
 	/// but cannot prove purity.
 	pub fn audit(self) -> Self {
@@ -855,15 +858,15 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// state with a key.
 	///
 	/// The keys must name a symmetry of the machine, which [audit](Checker::audit) can test: a state's
-	/// [invariant](Machine::invariant), [quiet rule](Explore::quiet), and any
+	/// [invariant](Machine::invariant), [quiet rule](Machine::quiet), and any
 	/// [`find`](Checker::find) or [`cover`](Checker::cover) goal answer the same for every state sharing its key, and
-	/// renaming a state into another with its key renames its [events](Explore::events), each
-	/// enabled where its original is, into steps reaching states that share keys and keep the
-	/// same [step rule](Explore::transition) verdicts. A key that merges states which are not
+	/// renaming a state into another with its key renames its [events](Machine::events), each
+	/// enabled where its original is, into steps reaching states that share keys and break the
+	/// same rules, by [`Step::rule`] or [`transition`](Machine::transition). A key that merges states which are not
 	/// symmetric leaves some reachable states unchecked.
 	///
 	/// ```
-	/// use klaw::{Disabled, Explore, Machine};
+	/// use klaw::{Disabled, Machine, Step};
 	///
 	/// /// Three interchangeable workers, each counting to two.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -871,20 +874,17 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	///
 	/// impl Machine for Pool {
 	///     type Event = usize;
-	///     type Output = ();
 	///
-	///     fn step(&mut self, worker: usize, _: &mut Vec<()>) -> Result<(), Disabled> {
+	///     fn events(&self, out: &mut Vec<usize>) {
+	///         out.extend(0..3);
+	///     }
+	///
+	///     fn step(&self, worker: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 	///         if self.0[worker] == 2 {
 	///             return Err(Disabled);
 	///         }
-	///         self.0[worker] += 1;
+	///         cx.mutate().0[worker] += 1;
 	///         Ok(())
-	///     }
-	/// }
-	///
-	/// impl Explore for Pool {
-	///     fn events(&self, out: &mut Vec<usize>) {
-	///         out.extend(0..3);
 	///     }
 	///
 	///     fn quiet(&self) -> Result<(), &'static str> {
@@ -909,18 +909,15 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// [`quotient`](Checker::quotient), which it is offered for:
 	///
 	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine};
+	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
 	/// # #[derive(Clone, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
-	/// #     type Output = ();
-	/// #     fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
 	/// #         Err(Disabled)
 	/// #     }
-	/// # }
-	/// # impl Explore for Idle {
-	/// #     fn events(&self, _: &mut Vec<()>) {}
 	/// # }
 	/// # impl Fair for Idle {
 	/// #     type Class = ();
@@ -954,8 +951,8 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	///
 	/// The keys must be a bisimulation, which [audit](Checker::audit) can test: states sharing
 	/// one answer the same for the [invariant](Machine::invariant), the
-	/// [quiet rule](Explore::quiet), every goal, and every [`Property`], and step into states
-	/// sharing keys with the same [step rule](Explore::transition) verdicts, the same
+	/// [quiet rule](Machine::quiet), every goal, and every [`Property`], and step into states
+	/// sharing keys with the same [step rule](Machine::transition) verdicts, the same
 	/// [fairness](Fair::fairness), classes included, and the same
 	/// [`cover_step`](Checker::cover_step), [`find_step`](Checker::find_step), and
 	/// [`steps_settle`](Property::steps_settle) answers. A step between two states sharing a key
@@ -968,7 +965,7 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// forever, though by events that may differ.
 	///
 	/// ```
-	/// use klaw::{Disabled, Explore, Fair, Fairness, Machine, Property};
+	/// use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 	///
 	/// /// A clock that never stops, and a timer it fires at 3.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -985,21 +982,18 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	///
 	/// impl Machine for Timer {
 	///     type Event = Event;
-	///     type Output = ();
 	///
-	///     fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+	///     fn events(&self, out: &mut Vec<Event>) {
+	///         out.extend([Event::Tick, Event::Fire]);
+	///     }
+	///
+	///     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 	///         match event {
-	///             Event::Tick => self.now += 1,
-	///             Event::Fire if self.now >= 3 && !self.fired => self.fired = true,
+	///             Event::Tick => cx.mutate().now += 1,
+	///             Event::Fire if self.now >= 3 && !self.fired => cx.mutate().fired = true,
 	///             Event::Fire => return Err(Disabled),
 	///         }
 	///         Ok(())
-	///     }
-	/// }
-	///
-	/// impl Explore for Timer {
-	///     fn events(&self, out: &mut Vec<Event>) {
-	///         out.extend([Event::Tick, Event::Fire]);
 	///     }
 	/// }
 	///
@@ -1052,18 +1046,15 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// unknown), as [`threads`](Checker::threads) does.
 	///
 	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine};
+	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
 	/// # #[derive(Clone, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
-	/// #     type Output = ();
-	/// #     fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
 	/// #         Err(Disabled)
 	/// #     }
-	/// # }
-	/// # impl Explore for Idle {
-	/// #     fn events(&self, _: &mut Vec<()>) {}
 	/// # }
 	/// # impl Fair for Idle {
 	/// #     type Class = ();
@@ -1098,18 +1089,15 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// [`live`](Checker::live) runs on one thread only, so it is not offered here:
 	///
 	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine};
+	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
 	/// # #[derive(Clone, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
-	/// #     type Output = ();
-	/// #     fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
 	/// #         Err(Disabled)
 	/// #     }
-	/// # }
-	/// # impl Explore for Idle {
-	/// #     fn events(&self, _: &mut Vec<()>) {}
 	/// # }
 	/// # impl Fair for Idle {
 	/// #     type Class = ();
@@ -1124,18 +1112,15 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// while a check of the same machine runs on several threads:
 	///
 	/// ```
-	/// # use klaw::{Disabled, Explore, Fair, Fairness, Machine};
+	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
 	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
-	/// #     type Output = ();
-	/// #     fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
 	/// #         Err(Disabled)
 	/// #     }
-	/// # }
-	/// # impl Explore for Idle {
-	/// #     fn events(&self, _: &mut Vec<()>) {}
 	/// #     fn quiet(&self) -> Result<(), &'static str> {
 	/// #         Ok(())
 	/// #     }
@@ -1190,7 +1175,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	}
 }
 
-impl<M: Explore, C: Canonical<M>> Checker<'_, M, Full, C> {
+impl<M: Machine, C: Canonical<M>> Checker<'_, M, Full, C> {
 	fn safety(&self, observe: impl Fn(&Offer<'_, M>, usize)) -> Result<Stats, Error<Trace<M>>> {
 		matching!(self.fingerprint, K => self.run(Check).check::<K>(observe))
 	}
@@ -1203,8 +1188,8 @@ impl<M: Explore, C: Canonical<M>> Checker<'_, M, Full, C> {
 	///
 	/// # Panics
 	///
-	/// If [`step`](Machine::step) changes a machine it refuses an event in, or if the replay
-	/// ends somewhere else because [`events`](Explore::events) or `step` is not deterministic.
+	/// If [`step`](Machine::step) acts on an event it refuses, or if the replay
+	/// ends somewhere else because [`events`](Machine::events) or `step` is not deterministic.
 	/// If the model or `goal` panics, as for [`check`](Checker::check). If
 	/// [`cover`](Checker::cover) or its variants registered a goal, which this would not check.
 	pub fn find(self, goal: impl Fn(&M) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
@@ -1212,7 +1197,7 @@ impl<M: Explore, C: Canonical<M>> Checker<'_, M, Full, C> {
 	}
 
 	/// As [`find`](Checker::find), for a state where no event is enabled, whether or not
-	/// [`quiet`](Explore::quiet) accepts it.
+	/// [`quiet`](Machine::quiet) accepts it.
 	pub fn find_quiet(self, goal: impl Fn(&M) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
 		self.seek(quiet(goal))
 	}
@@ -1220,7 +1205,7 @@ impl<M: Explore, C: Canonical<M>> Checker<'_, M, Full, C> {
 	/// As [`find`](Checker::find), for an enabled step, given the state it leaves, its event,
 	/// and the state it reaches, whose trace ends with that event. Steps into already visited
 	/// states count. The last step may pass a bound, as one breaking the
-	/// [step rule](Explore::transition) may.
+	/// [step rule](Machine::transition) may.
 	pub fn find_step(
 		self,
 		goal: impl Fn(&M, &M::Event, &M) -> bool,
@@ -1253,7 +1238,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 
 impl<M, C> Checker<'_, M, Safety, C>
 where
-	M: Explore + Send + Sync,
+	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
 	C::Key: Send,
 {
@@ -1366,7 +1351,7 @@ impl<M, C, D> Run<'_, M, C, D> {
 	}
 }
 
-impl<M: Explore, C: Canonical<M>> Run<'_, M, C, Check> {
+impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 	fn check<K: Matching<C::Key>>(self, observe: impl Fn(&Offer<'_, M>, usize)) -> Result<Stats, Error<Trace<M>>> {
 		let goal = |offer: &Offer<'_, M>, depth, _| {
 			observe(offer, depth);
@@ -1420,7 +1405,7 @@ impl<M: Explore, C: Canonical<M>> Run<'_, M, C, Check> {
 	}
 }
 
-impl<M: Explore, C: Canonical<M>> Run<'_, M, C, Find> {
+impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Find> {
 	/// What [`find`](Checker::find) reports of a search, its trace replayed along `nodes`.
 	fn witness(self, nodes: &[Node], search: Search<M, ()>) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
 		match search {
@@ -1438,7 +1423,7 @@ impl<M: Explore, C: Canonical<M>> Run<'_, M, C, Find> {
 
 impl<M, C> Run<'_, M, C, Check>
 where
-	M: Explore + Send + Sync,
+	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
 {
 	/// Search on several threads keeping no way into any state, then, if that stops, on one
@@ -1470,7 +1455,7 @@ where
 
 impl<M, C> Run<'_, M, C, Find>
 where
-	M: Explore + Send + Sync,
+	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
 {
 	/// As [`check_parallel`](Run::check_parallel), for a goal rather than the rules.
@@ -1535,7 +1520,7 @@ impl<M: Machine> End<M> {
 }
 
 /// A visited state's way in: its parent's index, and the position in the parent's
-/// [`events`](Explore::events) of the event from there, so it holds no event.
+/// [`events`](Machine::events) of the event from there, so it holds no event.
 #[derive(Clone, Copy)]
 struct Node {
 	parent: u32,
@@ -1549,14 +1534,14 @@ trait Tree {
 
 	/// Panic again with `payload`, which the model panicked with evaluating `at`, naming the
 	/// events to there if kept.
-	fn blame<M: Explore>(&self, init: &M, at: &At, payload: panic::Payload) -> !;
+	fn blame<M: Machine>(&self, init: &M, at: &At, payload: panic::Payload) -> !;
 }
 
 /// Nothing, for a search that builds no trace unless it stops.
 impl Tree for () {
 	fn add(&mut self, _: u32, _: u32) {}
 
-	fn blame<M: Explore>(&self, _: &M, _: &At, payload: panic::Payload) -> ! {
+	fn blame<M: Machine>(&self, _: &M, _: &At, payload: panic::Payload) -> ! {
 		std::panic::resume_unwind(payload)
 	}
 }
@@ -1567,7 +1552,7 @@ impl Tree for Vec<Node> {
 		self.push(Node { parent, event });
 	}
 
-	fn blame<M: Explore>(&self, init: &M, at: &At, payload: panic::Payload) -> ! {
+	fn blame<M: Machine>(&self, init: &M, at: &At, payload: panic::Payload) -> ! {
 		// Replaying steps the model already took; one that now panics is not deterministic, so
 		// only the first panic is resumed.
 		let replayed = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1604,7 +1589,7 @@ trait Record<M: Machine, Q, K: Matching<Q>> {
 	fn expand(&mut self, state: &M);
 
 	/// A step of the state being expanded, `state`, by `event` into the visited `next`, known
-	/// by `to`.
+	/// by `to`. A step that changed nothing goes unrecorded.
 	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: Self::Id);
 }
 
@@ -1671,77 +1656,7 @@ impl What {
 	}
 }
 
-/// Steps one state by the events it offers, as every search does: one place to count each step
-/// and hold a refusal to leaving the machine as it was.
-struct Stepper<'a, M: Explore> {
-	state: &'a M,
-	/// A copy of `state` to step, kept across refusals, which leave it unchanged, so a refused
-	/// event costs no clone.
-	spare: Option<M>,
-	/// Whether a step changed `spare` and it was not [kept](Stepper::keep).
-	stale: bool,
-	/// The last step's outputs.
-	out: &'a mut Vec<M::Output>,
-	/// Whether every event so far was refused.
-	quiet: bool,
-}
-
-impl<'a, M: Explore> Stepper<'a, M> {
-	fn new(state: &'a M, out: &'a mut Vec<M::Output>) -> Self {
-		Self {
-			state,
-			spare: None,
-			stale: false,
-			out,
-			quiet: true,
-		}
-	}
-
-	/// Take the step by `event`, or `None` where the machine refuses it, counting either.
-	fn step(&mut self, event: &M::Event, stats: &mut Stats) -> Option<Stepped<'_, 'a, M>> {
-		if self.stale {
-			self.spare.as_mut().expect("a stale copy").clone_from(self.state);
-			self.stale = false;
-		}
-		let next = self.spare.get_or_insert_with(|| self.state.clone());
-		self.out.clear();
-		if next.step(event.clone(), self.out).is_err() {
-			assert!(
-				*next == *self.state && self.out.is_empty(),
-				"`step` refused {event:?} but changed the machine or its outputs"
-			);
-			stats.refused += 1;
-			return None;
-		}
-		self.quiet = false;
-		self.stale = true;
-		stats.generated += 1;
-		Some(Stepped(self))
-	}
-}
-
-/// A step just taken.
-struct Stepped<'s, 'a, M: Explore>(&'s mut Stepper<'a, M>);
-
-impl<M: Explore> Stepped<'_, '_, M> {
-	/// The state reached.
-	fn next(&self) -> &M {
-		self.0.spare.as_ref().expect("stepped")
-	}
-
-	/// The step rule's answer for `event`, which was stepped by.
-	fn transition(&self, event: &M::Event) -> Result<(), &'static str> {
-		self.0.state.transition(event, self.next(), self.0.out)
-	}
-
-	/// The state reached, to keep.
-	fn keep(self) -> M {
-		self.0.stale = false;
-		self.0.spare.take().expect("stepped")
-	}
-}
-
-impl<M: Explore, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
+impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	/// Search on one thread for the verdict where a search on several stopped, keeping each
 	/// state's way in in `nodes`; if it reaches none, panic as a thread of the first search did.
 	///
@@ -1848,7 +1763,8 @@ impl<M: Explore, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		queue.push_back((init.clone(), 0));
 
 		let mut events = Vec::new();
-		let mut out = Vec::new();
+		// What a step builds its next state in, taken once that state is admitted.
+		let mut spare = None;
 		// The index of the first state a level deeper than the one being expanded.
 		let mut level_end = 1;
 		// The states admitted at each depth up to the one being expanded, each counted once its
@@ -1880,23 +1796,25 @@ impl<M: Explore, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 			mark(What::Events);
 			events.clear();
 			state.events(&mut events);
-			let mut stepper = Stepper::new(&state, &mut out);
+			let mut quiet = true;
 			for (position, event) in events.drain(..).enumerate() {
 				// Positions past 2^32 are reported once admitted, so none is marked.
 				let step = u32::try_from(position).ok();
 				at.state(index, step);
 				mark(What::Step);
-				let Some(stepped) = stepper.step(&event, &mut stats) else {
+				let Some(taken) = Taken::counted(&state, &event, &mut spare, &mut stats) else {
 					continue;
 				};
+				quiet = false;
 				if deeper.is_some() || bounds.replay == Some(ReplayLimit::Coverage(stats.depth)) {
 					// Only whether `state` is quiet is still open, and this step answered it.
 					break;
 				}
+				let after = taken.next.unwrap_or(&state);
 				if passed.as_ref().is_none_or(|(_, depth, _)| *depth == stats.depth) {
-					let offer = Offer::step(&state, &event, stepped.next());
+					let offer = Offer::step(&state, &event, after);
 					mark(What::Transition);
-					if let Some(hit) = mode.rule(|| stepped.transition(&event)) {
+					if let Some(hit) = mode.rule(|| taken.check(&state, &event)) {
 						deeper = Some((hit, offer.end(index)));
 						continue;
 					}
@@ -1908,13 +1826,20 @@ impl<M: Explore, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					}
 				}
 				if passed.is_some() {
-					// Admitting nothing more, so whether `next` is new does not matter.
+					// Admitting nothing more, so whether the next state is new does not matter.
 					continue;
 				}
+				let Some(next) = taken.next else {
+					// Still in `state`, which is visited, and a stutter, which `record` ignores.
+					if mode.found().is_none() {
+						ask(&Offer::step(&state, &event, after), stats.depth + 1, index);
+					}
+					continue;
+				};
 				// `None` once 2^32 states are indexed, so only a new state past them stops the search.
 				let child = u32::try_from(stats.distinct).ok();
 				mark(keying);
-				let key = canonical.key(stepped.next());
+				let key = canonical.key(next);
 				let probe = K::probe(engine, &key);
 				let bound = bounds.passed(stats.distinct, stats.depth);
 				// At a bound or out of indices, only look `next` up, so a state that cannot be
@@ -1928,22 +1853,22 @@ impl<M: Explore, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					Ok(new) => new,
 					Err(to) => {
 						mark(What::Fairness);
-						record.step(&state, &event, stepped.next(), to);
+						record.step(&state, &event, next, to);
 						if mode.found().is_none() {
-							ask(&Offer::step(&state, &event, stepped.next()), stats.depth + 1, index);
+							ask(&Offer::step(&state, &event, next), stats.depth + 1, index);
 						}
 						continue;
 					}
 				};
 				if let Some(bound) = bound {
-					let offer = Offer::step(&state, &event, stepped.next());
+					let offer = Offer::step(&state, &event, next);
 					passed = Some((bound, stats.depth, offer.end(index)));
 					continue;
 				}
 				let (Some(child), Some(to)) = (child, new) else {
 					panic!("more than 2^32 states");
 				};
-				let next = stepped.keep();
+				let next = spare.take().expect("stepped");
 				let Ok(position) = u32::try_from(position) else {
 					panic!("more than 2^32 events");
 				};
@@ -1971,7 +1896,6 @@ impl<M: Explore, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				queue.push_back((next, child));
 			}
 			stats.queue = stats.queue.max(queue.len());
-			let quiet = stepper.quiet;
 			stats.quiet += usize::from(quiet);
 			at.state(index, None);
 			let offer = Offer::State { state: &state, quiet };
@@ -1996,7 +1920,7 @@ impl<M: Explore, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 }
 
 /// Replay the path to `end` from `init`.
-fn trace<M: Explore>(init: &M, nodes: &[Node], end: End<M>) -> Trace<M> {
+fn trace<M: Machine>(init: &M, nodes: &[Node], end: End<M>) -> Trace<M> {
 	let (mut events, state) = path(init, nodes, end.index);
 	assert!(
 		state == end.state,
@@ -2011,7 +1935,7 @@ fn trace<M: Explore>(init: &M, nodes: &[Node], end: End<M>) -> Trace<M> {
 
 /// Replay the path to state `index` from `init`, offering each state its events again to
 /// find the one at each node's position, returning those events and the state reached.
-fn path<M: Explore>(init: &M, nodes: &[Node], index: u32) -> (Vec<M::Event>, M) {
+fn path<M: Machine>(init: &M, nodes: &[Node], index: u32) -> (Vec<M::Event>, M) {
 	let mut positions = Vec::new();
 	let mut at = index;
 	while at != 0 {
@@ -2021,8 +1945,8 @@ fn path<M: Explore>(init: &M, nodes: &[Node], index: u32) -> (Vec<M::Event>, M) 
 	}
 
 	let mut state = init.clone();
+	let mut spare = None;
 	let mut offered = Vec::new();
-	let mut outputs = Vec::new();
 	let events = positions
 		.into_iter()
 		.rev()
@@ -2034,9 +1958,7 @@ fn path<M: Explore>(init: &M, nodes: &[Node], index: u32) -> (Vec<M::Event>, M) 
 				"a replayed state offered fewer events: `events` is not deterministic"
 			);
 			let event = offered.swap_remove(position as usize);
-			outputs.clear();
-			state
-				.step(event.clone(), &mut outputs)
+			step::advance(&mut state, &event, &mut spare, None)
 				.expect("a recorded step replays: `events` or `step` is not deterministic");
 			event
 		})
@@ -2067,6 +1989,8 @@ mod tests {
 	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 	enum Rule {
 		Invariant,
+		/// A step into the node, by the step itself.
+		Step,
 		/// A step into the node.
 		Transition,
 		Quiet,
@@ -2087,16 +2011,14 @@ mod tests {
 
 	impl Machine for Graph {
 		type Event = u8;
-		type Output = u8;
 
-		fn step(&mut self, to: u8, out: &mut Vec<u8>) -> Result<(), Disabled> {
-			// The checker hands each step an empty list.
-			assert!(out.is_empty());
+		fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 			if !self.edges.contains(&(self.at, to)) {
 				return Err(Disabled);
 			}
-			self.at = to;
-			out.push(to);
+			cx.mutate().at = to;
+			cx.emit(|| to);
+			cx.require(!self.broken.contains(&(Rule::Step, to)), "step");
 			Ok(())
 		}
 
@@ -2107,15 +2029,13 @@ mod tests {
 				Ok(())
 			}
 		}
-	}
 
-	impl Explore for Graph {
 		fn events(&self, out: &mut Vec<u8>) {
 			// Every node, so the machine refuses most.
 			out.extend(0..8);
 		}
 
-		fn transition(&self, _: &u8, next: &Self, _: &[u8]) -> Result<(), &'static str> {
+		fn transition(&self, _: &u8, next: &Self) -> Result<(), &'static str> {
 			if next.breaks(Rule::Transition) {
 				Err("transition")
 			} else {
@@ -2144,19 +2064,16 @@ mod tests {
 
 	impl Machine for Colliding {
 		type Event = u8;
-		type Output = ();
 
-		fn step(&mut self, to: u8, _: &mut Vec<()>) -> Result<(), Disabled> {
-			self.at = to;
+		fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().at = to;
 			Ok(())
 		}
 
 		fn invariant(&self) -> Result<(), &'static str> {
 			if self.at == 3 { Err("NoThree") } else { Ok(()) }
 		}
-	}
 
-	impl Explore for Colliding {
 		fn events(&self, out: &mut Vec<u8>) {
 			match self.at {
 				0 => out.extend([1, 2]),
@@ -2235,30 +2152,28 @@ mod tests {
 
 	impl Machine for Subscription {
 		type Event = Open;
-		type Output = Wake;
 
-		fn step(&mut self, event: Open, out: &mut Vec<Wake>) -> Result<(), Disabled> {
+		fn step(&self, event: Open, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 			if self.open {
 				return Err(Disabled);
 			}
-			self.open = true;
-			out.push(Wake(1));
-			out.push(match event {
+			cx.mutate().open = true;
+			let wake = match event {
 				Open::Request => Wake(2),
 				Open::Retry => Wake(3),
-			});
+			};
+			cx.require(self.check != Check::Wake || wake == Wake(2), "wrong subscription");
+			cx.emit(|| Wake(1));
+			cx.emit(|| wake);
 			Ok(())
 		}
-	}
 
-	impl Explore for Subscription {
 		fn events(&self, out: &mut Vec<Open>) {
 			out.extend([Open::Request, Open::Retry]);
 		}
 
-		fn transition(&self, event: &Open, _: &Self, out: &[Wake]) -> Result<(), &'static str> {
+		fn transition(&self, event: &Open, _: &Self) -> Result<(), &'static str> {
 			match self.check {
-				Check::Wake if out != [Wake(1), Wake(2)] => Err("wrong subscription"),
 				Check::Retry if *event == Open::Retry => Err("unexpected retry"),
 				_ => Ok(()),
 			}
@@ -2266,7 +2181,7 @@ mod tests {
 	}
 
 	#[test]
-	fn checks_outputs_into_a_visited_state() {
+	fn checks_a_step_into_a_visited_state() {
 		// Request opens the subscription first. Retry reaches the same state with a different wake.
 		let violation = violation(
 			checker(Subscription {
@@ -2282,7 +2197,7 @@ mod tests {
 		};
 		assert_eq!(step.event, Open::Retry);
 		assert!(step.state.open);
-		assert_eq!(step.outputs, [Wake(1), Wake(3)]);
+		assert_eq!(step.outputs, ["Wake(1)", "Wake(3)"]);
 		assert!(format!("{violation:?}").contains("   outputs: [Wake(1), Wake(3)]\n"));
 	}
 
@@ -2293,12 +2208,16 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		let mut replay = trace.replay();
-		assert_eq!((replay.state().at, replay.outputs(), replay.taken()), (0, &[][..], 0));
+		assert_eq!((replay.state().at, replay.outputs().len(), replay.taken()), (0, 0, 0));
 		let mut seen = Vec::new();
 		while let Some(&event) = replay.step() {
-			seen.push((event, replay.state().at, replay.outputs().to_vec(), replay.taken()));
+			seen.push((event, replay.state().at, replay.outputs().concat(), replay.taken()));
 		}
-		assert_eq!(seen, [(1, 1, vec![1], 1), (3, 3, vec![3], 2), (4, 4, vec![4], 3)]);
+		let expected = [(1, 1, "1", 1), (3, 3, "3", 2), (4, 4, "4", 3)];
+		assert_eq!(
+			seen,
+			expected.map(|(event, at, out, taken)| (event, at, out.to_string(), taken))
+		);
 		assert!(replay.step().is_none());
 		assert_eq!(replay.finish().at, 4);
 	}
@@ -2337,7 +2256,7 @@ mod tests {
 
 	#[test]
 	fn reports_a_shortest_trace() {
-		for broken in [&[(Rule::Invariant, 4)], &[(Rule::Transition, 4)]] {
+		for broken in [&[(Rule::Invariant, 4)], &[(Rule::Step, 4)], &[(Rule::Transition, 4)]] {
 			let violation = violation(checker(Graph::new(DIAMOND, broken)).check());
 			// Breadth first, so the first of the two shortest paths, in event order.
 			assert_eq!(path(violation.trace()), [1, 3, 4], "{violation:?}");
@@ -2365,6 +2284,7 @@ mod tests {
 		const FORK: &[(u8, u8)] = &[(0, 1), (0, 2), (1, 3)];
 		for broken in [
 			&[(Rule::Invariant, 3), (Rule::Quiet, 2)],
+			&[(Rule::Step, 3), (Rule::Quiet, 2)],
 			&[(Rule::Transition, 3), (Rule::Quiet, 2)],
 		] {
 			let violation = violation(checker(Graph::new(FORK, broken)).check());
@@ -2380,6 +2300,7 @@ mod tests {
 		const FORK: &[(u8, u8)] = &[(0, 1), (0, 2), (1, 3), (2, 4), (2, 5)];
 		for (broken, rule) in [
 			(&[(Rule::Invariant, 3), (Rule::Quiet, 2)], "invariant"),
+			(&[(Rule::Step, 3), (Rule::Quiet, 2)], "step"),
 			(&[(Rule::Transition, 3), (Rule::Quiet, 2)], "transition"),
 		] {
 			let violation = violation(checker(Graph::new(FORK, broken)).check());
@@ -2408,21 +2329,18 @@ mod tests {
 
 	impl Machine for Countdown {
 		type Event = ();
-		type Output = ();
 
-		fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 			if self.n == 0 {
 				return Err(Disabled);
 			}
-			self.n -= 1;
-			if self.leaky && self.n == 0 {
+			cx.mutate().n -= 1;
+			if self.leaky && self.n == 1 {
 				return Err(Disabled);
 			}
 			Ok(())
 		}
-	}
 
-	impl Explore for Countdown {
 		fn events(&self, out: &mut Vec<()>) {
 			out.push(());
 		}
@@ -2536,7 +2454,7 @@ mod tests {
 				.iter()
 				.map(|step| step.outputs.clone())
 				.collect::<Vec<_>>(),
-			[&[1], &[3], &[4]]
+			[["1"], ["3"], ["4"]]
 		);
 		assert!(trace.to_string().contains("   outputs: [4]\n"));
 		// Rules are ignored on the way.
@@ -2593,15 +2511,15 @@ mod tests {
 	impl Machine for Net {
 		/// The edge's index.
 		type Event = usize;
-		type Output = u8;
 
-		fn step(&mut self, edge: usize, out: &mut Vec<u8>) -> Result<(), Disabled> {
+		fn step(&self, edge: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 			let (from, to) = self.spec.edges[edge];
 			if from != self.at {
 				return Err(Disabled);
 			}
-			self.at = to;
-			out.push(to);
+			cx.mutate().at = to;
+			cx.emit(|| to);
+			cx.require(!self.spec.broken.contains(&(Rule::Step, to)), "step");
 			Ok(())
 		}
 
@@ -2612,14 +2530,12 @@ mod tests {
 				Ok(())
 			}
 		}
-	}
 
-	impl Explore for Net {
 		fn events(&self, out: &mut Vec<usize>) {
 			out.extend(0..self.spec.edges.len());
 		}
 
-		fn transition(&self, _: &usize, next: &Self, _: &[u8]) -> Result<(), &'static str> {
+		fn transition(&self, _: &usize, next: &Self) -> Result<(), &'static str> {
 			if next.breaks(Rule::Transition) {
 				Err("transition")
 			} else {
@@ -2638,7 +2554,7 @@ mod tests {
 
 	/// A verdict with every trace step's event, state, and outputs.
 	fn outcome(result: Result<Stats, Error<Trace<Net>>>) -> String {
-		let steps = |trace: &Trace<Net>| -> Vec<(usize, u8, Vec<u8>)> {
+		let steps = |trace: &Trace<Net>| -> Vec<(usize, u8, Vec<String>)> {
 			assert_eq!(trace.init.at, 0);
 			trace
 				.replay()
@@ -2691,9 +2607,9 @@ mod tests {
 		for _ in 0..5_000 {
 			let nodes = 1 + next(8);
 			let edges = (0..next(16)).map(|_| (next(nodes) as u8, next(nodes) as u8)).collect();
-			let rules = [Rule::Invariant, Rule::Transition, Rule::Quiet];
-			let broken = (0..next(4))
-				.map(|_| (rules[next(3) as usize], next(nodes) as u8))
+			let rules = [Rule::Invariant, Rule::Step, Rule::Transition, Rule::Quiet];
+			let broken = (0..next(5))
+				.map(|_| (rules[next(4) as usize], next(nodes) as u8))
 				.collect();
 			let merged = if next(2) == 0 { u8::MAX } else { next(nodes) as u8 };
 			let spec = Spec { edges, broken, merged };
@@ -2732,6 +2648,7 @@ mod tests {
 			"pass",
 			"initial invariant",
 			"invariant",
+			"step",
 			"transition",
 			"Deadlock",
 			"States",
@@ -2798,9 +2715,9 @@ mod tests {
 				.map(|_| (next(nodes) as u8, next(nodes) as u8))
 				.collect();
 			// Quiet twice as likely, since only a node with no edge out breaks it.
-			let rules = [Rule::Invariant, Rule::Transition, Rule::Quiet, Rule::Quiet];
+			let rules = [Rule::Invariant, Rule::Step, Rule::Transition, Rule::Quiet, Rule::Quiet];
 			let broken = (0..next(4))
-				.map(|_| (rules[next(4) as usize], next(nodes) as u8))
+				.map(|_| (rules[next(5) as usize], next(nodes) as u8))
 				.collect();
 			// A fingerprint keeps whichever merged state a thread reaches first, so only exact
 			// matching merges states in `Hash`.
@@ -2856,6 +2773,7 @@ mod tests {
 		for kind in [
 			"pass",
 			"invariant",
+			"step",
 			"transition",
 			"Deadlock",
 			"States",
@@ -2878,14 +2796,13 @@ mod tests {
 
 	impl Machine for Counters {
 		type Event = (usize, bool);
-		type Output = ();
 
-		fn step(&mut self, (i, reset): (usize, bool), _: &mut Vec<()>) -> Result<(), Disabled> {
+		fn step(&self, (i, reset): (usize, bool), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 			match reset {
 				true if self.n[i] == 0 => return Err(Disabled),
-				true => self.n[i] = 0,
+				true => cx.mutate().n[i] = 0,
 				false if self.n[i] == self.cap => return Err(Disabled),
-				false => self.n[i] += 1,
+				false => cx.mutate().n[i] += 1,
 			}
 			Ok(())
 		}
@@ -2897,9 +2814,7 @@ mod tests {
 				Ok(())
 			}
 		}
-	}
 
-	impl Explore for Counters {
 		fn events(&self, out: &mut Vec<(usize, bool)>) {
 			out.extend((0..4).flat_map(|i| [(i, false), (i, true)]));
 		}
@@ -2962,22 +2877,19 @@ mod tests {
 
 	impl Machine for Fan {
 		type Event = u8;
-		type Output = ();
 
-		fn step(&mut self, to: u8, _: &mut Vec<()>) -> Result<(), Disabled> {
+		fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 			match self.at {
-				0 => self.at = to,
+				0 => cx.mutate().at = to,
 				5 => {
-					self.at = 9;
+					cx.mutate().at = 9;
 					return Err(Disabled);
 				}
 				_ => return Err(Disabled),
 			}
 			Ok(())
 		}
-	}
 
-	impl Explore for Fan {
 		fn events(&self, out: &mut Vec<u8>) {
 			out.extend(1..=8);
 		}
@@ -3041,22 +2953,19 @@ mod tests {
 
 	impl Machine for Fickle {
 		type Event = u8;
-		type Output = ();
 
-		fn step(&mut self, to: u8, _: &mut Vec<()>) -> Result<(), Disabled> {
+		fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 			if self.at != 0 {
 				return Err(Disabled);
 			}
-			self.at = to;
+			cx.mutate().at = to;
 			Ok(())
 		}
 
 		fn invariant(&self) -> Result<(), &'static str> {
 			if self.at == 2 { Err("NoTwo") } else { Ok(()) }
 		}
-	}
 
-	impl Explore for Fickle {
 		fn events(&self, out: &mut Vec<u8>) {
 			self.calls.set(self.calls.get() + 1);
 			if self.calls.get() % 2 == 1 {
@@ -3205,74 +3114,72 @@ mod tests {
 		fn enabled(&self) -> usize {
 			let mut events = Vec::new();
 			self.events(&mut events);
-			events
-				.into_iter()
-				.filter(|event| self.clone().step(*event, &mut Vec::new()).is_ok())
-				.count()
+			events.into_iter().filter(|event| self.next(event).is_some()).count()
+		}
+
+		/// The state `event` steps to, outside any search.
+		fn next(&self, event: &RelayEvent) -> Option<Self> {
+			let mut next = self.clone();
+			step::advance(&mut next, event, &mut None, None).ok().map(|()| next)
 		}
 	}
 
 	impl Machine for Relay {
 		type Event = RelayEvent;
-		type Output = Request;
 
-		fn step(&mut self, event: RelayEvent, out: &mut Vec<Request>) -> Result<(), Disabled> {
+		fn step(&self, event: RelayEvent, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 			match event {
 				RelayEvent::Want(id) => {
 					let sub = self.subs[usize::from(id)];
 					if sub.want || sub.tries == 2 || self.in_flight(id) {
 						return Err(Disabled);
 					}
-					self.subs[usize::from(id)] = Sub {
+					let next = cx.mutate();
+					next.subs[usize::from(id)] = Sub {
 						want: true,
 						tries: sub.tries + 1,
 						..sub
 					};
-					self.send(id, Msg::Subscribe);
+					next.send(id, Msg::Subscribe);
 				}
 				RelayEvent::Drop(id) => {
-					let in_flight = self.in_flight(id);
-					let sub = &mut self.subs[usize::from(id)];
-					if !sub.want || in_flight {
+					if !self.subs[usize::from(id)].want || self.in_flight(id) {
 						return Err(Disabled);
 					}
+					let next = cx.mutate();
+					let sub = &mut next.subs[usize::from(id)];
 					sub.want = false;
 					sub.live = false;
-					self.send(id, Msg::Unsubscribe);
+					next.send(id, Msg::Unsubscribe);
 				}
 				RelayEvent::Deliver(at) => {
 					if at >= self.inbox.len() {
 						return Err(Disabled);
 					}
-					let (id, msg) = self.inbox.remove(at);
+					let next = cx.mutate();
+					let (id, msg) = next.inbox.remove(at);
 					let id = usize::from(id);
-					match msg {
-						Msg::Subscribe => {
-							self.joined[id] = true;
-							match self.upstream {
-								Upstream::Idle => {
-									self.upstream = Upstream::Requested;
-									out.push(Request::Subscribe);
-								}
-								Upstream::Requested => {}
-								Upstream::Active => self.subs[id].live = true,
-							}
+					next.joined[id] = msg == Msg::Subscribe;
+					match (msg, self.upstream) {
+						(Msg::Subscribe, Upstream::Idle) => {
+							next.upstream = Upstream::Requested;
+							cx.emit(|| Request::Subscribe);
 						}
-						Msg::Unsubscribe => {
-							self.joined[id] = false;
-							if self.joined == [false; 3] && self.upstream != Upstream::Idle {
-								self.upstream = Upstream::Idle;
-								out.push(Request::Cancel);
-							}
+						(Msg::Subscribe, Upstream::Active) => next.subs[id].live = true,
+						(Msg::Unsubscribe, Upstream::Requested | Upstream::Active) if next.joined == [false; 3] => {
+							next.upstream = Upstream::Idle;
+							cx.emit(|| Request::Cancel);
 						}
+						_ => {}
 					}
 				}
 				RelayEvent::Ack => {
 					if self.upstream != Upstream::Requested {
 						return Err(Disabled);
 					}
-					self.upstream = Upstream::Active;
-					for (sub, joined) in self.subs.iter_mut().zip(self.joined) {
+					let next = cx.mutate();
+					next.upstream = Upstream::Active;
+					for (sub, joined) in next.subs.iter_mut().zip(self.joined) {
 						sub.live |= joined && sub.want;
 					}
 				}
@@ -3295,9 +3202,7 @@ mod tests {
 			}
 			Ok(())
 		}
-	}
 
-	impl Explore for Relay {
 		fn events(&self, out: &mut Vec<RelayEvent>) {
 			for id in 0..3 {
 				out.extend([RelayEvent::Want(id), RelayEvent::Drop(id)]);
@@ -3306,9 +3211,10 @@ mod tests {
 			out.push(RelayEvent::Ack);
 		}
 
-		fn transition(&self, _: &RelayEvent, next: &Self, out: &[Request]) -> Result<(), &'static str> {
+		fn transition(&self, _: &RelayEvent, next: &Self) -> Result<(), &'static str> {
 			let tries: u8 = next.subs.iter().map(|sub| sub.tries).sum();
-			if self.bug == Bug::Transition && tries >= 3 && out.contains(&Request::Subscribe) {
+			let requested = self.upstream == Upstream::Idle && next.upstream == Upstream::Requested;
+			if self.bug == Bug::Transition && tries >= 3 && requested {
 				return Err("NoChurn");
 			}
 			Ok(())
@@ -3331,8 +3237,9 @@ mod tests {
 			let mut events = Vec::new();
 			state.events(&mut events);
 			for event in events {
-				let mut next = state.clone();
-				if next.step(event, &mut Vec::new()).is_ok() && seen.insert(next.clone()) {
+				if let Some(next) = state.next(&event)
+					&& seen.insert(next.clone())
+				{
 					todo.push(next);
 				}
 			}
@@ -3407,10 +3314,8 @@ mod tests {
 						let [.., before, step] = steps.as_slice() else {
 							panic!("expected two steps or more");
 						};
-						assert_eq!(
-							before.state.transition(&step.event, &step.state, &step.outputs),
-							Err(rule)
-						);
+						assert_eq!(before.state.transition(&step.event, &step.state), Err(rule));
+						assert_eq!(step.outputs, ["Subscribe"]);
 					}
 					_ => assert_eq!(last.enabled(), 0),
 				}
@@ -3539,12 +3444,10 @@ mod tests {
 		struct Stuck(bool);
 		impl Machine for Stuck {
 			type Event = ();
-			type Output = ();
-			fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+			fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
 				if self.0 { Err(Disabled) } else { Ok(()) }
 			}
-		}
-		impl Explore for Stuck {
+
 			fn events(&self, out: &mut Vec<()>) {
 				out.push(());
 			}

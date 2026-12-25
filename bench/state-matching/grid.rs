@@ -1,7 +1,7 @@
 //! Three counters stepping up to a limit: the smallest state with the widest levels, and no
 //! cycle, so nearly all a check takes is klaw's own.
 
-use klaw::{Disabled, Explore, Fair, Fairness, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Grid {
@@ -22,18 +22,15 @@ impl Grid {
 impl Machine for Grid {
 	/// The counter to step.
 	type Event = usize;
-	type Output = ();
 
-	fn step(&mut self, counter: usize, _: &mut Vec<()>) -> Result<(), Disabled> {
+	fn step(&self, counter: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 		if self.counts[counter] == self.limit {
 			return Err(Disabled);
 		}
-		self.counts[counter] += 1;
+		cx.mutate().counts[counter] += 1;
 		Ok(())
 	}
-}
 
-impl Explore for Grid {
 	fn events(&self, out: &mut Vec<usize>) {
 		out.extend(0..3);
 	}

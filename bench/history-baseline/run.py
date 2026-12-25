@@ -17,6 +17,7 @@ from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+LEGACY = ROOT / "bench" / "legacy.rs"
 MOQ = "b73c6234dff349a078f9e9335f558624023250a1"
 # Past swole 0.1.3, which predates Cargo 1.100's build directory layout. Its runner and harness
 # must come from one revision.
@@ -102,7 +103,10 @@ impl {name} {{
 
 
 def harness_module(text, name, extra, by_ref, observed):
+	# Leave out the gaps test and its helper, which search the model by the klaw API of its day.
+	text = text.partition("/// Check every history of up to `depth` deliveries")[0]
 	text = split_step(text, name, by_ref)
+	text = replace_once(text, "use kla::{Disabled, Explore, Machine};", "use super::legacy::{Disabled, Explore, Machine};", name)
 	for observed_type in observed:
 		text = replace_once(text, f"\nstruct {observed_type} {{", f"\npub struct {observed_type} {{", name)
 	# The pinned models predate `check` returning a report and `trace` becoming a method.
@@ -147,6 +151,8 @@ def prepare(work):
 	), encoding="utf-8")
 	model = moq / "src" / "model"
 	modules = (model / "mod.rs").read_text(encoding="utf-8")
+	(model / "legacy.rs").write_text(LEGACY.read_text(encoding="utf-8").replace("klaw::", "kla::"), encoding="utf-8")
+	modules += '\n#[cfg(feature = "async")]\n#[doc(hidden)]\npub mod legacy;\n'
 	for module, (name, extra, by_ref, observed) in MODELS.items():
 		path = model / f"{module}_model.rs"
 		text = harness_module(path.read_text(encoding="utf-8"), name, extra, by_ref, observed)

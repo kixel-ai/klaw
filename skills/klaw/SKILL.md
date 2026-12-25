@@ -20,15 +20,16 @@ Work in order of production impact:
 
 ## Modes
 
-- **State graph** (`Machine` + `Explore`, `klaw::checker(init)`): when a `Clone + Eq + Hash` snapshot determines all future behavior. Merges equal states; required for `transition` rules and liveness.
+- **State graph** (`Machine`, `klaw::checker(init)`): when a `Clone + Eq + Hash` snapshot determines all future behavior. Merges equal states; required for `transition` rules and liveness.
 - **Bounded histories** (`History`, `klaw::history(model, depth)`): when live state cannot be cloned/compared/hashed (I/O, channels, tasks). Replays each prefix from scratch with no state merging; passes cover only lengths `<= depth` ([`examples/history.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/history.rs)).
 - **Async futures** (`History` + `klaw::tasks::Tasks`): poll and cancel real `Future`s with coalescing `Waker`s and zero async runtime deps ([`examples/async_tasks.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs)).
 
 ## State exploration (`checker`)
 
-- Refused `Machine::step` (`Err(Disabled)`) must leave `self` and `out` unchanged.
-- `Explore::quiet` runs where no event is enabled and defaults to `Err("Deadlock")`; override only to accept legitimate terminal states and assert nothing is left undone.
-- Treat `Error::Exceeded` as inconclusive (`levels` and `stats.refused` show what grows the graph). `Explore::events` may skip only events `step` always refuses.
+- In `Machine::step(&self, event, cx)`, return `Err(Disabled)` before touching `cx`, then change `cx.mutate()`. Where only trying tells, try on a clone and `cx.replace(next)`. Break a rule about the step with `cx.require(holds, "Rule")`, and show outputs in traces with `cx.emit(|| output)`.
+- Only klaw makes a `Step`, so put logic that production or a plain `#[test]` also runs in an inherent method that `step` calls.
+- `Machine::quiet` runs where no event is enabled and defaults to `Err("Deadlock")`; override only to accept legitimate terminal states and assert nothing is left undone.
+- Treat `Error::Exceeded` as inconclusive (`levels` and `stats.refused` show what grows the graph). `Machine::events` may skip only events `step` always refuses.
 - Avoid storing ghost witness booleans in `Machine` state — they multiply reachable states. `.cover_step(name, |before, event, after| ...)` asks whether a step happened, and `.cover_quiet(name, pred)` whether a terminal state is reached.
 - States are matched exactly, by `Eq`. Where a large model runs out of memory, `.fingerprint()` keeps 128-bit hashes instead: it needs `Hash` to cover every field `Eq` compares, and assumes no collisions (`~n² / 2¹²⁹`).
 - `.canonical(|s| key)` collapses interchangeable parts (workers, peers, streams): every state sharing `key` must agree on invariants, `quiet`, goals, and renamed enabled transitions (`.audit()` checks concrete states; `max_states` counts keys, so a key covering infinitely many needs `max_depth` or `.audit_limit(n)`). Not offered under `.live()`, since symmetry may rename fairness classes.
@@ -44,13 +45,13 @@ Work in order of production impact:
 
 ## Async & futures
 
-1. **Sans-IO core**: prefer `Machine` + `Explore` + `Fair` when the async layer wraps a pure state machine.
+1. **Sans-IO core**: prefer `Machine` (plus `Fair` for liveness) when the async layer wraps a pure state machine.
 2. **Real `Future`s (`klaw::tasks::Tasks`)**: spawn 2–3 futures in `History::replay`; offer `Poll(id)` for `tasks.ready()` and `Cancel(id)` for `tasks.active()`. Spawn persistent drivers (e.g. a connection loop) with `tasks.spawn_background`, so `is_stuck`, `is_settled`, and `all_done` judge only foreground tasks while a ready driver still counts as progress. Check `tasks.is_stuck()` in `invariant` when no external event (such as I/O delivery) can wake a parked task or driver (offering `Cancel` on parked tasks hides lost wakeups from `quiet()`); external events touching task-owned state must run inside or wake the owning task.
 3. **Runtime-coupled async (e.g. Tokio)**: drive a single-threaded paused runtime in `History::replay` with deterministic selection (`biased;` in `tokio::select!`) and `.audit()`. Report that intra-runtime task interleavings remain unchecked (use `shuttle`/`madsim` for those).
 
 ## Soundness, differential checks & liveness
 
-- **Pure & deterministic**: no clocks, sleeps, OS RNG, threads, or I/O in `step`/`events`/`replay`; inject time/randomness as events; iterate `BTreeMap`/`Vec`, never `HashMap`/`HashSet`. `.audit()` checks repeated calls (fairness and property predicates too under `.live()`), refusal purity, fingerprints, and canonical keys (comparing `Debug` output for `Event`/`Output`, which must be stable), but cannot prove purity.
+- **Pure & deterministic**: no clocks, sleeps, OS RNG, threads, or I/O in `step`/`events`/`replay`; inject time/randomness as events; iterate `BTreeMap`/`Vec`, never `HashMap`/`HashSet`. `.audit()` checks repeated calls (fairness and property predicates too under `.live()`), refusal purity, fingerprints, and canonical keys (comparing `Debug` output for events and emitted outputs, which must be stable), but cannot prove purity.
 - **`Eq`/`Hash` completeness**: `Eq` must cover every field read by steps or rules, and under `.fingerprint()` `Hash` too; prefer derives (nothing catches a field both skip).
 - **Small finite domains**: 2–3 peers/ids/messages, capped arrivals/retries, saturating counters; use `max_states`/`max_depth` only as a backstop.
 - **Differential checking**: wrap both implementations in one `Machine`/`History` and record divergences (including accept/refuse mismatches) in state rather than returning `Disabled`.
