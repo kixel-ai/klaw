@@ -12,7 +12,7 @@ description: Model-check production Rust state machines, bounded histories, and 
 Work in order of production impact:
 
 1. **Name the rule** in one sentence against production behavior. Skip what the type system enforces.
-2. **Pick a mode** and call the shipped code directly (`cargo add --dev klaw`); never reimplement it. Reach `pub(super)` internals with `#[cfg(test)] #[path = "..."] mod`; prefer `#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]` on a production type over copying it.
+2. **Pick a mode** and call the shipped code directly (`cargo add --dev klaw`, which has no feature flags and needs Rust 1.88); never reimplement it. Reach `pub(super)` internals with `#[cfg(test)] #[path = "..."] mod`; prefer `#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]` on a production type over copying it.
 3. **Prove reachability** with `.cover(name, pred).check()` for every precondition a rule depends on (or `.find(pred)` for one-off witnesses). `check()` returns a `Report`; read `report.witness(name)`, which replays only when asked. Inspect each witness trace to verify it hits the real interleaving, not trivial setup. A `find` or `cover` stopped by `Exceeded` is inconclusive, not proof a goal is unreachable.
 4. **Audit** with `.audit()` on a small instance while developing and fix every panic before trusting a verdict. On a large `checker` model, keep `.audit_limit(n)` on: it audits only the first `n` concrete states and never bounds the search.
 5. **Classify counterexamples**: first verify whether an outer protocol/type/caller contract forbids the sequence (if so, gate it with `Disabled` as a named assumption). Otherwise fix the root cause and keep the trace's events as a plain `#[test]` regression that fails without the fix. For a broken `Machine` rule, that is `klaw::walk(init).run(events)`, then `.check_quiet()` if the quiet rule broke; a walk checks no `Property` and takes no `History`, so there rerun the check or replay the events through production code.
@@ -23,6 +23,104 @@ Work in order of production impact:
 - **State graph** (`Machine`, `klaw::checker(init)`): when a `Clone + Eq + Hash` snapshot determines all future behavior. Merges equal states; required for `transition` rules and liveness.
 - **Bounded histories** (`History`, `klaw::history(model).max_depth(d)` or `.up_to(d)`): when live state cannot be cloned/compared/hashed (I/O, channels, tasks). Replays each prefix from scratch with no state merging ([`examples/history.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/history.rs)).
 - **Async futures** (`History` + `klaw::tasks::Tasks`): poll and cancel real `Future`s with coalescing `Waker`s, orphaned-waker detection, and zero async runtime deps ([`examples/async_tasks.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs)).
+
+## Template
+
+A complete `Machine` with overlapping fairness. [llms.txt](https://klaw.kixel.me/llms.txt) has one for `History` with `Tasks`, and a table of which builder calls compile together.
+
+```rust
+use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
+
+/// A sender that retries over a link that may drop each try.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Link {
+    in_flight: bool,
+    acked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    Send,
+    Receive { lost: bool },
+}
+
+impl Machine for Link {
+    type Event = Event;
+
+    fn events(&self, out: &mut Vec<Event>) {
+        out.extend([Event::Send, Event::Receive { lost: false }, Event::Receive { lost: true }]);
+    }
+
+    fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+        match event {
+            Event::Send if !self.in_flight && !self.acked => cx.mutate().in_flight = true,
+            Event::Receive { lost } if self.in_flight => {
+                cx.require(!self.acked, "AckedOnce");
+                let next = cx.mutate();
+                next.in_flight = false;
+                next.acked = !lost;
+            }
+            _ => return Err(Disabled),
+        }
+        Ok(())
+    }
+
+    fn quiet(&self) -> Result<(), &'static str> {
+        if self.acked { Ok(()) } else { Err("GaveUp") }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Class {
+    Next,
+    Deliver,
+}
+
+impl Fair for Link {
+    type Class = Class;
+
+    /// `WF_vars(Next) /\ SF_vars(Deliver)`: a delivery is a step of both.
+    fn fairness(&self, _: &Event, next: &Self, out: &mut Vec<Fairness<Class>>) {
+        out.push(Fairness::Weak(Class::Next));
+        if next.acked {
+            out.push(Fairness::Strong(Class::Deliver));
+        }
+    }
+}
+
+let init = Link { in_flight: false, acked: false };
+let report = klaw::checker(init.clone())
+    .parallel() // before any `.cover*()`
+    .audit()
+    .cover_step("lost", |_, event, _| *event == Event::Receive { lost: true })
+    .live(&[
+        Property::eventually("Acked", |link: &Link| link.acked),
+        Property::recoverable("CanBeAcked", |link: &Link| link.acked),
+    ])
+    .unwrap();
+assert_eq!(report.stats.distinct, 3);
+assert_eq!(report.witness("lost").unwrap().events.len(), 2);
+
+// One fixed schedule, as a regression test.
+let mut walk = klaw::walk(init);
+walk.run([Event::Send, Event::Receive { lost: false }]).unwrap();
+walk.check_quiet().unwrap();
+```
+
+## Pitfalls
+
+These compile and then panic, fail to compile with an unhelpful error, or pass without checking what you meant.
+
+- **Builder order**: call `.parallel()` or `.threads(NonZeroUsize::new(n).unwrap())` before `.cover*()`; the reverse compiles and panics. So does `.cover*()` with `.find*()`, a history's `.cover*()` with `.threads(n)` or `.parallel()`, `.live(&[])`, and `.properties(&[])`.
+- **Derives**: give a `Machine` state `Debug` beside `Clone, PartialEq, Eq, Hash`. `Trace<M>` prints states, so without it `Error<Trace<M>>` has no `Debug`, `Display`, or `std::error::Error`, and `.unwrap()` and `?` into `Box<dyn Error>` fail to compile. `Machine::Event` needs `Clone, Debug`, and `PartialEq` for `klaw::walk`; `History::Event` needs `Clone, Debug, PartialEq, Eq`.
+- **Refusing after acting panics**, even without `.audit()`: return `Err(Disabled)` before any `cx.mutate()`, `cx.replace(...)`, `cx.emit(...)`, `cx.require(false, ...)`, or `cx.rule(Err(...))`. A `History::replay` that breaks a rule on its `ReplayCx` and then refuses panics too.
+- **`Ok(())` without a change is enabled**: the state is not quiet, and `transition` and `.cover_step(...)` see the step. But `.live()` and `.properties()` drop every step back into an equal state as a stutter, as TLA+ does: fairness, step deadlines, and `steps_settle` never see it. Under `.quotient(key)`, a step into a different state with the same key is no stutter: all of them see it.
+- **`Property` closures must be `Sync`**, even on one thread, so they cannot capture a `Cell`, `RefCell`, or `Rc`. Annotate their argument (`|s: &State|`).
+- **`Property` scopes**: `eventually`, `settles`, `leads_to`, and `steps_settle` run only under `.live()`. The rest (`recoverable`, `can_reach`, `once`, `historically`, `since`, and every `_within`) take the scope of the call they are written in, and one bound to `let p: Property<'_, State, klaw::Graph>` goes to `.live()` as `p.into()`.
+- **Two `Report`s**: `checker` returns `klaw::Report<'a, M>`, which is neither `Send` nor `Clone`, may borrow what its goals do, and replays on the first `witness(name) -> Option<&Trace<M>>`. `history` returns `klaw::history::Report<E>`, which is `Clone + Eq` and already holds each `witness(name) -> Option<&[E]>`.
+- **Which failure you see**: a broken rule comes before `Exceeded`, then a broken property, then `Uncovered`, so a missing goal says that everything else passed. For one step, `cx.require` comes before `transition`, and that before the next state's `invariant`. `.find*()` checks no rules, and `.cover*()` sees only states and steps that pass them.
+- **`Tasks` types**: every task in a `Tasks<'_, T>` returns the same `T`; have each write to shared state, or return an enum, where they differ. `poll`, `cancel`, and `apply` panic on a `TaskId` this replay never spawned, rather than refusing. `offer_with_cancels` and `replay` take `&[TaskStep]`, so where your event is an enum wrapping `TaskStep`, offer from `tasks.ready()` and `tasks.active()`, count its cancels yourself, and replay with `tasks.apply(step)?`.
+- **`Tasks` blind spots**: a waker a future stores in itself keeps it from being `orphaned()`. A background task that is always ready (one that wakes itself on every poll) keeps `is_stuck()` false for any waiting task and keeps every history going, so `quiet` never runs; make it park when it has nothing to do.
 
 ## State exploration (`checker`)
 
@@ -66,16 +164,7 @@ Work in order of production impact:
 - **Step deadlines**: `Property::eventually_within("name", k, target)` and `leads_to_within("name", k, from, target)` prove every path reaches the target in at most `k` steps, under `.properties()` or `.live()`, returning a shortest trace that misses it; never put step counters in `Machine` state. Every event counts, promised or not, except a step back into the same state; a state short of the target with no other step misses the deadline. They read no fairness, so pair them with `eventually` or `leads_to` under `.live()` to rule out a behavior that stops stepping. Tighten `k` until it fails and read the trace: it is the worst case.
 - **Past-time rules**: `.properties(&[Property::once("name", |s| when, |s| earlier)])` proves every path into a `when` state passed an `earlier` one, with no ghost state. `historically(name, when, always_so_far)` asks that every state so far held, and `since(name, when, kept, since_when)` that `kept` held in every state after some `since_when` one. All count the current state, need no `Fair`, mix into `.live(&[...])`, and return a shortest trace. For a rule about one step, use `cx.require`.
 - **Liveness**: implement `Fair::fairness(&self, event, next, out)`, pushing a `Fairness::Weak(class)` or `Strong(class)` for each promise covering the step into `next`, and nothing (or `Unfair`) where none does (weak = taken if enabled continuously, strong = if enabled infinitely often; a class keeps one strength), and run `.live(&[Property::eventually("name", |s| ...)])` (also `settles`, `leads_to`, `steps_settle`), returning a stem+cycle lasso on violation. Justify every fairness class from the real environment and verify dropping a needed class breaks the property.
-- **Overlapping fairness**: a class is a TLA+ action, so push every class whose formula covers the step, reading `next` where the outcome decides. Splitting overlapping actions into disjoint classes promises more than the formula and can pass a broken property. `WF_vars(Next) /\ SF_vars(Deliver)`, where a receive may drop the message:
-
-  ```rust
-  fn fairness(&self, _: &Event, next: &Self, out: &mut Vec<Fairness<Class>>) {
-      out.push(Fairness::Weak(Class::Next)); // every step
-      if next.delivered && !self.delivered {
-          out.push(Fairness::Strong(Class::Deliver));
-      }
-  }
-  ```
+- **Overlapping fairness**: a class is a TLA+ action, so push every class whose formula covers the step, reading `next` where the outcome decides. Splitting overlapping actions into disjoint classes promises more than the formula and can pass a broken property. The [template](#template) promises `WF_vars(Next) /\ SF_vars(Deliver)`, where a receive may drop the message.
 
 ## Report
 

@@ -1,5 +1,6 @@
 """Stage the public files for klaw.kixel.me: the vector logo in assets/klaw.svg, and the code and
-state graphs of examples/job_cancel.rs, which tests/site_graph.rs exports."""
+state graphs of examples/job_cancel.rs, which tests/site_graph.rs exports, and the plain-text docs
+agents read."""
 
 import json
 import os
@@ -19,13 +20,43 @@ if out.exists():
 out.mkdir(parents=True)
 
 # Only publish the assets we ship, even when the checkout has local files.
-for name in ("site.js", "style.css", "night.png", "og.png"):
+for name in ("site.js", "style.css", "night.png", "og.png", "robots.txt", "sitemap.xml"):
 	shutil.copyfile(site / name, out / name)
 (out / "fonts").mkdir()
 for family in ("JetBrainsMono", "SpaceGrotesk"):
 	for suffix in (".woff2", "-OFL.txt"):
 		name = Path("fonts") / (family + suffix)
 		shutil.copyfile(site / name, out / name)
+
+
+
+def crate_docs():
+	"""The crate's root docs as Markdown, showing the example lines rustdoc hides."""
+	docs, fenced = [], False
+	for line in (root / "src/lib.rs").read_text().splitlines():
+		if not line.startswith("//!"):
+			break
+		line = line.removeprefix("//!").removeprefix(" ")
+		if line.startswith("```"):
+			# A bare opening fence is Rust, as rustdoc reads it.
+			line = "```rust" if line == "```" and not fenced else line
+			fenced = not fenced
+		elif fenced and (line == "#" or line.startswith("# ")):
+			line = line[2:]
+		docs.append(line)
+	if not docs or fenced:
+		raise ValueError("Expected src/lib.rs to start with the crate's docs")
+	return "\n".join(docs)
+
+
+# Agents read these as they are. The full text joins only sources that `just ci` compiles.
+llms, skill = root / "llms.txt", root / "skills/klaw/SKILL.md"
+shutil.copyfile(llms, out / "llms.txt")
+shutil.copyfile(skill, out / "SKILL.md")
+full = [llms.read_text(), skill.read_text(), f"# Crate documentation\n\n{crate_docs()}"]
+for path in sorted((root / "examples").glob("*.rs")):
+	full.append(f"# examples/{path.name}\n\n```rust\n{path.read_text().strip()}\n```")
+(out / "llms-full.txt").write_text("\n\n---\n\n".join(part.strip() for part in full) + "\n")
 
 logo = root / "assets/klaw.svg"
 shutil.copyfile(logo, out / "klaw.svg")

@@ -13,7 +13,7 @@
 ```text
 Use klaw to check the most consequential implicit invariants in my
 production Rust code, following
-https://github.com/kixel-ai/klaw/blob/main/skills/klaw/SKILL.md.
+https://raw.githubusercontent.com/kixel-ai/klaw/main/skills/klaw/SKILL.md.
 For each rule, call the shipped code from a state machine, bounded
 history, or async task-polling model, audit the model, and find a
 witness that its preconditions are reachable. Turn each counterexample
@@ -61,6 +61,7 @@ connection to check that the reader accounts for every group it’s owed.
 ## For agents
 
 Point your agent at [SKILL.md](skills/klaw/SKILL.md) for the full modeling workflow.
+[llms.txt](https://klaw.kixel.me/llms.txt) is a one-page API reference with templates to copy.
 
 | To check | Use |
 | :--- | :--- |

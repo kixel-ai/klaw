@@ -1,0 +1,236 @@
+# klaw
+
+> An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
+
+This file is for klaw 0.7. Every Rust block here is compiled and run by klaw's own tests.
+
+- Install: `cargo add --dev klaw`
+- Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
+- MSRV: Rust 1.88. klaw is built with edition 2024; your crate can use any edition.
+- Gone since 0.6: the `Explore` trait, `Machine::Output`, `.exact()`, and `step(&mut self, ...)`.
+
+## Docs
+
+- [SKILL.md](https://klaw.kixel.me/SKILL.md): the modeling workflow and every known pitfall. Read it before writing a model.
+- [llms-full.txt](https://klaw.kixel.me/llms-full.txt): this file, SKILL.md, the crate docs, and every example in one file
+- [API reference](https://docs.rs/klaw/): rustdoc for each published version
+- [Examples](https://github.com/kixel-ai/klaw/tree/main/examples): runnable models of each mode
+
+## Pick a mode
+
+| What you check | Implement | Run |
+| :--- | :--- | :--- |
+| State that is `Clone + Eq + Hash` and decides all future behavior | `Machine` | `klaw::checker(init).check()` |
+| The same, plus "eventually" under fairness | `Machine` and `Fair` | `klaw::checker(init).live(&[Property::eventually(..)])` |
+| The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).properties(&[Property::recoverable(..)])` |
+| Code that cannot be cloned, compared, or hashed | `History` | `klaw::history(model).max_depth(d).check()` or `.up_to(d)` |
+| Real `Future`s: lost wakeups, stale wakers, cancel safety | `History` holding a `klaw::Tasks` | the same |
+| One fixed schedule, such as a counterexample kept as a test | `Machine` | `klaw::walk(init).run(events)` |
+
+## State machine
+
+```rust
+use klaw::{Disabled, Machine, Step};
+
+// The state needs `Clone + Eq + Hash`, and `Debug` for `unwrap()`, `?`, and printed traces.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Pool {
+    free: u8,
+    held: u8,
+}
+
+// An event needs `Clone + Debug`, and `PartialEq` for `klaw::walk`.
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    Acquire,
+    Release,
+}
+
+impl Machine for Pool {
+    type Event = Event;
+
+    // Required: every event that may be enabled. `step` refuses the rest.
+    fn events(&self, out: &mut Vec<Event>) {
+        out.extend([Event::Acquire, Event::Release]);
+    }
+
+    // Required: refuse with `Err(Disabled)` before touching `cx`, then change `cx.mutate()`.
+    fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+        match event {
+            Event::Acquire if self.free > 0 => {
+                let next = cx.mutate();
+                next.free -= 1;
+                next.held += 1;
+            }
+            Event::Release if self.held > 0 => {
+                let next = cx.mutate();
+                next.free += 1;
+                next.held -= 1;
+            }
+            _ => return Err(Disabled),
+        }
+        Ok(())
+    }
+
+    // Optional: a rule for every reachable state.
+    fn invariant(&self) -> Result<(), &'static str> {
+        if self.free + self.held == 2 { Ok(()) } else { Err("Conserved") }
+    }
+
+    // Optional: a rule for every enabled step.
+    fn transition(&self, _event: &Event, next: &Self) -> Result<(), &'static str> {
+        if self.held.abs_diff(next.held) == 1 { Ok(()) } else { Err("OneAtATime") }
+    }
+
+    // Optional: a rule where no event is enabled. The default is `Err("Deadlock")`.
+    fn quiet(&self) -> Result<(), &'static str> {
+        Err("Deadlock")
+    }
+}
+
+let init = Pool { free: 2, held: 0 };
+let report = klaw::checker(init.clone())
+    .audit()
+    .cover("exhausted", |pool| pool.free == 0)
+    .check()
+    .unwrap();
+assert_eq!(report.stats.distinct, 3);
+assert_eq!(report.witness("exhausted").unwrap().events, [Event::Acquire, Event::Acquire]);
+
+// Keep a counterexample's events as a regression test.
+let mut walk = klaw::walk(init);
+walk.run([Event::Acquire, Event::Release]).unwrap();
+assert_eq!(walk.state().held, 0);
+```
+
+For fairness, implement `Fair` too; [SKILL.md](https://klaw.kixel.me/SKILL.md) has a complete one. It has a `Class: Clone + Debug + Eq + Hash` type and one method that pushes promises, and returns nothing:
+
+```text
+fn fairness(&self, event: &Self::Event, next: &Self, out: &mut Vec<Fairness<Self::Class>>);
+```
+
+## Bounded history, polling real futures
+
+```rust
+use std::cell::{Cell, RefCell};
+use std::future::poll_fn;
+use std::rc::Rc;
+use std::task::{Poll, Waker};
+
+use klaw::{Disabled, History, ReplayCx, TaskStep, Tasks};
+
+/// Production code: a flag one task waits for.
+#[derive(Default)]
+struct Flag {
+    set: Cell<bool>,
+    waker: RefCell<Option<Waker>>,
+}
+
+impl Flag {
+    fn set(&self) {
+        self.set.set(true);
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
+    async fn wait(&self) {
+        poll_fn(|cx| {
+            if self.set.get() {
+                return Poll::Ready(());
+            }
+            *self.waker.borrow_mut() = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+// A history event needs `Clone + Eq + Debug`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Event {
+    Task(TaskStep),
+    Set,
+}
+
+struct Model;
+
+impl History for Model {
+    type Event = Event;
+    // Needs no `Clone`, `Eq`, or `Hash`.
+    type Observation = Tasks<'static>;
+
+    // Required: every event that may extend `history`.
+    fn events(&self, history: &[Event], tasks: &Tasks<'static>, out: &mut Vec<Event>) {
+        out.extend(tasks.ready().map(|id| Event::Task(TaskStep::Poll(id))));
+        if !history.contains(&Event::Set) {
+            out.push(Event::Set);
+        }
+    }
+
+    // Required: rebuild everything from scratch, then apply each event.
+    fn replay(&self, history: &[Event], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
+        let flag = Rc::new(Flag::default());
+        let mut tasks = Tasks::new();
+        let waiting = flag.clone();
+        tasks.spawn(async move { waiting.wait().await });
+        for event in history {
+            match event {
+                Event::Task(step) => tasks.apply(*step)?,
+                Event::Set => flag.set(),
+            }
+        }
+        Ok(tasks)
+    }
+
+    // Optional: a rule for every accepted history. `Set` may still wake a parked task, so ask
+    // for orphans rather than `check_stuck()`.
+    fn invariant(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
+        if tasks.orphaned().is_some() { Err("Orphaned") } else { Ok(()) }
+    }
+
+    // Optional: a rule for a history nothing extends. The default is `Err("Deadlock")`.
+    fn quiet(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
+        tasks.check_settled()
+    }
+}
+
+let report = klaw::history(Model)
+    .max_depth(3)
+    .audit()
+    .cover_quiet("woken", |_, tasks| tasks.all_done())
+    .check()
+    .unwrap();
+assert!(report.stats.quiet > 0);
+assert!(report.witness("woken").is_some());
+```
+
+## Builder rules
+
+Call builders in this order: `checker(init)`, then `.parallel()` or `.threads(n)`, then `.canonical(key)` or `.quotient(key)`, then `.cover*()`, then one of `check`, `find*`, `live`, or `properties`. The bounds, audit, and `.fingerprint()` go anywhere before the last.
+
+| Call | Result |
+| :--- | :--- |
+| `checker(..).parallel()` or `.threads(n)`, then `check`, `find*`, `live`, or `properties` | Works, for a `Send + Sync` machine; goals and key closures must be `Sync`, and keys and `Fair::Class` `Send` |
+| `checker(..).quotient(key)`, then `check`, `find*`, `live`, or `properties` | Works, on any number of threads |
+| `checker(..).canonical(key)`, then `check` or `find*` | Works, on any number of threads |
+| `checker(..).canonical(key)`, then `live` or `properties` | Does not compile (`E0599`), on any number of threads |
+| `.canonical(key)` and `.quotient(key)` together, or either twice | Does not compile (`E0599`) |
+| `.live(..)` on a machine that is not `Fair` | Does not compile (`E0599`) |
+| `.properties(..)` given `eventually`, `settles`, `leads_to`, or `steps_settle` | Does not compile (`E0308`); those need `.live(..)` |
+| `.threads(4)` | Does not compile (`E0308`); pass `NonZeroUsize::new(4).unwrap()` |
+| `history(..)` run without `.max_depth(d)` or `.up_to(d)` | Does not compile (`E0599`) |
+| `history(..)` with `max_states`, `audit_limit`, `live`, `properties`, or `cover_step` | Does not compile (`E0599`); those are for `checker` |
+| `history(..).up_to(d).threads(n)` or `.parallel()`, then `check` | Works, for a `Sync` model with `Send + Sync` events |
+| the same, then `cover*` or `find*` | Does not compile (`E0599`) |
+| `.cover*()`, then `.parallel()` or `.threads(n)`, on `checker` or `history` | Compiles, then **panics**. On `checker`, set the threads first; on `history`, cover on one thread |
+| `.cover*()`, then `find*` | Compiles, then **panics**; end with `check` |
+| `.live(&[])` or `.properties(&[])` | Compiles, then **panics**; use `check` |
+| Two `.cover*()` goals with one name | Compiles, then **panics** |
+| `Err(Disabled)` from `step` after `cx.mutate()`, `cx.replace(..)`, `cx.emit(..)`, or a broken `cx.require(..)` or `cx.rule(..)` | Compiles, then **panics**, with or without `.audit()` |
+
+## Results
+
+- `checker(..)`'s `check`, `live`, and `properties` return `Result<klaw::Report<M>, klaw::Error<klaw::Trace<M>>>`. `history(..)`'s `check` returns `Result<klaw::history::Report<E>, klaw::Error<Vec<E>>>`.
+- `Error` is `Violation`, `Exceeded` (a bound was passed: no verdict), or `Uncovered` (every rule held, but a `.cover*()` goal was never reached). Read a violation with `error.rule()` and `error.violation().unwrap().trace()`.
+- `find*` returns `Ok(Some(witness))`, `Ok(None)` when the goal is unreachable, or `Err(exceeded)`. It checks no rules.

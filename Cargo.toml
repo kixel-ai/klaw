@@ -10,7 +10,18 @@ documentation = "https://docs.rs/klaw"
 repository = "https://github.com/kixel-ai/klaw"
 keywords = ["model-checking", "state-machine", "verification", "tla", "concurrency"]
 categories = ["development-tools::testing", "concurrency"]
-include = ["/CHANGELOG.md", "/Cargo.toml", "/LICENSE-APACHE", "/LICENSE-MIT", "/README.md", "/examples", "/skills/klaw/SKILL.md", "/src", "/tests"]
+include = [
+    "/CHANGELOG.md",
+    "/Cargo.toml",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/README.md",
+    "/examples",
+    "/llms.txt",
+    "/skills/klaw/SKILL.md",
+    "/src",
+    "/tests",
+]
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]

@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://klaw.kixel.me/sitemap.xml

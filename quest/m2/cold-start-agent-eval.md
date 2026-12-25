@@ -37,7 +37,3 @@ Settled design choices:
 - Run `just ci` (`lint`, `clippy`, `test`, `site`, `quest-check`).
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Ship CI-verified llms.txt, raw SKILL.md, and close cold-start agent pitfalls](/quest/m1/llms-txt-and-agent-docs.md) - eval supplies `llms.txt` and `skills/klaw/SKILL.md` as the agent's sole documentation

@@ -4,7 +4,7 @@
 
 Make the first 30 seconds of `README.md` and `docs.rs/klaw/` immediately prove what `klaw` does, show a runnable Rust model with its shortest counterexample output, position `klaw` honestly against `stateright`, `TLC`/`TLA+`/`Quint`, `proptest`, `loom`/`shuttle`/`turmoil`, and `kani`, and eliminate broken relative links across repo docs.
 
-Non-goals: re-running head-to-head benchmarks or regenerating charts (owned by `/quest/m1/benchmark-refresh-v07.md`); authoring `llms.txt` or `SKILL.md` gotcha docs (owned by `/quest/m1/llms-txt-and-agent-docs.md`).
+Non-goals: re-running head-to-head benchmarks or regenerating charts (owned by `/quest/m1/benchmark-refresh-v07.md`); authoring `llms.txt` or `SKILL.md` gotcha docs (already shipped).
 
 ## Plan
 
@@ -39,5 +39,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Ship CI-verified llms.txt, raw SKILL.md, and close cold-start agent pitfalls](/quest/m1/llms-txt-and-agent-docs.md) - adds `#[cfg(doctest)]` verification of `README.md` snippets
 - [Refresh 0.7.0 head-to-head benchmarks and embed charts](/quest/m1/benchmark-refresh-v07.md) - updates the benchmark numbers and charts shown in `README.md`

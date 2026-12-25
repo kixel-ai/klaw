@@ -186,6 +186,17 @@ mod step;
 pub mod tasks;
 mod walk;
 
+/// The Markdown agents read, whose Rust blocks `cargo test --doc` runs against this version.
+#[cfg(doctest)]
+mod docs {
+	#[doc = include_str!("../README.md")]
+	mod readme {}
+	#[doc = include_str!("../skills/klaw/SKILL.md")]
+	mod skill {}
+	#[doc = include_str!("../llms.txt")]
+	mod llms {}
+}
+
 pub use coverage::{Reached, Report, Uncovered, Witness};
 pub use history::{Histories, History, ReplayCx, history};
 pub use liveness::{Fair, Fairness, Graph, Liveness, Property};
