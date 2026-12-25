@@ -75,8 +75,8 @@ impl Machine for Ring {
 impl Fair for Ring {
 	type Class = ();
 
-	fn fairness(&self, _: &Move) -> Fairness {
-		Fairness::Unfair
+	fn fairness(&self, _: &Move, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Unfair);
 	}
 }
 
@@ -488,8 +488,8 @@ impl Machine for Noted {
 impl Fair for Noted {
 	type Class = ();
 
-	fn fairness(&self, _: &usize) -> Fairness {
-		Fairness::Unfair
+	fn fairness(&self, _: &usize, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Unfair);
 	}
 }
 

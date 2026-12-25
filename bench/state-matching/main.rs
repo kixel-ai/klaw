@@ -15,9 +15,9 @@ use send_credit::world::{Action, World, configs};
 impl<const S: usize, const G: usize> Fair for Legacy<World<S, G>> {
 	type Class = ();
 
-	fn fairness(&self, _: &Action) -> Fairness {
+	fn fairness(&self, _: &Action, _: &Self, out: &mut Vec<Fairness>) {
 		// SendCredit.tla promises WF_vars(System), one class for the whole disjunction.
-		Fairness::Weak(())
+		out.push(Fairness::Weak(()));
 	}
 }
 

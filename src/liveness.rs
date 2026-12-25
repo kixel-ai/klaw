@@ -64,16 +64,88 @@ pub trait Fair: Machine {
 	/// Names the class of events one promise covers, such as every step of one stream.
 	type Class: Clone + fmt::Debug + Eq + Hash;
 
-	/// The promise covering `event` offered in `self`. A class is enabled where one of its
-	/// events steps to another state, and taken by such a step. One class must keep one
-	/// strength in every state, or [`live`](Checker::live) panics.
-	fn fairness(&self, event: &Self::Event) -> Fairness<Self::Class>;
+	/// Push onto `out`, which starts empty, each promise covering the step from `self` by `event`
+	/// into `next`, or nothing if none does.
+	///
+	/// A class is TLA+'s action: the steps promised under it. It is enabled where one of them
+	/// leaves for another state, and taken by such a step; no other step is asked about. One class
+	/// must keep one strength in every state, or [`live`](Checker::live) panics. Promising it
+	/// twice for one step says no more than once.
+	///
+	/// Actions may overlap, so promise a step under every formula that covers it. In
+	/// `WF_vars(Next) /\ SF_vars(Deliver)` a delivery is a step of both. Promising it `Deliver`
+	/// alone would leave `Next` owed while deliveries keep coming, which rules out behaviors the
+	/// formula allows, and so may pass a broken property.
+	///
+	/// An action may also depend on where its step leads, as a send does that the link may drop:
+	///
+	/// ```
+	/// use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
+	///
+	/// /// A link that delivers or drops each message, until the receiver has one.
+	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// struct Link {
+	///     drops: u8,
+	///     delivered: bool,
+	/// }
+	///
+	/// #[derive(Clone, Debug)]
+	/// enum Event {
+	///     Send { lost: bool },
+	/// }
+	///
+	/// impl Machine for Link {
+	///     type Event = Event;
+	///
+	///     fn events(&self, out: &mut Vec<Event>) {
+	///         out.extend([Event::Send { lost: false }, Event::Send { lost: true }]);
+	///     }
+	///
+	///     fn step(&self, Event::Send { lost }: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	///         if self.delivered {
+	///             return Err(Disabled);
+	///         }
+	///         let next = cx.mutate();
+	///         next.delivered = !lost;
+	///         // Count drops around a ring, so that they may go on forever.
+	///         next.drops = (self.drops + u8::from(lost)) % 2;
+	///         Ok(())
+	///     }
+	///
+	///     fn quiet(&self) -> Result<(), &'static str> {
+	///         Ok(())
+	///     }
+	/// }
+	///
+	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// enum Class {
+	///     Next,
+	///     Deliver,
+	/// }
+	///
+	/// impl Fair for Link {
+	///     type Class = Class;
+	///
+	///     /// `WF_vars(Next) /\ SF_vars(Deliver)`
+	///     fn fairness(&self, _: &Event, next: &Self, out: &mut Vec<Fairness<Class>>) {
+	///         out.push(Fairness::Weak(Class::Next));
+	///         if next.delivered {
+	///             out.push(Fairness::Strong(Class::Deliver));
+	///         }
+	///     }
+	/// }
+	///
+	/// let link = Link { drops: 0, delivered: false };
+	/// let delivers = Property::eventually("Delivers", |l: &Link| l.delivered);
+	/// klaw::checker(link).live(&[delivers]).unwrap();
+	/// ```
+	fn fairness(&self, event: &Self::Event, next: &Self, out: &mut Vec<Fairness<Self::Class>>);
 }
 
-/// What the environment promises an event, with the class `C` a promise covers.
+/// What the environment promises of a step, with the class `C` a promise covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fairness<C = ()> {
-	/// Nothing: the event may never be taken, however often it is enabled.
+	/// Nothing, as if not pushed: the step may never be taken, however often it is enabled.
 	Unfair,
 	/// `WF`: a class enabled in every state from some point on is taken infinitely often.
 	Weak(C),
@@ -105,16 +177,16 @@ pub struct Graph;
 pub(crate) trait Scope<M: Machine> {
 	type Class: Clone + fmt::Debug + Eq + Hash;
 
-	/// The class `event` offered in `state` is promised under, if any, and whether strongly.
-	fn promise(state: &M, event: &M::Event) -> Option<(Self::Class, bool)>;
+	/// Push each promise covering the step of `state` by `event` into `next`, another state.
+	fn promise(state: &M, event: &M::Event, next: &M, out: &mut Vec<Fairness<Self::Class>>);
 }
 
 impl<M: Fair> Scope<M> for Liveness {
 	type Class = M::Class;
 
 	#[inline]
-	fn promise(state: &M, event: &M::Event) -> Option<(M::Class, bool)> {
-		state.fairness(event).promise()
+	fn promise(state: &M, event: &M::Event, next: &M, out: &mut Vec<Fairness<M::Class>>) {
+		state.fairness(event, next, out);
 	}
 }
 
@@ -122,9 +194,7 @@ impl<M: Machine> Scope<M> for Graph {
 	type Class = Infallible;
 
 	#[inline]
-	fn promise(_: &M, _: &M::Event) -> Option<(Infallible, bool)> {
-		None
-	}
+	fn promise(_: &M, _: &M::Event, _: &M, _: &mut Vec<Fairness<Infallible>>) {}
 }
 
 type Predicate<'a, M> = Box<dyn Fn(&M) -> bool + Sync + 'a>;
@@ -170,8 +240,8 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + Sync + 'a>;
 /// # }
 /// # impl Fair for Counter {
 /// #     type Class = ();
-/// #     fn fairness(&self, (): &()) -> Fairness {
-/// #         Fairness::Weak(())
+/// #     fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness>) {
+/// #         out.push(Fairness::Weak(()));
 /// #     }
 /// # }
 /// let last = vec![3];
@@ -558,7 +628,7 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// state's way in, so replaying a witness searches nothing.
 	///
 	/// It keeps the state graph, which a safety check does not: a step costs 4 bytes and the
-	/// few bits naming its class, and a state about 20 bytes more than in
+	/// few bits naming its classes, and a state about 20 bytes more than in
 	/// [`check`](Checker::check). Like a [`check`](Checker::check) that stops, a broken property
 	/// under [`fingerprint`](Checker::fingerprint) takes a second search to replay.
 	///
@@ -618,14 +688,14 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// impl Fair for Link {
 	///     type Class = Class;
 	///
-	///     fn fairness(&self, event: &Event) -> Fairness<Class> {
-	///         match event {
+	///     fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<Class>>) {
+	///         out.push(match event {
 	///             Event::Send => Fairness::Weak(Class::Send),
 	///             Event::Ack if self.strong => Fairness::Strong(Class::Ack),
 	///             Event::Ack => Fairness::Weak(Class::Ack),
 	///             // The link promises nothing about drops.
 	///             Event::Drop => Fairness::Unfair,
-	///         }
+	///         });
 	///     }
 	/// }
 	///
@@ -933,7 +1003,7 @@ fn broken<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 					.into_iter()
 					.map(|e| Hop {
 						to: graph.to(e),
-						class: graph.class(e),
+						classes: graph.classes(e).collect(),
 						holds: (query == Query::Lasso(Form::StepsSettle)).then(|| graph.holds(i, e)),
 					})
 					.collect()
@@ -975,6 +1045,9 @@ struct Recorder<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> {
 	index: Index<K::Key, K::Tag>,
 	graph: StateGraph,
 	classes: Classes<F::Class>,
+	/// The last step's promises, then the classes they name, kept to reuse.
+	promised: Vec<Fairness<F::Class>>,
+	taken: Vec<usize>,
 }
 
 /// Each class's index into `StateGraph::strong`.
@@ -1035,6 +1108,8 @@ impl<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> Recorder<'p, M, F, Q, K> {
 			index: Index::new(),
 			graph: StateGraph::new(properties.len()),
 			classes: Classes::new(),
+			promised: Vec::new(),
+			taken: Vec::new(),
 		}
 	}
 
@@ -1087,8 +1162,16 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 	}
 
 	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: u32) {
-		let class = F::promise(state, event).map(|(class, strong)| self.class(class, strong));
-		self.graph.edge(to, class);
+		F::promise(state, event, next, &mut self.promised);
+		self.taken.clear();
+		let mut promised = std::mem::take(&mut self.promised);
+		for (class, strong) in promised.drain(..).filter_map(Fairness::promise) {
+			let class = self.class(class, strong);
+			self.taken.push(class);
+		}
+		self.promised = promised;
+		canonical(&mut self.taken);
+		self.graph.edge(to, &self.taken);
 		for (property, steps) in self.properties.iter().zip(&mut self.graph.steps) {
 			if let Some(holds) = property.holds(state, next) {
 				steps.push(u32::from(holds));
@@ -1097,11 +1180,20 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 	}
 }
 
-/// A recorded step to replay: the state it reaches, the class it takes, if fair, and what the
-/// property's step predicate, if it has one, says of it.
+/// Order the classes one step takes, each once.
+#[inline]
+fn canonical(classes: &mut Vec<usize>) {
+	if classes.len() > 1 {
+		classes.sort_unstable();
+		classes.dedup();
+	}
+}
+
+/// A recorded step to replay: the state it reaches, the classes it takes, ascending, and what
+/// the property's step predicate, if it has one, says of it.
 struct Hop {
 	to: u32,
-	class: Option<usize>,
+	classes: Vec<usize>,
 	holds: Option<bool>,
 }
 
@@ -1123,7 +1215,7 @@ impl Replay {
 	}
 
 	/// Replay from `init`, finding each hop's event by stepping into another state that `is` its
-	/// own, with its class and step predicate, so the violation holds the events alone and
+	/// own, with its classes and step predicate, so the violation holds the events alone and
 	/// replays without the graph. `known` numbers a class the search saw, given whether it is
 	/// strong.
 	fn run<M: Machine, F: Scope<M>>(
@@ -1141,6 +1233,8 @@ impl Replay {
 		);
 		let mut offered = Vec::new();
 		let mut spare = None;
+		let mut promised = Vec::new();
+		let mut classes = Vec::new();
 		let mut hop = |state: &mut M, hop: Hop| {
 			offered.clear();
 			state.events(&mut offered);
@@ -1152,14 +1246,17 @@ impl Replay {
 				if *next == *state || !is(next, hop.to) {
 					continue;
 				}
-				let class = F::promise(state, &event).map(|(class, strong)| {
+				F::promise(state, &event, next, &mut promised);
+				classes.clear();
+				classes.extend(promised.drain(..).filter_map(Fairness::promise).map(|(class, strong)| {
 					known(&class, strong).unwrap_or_else(|| {
 						panic!(
 							"a replayed step by {event:?} takes class {class:?}, which the search never saw: `fairness` is not deterministic"
 						)
 					})
-				});
-				if class == hop.class && property.holds(state, next) == hop.holds {
+				}));
+				canonical(&mut classes);
+				if classes == hop.classes && property.holds(state, next) == hop.holds {
 					*state = spare.take().expect("stepped");
 					return event;
 				}

@@ -83,8 +83,8 @@ impl Machine for Count {
 impl Fair for Count {
 	type Class = ();
 
-	fn fairness(&self, _: &bool) -> Fairness {
-		Fairness::Unfair
+	fn fairness(&self, _: &bool, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Unfair);
 	}
 }
 

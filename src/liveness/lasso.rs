@@ -354,7 +354,7 @@ impl Search<'_> {
 		let mut enabled = vec![false; graph.strong.len()];
 		for &s in &members {
 			for e in graph.out(s) {
-				if let Some(c) = graph.class(e) {
+				for c in graph.classes(e) {
 					enabled[c] = true;
 					taken[c] |= inside(graph.to(e));
 				}
@@ -379,7 +379,7 @@ impl Search<'_> {
 			Visit::Takes(_) => false,
 		};
 		let at_edge = |e: usize, v: Visit| match v {
-			Visit::Takes(c) => graph.class(e) == Some(c),
+			Visit::Takes(c) => graph.takes(e, c),
 			Visit::Needed => matches!(need, Need::Edge) && !self.keeps(e),
 			Visit::Disables(_) => false,
 		};

@@ -57,8 +57,8 @@ struct Behavior {
 /// What a liveness search reads of a step into another state.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Observed {
-	/// The class it takes, if fair, numbered as first seen, since `Debug` need not tell two apart.
-	class: Option<(usize, String)>,
+	/// The classes it takes, ascending, numbered as first seen, since `Debug` need not tell two apart.
+	classes: Vec<(usize, String)>,
 	/// What each property's step predicate, if it has one, says of it.
 	holds: Vec<Option<bool>>,
 }
@@ -122,10 +122,22 @@ impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
 		if guard("`invariant`", there, None, || next.invariant()).is_err() {
 			return None;
 		}
-		let fairness = || guard("`fairness`", here, Some(event), || F::promise(state, event));
+		let fairness = || -> Vec<(F::Class, bool)> {
+			let mut out = Vec::new();
+			guard("`fairness`", here, Some(event), || {
+				F::promise(state, event, next, &mut out);
+			});
+			out.into_iter().filter_map(Fairness::promise).collect()
+		};
 		let first = fairness();
-		assert_eq!(first, fairness(), "fairness for {event:?} after {}", here());
-		let class = first.map(|(class, strong)| {
+		// Neither their order nor a repeat says anything more.
+		assert_eq!(
+			HashSet::<_>::from_iter(first.clone()),
+			HashSet::from_iter(fairness()),
+			"fairness for {event:?} after {}",
+			here()
+		);
+		let number = |(class, strong)| {
 			let name = format!("{class:?}");
 			let number = self.classes.len();
 			let (number, prior, at) = self.classes.entry(class).or_insert_with(|| (number, strong, there()));
@@ -135,7 +147,10 @@ impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
 				there()
 			);
 			(*number, name)
-		});
+		};
+		let mut classes: Vec<_> = first.into_iter().map(number).collect();
+		classes.sort_unstable();
+		classes.dedup();
 		let holds = |property: &Property<'_, M, F>| {
 			let what = format!("property {:?}", property.name);
 			let holds = || guard(&what, here, Some(event), || property.holds(state, next));
@@ -144,7 +159,7 @@ impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
 			first
 		};
 		let holds = self.properties.iter().map(holds).collect();
-		Some(Observed { class, holds })
+		Some(Observed { classes, holds })
 	}
 }
 

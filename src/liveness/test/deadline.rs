@@ -137,7 +137,7 @@ fn matches_every_path_on_every_small_graph(shard: usize) {
 			}
 			let steps: Vec<WalkStep> = (0..nodes * nodes)
 				.filter(|&e| has(edges, e))
-				.map(|e| (e / nodes, e % nodes, N))
+				.map(|e| (e / nodes, e % nodes, N.into()))
 				.collect();
 			let init = walk(nodes, &steps);
 			// A stutter changes no path, so paths are listed only of graphs without.
@@ -174,7 +174,7 @@ fn steps(next: &mut impl FnMut(u64) -> u64, nodes: u8, most: u64) -> Vec<WalkSte
 	(0..next(most))
 		.map(|_| {
 			let class = [N, W, Promise::Strong(1)][next(3) as usize];
-			(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, class)
+			(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, class.into())
 		})
 		.collect()
 }

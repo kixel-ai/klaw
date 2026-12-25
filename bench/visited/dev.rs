@@ -35,8 +35,8 @@ impl<const TAG: usize> Machine for Grid<TAG> {
 impl<const TAG: usize> Fair for Grid<TAG> {
 	type Class = ();
 
-	fn fairness(&self, _: &usize) -> Fairness {
-		Fairness::Weak(())
+	fn fairness(&self, _: &usize, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
 	}
 }
 

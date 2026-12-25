@@ -29,10 +29,6 @@ Settled design choices:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Support overlapping and next-state fairness in Fair::fairness](/quest/m1/v0.7/overlapping-fairness.md) - allows one step to push multiple fairness classes and read `next`
-
 ## Closes
 
 - [#110](https://github.com/kixel-ai/klaw/issues/110)

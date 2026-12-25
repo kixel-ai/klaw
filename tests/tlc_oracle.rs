@@ -125,12 +125,12 @@ impl Machine for At<'_> {
 impl Fair for At<'_> {
 	type Class = usize;
 
-	fn fairness(&self, event: &usize) -> Fairness<usize> {
-		match self.graph.edges[*event].class {
+	fn fairness(&self, event: &usize, _: &Self, out: &mut Vec<Fairness<usize>>) {
+		out.push(match self.graph.edges[*event].class {
 			None => Fairness::Unfair,
 			Some(class) if self.graph.strong[class] => Fairness::Strong(class),
 			Some(class) => Fairness::Weak(class),
-		}
+		});
 	}
 }
 

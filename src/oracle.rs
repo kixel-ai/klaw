@@ -243,8 +243,8 @@ impl Machine for Walk {
 impl Fair for Walk {
 	type Class = ();
 
-	fn fairness(&self, _: &usize) -> Fairness {
-		Fairness::Unfair
+	fn fairness(&self, _: &usize, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Unfair);
 	}
 }
 

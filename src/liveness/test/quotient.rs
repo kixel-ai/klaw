@@ -30,18 +30,17 @@ fn spread(mask: u64, nodes: u8, key: &[u8; 8]) -> u64 {
 		.fold(0, |set, s| set | 1 << s)
 }
 
-fn promise(next: &mut impl FnMut(u64) -> u64) -> Promise {
-	match next(5) {
-		0 | 1 => Promise::Unfair,
-		2 => Promise::Weak(next(2) as u16),
-		3 => Promise::Strong(2 + next(2) as u16),
+fn promises(next: &mut impl FnMut(u64) -> u64) -> Promises {
+	Promises::random(next, |next| match next(3) {
+		0 => Promise::Weak(next(2) as u16),
+		1 => Promise::Strong(2 + next(2) as u16),
 		_ => Promise::Weak(9),
-	}
+	})
 }
 
 /// A step of the smaller graph, whose copies lead from copy `i` to copy `i + shift`, and whether
 /// the step predicate fails on them.
-type Edge = (u8, u8, u8, Promise, bool);
+type Edge = (u8, u8, u8, Promises, bool);
 
 /// `copies` copies of each of `nodes` nodes, every one alike: renumbering the copies by any shift
 /// maps the graph to itself. So each copy has a fair cycle through it where any has, and the
@@ -78,12 +77,15 @@ fn edges(next: &mut impl FnMut(u64) -> u64, nodes: u8, copies: u8) -> Vec<Edge> 
 				next(u64::from(nodes)) as u8,
 				next(u64::from(nodes)) as u8,
 				next(u64::from(copies)) as u8,
-				promise(next),
+				promises(next),
 				next(3) == 0,
 			)
 		})
 		.collect()
 }
+
+/// The key a step leads to, the classes it takes, and whether the step predicate fails on it.
+type Shape = (u8, Vec<(u16, bool)>, bool);
 
 impl Copies {
 	fn checker(&self) -> Checker<'static, Walk, crate::Full, Quotient<impl Fn(&Walk) -> u8 + use<>>> {
@@ -103,9 +105,9 @@ impl Copies {
 	}
 
 	/// What a quotient must preserve of a step, or `None` of a stutter.
-	fn shape(&self, &(from, to, class): &WalkStep) -> Option<(u8, Promise, bool)> {
+	fn shape(&self, &(from, to, promises): &WalkStep) -> Option<Shape> {
 		let bad = matches!(self.prop, Prop::StepsSettle(bad) if has(bad, from * 8 + to));
-		(from != to).then(|| (self.key(to), class, bad))
+		(from != to).then(|| (self.key(to), promises.classes(), bad))
 	}
 
 	/// Repeat the cycle, by the steps each lap that match the first's, until it returns to a
@@ -285,7 +287,7 @@ fn audits_accept_exactly_the_sound_quotients() {
 			let step = next(steps.len() as u64) as usize;
 			match next(8) {
 				0 => steps[step].1 = node(&mut next),
-				1 => steps[step].2 = promise(&mut next),
+				1 => steps[step].2 = promises(&mut next),
 				2 => drop(steps.remove(step)),
 				3 => {
 					let flip = 1 << node(&mut next);
@@ -460,7 +462,11 @@ fn coverage_and_bounds_count_keys() {
 	let ring = lift(
 		3,
 		2,
-		&[(0, 1, 0, W, false), (1, 2, 1, W, false), (2, 0, 1, W, false)],
+		&[
+			(0, 1, 0, W.into(), false),
+			(1, 2, 1, W.into(), false),
+			(2, 0, 1, W.into(), false),
+		],
 		Prop::Eventually(4),
 	);
 	let live = |states| {

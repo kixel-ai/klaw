@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 
-use super::graph::{self, StateGraph};
+use super::graph::{self, Sets, StateGraph};
 use super::store::{Chunks, Offsets, Packed};
 
 /// What one thread wrote.
@@ -18,6 +18,45 @@ pub(super) struct Page {
 	pub(super) runs: Vec<Run>,
 	/// The number the threads share for each of its classes.
 	pub(super) classes: Vec<usize>,
+	/// The [`order`](crate::parallel::record::order) of the first step given each label of `graph`,
+	/// counted from one, or `None` for one no step was.
+	pub(super) firsts: Vec<Option<u64>>,
+}
+
+/// How one thread numbers the classes the threads share.
+pub(super) struct Ranks {
+	/// The rank of each, by the number they share.
+	pub(super) of: Vec<usize>,
+	/// By rank, whether each is strong.
+	pub(super) strong: Vec<bool>,
+	/// By rank, the order of the first step to take each, which ascends.
+	pub(super) firsts: Vec<u64>,
+}
+
+/// The sets of classes one thread labels, and its label for each label of each page. Each page's
+/// labels are given again in the order of the first step given each, so just as one thread does.
+fn relabel(pages: &[Page], ranks: &Ranks) -> (Sets, Vec<Vec<u32>>) {
+	let mut labels: Vec<_> = pages.iter().map(|page| vec![0; page.firsts.len() + 1]).collect();
+	let mut firsts: Vec<_> = (pages.iter().enumerate())
+		.flat_map(|(page, Page { firsts, .. })| {
+			(firsts.iter().zip(1..)).filter_map(move |(first, label)| Some(((*first)?, page, label)))
+		})
+		.collect();
+	firsts.sort_unstable();
+	let mut sets = Sets::new();
+	let mut classes = Vec::new();
+	for (first, page, label) in firsts {
+		let Page {
+			graph, classes: shared, ..
+		} = &pages[page];
+		classes.clear();
+		classes.extend(graph.sets.classes(label).map(|class| ranks.of[shared[class]]));
+		classes.sort_unstable();
+		// Those one thread knows by then, this step's included.
+		let met = ranks.firsts.partition_point(|&met| met <= first);
+		labels[page][label as usize] = sets.label(&classes, met);
+	}
+	(sets, labels)
 }
 
 /// Consecutive states.
@@ -62,8 +101,7 @@ fn over(spans: &[Span], by: fn(&At) -> usize, range: Range<usize>) -> impl Itera
 }
 
 /// The graph of every state in `pages`, on up to `threads` threads. State `i` was found as number
-/// `numbers[i]`, all below `minted`, and class `c` of those the threads share is `ranks[c]`, which
-/// is strong if `strong` says so.
+/// `numbers[i]`, all below `minted`, and the classes are numbered by `ranks`.
 ///
 /// # Panics
 ///
@@ -72,8 +110,7 @@ pub(super) fn gather(
 	mut pages: Vec<Page>,
 	numbers: &Chunks<u32>,
 	minted: u64,
-	ranks: &[usize],
-	strong: Vec<bool>,
+	ranks: Ranks,
 	threads: usize,
 ) -> StateGraph {
 	let states = numbers.len();
@@ -161,16 +198,10 @@ pub(super) fn gather(
 	let as_is = |_: usize, value: u32| value;
 	let most = |parts: &[Packed]| parts.iter().map(Packed::most).max().unwrap_or(0);
 
-	let parts = take(&mut pages, |graph| std::mem::replace(&mut graph.classes, Packed::new()));
-	let classes = packed(
-		parts,
-		edges_of,
-		strong.len() as u32,
-		&|page, class| match class.checked_sub(1) {
-			None => 0,
-			Some(class) => ranks[pages[page].classes[class as usize]] as u32 + 1,
-		},
-	);
+	let (sets, relabeled) = relabel(&pages, &ranks);
+	let bound = relabeled.iter().flatten().copied().max().unwrap_or(0);
+	let parts = take(&mut pages, |graph| std::mem::replace(&mut graph.labels, Packed::new()));
+	let labels = packed(parts, edges_of, bound, &|page, label| relabeled[page][label as usize]);
 	let (mut marks, mut steps) = (Vec::new(), Vec::new());
 	for property in 0..pages[0].graph.marks.len() {
 		let parts = take(&mut pages, |graph| {
@@ -187,8 +218,9 @@ pub(super) fn gather(
 	StateGraph {
 		offsets,
 		to,
-		classes,
-		strong,
+		labels,
+		sets,
+		strong: ranks.strong,
 		marks,
 		steps,
 	}

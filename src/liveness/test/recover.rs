@@ -105,7 +105,7 @@ fn matches_all_pairs_on_every_small_graph() {
 		for edges in 0..1u64 << (nodes * nodes) {
 			let steps: Vec<WalkStep> = (0..nodes * nodes)
 				.filter(|&e| has(edges, e))
-				.map(|e| (e / nodes, e % nodes, N))
+				.map(|e| (e / nodes, e % nodes, N.into()))
 				.collect();
 			let init = walk(nodes, &steps);
 			let paths = all_pairs(&init.spec);
@@ -142,7 +142,7 @@ pub(super) fn steps(next: &mut impl FnMut(u64) -> u64, nodes: u8, most: u64) -> 
 	(0..next(most))
 		.map(|_| {
 			let class = [N, W, Promise::Strong(1)][next(3) as usize];
-			(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, class)
+			(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, class.into())
 		})
 		.collect()
 }

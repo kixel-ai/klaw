@@ -100,7 +100,7 @@ impl Split<'_> {
 	/// Settle a component of one state that no step leads back into, so it is fair where it
 	/// enables no class.
 	fn alone(&mut self, state: u32) {
-		let fair = self.graph.out(state).all(|e| self.graph.class(e).is_none());
+		let fair = self.graph.out(state).all(|e| !self.graph.has_classes(e));
 		self.groups[state as usize] = fair.then(|| self.fresh());
 	}
 
@@ -133,7 +133,7 @@ impl Split<'_> {
 				let starved = &self.tally.starved;
 				let mut rest = Vec::new();
 				for &s in component {
-					if graph.out(s).any(|e| graph.class(e).is_some_and(|c| starved[c])) {
+					if graph.out(s).any(|e| graph.classes(e).any(|c| starved[c])) {
 						self.groups[s as usize] = None;
 					} else {
 						rest.push(s);
@@ -186,18 +186,17 @@ impl Tally {
 		for &s in component {
 			let state = Some(Id::new(s));
 			for e in graph.out(s) {
-				let Some(c) = graph.class(e) else {
-					continue;
-				};
-				if self.last[c].is_none() {
-					self.touched.push(c);
-				}
-				if self.last[c] != state {
-					self.last[c] = state;
-					self.enabled[c] += 1;
-				}
-				if !self.taken[c] {
-					self.taken[c] = groups[graph.to(e) as usize] == Some(group);
+				for c in graph.classes(e) {
+					if self.last[c].is_none() {
+						self.touched.push(c);
+					}
+					if self.last[c] != state {
+						self.last[c] = state;
+						self.enabled[c] += 1;
+					}
+					if !self.taken[c] {
+						self.taken[c] = groups[graph.to(e) as usize] == Some(group);
+					}
 				}
 			}
 		}

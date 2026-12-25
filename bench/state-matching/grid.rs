@@ -44,8 +44,8 @@ impl<const X: u16, const Y: u16, const Z: u16> Machine for Grid<X, Y, Z> {
 impl<const X: u16, const Y: u16, const Z: u16> Fair for Grid<X, Y, Z> {
 	type Class = ();
 
-	fn fairness(&self, _: &usize) -> Fairness {
-		Fairness::Weak(())
+	fn fairness(&self, _: &usize, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
 	}
 }
 

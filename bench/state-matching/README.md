@@ -301,8 +301,8 @@ and run Tarjan's algorithm over the whole graph for every property. Now:
 - The tables are freed before the analysis. A broken property in 128-bit mode searches again to
   recall the fingerprints its lasso passes, checking a digest of every one visited; exact mode
   keeps the states instead.
-- An edge takes 4 bytes, plus only the bits its fairness class needs, and none where every edge
-  has the same one. Predicate results are packed alike.
+- An edge takes 4 bytes, plus only the bits naming its fairness classes, and none where every edge
+  has the same ones. Predicate results are packed alike.
 - States on no cycle are peeled off in linear time before Tarjan's algorithm runs, and properties
   that hold over the whole graph share one set of fair components.
 
@@ -371,7 +371,12 @@ Peak memory is up to 2 times one thread's on four groups and 4.7 on the smallest
 each of 64 threads' first chunks weigh more. The threads hold a level's new states twice, once in the
 order found and once in the order placed, and each keeps its steps until every state is found.
 
-The same change halves what the search holds of a new state, whose unused key it no longer keeps
+Since then `Fair::fairness` reads the state a step leads to, so the threads take each step again to
+ask it, once that state is known to keep the invariant and the bounds. Against klaw at `d562361`, by
+the medians of 5 alternating runs in 128-bit mode, that costs the alternating bit 28% on one thread,
+16% on 8, and 7% on 32, and SendCreditStreams 18%, 14%, and 11%, with peak memory within 3%.
+
+The threaded search also halves what is held of a new state, whose unused key it no longer keeps
 beside it. An `exhaust` peaked 16 to 28% lower than on klaw at `92040e2`, on 16 and 64 threads of the
 alternating bit and four groups in 128-bit mode, and took 5 to 18% less time. `check` and one-thread
 `live` did not slow.

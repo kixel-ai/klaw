@@ -21,10 +21,13 @@ struct Maze {
 	spec: Arc<Spec>,
 }
 
+/// Where an event leads, or `None` if refused, and the promises covering it.
+type Edge = (Option<u32>, Vec<Fairness<u32>>);
+
 #[derive(Debug)]
 struct Spec {
-	/// Where each node's events lead, or `None` for one refused, and what each is promised.
-	edges: Vec<Vec<(Option<u32>, Fairness<u32>)>>,
+	/// Each node's events.
+	edges: Vec<Vec<Edge>>,
 	/// What breaks or panics, and at which node.
 	faults: Vec<(Fault, u32)>,
 }
@@ -36,6 +39,8 @@ enum Fault {
 	Quiet,
 	/// Promises a class met elsewhere the other strength.
 	Strength,
+	/// Promises a class both strengths by one step.
+	Both,
 	/// A panic in each callback.
 	InInvariant,
 	InEvents,
@@ -48,11 +53,12 @@ enum Fault {
 	InGoal,
 }
 
-const FAULTS: [Fault; 12] = [
+const FAULTS: [Fault; 13] = [
 	Fault::Invariant,
 	Fault::Transition,
 	Fault::Quiet,
 	Fault::Strength,
+	Fault::Both,
 	Fault::InInvariant,
 	Fault::InEvents,
 	Fault::InStep,
@@ -133,28 +139,51 @@ impl Machine for Maze {
 impl Fair for Maze {
 	type Class = u32;
 
-	fn fairness(&self, event: &usize) -> Fairness<u32> {
+	fn fairness(&self, event: &usize, next: &Self, out: &mut Vec<Fairness<u32>>) {
 		self.panics(Fault::InFairness);
-		match self.spec.edges[self.at as usize][*event].1 {
-			Fairness::Weak(class) if self.has(Fault::Strength) => Fairness::Strong(class),
-			promise => promise,
+		let (to, promises) = &self.spec.edges[self.at as usize][*event];
+		assert_eq!((next.from, Some(next.at)), (self.at, *to), "asked about another step");
+		assert!(out.is_empty(), "asked with promises left");
+		for &promise in promises {
+			out.push(match promise {
+				Fairness::Weak(class) if self.has(Fault::Strength) => Fairness::Strong(class),
+				promise => promise,
+			});
+			if let Fairness::Weak(class) = promise
+				&& self.has(Fault::Both)
+			{
+				out.push(Fairness::Strong(class));
+			}
 		}
 	}
 }
 
-/// `faults` of the first `kinds` kinds, anywhere but at the start.
-fn maze(next: &mut impl FnMut(u64) -> u64, nodes: u64, degree: u64, classes: u64, faults: Vec<Fault>) -> Maze {
+/// How few steps take several classes, at times so few that some thread's part has none.
+const OVERLAPS: [u64; 4] = [0, 0, 3, 40];
+
+/// `faults`, each at any node. One step in `overlaps`, or none if zero, takes
+/// several classes, in any order and with repeats.
+fn maze(
+	next: &mut impl FnMut(u64) -> u64,
+	nodes: u64,
+	degree: u64,
+	classes: u64,
+	overlaps: u64,
+	faults: Vec<Fault>,
+) -> Maze {
 	let edges = (0..nodes)
 		.map(|_| {
 			(0..next(degree + 1))
 				.map(|_| {
-					let class = next(classes + 1) as u32;
-					let promise = match class {
-						0 => Fairness::Unfair,
-						class if class % 3 == 0 => Fairness::Strong(class),
-						class => Fairness::Weak(class),
-					};
-					((next(6) > 0).then(|| next(nodes) as u32), promise)
+					let count = if overlaps > 0 && next(overlaps) == 0 { 4 } else { 1 };
+					let promises = (0..count)
+						.map(|_| match next(classes + 1) as u32 {
+							0 => Fairness::Unfair,
+							class if class % 3 == 0 => Fairness::Strong(class),
+							class => Fairness::Weak(class),
+						})
+						.collect();
+					((next(6) > 0).then(|| next(nodes) as u32), promises)
 				})
 				.collect()
 		})
@@ -273,7 +302,8 @@ fn every_end_is_one_threads() {
 		let faults = (0..next(3) * next(3)).map(|_| FAULTS[next(FAULTS.len() as u64) as usize]);
 		let faults = faults.collect();
 		let classes = next(12);
-		let init = maze(&mut next, nodes, 4, classes, faults);
+		let overlaps = OVERLAPS[next(4) as usize];
+		let init = maze(&mut next, nodes, 4, classes, overlaps, faults);
 		let bounds = Bounds {
 			states: (next(4) == 0).then(|| next(nodes + 1) as usize),
 			depth: (next(4) == 0).then(|| next(6) as usize),
@@ -346,7 +376,8 @@ fn every_end_is_one_threads() {
 }
 
 /// Every array of the graph recorded on each number of `threads` is one thread's.
-fn same_graph<K: Share<Maze>>(init: &Maze, properties: &[Property<'_, Maze>], threads: &[usize]) -> usize {
+/// How many edges and sets of classes it has.
+fn same_graph<K: Share<Maze>>(init: &Maze, properties: &[Property<'_, Maze>], threads: &[usize]) -> (usize, usize) {
 	let run = Run {
 		init,
 		bounds: Bounds::default(),
@@ -375,9 +406,21 @@ fn same_graph<K: Share<Maze>>(init: &Maze, properties: &[Property<'_, Maze>], th
 			"{threads} threads' targets"
 		);
 		assert!(
-			(0..edges).all(|e| got.class(e) == expected.class(e)),
+			(0..edges).all(|e| got.labels.get(e) == expected.labels.get(e)),
 			"{threads} threads' classes"
 		);
+		assert_eq!(got.labels.len(), expected.labels.len());
+		assert_eq!(got.labels.width(), expected.labels.width());
+		assert_eq!(got.sets.len(), expected.sets.len());
+		let sets = |graph: &StateGraph| -> Vec<Vec<usize>> {
+			// Each label names a class until one names several.
+			let labels = match expected.sets.len() {
+				0 => expected.strong.len(),
+				sets => sets,
+			} as u32;
+			(1..=labels).map(|label| graph.sets.classes(label).collect()).collect()
+		};
+		assert_eq!(sets(got), sets(expected));
 		assert_eq!(got.strong, expected.strong);
 		for (class, &strong) in &one.classes.index {
 			let known = |classes: &Classes<u32>| classes.known(class, expected.strong[strong], &expected.strong);
@@ -391,19 +434,23 @@ fn same_graph<K: Share<Maze>>(init: &Maze, properties: &[Property<'_, Maze>], th
 			);
 		}
 	}
-	one.graph.first(one.graph.len())
+	(one.graph.first(one.graph.len()), one.graph.sets.len())
 }
 
 #[test]
 fn small_graphs_are_one_threads() {
 	let mut next = random(0x6a09_e667_f3bc_c908);
+	let mut overlapping = 0;
 	for round in 0..if cfg!(miri) { 2 } else { 500 } {
 		let (nodes, classes) = (1 + next(60), next(20));
-		let init = maze(&mut next, nodes, 5, classes, Vec::new());
+		let overlaps = OVERLAPS[next(4) as usize];
+		let init = maze(&mut next, nodes, 5, classes, overlaps, Vec::new());
 		let properties = properties(next(3) as u32 * 0x1234_5677);
-		same_graph::<Exact>(&init, &properties, &[1, 1 + round % 8]);
+		let (_, sets) = same_graph::<Exact>(&init, &properties, &[1, 1 + round % 8]);
 		same_graph::<Wide>(&init, &properties, &[1, 1 + round % 8]);
+		overlapping += usize::from(sets > 0);
 	}
+	assert!(cfg!(miri) || (100..400).contains(&overlapping), "{overlapping} overlap");
 }
 
 /// Levels wide enough to fill bins, and graphs large enough to split the tables and fill several
@@ -420,9 +467,10 @@ fn a_large_graph_is_one_threads_by_fingerprint() {
 
 fn a_large_graph_is_one_threads<K: Share<Maze>>() {
 	let nodes = if cfg!(miri) { 200 } else { 90_000 };
-	let init = maze(&mut random(0xbb67_ae85_84ca_a73b), nodes, 12, 300, Vec::new());
-	let edges = same_graph::<K>(&init, &properties(0), &[2, 16]);
+	let init = maze(&mut random(0xbb67_ae85_84ca_a73b), nodes, 12, 300, 40, Vec::new());
+	let (edges, sets) = same_graph::<K>(&init, &properties(0), &[2, 16]);
 	assert!(cfg!(miri) || edges > 1 << 18, "{edges} edges fill no chunk");
+	assert!(cfg!(miri) || sets > 1 << 12, "{sets} sets");
 }
 
 /// Neither fairness nor a predicate is ever asked of a step into a state that breaks the
@@ -459,7 +507,8 @@ fn asks_nothing_of_a_state_left_out() {
 
 		fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
 			let to = self.maze.spec.edges[self.maze.at as usize][event].0.ok_or(Disabled)?;
-			cx.mutate().maze.at = to;
+			let next = &mut cx.mutate().maze;
+			(next.from, next.at) = (self.maze.at, to);
 			Ok(())
 		}
 
@@ -475,9 +524,9 @@ fn asks_nothing_of_a_state_left_out() {
 	impl Fair for Noted {
 		type Class = u32;
 
-		fn fairness(&self, event: &usize) -> Fairness<u32> {
+		fn fairness(&self, event: &usize, next: &Self, out: &mut Vec<Fairness<u32>>) {
 			self.asked.lock().unwrap().push((self.maze.at, *event));
-			self.maze.fairness(event)
+			self.maze.fairness(event, &next.maze, out);
 		}
 	}
 
@@ -486,7 +535,8 @@ fn asks_nothing_of_a_state_left_out() {
 	for round in 0..if cfg!(miri) { 4 } else { 1_500 } {
 		let nodes = 2 + next(40);
 		let faults = vec![Fault::Invariant; next(4) as usize];
-		let maze = maze(&mut next, nodes, 5, 4, faults);
+		let overlaps = OVERLAPS[next(4) as usize];
+		let maze = maze(&mut next, nodes, 5, 4, overlaps, faults);
 		if maze.has(Fault::Invariant) {
 			continue;
 		}
@@ -553,7 +603,7 @@ fn asks_nothing_of_a_state_left_out() {
 #[test]
 fn a_goal_reached_first_hides_its_later_panic() {
 	for round in 0..if cfg!(miri) { 4 } else { 200 } {
-		let step = |to| (Some(to), Fairness::Weak(1));
+		let step = |to| (Some(to), vec![Fairness::Weak(1)]);
 		let fan = |faults| Maze {
 			at: 0,
 			from: 0,

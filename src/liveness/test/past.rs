@@ -139,7 +139,7 @@ fn matches_a_monitor_on_every_small_graph(shard: usize) {
 			}
 			let steps: Vec<WalkStep> = (0..nodes * nodes)
 				.filter(|&e| has(edges, e))
-				.map(|e| (e / nodes, e % nodes, N))
+				.map(|e| (e / nodes, e % nodes, N.into()))
 				.collect();
 			let init = walk(nodes, &steps);
 			for &rule in &rules {

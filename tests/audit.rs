@@ -108,13 +108,13 @@ impl Machine for Model {
 
 impl Fair for Model {
 	type Class = ();
-	fn fairness(&self, event: &u8) -> Fairness {
-		match self.1 {
+	fn fairness(&self, event: &u8, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(match self.1 {
 			Fault::Fairness if flip() => Fairness::Weak(()),
 			Fault::Strength if *event == 1 => Fairness::Weak(()),
 			Fault::Strength => Fairness::Strong(()),
 			_ => Fairness::Unfair,
-		}
+		});
 	}
 }
 
@@ -525,8 +525,8 @@ impl Machine for Clock {
 
 impl Fair for Clock {
 	type Class = ();
-	fn fairness(&self, (): &()) -> Fairness {
-		Fairness::Weak(())
+	fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
 	}
 }
 
@@ -721,13 +721,13 @@ impl Machine for Twins {
 
 impl Fair for Twins {
 	type Class = &'static str;
-	fn fairness(&self, event: &u8) -> Fairness<&'static str> {
-		match (self.0, event) {
+	fn fairness(&self, event: &u8, _: &Self, out: &mut Vec<Fairness<&'static str>>) {
+		out.push(match (self.0, event) {
 			(2, 0) if self.1 == Split::Inner => Fairness::Weak("other"),
 			(2, 1) if self.1 == Split::Outer => Fairness::Weak("other"),
 			(_, 0) => Fairness::Weak("inner"),
 			_ => Fairness::Weak("outer"),
-		}
+		});
 	}
 }
 
@@ -894,8 +894,8 @@ impl Machine for Tagged {
 impl Fair for Tagged {
 	type Class = ();
 
-	fn fairness(&self, _: &u8) -> Fairness {
-		Fairness::Unfair
+	fn fairness(&self, _: &u8, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Unfair);
 	}
 }
 

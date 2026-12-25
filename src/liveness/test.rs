@@ -19,7 +19,43 @@ use crate::{Disabled, Step, checker, step};
 /// What a [`Walk`] step is promised, by numbered class.
 type Promise = Fairness<u16>;
 
-type WalkStep = (u8, u8, Promise);
+/// What a [`Walk`] step pushes, repeats and all.
+#[derive(Clone, Copy, Debug)]
+struct Promises([Promise; 3]);
+
+impl Promises {
+	/// Each class promised, once, in order, and whether strongly.
+	fn classes(self) -> Vec<(u16, bool)> {
+		let mut classes: Vec<_> = self.0.into_iter().filter_map(Fairness::promise).collect();
+		classes.sort_unstable();
+		classes.dedup();
+		classes
+	}
+
+	fn has(self, promise: Promise) -> bool {
+		self.0.contains(&promise)
+	}
+
+	/// Up to three of `one`, which may repeat.
+	fn random(next: &mut impl FnMut(u64) -> u64, mut one: impl FnMut(&mut dyn FnMut(u64) -> u64) -> Promise) -> Self {
+		let mut promises = [N; 3];
+		// Anywhere among the three, so some follow an unfair one.
+		for promise in &mut promises {
+			if next(3) == 0 {
+				*promise = one(next);
+			}
+		}
+		Self(promises)
+	}
+}
+
+impl From<Promise> for Promises {
+	fn from(promise: Promise) -> Self {
+		Self([promise, N, N])
+	}
+}
+
+type WalkStep<P = Promises> = (u8, u8, P);
 
 /// A directed graph whose events are its steps, each with the promise it carries.
 struct Spec {
@@ -82,25 +118,32 @@ impl Machine for Walk {
 impl Fair for Walk {
 	type Class = u16;
 
-	fn fairness(&self, step: &usize) -> Promise {
-		self.spec.steps[*step].2
+	fn fairness(&self, step: &usize, next: &Self, out: &mut Vec<Promise>) {
+		let (from, to, promises) = self.spec.steps[*step];
+		assert_eq!((self.at, next.at), (from, to), "asked about another step");
+		assert_ne!(from, to, "asked about a stutter");
+		assert!(out.is_empty(), "asked with promises left");
+		out.extend(promises.0);
 	}
 }
 
 impl Fair for Colliding {
 	type Class = ();
 
-	fn fairness(&self, _: &u8) -> Fairness {
-		Fairness::Weak(())
+	fn fairness(&self, _: &u8, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
 	}
 }
 
-fn walk(nodes: u8, steps: &[WalkStep]) -> Walk {
+fn walk<P: Copy + Into<Promises>>(nodes: u8, steps: &[WalkStep<P>]) -> Walk {
 	Walk {
 		at: 0,
 		spec: Arc::new(Spec {
 			nodes,
-			steps: steps.to_vec(),
+			steps: steps
+				.iter()
+				.map(|&(from, to, promises)| (from, to, promises.into()))
+				.collect(),
 		}),
 	}
 }
@@ -170,11 +213,16 @@ fn distances(spec: &Spec, from: u8, within: u64) -> Vec<Option<usize>> {
 	dist
 }
 
+/// Every promise some moving step carries.
+fn promised(spec: &Spec) -> impl Iterator<Item = Promise> {
+	moves(spec).flat_map(|(_, _, promises)| promises.0)
+}
+
 /// Whether `class` is owed a step by a behavior visiting `nodes` infinitely often.
 fn owed(spec: &Spec, class: Promise, nodes: &[u8]) -> bool {
 	let mut enabled = nodes
 		.iter()
-		.map(|&s| moves(spec).any(|&(a, _, c)| a == s && c == class));
+		.map(|&s| moves(spec).any(|&(a, _, c)| a == s && c.has(class)));
 	match class {
 		Promise::Unfair => false,
 		Promise::Weak(_) => enabled.all(|e| e),
@@ -206,9 +254,8 @@ fn oracle(spec: &Spec, prop: Prop) -> Option<usize> {
 		}
 		let nodes: Vec<u8> = (0..spec.nodes).filter(|&s| has(set, s)).collect();
 		let inside = |&&(a, b, _): &&WalkStep| has(set, a) && has(set, b);
-		let fair = moves(spec).all(|&(_, _, class)| {
-			!owed(spec, class, &nodes) || moves(spec).filter(inside).any(|&(_, _, c)| c == class)
-		});
+		let fair = promised(spec)
+			.all(|class| !owed(spec, class, &nodes) || moves(spec).filter(inside).any(|&(_, _, c)| c.has(class)));
 		let connected = nodes.iter().all(|&s| {
 			let dist = distances(spec, s, set);
 			nodes.iter().all(|&t| dist[t as usize].is_some())
@@ -266,8 +313,8 @@ fn validate(init: &Walk, prop: Prop, violation: &Violation<Trace<Walk>>) {
 		.map(|&event| &spec.steps[event])
 		.filter(|(a, b, _)| a != b)
 		.collect();
-	for &(_, _, class) in moves(spec) {
-		let starved = owed(spec, class, looped) && !taken.iter().any(|&&(_, _, c)| c == class);
+	for class in promised(spec) {
+		let starved = owed(spec, class, looped) && !taken.iter().any(|&&(_, _, c)| c.has(class));
 		assert!(!starved, "{class:?} starved");
 	}
 
@@ -355,6 +402,179 @@ fn strong_fairness_keeps_the_subcycle_that_never_enables_it() {
 }
 
 #[test]
+fn overlapping_classes_keep_a_behavior_disjoint_ones_forbid() {
+	// 0 and 1 loop, and either exits to 2.
+	let pc = |loops: Promises, exits: Promise| {
+		let exits = exits.into();
+		walk(3, &[(0, 1, loops), (1, 0, loops), (0, 2, exits), (1, 2, exits)])
+	};
+	let at_two = Prop::Eventually(0b100);
+	let (next, exit) = (Promise::Weak(0), Promise::Weak(1));
+	let loops = Promise::Strong(2);
+	// `WF_pc(Next) /\ SF_pc(Loop)`: looping forever takes both.
+	let livelock = Some((vec![], vec![1, 0]));
+	assert_eq!(run(&pc(Promises([next, loops, N]), next), at_two), livelock);
+	// In any order, and promised again.
+	assert_eq!(run(&pc(Promises([loops, next, loops]), next), at_two), livelock);
+	assert_eq!(run(&pc(Promises([N, loops, next]), next), at_two), livelock);
+	// `WF_pc(Exit)` promises more: the exit is always enabled and never taken.
+	assert_eq!(run(&pc(loops.into(), exit), at_two), None);
+	// So does `WF_pc(Next) /\ SF_pc(Loop) /\ WF_pc(Exit)`.
+	let both = walk(
+		3,
+		&[
+			(0, 1, Promises([next, loops, N])),
+			(1, 0, Promises([next, loops, N])),
+			(0, 2, Promises([next, exit, N])),
+			(1, 2, Promises([next, exit, N])),
+		],
+	);
+	assert_eq!(run(&both, at_two), None);
+}
+
+#[test]
+fn fairness_reads_where_a_step_leads() {
+	/// Receiving drops the message at 0 and delivers it at 1, reaching 2, unless it is sent again.
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct Link {
+		at: u8,
+		/// Whether only a receive that delivers takes the class.
+		outcome: bool,
+	}
+
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Event {
+		Recv,
+		Send,
+	}
+
+	impl Machine for Link {
+		type Event = Event;
+
+		fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().at = match (self.at, event) {
+				(0 | 1, Event::Recv) => self.at + 1,
+				(1, Event::Send) => 0,
+				_ => return Err(Disabled),
+			};
+			Ok(())
+		}
+
+		fn events(&self, out: &mut Vec<Event>) {
+			out.extend([Event::Recv, Event::Send]);
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	impl Fair for Link {
+		type Class = &'static str;
+
+		fn fairness(&self, event: &Event, next: &Self, out: &mut Vec<Fairness<&'static str>>) {
+			out.push(Fairness::Weak("next"));
+			if *event == Event::Recv && (next.at == 2 || !self.outcome) {
+				out.push(Fairness::Strong("deliver"));
+			}
+		}
+	}
+
+	let delivers = || [Property::eventually("Delivers", |l: &Link| l.at == 2)];
+	for run in [
+		|c: Checker<'static, Link>| c,
+		|c: Checker<'static, Link>| c.fingerprint().audit(),
+	] {
+		assert!(run(checker(Link { at: 0, outcome: true })).live(&delivers()).is_ok());
+		// Promised by the event alone, a drop takes the class too, so drops may go on forever.
+		let violation = violation(run(checker(Link { at: 0, outcome: false })).live(&delivers()));
+		assert_eq!(violation.cycle(), Some(&[Event::Recv, Event::Send][..]));
+	}
+}
+
+#[test]
+fn a_class_keeps_one_strength_on_a_step_and_across_them() {
+	let steps = [
+		walk(2, &[(0, 1, Promises([W, S, N]))]),
+		walk(2, &[(0, 1, Promises([S, Promise::Weak(1), W]))]),
+		walk(
+			3,
+			&[(0, 1, Promises([Promise::Weak(1), W, N])), (1, 2, Promises([S, N, N]))],
+		),
+	];
+	for init in steps {
+		for audited in [false, true] {
+			let mut checker = checker(init.clone());
+			if audited {
+				checker = checker.audit();
+			}
+			let live = std::panic::AssertUnwindSafe(|| drop(checker.live(&[Prop::Eventually(0).property()])));
+			let panic = std::panic::catch_unwind(live).unwrap_err();
+			let message = panic.downcast_ref::<String>().expect("a message");
+			assert!(
+				message.contains("promises class 0 both weak and strong fairness"),
+				"{message}"
+			);
+		}
+	}
+}
+
+#[test]
+fn the_order_and_repeats_of_promises_say_nothing() {
+	/// Two states stepping to each other, promised the same classes another way each call.
+	#[derive(Clone, Debug)]
+	struct Shuffled(bool, Rc<Cell<usize>>);
+
+	impl PartialEq for Shuffled {
+		fn eq(&self, other: &Self) -> bool {
+			self.0 == other.0
+		}
+	}
+
+	impl Eq for Shuffled {}
+
+	impl Hash for Shuffled {
+		fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+			self.0.hash(state);
+		}
+	}
+
+	impl Machine for Shuffled {
+		type Event = ();
+
+		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().0 = !self.0;
+			Ok(())
+		}
+
+		fn events(&self, out: &mut Vec<()>) {
+			out.push(());
+		}
+	}
+
+	impl Fair for Shuffled {
+		type Class = u16;
+
+		fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Promise>) {
+			let call = self.1.replace(self.1.get() + 1);
+			out.extend([W, Promise::Strong(1), Promise::Weak(2)]);
+			out.rotate_left(call % 3);
+			out.push([N, W][call % 2]);
+		}
+	}
+
+	let init = || checker(Shuffled(false, Rc::default()));
+	let never = [Property::eventually("Never", |_: &Shuffled| false)];
+	for result in [
+		init().live(&never),
+		init().audit().live(&never),
+		init().quotient(|s: &Shuffled| s.0).audit().live(&never),
+	] {
+		assert_eq!(violation(result).cycle().map(<[_]>::len), Some(2));
+	}
+}
+
+#[test]
 fn reports_a_flapping_choice_that_never_settles() {
 	// A relay fed through 0 or 2 keeps switching, unfed at 1 and 3, as WarmSettle's
 	// `Pick` livelock does; both steps are the system's own, so weakly fair.
@@ -424,8 +644,8 @@ fn checks_rules_before_properties() {
 	impl Fair for Capped {
 		type Class = ();
 
-		fn fairness(&self, (): &()) -> Fairness {
-			Fairness::Unfair
+		fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness>) {
+			out.push(Fairness::Unfair);
 		}
 	}
 
@@ -469,8 +689,8 @@ fn replay_names_fairness_that_changed() {
 	impl Fair for Drift {
 		type Class = u32;
 
-		fn fairness(&self, (): &()) -> Fairness<u32> {
-			Fairness::Weak(CALLS.replace(CALLS.get() + 1))
+		fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness<u32>>) {
+			out.push(Fairness::Weak(CALLS.replace(CALLS.get() + 1)));
 		}
 	}
 
@@ -531,18 +751,20 @@ fn random(mut seed: u64) -> impl FnMut(u64) -> u64 {
 fn matches_brute_force_on_random_graphs() {
 	let mut next = random(0x9e37_79b9_7f4a_7c15);
 	let mut broken = 0;
+	// How many steps are promised under each number of classes.
+	let mut overlaps = [0; 4];
 	let cases = 10_000;
 	for _ in 0..cases {
 		let nodes = 1 + next(6) as u8;
 		let steps: Vec<WalkStep> = (0..next(11))
 			.map(|_| {
-				let class = match next(5) {
-					0 | 1 => Promise::Unfair,
-					2 => Promise::Weak(next(2) as u16),
-					3 => Promise::Strong(2 + next(2) as u16),
+				let promises = Promises::random(&mut next, |next| match next(3) {
+					0 => Promise::Weak(next(2) as u16),
+					1 => Promise::Strong(2 + next(2) as u16),
 					_ => Promise::Weak(9),
-				};
-				(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, class)
+				});
+				overlaps[promises.classes().len()] += 1;
+				(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, promises)
 			})
 			.collect();
 		let init = walk(nodes, &steps);
@@ -557,6 +779,7 @@ fn matches_brute_force_on_random_graphs() {
 		(cases / 4..cases * 3 / 4).contains(&broken),
 		"{broken} of {cases} broken"
 	);
+	assert!(overlaps.iter().all(|&n| n > 500), "{overlaps:?}");
 }
 
 /// Check `props` together on `init`, both ways to match states, on one thread and several, against
@@ -602,11 +825,10 @@ fn matches_brute_force_with_several_properties() {
 		let nodes = 2 + next(5) as u8;
 		let steps: Vec<WalkStep> = (0..next(12))
 			.map(|_| {
-				let class = match next(4) {
-					0 => Promise::Unfair,
-					1 | 2 => Promise::Weak(next(3) as u16),
+				let promises = Promises::random(&mut next, |next| match next(3) {
+					0 | 1 => Promise::Weak(next(3) as u16),
 					_ => Promise::Strong(3 + next(2) as u16),
-				};
+				});
 				let (from, to) = (next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8);
 				// Every other graph is acyclic but for stutters.
 				let (from, to) = if case % 2 == 0 {
@@ -614,7 +836,7 @@ fn matches_brute_force_with_several_properties() {
 				} else {
 					(from, to)
 				};
-				(from, to, class)
+				(from, to, promises)
 			})
 			.collect();
 		let init = walk(nodes, &steps);
@@ -633,7 +855,7 @@ fn matches_brute_force_with_several_properties() {
 	assert!(first.iter().all(|&n| n >= 50), "{first:?}");
 }
 
-/// As many classes as each width a packed class takes, up to past a byte.
+/// As many classes as each width a packed label takes, up to past a byte, alone and overlapping.
 #[test]
 fn matches_brute_force_with_many_classes() {
 	let mut next = random(0xbb67_ae85_84ca_a73b);
@@ -655,16 +877,18 @@ fn matches_brute_force_with_many_classes() {
 			let nodes = 2 + next(3) as u8;
 			// Each class at least once, then some unfair steps, or none for one class alone.
 			let unfair = if case % 2 == 0 { 0 } else { 1 + next(4) };
+			let class = |i| match i {
+				_ if i >= classes => Promise::Unfair,
+				0..256 => Promise::Weak(i as u16),
+				_ => Promise::Strong(i as u16),
+			};
 			let steps: Vec<WalkStep> = (0..classes + unfair)
 				.map(|i| {
-					let class = if i >= classes {
-						Promise::Unfair
-					} else if i < 256 {
-						Promise::Weak(i as u16)
-					} else {
-						Promise::Strong(i as u16)
-					};
-					(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, class)
+					// Every fourth graph overlaps its later classes with earlier ones.
+					let overlaps = case % 4 > 1 && i > classes / 2;
+					let other = if overlaps { class(next(i)) } else { N };
+					let promises = Promises([class(i), other, N]);
+					(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, promises)
 				})
 				.collect();
 			let props = [Prop::random(&mut next, nodes), Prop::random(&mut next, nodes)];
@@ -676,7 +900,7 @@ fn matches_brute_force_with_many_classes() {
 
 /// The states of the fair components left of `within`, by repeatedly closing reachability
 /// over what is left and dropping what cannot be on a fair cycle: each state's component.
-fn components(edges: &[Vec<(u32, Option<usize>)>], strong: &[bool], within: u64) -> Vec<u64> {
+fn components(edges: &[Vec<(u32, Vec<usize>)>], strong: &[bool], within: u64) -> Vec<u64> {
 	let n = edges.len();
 	let mut left = within;
 	loop {
@@ -685,8 +909,8 @@ fn components(edges: &[Vec<(u32, Option<usize>)>], strong: &[bool], within: u64)
 		loop {
 			let before = reach.clone();
 			for s in (0..n).filter(|&s| inside(s)) {
-				for &(to, _) in &edges[s] {
-					reach[s] |= reach[to as usize];
+				for (to, _) in &edges[s] {
+					reach[s] |= reach[*to as usize];
 				}
 			}
 			if reach == before {
@@ -702,12 +926,12 @@ fn components(edges: &[Vec<(u32, Option<usize>)>], strong: &[bool], within: u64)
 			.collect();
 		let fair = |s: usize| {
 			let members = || (0..n).filter(|&t| component[s] >> t & 1 == 1);
-			let enables = |t: usize, class| edges[t].iter().any(|&(_, c)| c == Some(class));
+			let enables = |t: usize, class| edges[t].iter().any(|(_, c)| c.contains(&class));
 			(0..strong.len()).all(|class| {
 				let taken = members().any(|t| {
 					edges[t]
 						.iter()
-						.any(|&(to, c)| c == Some(class) && component[s] >> to & 1 == 1)
+						.any(|(to, c)| c.contains(&class) && component[s] >> to & 1 == 1)
 				});
 				taken
 					|| if strong[class] {
@@ -731,20 +955,28 @@ fn components(edges: &[Vec<(u32, Option<usize>)>], strong: &[bool], within: u64)
 fn splits_into_the_fair_components() {
 	let mut next = random(0x3c6e_f372_fe94_f82b);
 	let mut kept = [0; 2];
+	let mut overlapping = 0;
 	for _ in 0..3_000 {
 		let n = 1 + next(40);
 		let degree = 1 + next(3);
 		let strong: Vec<bool> = (0..next(5)).map(|_| next(2) == 0).collect();
 		// Most steps lead on, so tails, bridges, and small components are common.
 		let back = 1 + next(8);
-		let edges: Vec<Vec<(u32, Option<usize>)>> = (0..n)
+		// Whether a step may take several classes.
+		let overlap = next(3) > 0;
+		let edges: Vec<Vec<(u32, Vec<usize>)>> = (0..n)
 			.map(|s| {
 				(0..next(degree + 1))
 					.filter_map(|_| {
 						let to = if next(back) == 0 { next(n) } else { s + 1 + next(6) };
-						let class = strong.len() as u64;
-						let class = Some(next(3 * class + 1)).filter(|&c| c < class).map(|c| c as usize);
-						(to < n && to != s).then_some((to as u32, class))
+						let classes = strong.len() as u64;
+						let mut taken: Vec<usize> = (0..if overlap { 3 } else { 1 })
+							.map(|_| next(3 * classes + 1))
+							.filter(|&c| c < classes)
+							.map(|c| c as usize)
+							.collect();
+						canonical(&mut taken);
+						(to < n && to != s).then_some((to as u32, taken))
 					})
 					.collect()
 			})
@@ -753,11 +985,18 @@ fn splits_into_the_fair_components() {
 		graph.strong.clone_from(&strong);
 		for out in &edges {
 			graph.state();
-			for &(to, class) in out {
-				graph.edge(to, class);
+			for (to, classes) in out {
+				graph.edge(*to, classes);
 			}
 		}
 		graph.end();
+		let flat = || edges.iter().flatten().enumerate();
+		assert!(flat().all(|(e, (_, classes))| graph.classes(e).eq(classes.iter().copied())));
+		assert!(flat().all(|(e, (_, classes))| graph.has_classes(e) == !classes.is_empty()));
+		// Only an edge taking several classes costs the graph any sets.
+		let overlaps = flat().any(|(_, (_, classes))| classes.len() > 1);
+		assert_eq!(graph.sets.len() > 0, overlaps);
+		overlapping += usize::from(overlaps);
 		let within = if next(2) == 0 { u64::MAX } else { next(u64::MAX) } & ((1 << n) - 1);
 		let mut groups: fair::Groups = (0..n)
 			.map(|s| (within >> s & 1 == 1).then(|| Id::new(SEARCHED)))
@@ -780,6 +1019,7 @@ fn splits_into_the_fair_components() {
 		}
 	}
 	assert!(kept.iter().all(|&n| n > 1_000), "{kept:?}");
+	assert!((500..2_500).contains(&overlapping), "{overlapping} overlapping");
 }
 
 /// A line of states into a ring, long enough to split the index into shards and fill chunks.
@@ -811,8 +1051,8 @@ impl Machine for Line {
 impl Fair for Line {
 	type Class = bool;
 
-	fn fairness(&self, (): &()) -> Fairness<bool> {
-		Fairness::Strong(self.0 >= Self::RING)
+	fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness<bool>>) {
+		out.push(Fairness::Strong(self.0 >= Self::RING));
 	}
 }
 
@@ -876,15 +1116,15 @@ impl Machine for Drifting {
 impl Fair for Drifting {
 	type Class = ();
 
-	fn fairness(&self, (): &()) -> Fairness {
-		Fairness::Weak(())
+	fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
 	}
 }
 
 #[test]
 fn detects_a_machine_that_drifts_before_the_replay() {
-	// The recording search takes three steps, a second search three more, and the replay the
-	// cycle's three.
+	// The recording search takes three steps, and on several threads takes them again to settle
+	// them, a second search three more, and the replay the cycle's three.
 	let cases = [
 		(false, 3, Some("a second search visited different states")),
 		(false, 6, Some("a recorded step did not replay")),
@@ -896,7 +1136,7 @@ fn detects_a_machine_that_drifts_before_the_replay() {
 		let result = std::panic::catch_unwind(|| {
 			let mut checker = checker(Drifting {
 				at: 0,
-				calls: Arc::new(AtomicUsize::new(calls)),
+				calls: Arc::new(AtomicUsize::new(calls + if threaded { 3 } else { 0 })),
 			});
 			// No audit, whose own steps would count.
 			checker.fingerprint = !exact;

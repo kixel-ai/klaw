@@ -181,15 +181,15 @@ pub enum Kind {
 impl<const N: usize, const C: usize> Fair for Abp<N, C> {
 	type Class = Class;
 
-	fn fairness(&self, &(link, step): &Event) -> Fairness<Class> {
-		match step {
+	fn fairness(&self, &(link, step): &Event, _: &Self, out: &mut Vec<Fairness<Class>>) {
+		out.push(match step {
 			Step::Send => Fairness::Weak((link, Kind::Send)),
 			Step::Ack => Fairness::Weak((link, Kind::Ack)),
 			// Losses can disable a receive infinitely often, so only strong fairness makes it happen.
 			Step::Receive => Fairness::Strong((link, Kind::Receive)),
 			Step::ReceiveAck => Fairness::Strong((link, Kind::ReceiveAck)),
 			Step::LoseMessage(_) | Step::LoseAck(_) => Fairness::Unfair,
-		}
+		});
 	}
 }
 

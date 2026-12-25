@@ -34,7 +34,7 @@ Work in order of production impact:
 - Avoid storing ghost witness booleans in `Machine` state — they multiply reachable states. `.cover_step(name, |before, event, after| ...)` asks whether a step happened, and `.cover_quiet(name, pred)` whether a terminal state is reached. For a rule about what came before, use `Property::once`, `historically`, or `since` (below).
 - States are matched exactly, by `Eq`. Where a large model runs out of memory, `.fingerprint()` keeps 128-bit hashes instead: it needs `Hash` to cover every field `Eq` compares, and assumes no collisions (`~n² / 2¹²⁹`).
 - `.canonical(|s| key)` collapses interchangeable parts (workers, peers, streams): every state sharing `key` must agree on invariants, `quiet`, goals, and renamed events, taking as many steps into each key and refusing as many (`.audit()` checks concrete states; `max_states` counts keys, so a key covering infinitely many needs `max_depth` or `.audit_limit(n)`). Not offered under `.live()`, since symmetry may rename fairness classes, nor under `.properties()`.
-- `.quotient(|s| key)` drops what no behavior reads (time past the last deadline, finished tasks) without a manual `Eq`/`Hash`, which would hide it from `.audit()`. It works under `.live()` and `.properties()` too: states sharing `key` must agree on rules, goals, properties, and each non-stuttering step's target key, fairness class, and `cover_step` and `steps_settle` answers.
+- `.quotient(|s| key)` drops what no behavior reads (time past the last deadline, finished tasks) without a manual `Eq`/`Hash`, which would hide it from `.audit()`. It works under `.live()` and `.properties()` too: states sharing `key` must agree on rules, goals, properties, and each non-stuttering step's target key, fairness classes, and `cover_step` and `steps_settle` answers.
 
 ## Bounded histories (`history`)
 
@@ -62,7 +62,17 @@ Work in order of production impact:
 - **Recoverability**: run `.properties(&[Property::recoverable("name", |s| ...)])` on any `Machine`, no `Fair` needed, to prove some path back to a good state remains from every reachable state (`can_reach` from the states a predicate picks, `recoverable_within` and `can_reach_within` in at most `k` steps), returning a shortest trace to the first wedged state. It says recovery stays possible, not that it happens; use `leads_to` for that. `.live(&[...])` takes these too, in one search.
 - **Step deadlines**: `Property::eventually_within("name", k, target)` and `leads_to_within("name", k, from, target)` prove every path reaches the target in at most `k` steps, under `.properties()` or `.live()`, returning a shortest trace that misses it; never put step counters in `Machine` state. Every event counts, promised or not, except a step back into the same state; a state short of the target with no other step misses the deadline. They read no fairness, so pair them with `eventually` or `leads_to` under `.live()` to rule out a behavior that stops stepping. Tighten `k` until it fails and read the trace: it is the worst case.
 - **Past-time rules**: `.properties(&[Property::once("name", |s| when, |s| earlier)])` proves every path into a `when` state passed an `earlier` one, with no ghost state. `historically(name, when, always_so_far)` asks that every state so far held, and `since(name, when, kept, since_when)` that `kept` held in every state after some `since_when` one. All count the current state, need no `Fair`, mix into `.live(&[...])`, and return a shortest trace. For a rule about one step, use `cx.require`.
-- **Liveness**: implement `Fair::fairness` returning `Fairness::{Unfair, Weak(class), Strong(class)}` (weak = taken if enabled continuously, strong = if enabled infinitely often; a class keeps one strength) and run `.live(&[Property::eventually("name", |s| ...)])` (also `settles`, `leads_to`, `steps_settle`), returning a stem+cycle lasso on violation. Justify every fairness class from the real environment and verify dropping a needed class breaks the property.
+- **Liveness**: implement `Fair::fairness(&self, event, next, out)`, pushing a `Fairness::Weak(class)` or `Strong(class)` for each promise covering the step into `next`, and nothing (or `Unfair`) where none does (weak = taken if enabled continuously, strong = if enabled infinitely often; a class keeps one strength), and run `.live(&[Property::eventually("name", |s| ...)])` (also `settles`, `leads_to`, `steps_settle`), returning a stem+cycle lasso on violation. Justify every fairness class from the real environment and verify dropping a needed class breaks the property.
+- **Overlapping fairness**: a class is a TLA+ action, so push every class whose formula covers the step, reading `next` where the outcome decides. Splitting overlapping actions into disjoint classes promises more than the formula and can pass a broken property. `WF_vars(Next) /\ SF_vars(Deliver)`, where a receive may drop the message:
+
+  ```rust
+  fn fairness(&self, _: &Event, next: &Self, out: &mut Vec<Fairness<Class>>) {
+      out.push(Fairness::Weak(Class::Next)); // every step
+      if next.delivered && !self.delivered {
+          out.push(Fairness::Strong(Class::Deliver));
+      }
+  }
+  ```
 
 ## Report
 

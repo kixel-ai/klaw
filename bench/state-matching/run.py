@@ -69,9 +69,7 @@ def add_spans(work, runner, klaw):
 impl klaw::Fair for Legacy<Spans> {
 	type Class = ();
 
-	fn fairness(&self, _: &Self::Event) -> klaw::Fairness {
-		klaw::Fairness::Unfair
-	}
+	fn fairness(&self, _: &Self::Event, _: &Self, _: &mut Vec<klaw::Fairness>) {}
 }
 """, encoding="utf-8")
 	with (moq / "src" / "lib.rs").open("a", encoding="utf-8") as lib:

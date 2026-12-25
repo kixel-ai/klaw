@@ -36,7 +36,3 @@ Settled design choices:
 - Confirm `just site` produces valid broken and fixed graphs matching `klaw`'s counts and counterexample trace.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Support overlapping and next-state fairness in Fair::fairness](/quest/m1/v0.7/overlapping-fairness.md) - `examples/liveness_fairness.rs` uses the `0.7.0` sink `Fair::fairness` signature

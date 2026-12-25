@@ -963,8 +963,8 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// # }
 	/// # impl Fair for Idle {
 	/// #     type Class = ();
-	/// #     fn fairness(&self, (): &()) -> Fairness {
-	/// #         Fairness::Unfair
+	/// #     fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness>) {
+	/// #         out.push(Fairness::Unfair);
 	/// #     }
 	/// # }
 	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).live(&[]);
@@ -1048,11 +1048,11 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// impl Fair for Timer {
 	///     type Class = &'static str;
 	///
-	///     fn fairness(&self, event: &Event) -> Fairness<&'static str> {
-	///         match event {
+	///     fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<&'static str>>) {
+	///         out.push(match event {
 	///             Event::Tick => Fairness::Weak("tick"),
 	///             Event::Fire => Fairness::Weak("fire"),
-	///         }
+	///         });
 	///     }
 	/// }
 	///
@@ -1109,8 +1109,8 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// # }
 	/// # impl Fair for Idle {
 	/// #     type Class = ();
-	/// #     fn fairness(&self, (): &()) -> Fairness {
-	/// #         Fairness::Unfair
+	/// #     fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness>) {
+	/// #         out.push(Fairness::Unfair);
 	/// #     }
 	/// # }
 	/// klaw::checker(Idle).parallel().check().unwrap();
@@ -1158,8 +1158,8 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// # }
 	/// # impl Fair for Idle {
 	/// #     type Class = ();
-	/// #     fn fairness(&self, (): &()) -> Fairness {
-	/// #         Fairness::Unfair
+	/// #     fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness>) {
+	/// #         out.push(Fairness::Unfair);
 	/// #     }
 	/// # }
 	/// let threads = std::num::NonZeroUsize::new(4).unwrap();
@@ -3554,8 +3554,8 @@ mod tests {
 		}
 		impl Fair for Stuck {
 			type Class = ();
-			fn fairness(&self, (): &()) -> Fairness {
-				Fairness::Unfair
+			fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness>) {
+				out.push(Fairness::Unfair);
 			}
 		}
 		let reaches_done = Property::eventually("ReachesDone", |s: &Stuck| s.0);

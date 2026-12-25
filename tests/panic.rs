@@ -88,9 +88,9 @@ impl Machine for Counter {
 impl Fair for Counter {
 	type Class = ();
 
-	fn fairness(&self, _: &Add) -> Fairness {
+	fn fairness(&self, _: &Add, _: &Self, out: &mut Vec<Fairness>) {
 		assert!(!(self.1 == Fault::Fairness && self.0 == 2), "fairness boom");
-		Fairness::Unfair
+		out.push(Fairness::Unfair);
 	}
 }
 
@@ -417,8 +417,8 @@ impl Machine for Brittle {
 impl Fair for Brittle {
 	type Class = ();
 
-	fn fairness(&self, _: &Add) -> Fairness {
-		Fairness::Unfair
+	fn fairness(&self, _: &Add, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Unfair);
 	}
 }
 
