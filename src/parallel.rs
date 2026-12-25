@@ -13,7 +13,7 @@ use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Seen};
 use crate::step::Taken;
-use crate::{Machine, Mode, Run, Safety, Stats};
+use crate::{Machine, Mode, Parallel, Run, Stats};
 
 /// How a pass ended.
 pub(crate) enum Pass {
@@ -43,12 +43,12 @@ where
 {
 	/// Visit every reachable state level by level on the threads of `workers`, matching states
 	/// by their canonical keys, until the [`Mode`] or a bound stops the search.
-	pub(crate) fn pass<K>(self, workers: Safety, goal: &(impl Fn(&Offer<'_, M>, usize) -> bool + Sync)) -> Pass
+	pub(crate) fn pass<K>(self, workers: Parallel, goal: &(impl Fn(&Offer<'_, M>, usize) -> bool + Sync)) -> Pass
 	where
 		K: Matching<C::Key>,
 		K::Key: Send,
 	{
-		let Safety { threads, spread } = workers;
+		let Parallel { threads, spread } = workers;
 		if self.bounds.full(0).is_some() {
 			return Pass::Stopped(Stop { level: 0, panic: None });
 		}

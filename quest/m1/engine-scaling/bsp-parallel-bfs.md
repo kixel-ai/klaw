@@ -47,4 +47,4 @@ Public API: none. Wire: none.
 
 - [Compact quotiented Wide visited table and dense-arena Exact index](/quest/m1/engine-scaling/compact-visited.md) - swaps the per-shard table backing these owner-partitioned shards
 - [Single-pass deterministic trace and witness capture for .cover(), .find(), and .parallel()](/quest/m1/engine-scaling/parallel-traces.md) - builds single-pass deterministic parent tracking on this BSP engine
-- [Unlock .parallel().live() with parallel deterministic CSR construction and Parallel marker rename](/quest/m1/engine-scaling/parallel-live.md) - reuses this persistent BSP pool for liveness graph construction
+- [Unlock .parallel().live() with parallel deterministic CSR construction](/quest/m1/engine-scaling/parallel-live.md) - reuses this persistent BSP pool for liveness graph construction

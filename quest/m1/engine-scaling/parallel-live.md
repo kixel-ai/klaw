@@ -1,23 +1,21 @@
-# [L] Unlock .parallel().live() with parallel deterministic CSR construction and Parallel marker rename
+# [L] Unlock .parallel().live() with parallel deterministic CSR construction
 
 ## Goal
 
-Enable `.parallel().live()` and `.threads(n).live()` so liveness graph construction scales across cores (benefiting 23 `.live()` models in `moq-dev/moq` and multi-million-state checks like `credit-four`) with bit-for-bit identical verdicts, `Stats`, and shortest-stemmed lassos to single-threaded `.live()`, while renaming `klaw::Safety` to `klaw::Parallel` and requiring `+ Sync` on `Property` closures.
+Enable `.parallel().live()` and `.threads(n).live()` so liveness graph construction scales across cores (benefiting 23 `.live()` models in `moq-dev/moq` and multi-million-state checks like `credit-four`) with bit-for-bit identical verdicts, `Stats`, and shortest-stemmed lassos to single-threaded `.live()`. The breaking API changes this needs landed ahead of `0.7.0`, so what remains is purely additive and can ship in `0.7.x`.
 
 ## Plan
 
 Settled design choices:
 
-- **Parallel liveness & `Property` bounds**: ✅ Unlock `.parallel().live()` / `.threads(n).live()` by adding `+ Sync` to every `Property` closure constructor, of both the `Graph` and `Liveness` scopes, matching `StateGoals` (`src/coverage.rs:124`) so predicates evaluate concurrently during BSP graph construction (rejected: evaluating predicates sequentially on the main thread per level to avoid `+ Sync`; keeping `.live()` single-threaded). Audited all 56 `klaw` files in `moq-dev/moq` and all tests in `klaw`: zero `Property` closures capture non-`Sync` state.
-- **Marker rename**: ✅ Rename public `klaw::Safety` (`src/lib.rs:593`) to `klaw::Parallel` in the same breaking minor release (`0.7.0`) as `Property + Sync` so a parallel `Checker` running `.live()` does not carry a misleading `Safety` marker (rejected: keeping `Safety`). Audited `moq-dev/moq`: zero files name `klaw::Safety`.
+- **`Property` bounds** (landed): every `Property` closure is `Sync`, so predicates evaluate concurrently during BSP graph construction (rejected: evaluating them sequentially on the main thread per level).
+- **Marker** (landed): `klaw::Parallel`, formerly `klaw::Safety`, marks a `Checker` on several threads, so one running `.live()` carries no misleading name.
 
 ### Implementation
 
-1. **Public API updates (semver breaking for next minor `0.7.0`)**:
-   - Rename `pub struct Safety` → `pub struct Parallel` (`src/lib.rs:593`) and update `Checker::parallel` / `Checker::threads` return types and docs.
-   - Add `+ Sync` to `Predicate<M>` and `StepPredicate<M>` (`src/liveness.rs:41-42`) and every `Property` constructor.
-   - Implement `live` on `Checker<M, Parallel, Identity>` and `Checker<M, Parallel, Identity, StateGoals<'_, M>>` (where `M: Fair + Send + Sync`, `M::Class: Send`).
-   - Replace the `compile_fail` doctests for `.parallel().live()` and `.threads(n).live()` (`src/lib.rs:786,831`) with runnable doctests; keep `.canonical().live()` `compile_fail` (`src/lib.rs:739`).
+1. **Public API (additive)**:
+   - Implement `live` on `Checker<'_, M, Parallel, Identity>`, whose `.cover()` goals are already `Sync` (where `M: Fair + Send + Sync`, `M::Class: Send`).
+   - Replace the `compile_fail` doctests for `.parallel().live()` and `.threads(n).live()` (on `Checker::parallel` and `Checker::threads`) with runnable doctests, and update the docs there and on `Checker`, `Full`, and `Parallel` that say liveness runs on one thread; keep `.canonical().live()` `compile_fail` (on `Checker::canonical`).
 2. **Parallel deterministic CSR graph construction**:
    - Reuse the persistent BSP worker pool (`/quest/m1/engine-scaling/bsp-parallel-bfs.md`) and deterministic `(parent_rank, event_pos)` level ordering + two-tracker (`earliest_stop_rank` for level-terminal `quiet`/panic + separate `deeper` for `transition`/`invariant` breaks) precedence (`/quest/m1/engine-scaling/parallel-traces.md`) to construct the compact `StateGraph` (`src/liveness/graph.rs`) in parallel, preserving the order in which `explore` records a new state's step only after its invariant and `checks_rules_before_properties` (`src/liveness/test.rs`) so `StepsSettle` and `fairness` NEVER see a state that breaks `invariant` or exceeds a bound:
      - **Level expand**: each worker evaluates state `Property` marks for its claimed level-`d` states (already invariant-checked when admitted!), steps each state, checks `transition`, and emits candidate transitions `(local_from_rank, event_pos, target_probe, next_state)` routed to active owner shards. Do NOT evaluate `StepsSettle` or `fairness` yet on unverified targets!
@@ -31,7 +29,7 @@ Settled design choices:
 - Controlled A/B benchmarks via `quest gate` on `bench/state-matching` (`abp`, `credit-streams`, `credit-four`) across `1..64` threads measuring parallel `.live()` speedup and peak RSS.
 - `just ci`.
 
-Public API: breaking (`klaw::Safety` renamed to `klaw::Parallel`; every `Property` constructor's closures require `+ Sync`); additive (`Checker::parallel().live()` and `Checker::threads(n).live()`, with and without `.cover()`). Wire: none.
+Public API: additive (`Checker::parallel().live()` and `Checker::threads(n).live()`, with and without `.cover()`). Wire: none.
 
 ## Required
 

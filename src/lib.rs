@@ -727,10 +727,10 @@ pub struct Symmetry<F>(F);
 #[derive(Clone, Copy, Debug)]
 pub struct Quotient<F>(F);
 
-/// A [`Checker`] that runs only safety searches, [`check`](Checker::check) and
-/// [`find`](Checker::find), on [several threads](Checker::threads).
+/// A [`Checker`] that searches on [several threads](Checker::threads), offering
+/// [`check`](Checker::check) and [`find`](Checker::find) only.
 #[derive(Clone, Copy, Debug)]
-pub struct Safety {
+pub struct Parallel {
 	threads: NonZeroUsize,
 	/// The states in a level worth another thread, which tests lower to 1.
 	spread: usize,
@@ -1088,7 +1088,7 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// # Panics
 	///
 	/// As [`threads`](Checker::threads).
-	pub fn parallel(self) -> Checker<'a, M, Safety, C> {
+	pub fn parallel(self) -> Checker<'a, M, Parallel, C> {
 		self.threads(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
 	}
 
@@ -1161,7 +1161,7 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	///
 	/// If [`cover`](Checker::cover) or its variants already registered a goal, which the
 	/// threads could not share unless it were `Sync`. Register goals after this call.
-	pub fn threads(self, n: NonZeroUsize) -> Checker<'a, M, Safety, C> {
+	pub fn threads(self, n: NonZeroUsize) -> Checker<'a, M, Parallel, C> {
 		assert!(
 			self.goals.is_empty() && self.shared.is_empty(),
 			"call `.parallel()` or `.threads()` before registering `.cover*()` goals, as in \
@@ -1172,7 +1172,7 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 			audit: self.audit,
 			fingerprint: self.fingerprint,
 			bounds: self.bounds,
-			searches: Safety {
+			searches: Parallel {
 				threads: n,
 				spread: SPREAD,
 			},
@@ -1255,7 +1255,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	}
 }
 
-impl<M, C> Checker<'_, M, Safety, C>
+impl<M, C> Checker<'_, M, Parallel, C>
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
@@ -1449,7 +1449,7 @@ where
 	/// thread keeping them up to where it stopped.
 	fn check_parallel<K>(
 		self,
-		workers: Safety,
+		workers: Parallel,
 		observe: impl Fn(&Offer<'_, M>, usize) + Sync,
 	) -> Result<Stats, Error<Trace<M>>>
 	where
@@ -1480,7 +1480,7 @@ where
 	/// As [`check_parallel`](Run::check_parallel), for a goal rather than the rules.
 	fn find_parallel<K>(
 		self,
-		workers: Safety,
+		workers: Parallel,
 		goal: impl Fn(&Offer<'_, M>) -> bool + Sync,
 	) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>>
 	where
@@ -2693,7 +2693,7 @@ mod tests {
 	pub(crate) fn spread<M: Machine + Send + Sync, C>(
 		checker: Checker<'_, M, Full, C>,
 		threads: usize,
-	) -> Checker<'_, M, Safety, C> {
+	) -> Checker<'_, M, Parallel, C> {
 		let mut many = checker.threads(NonZeroUsize::new(threads).unwrap());
 		many.searches.spread = 1;
 		many
@@ -2922,7 +2922,7 @@ mod tests {
 		}
 	}
 
-	fn fan(deadlock: bool) -> Checker<'static, Fan, Safety> {
+	fn fan(deadlock: bool) -> Checker<'static, Fan, Parallel> {
 		spread(checker(Fan { at: 0, deadlock }), 4)
 	}
 

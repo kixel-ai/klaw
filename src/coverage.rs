@@ -331,7 +331,7 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Full, C> {
 	}
 }
 
-impl<'a, M: Machine + 'a, C> Checker<'a, M, Safety, C> {
+impl<'a, M: Machine + 'a, C> Checker<'a, M, Parallel, C> {
 	/// As [`cover`](Checker::cover) on one thread, with a goal the threads can share.
 	///
 	/// ```compile_fail,E0277
@@ -436,7 +436,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 	}
 }
 
-impl<'a, M, C> Checker<'a, M, Safety, C>
+impl<'a, M, C> Checker<'a, M, Parallel, C>
 where
 	M: Machine + Send + Sync + 'a,
 	C: Canonical<M> + Sync + 'a,

@@ -211,7 +211,7 @@ fn a_static_helper_takes_goals_borrowing_a_local() {
 	fn base() -> Checker<'static, Ring> {
 		checker(ring(4)).cover("start", |r| r.at == 0)
 	}
-	fn threaded() -> Checker<'static, Ring, Safety> {
+	fn threaded() -> Checker<'static, Ring, Parallel> {
 		checker(ring(4)).parallel().cover("start", |r| r.at == 0)
 	}
 	let target = 2;

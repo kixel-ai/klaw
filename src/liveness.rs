@@ -124,8 +124,8 @@ impl<M: Machine> Scope<M> for Graph {
 	}
 }
 
-type Predicate<'a, M> = Box<dyn Fn(&M) -> bool + 'a>;
-type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + 'a>;
+type Predicate<'a, M> = Box<dyn Fn(&M) -> bool + Sync + 'a>;
+type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + Sync + 'a>;
 
 /// A property of the machine's behaviors, named in a [`Violation`] as a rule is. Its scope `F`
 /// says what checks it.
@@ -143,7 +143,7 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + 'a>;
 /// [`Graph`] or `Liveness`, as inferred from its use, for [`Checker::properties`] on any
 /// [`Machine`] or for `live` beside the others.
 ///
-/// Its predicates may borrow for `'a`:
+/// Its predicates must be `Sync`, so that several threads can share them, and may borrow for `'a`:
 ///
 /// ```
 /// # use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
@@ -174,6 +174,13 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + 'a>;
 /// let last = vec![3];
 /// let done = Property::settles("Done", |c: &Counter| last.contains(&c.0));
 /// klaw::checker(Counter(0)).live(&[done]).unwrap();
+/// ```
+///
+/// but not a `Cell`, say:
+///
+/// ```compile_fail,E0277
+/// let asked = std::cell::Cell::new(false);
+/// let _ = klaw::Property::<u8>::settles("Asked", |_| asked.replace(true));
 /// ```
 pub struct Property<'a, M, F = Liveness> {
 	pub(crate) name: &'static str,
@@ -230,18 +237,22 @@ impl<'a, M> From<Property<'a, M, Graph>> for Property<'a, M> {
 
 impl<'a, M> Property<'a, M> {
 	/// `<>P`: every behavior reaches a state `p` holds in.
-	pub fn eventually(name: &'static str, p: impl Fn(&M) -> bool + 'a) -> Self {
+	pub fn eventually(name: &'static str, p: impl Fn(&M) -> bool + Sync + 'a) -> Self {
 		Self::new(name, Kind::Eventually(Box::new(p), None))
 	}
 
 	/// `<>[]P`: every behavior reaches a point from which `p` holds in every state.
-	pub fn settles(name: &'static str, p: impl Fn(&M) -> bool + 'a) -> Self {
+	pub fn settles(name: &'static str, p: impl Fn(&M) -> bool + Sync + 'a) -> Self {
 		Self::new(name, Kind::Settles(Box::new(p)))
 	}
 
 	/// `[](P => <>Q)`: every behavior through a state `p` holds in reaches one `q` holds in.
 	/// With `p` always true it says `q` keeps coming back (`[]<>Q`): no livelock away from it.
-	pub fn leads_to(name: &'static str, p: impl Fn(&M) -> bool + 'a, q: impl Fn(&M) -> bool + 'a) -> Self {
+	pub fn leads_to(
+		name: &'static str,
+		p: impl Fn(&M) -> bool + Sync + 'a,
+		q: impl Fn(&M) -> bool + Sync + 'a,
+	) -> Self {
 		Self::new(name, Kind::LeadsTo(Box::new(p), Box::new(q), None))
 	}
 
@@ -251,7 +262,7 @@ impl<'a, M> Property<'a, M> {
 	/// A step back into the same state is a stutter that `a` never sees, whatever outputs it
 	/// emits, as in TLA+, where outputs are part of the state. A machine whose outputs must
 	/// settle too records what it emits in its state.
-	pub fn steps_settle(name: &'static str, a: impl Fn(&M, &M) -> bool + 'a) -> Self {
+	pub fn steps_settle(name: &'static str, a: impl Fn(&M, &M) -> bool + Sync + 'a) -> Self {
 		Self::new(name, Kind::StepsSettle(Box::new(a)))
 	}
 }
@@ -271,13 +282,17 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// It promises that a way back remains, not that any behavior takes it, as
 	/// [`leads_to`](Property::leads_to) does under fairness. The counterexample is a shortest
 	/// trace to a state with no way to the target.
-	pub fn recoverable(name: &'static str, target: impl Fn(&M) -> bool + 'a) -> Self {
+	pub fn recoverable(name: &'static str, target: impl Fn(&M) -> bool + Sync + 'a) -> Self {
 		Self::can_reach(name, |_| true, target)
 	}
 
 	/// `AG(P => EF Q)`: from every reachable state `from` holds in, some path reaches a state
 	/// `target` holds in, as [`recoverable`](Property::recoverable) says of every state.
-	pub fn can_reach(name: &'static str, from: impl Fn(&M) -> bool + 'a, target: impl Fn(&M) -> bool + 'a) -> Self {
+	pub fn can_reach(
+		name: &'static str,
+		from: impl Fn(&M) -> bool + Sync + 'a,
+		target: impl Fn(&M) -> bool + Sync + 'a,
+	) -> Self {
 		Self::reaches(name, None, from, target)
 	}
 
@@ -285,7 +300,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// zero, `target` holds in every state.
 	///
 	/// A step back into the same state is a stutter, which no shortest path takes.
-	pub fn recoverable_within(name: &'static str, steps: usize, target: impl Fn(&M) -> bool + 'a) -> Self {
+	pub fn recoverable_within(name: &'static str, steps: usize, target: impl Fn(&M) -> bool + Sync + 'a) -> Self {
 		Self::can_reach_within(name, steps, |_| true, target)
 	}
 
@@ -294,8 +309,8 @@ impl<'a, M, F> Property<'a, M, F> {
 	pub fn can_reach_within(
 		name: &'static str,
 		steps: usize,
-		from: impl Fn(&M) -> bool + 'a,
-		target: impl Fn(&M) -> bool + 'a,
+		from: impl Fn(&M) -> bool + Sync + 'a,
+		target: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
 		Self::reaches(name, Some(steps), from, target)
 	}
@@ -350,7 +365,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// let violation = klaw::checker(Queue(4)).properties(&drains(3)).unwrap_err().into_violation().unwrap();
 	/// assert_eq!(violation.trace().events, [1, 1, 1]);
 	/// ```
-	pub fn eventually_within(name: &'static str, steps: usize, target: impl Fn(&M) -> bool + 'a) -> Self {
+	pub fn eventually_within(name: &'static str, steps: usize, target: impl Fn(&M) -> bool + Sync + 'a) -> Self {
 		Self::new(name, Kind::Eventually(Box::new(target), Some(steps)))
 	}
 
@@ -364,8 +379,8 @@ impl<'a, M, F> Property<'a, M, F> {
 	pub fn leads_to_within(
 		name: &'static str,
 		steps: usize,
-		from: impl Fn(&M) -> bool + 'a,
-		target: impl Fn(&M) -> bool + 'a,
+		from: impl Fn(&M) -> bool + Sync + 'a,
+		target: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
 		Self::new(name, Kind::LeadsTo(Box::new(from), Box::new(target), Some(steps)))
 	}
@@ -373,8 +388,8 @@ impl<'a, M, F> Property<'a, M, F> {
 	fn reaches(
 		name: &'static str,
 		steps: Option<usize>,
-		from: impl Fn(&M) -> bool + 'a,
-		target: impl Fn(&M) -> bool + 'a,
+		from: impl Fn(&M) -> bool + Sync + 'a,
+		target: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
 		Self::new(
 			name,
@@ -443,7 +458,11 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// assert_eq!(error.rule(), Some("Drained"));
 	/// assert_eq!(error.into_violation().unwrap().trace().events.len(), 1);
 	/// ```
-	pub fn once(name: &'static str, when: impl Fn(&M) -> bool + 'a, earlier: impl Fn(&M) -> bool + 'a) -> Self {
+	pub fn once(
+		name: &'static str,
+		when: impl Fn(&M) -> bool + Sync + 'a,
+		earlier: impl Fn(&M) -> bool + Sync + 'a,
+	) -> Self {
 		Self::new(name, Kind::Once(Box::new(when), Box::new(earlier)))
 	}
 
@@ -451,8 +470,8 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// one before it, on every path there, checked as [`once`](Property::once) is.
 	pub fn historically(
 		name: &'static str,
-		when: impl Fn(&M) -> bool + 'a,
-		always_so_far: impl Fn(&M) -> bool + 'a,
+		when: impl Fn(&M) -> bool + Sync + 'a,
+		always_so_far: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
 		Self::new(name, Kind::Historically(Box::new(when), Box::new(always_so_far)))
 	}
@@ -465,9 +484,9 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// makes up for it.
 	pub fn since(
 		name: &'static str,
-		when: impl Fn(&M) -> bool + 'a,
-		kept: impl Fn(&M) -> bool + 'a,
-		since_when: impl Fn(&M) -> bool + 'a,
+		when: impl Fn(&M) -> bool + Sync + 'a,
+		kept: impl Fn(&M) -> bool + Sync + 'a,
+		since_when: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
 		Self::new(name, Kind::Since(Box::new(when), Box::new(kept), Box::new(since_when)))
 	}

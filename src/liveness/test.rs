@@ -1039,3 +1039,12 @@ fn coverage_uses_the_live_graph_after_checking_properties() {
 	assert!(e.to_string().contains("never"));
 	assert!(e.to_string().contains("distinct: 3"));
 }
+
+#[test]
+fn threads_share_a_property_whatever_its_machine() {
+	fn shared(_: &impl Sync) {}
+	// A `Walk` holds an `Rc`, so only the predicates can make these `Sync`.
+	shared(&Property::settles("States", |w: &Walk| w.at == 0));
+	shared(&Property::steps_settle("Steps", |a: &Walk, b| a.at == b.at));
+	shared(&Property::<Walk, Graph>::recoverable("Graph", |w| w.at == 0));
+}
