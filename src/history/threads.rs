@@ -6,9 +6,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-use super::{Evaluator, Extended, Histories, History, Level, Outcome, Scratch, Verdict};
+use super::{Evaluator, Extended, Histories, History, Level, Limit, Outcome, Report, Scratch, Verdict};
 use super::{broken, distinct, offered, search, write_path};
-use crate::{Check, Error, Stats};
+use crate::{Check, Error};
 
 /// The histories a level needs for each further thread.
 const SPREAD: usize = 4;
@@ -17,13 +17,15 @@ const SPREAD: usize = 4;
 /// [`Histories::parallel`].
 #[must_use = "a history search runs only when checked"]
 pub struct Threaded<H> {
-	pub(super) search: Histories<H>,
+	pub(super) model: H,
+	pub(super) audit: bool,
+	pub(super) limit: Limit,
 	pub(super) threads: NonZeroUsize,
 	/// The histories a level needs for each further thread.
 	pub(super) spread: usize,
 }
 
-impl<H: History> Histories<H> {
+impl<H: History> Histories<'_, H> {
 	/// [Check](Threaded::check) on as many threads as the host runs at once
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
 	/// unknown), as [`threads`](Histories::threads) does.
@@ -92,7 +94,7 @@ impl<H: History> Histories<H> {
 	/// #         Ok(())
 	/// #     }
 	/// # }
-	/// let _ = klaw::history(Idle).up_to(1).parallel().find(|_, _, _| true);
+	/// let _ = klaw::history(Idle).up_to(1).parallel().find(|_, _| true);
 	/// ```
 	///
 	/// ```compile_fail,E0599
@@ -106,11 +108,23 @@ impl<H: History> Histories<H> {
 	/// #         Ok(())
 	/// #     }
 	/// # }
-	/// let _ = klaw::history(Idle).up_to(1).parallel().cover("idle", |_, _, _| true);
+	/// let _ = klaw::history(Idle).up_to(1).parallel().cover("idle", |_, _| true);
 	/// ```
+	///
+	/// # Panics
+	///
+	/// If [`cover`](Histories::cover) or [`cover_quiet`](Histories::cover_quiet) registered a
+	/// goal, which this would not check.
 	pub fn threads(self, n: NonZeroUsize) -> Threaded<H> {
+		assert!(
+			self.goals.is_empty(),
+			"a history check on several threads does not check registered `.cover*()` goals: check \
+			 them on one thread"
+		);
 		Threaded {
-			search: self,
+			model: self.model,
+			audit: self.audit,
+			limit: self.depth.0,
 			threads: n,
 			spread: SPREAD,
 		}
@@ -122,7 +136,7 @@ where
 	H: History + Sync,
 	H::Event: Send + Sync,
 {
-	/// As [`Histories::check`] on one thread: the same [`Stats`] where every rule holds, and
+	/// As [`Histories::check`] on one thread: the same [`Report`] where every rule holds, and
 	/// otherwise the same [`Error`], whichever thread finishes first.
 	///
 	/// A pass replays exactly what one thread does. A failing check may also replay histories
@@ -132,18 +146,22 @@ where
 	///
 	/// As [`Histories::check`], for the history one thread would panic at. A panic from a history
 	/// one thread would not evaluate changes nothing, though its message is still printed.
-	pub fn check(self) -> Result<Stats, Error<Vec<H::Event>>> {
+	pub fn check(self) -> Result<Report<H::Event>, Error<Vec<H::Event>>> {
 		// Only `cover` and `find` ask goals, so there is none, but the type must be `Sync`.
 		type Goal<H> = fn(&H, &<H as History>::Observation, bool) -> bool;
 		let evaluator: Evaluator<'_, H, Check, Goal<H>> = Evaluator {
-			model: &self.search.model,
-			audit: self.search.audit,
+			model: &self.model,
+			audit: self.audit,
 			mode: Check,
+			settles: true,
 			goals: &[],
 		};
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.threads, self.spread);
-		match search(&evaluator, self.search.depth.0, ahead) {
-			Outcome::Complete(stats, _) => Ok(stats),
+		match search(&evaluator, self.limit, ahead) {
+			Outcome::Complete(stats, _) => Ok(Report {
+				stats,
+				witnesses: Vec::new(),
+			}),
 			Outcome::Hit(rule, events) => Err(broken(rule, events)),
 			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
 		}

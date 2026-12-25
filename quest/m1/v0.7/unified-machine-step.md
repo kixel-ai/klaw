@@ -39,7 +39,3 @@ Implementation:
    - Dedicated test proving `find()` traverses past steps that call `cx.require(false, "Rule")`, and proving `cx.emit` closures are never invoked during a passing `check()` BFS.
 
 Public API: breaking (`Explore` removed; `Machine` unified with `&self` + `&mut Step<'_, Self>`, `Output` removed, `Replay::outputs` returns `&[String]`). Wire: none.
-
-## Related
-
-- [Make coverage 1-pass with lazy witnesses and add cover_step](/quest/m1/v0.7/lazy-coverage.md) - step predicates align with the unified `Machine`

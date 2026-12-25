@@ -101,7 +101,7 @@ impl<Q: Hash> Recall<Q> for Wide {
 			canonical,
 			mode: Find,
 		};
-		let done = run.search(|_, _, _, _| false, &mut again, &mut ());
+		let done = run.search(|_, _, _| false, &mut again, &mut ());
 		assert!(
 			matches!(done, Search::Done(_)) && again.digest == kept,
 			"a second search visited different states: `events` or `step` is not deterministic"

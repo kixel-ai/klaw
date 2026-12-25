@@ -501,7 +501,7 @@ fn exact_matching_finds_a_cycle_through_a_hash_collision() {
 	assert_eq!(states, [2, 0]);
 
 	// A fingerprint merges 2 into 1, so the cycle through 2 goes unseen.
-	let stats = checker(init).fingerprint().live(&at_one).unwrap();
+	let stats = checker(init).fingerprint().live(&at_one).unwrap().stats;
 	assert_eq!(stats.distinct, 2);
 }
 
@@ -1028,12 +1028,12 @@ fn numbers_keys_as_a_map_does() {
 
 #[test]
 fn coverage_uses_the_live_graph_after_checking_properties() {
-	let ring = || checker(walk(3, &[(0, 1, W), (1, 2, W), (2, 0, W)])).cover("two", |s, _| s.at == 2);
+	let ring = || checker(walk(3, &[(0, 1, W), (1, 2, W), (2, 0, W)])).cover("two", |s| s.at == 2);
 	let reached = || Prop::Eventually(0b100).property();
 	let report = ring().live(&[reached()]).unwrap();
 	assert_eq!(report.witness("two").unwrap().events, [0, 1]);
 	assert_eq!((report.stats.generated, report.stats.refused), (3, 3 * 3 - 3));
-	let missing = || ring().cover("never", |_, _| false);
+	let missing = || ring().cover("never", |_| false);
 	assert!(matches!(
 		missing().live(&[Prop::Eventually(0).property()]),
 		Err(Error::Violation(_))
@@ -1045,7 +1045,7 @@ fn coverage_uses_the_live_graph_after_checking_properties() {
 	let Err(Error::Uncovered(e)) = missing().live(&[reached()]) else {
 		panic!()
 	};
-	assert_eq!(e.reached[0].path.events, [0, 1]);
+	assert_eq!((e.reached[0].name, e.reached[0].depth), ("two", 2));
 	assert!(e.to_string().contains("never"));
 	assert!(e.to_string().contains("distinct: 3"));
 }

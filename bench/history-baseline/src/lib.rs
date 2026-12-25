@@ -277,13 +277,13 @@ pub fn search<M: Model>(root: M, search: Search, exact: bool) -> Verdict {
 	let calls = |events: &[M::Event]| events.iter().map(|event| format!("{event:?}")).collect();
 	match search {
 		Search::Check => match checker.check() {
-			Ok(stats) => Verdict::Pass(stats),
+			Ok(report) => Verdict::Pass(report.stats),
 			Err(klaw::Error::Violation(violation)) if !violation.is_lasso() => {
 				Verdict::Broken(violation.rule, calls(&violation.trace().events))
 			}
 			Err(err) => panic!("unexpected verdict: {err:?}"),
 		},
-		Search::Find(rule) => match checker.find(|state, _| state.invariant() == Err(rule)) {
+		Search::Find(rule) => match checker.find(|state| state.invariant() == Err(rule)) {
 			Ok(Some(trace)) => Verdict::Found(calls(&trace.events)),
 			Ok(None) => panic!("no history breaks {rule}"),
 			Err(err) => panic!("unexpected bound: {err:?}"),
@@ -297,11 +297,11 @@ pub fn search_history<H: Replayed>(root: H, depth: usize, search: Search) -> Ver
 	let histories = klaw::history(root).up_to(depth);
 	match search {
 		Search::Check => match histories.check() {
-			Ok(stats) => Verdict::Pass(stats),
+			Ok(report) => Verdict::Pass(report.stats),
 			Err(klaw::Error::Violation(violation)) => Verdict::Broken(violation.rule, calls(violation.trace())),
 			Err(error) => panic!("{error}"),
 		},
-		Search::Find(rule) => match histories.find(|model, observation, _| model.invariant(observation) == Err(rule)) {
+		Search::Find(rule) => match histories.find(|model, observation| model.invariant(observation) == Err(rule)) {
 			Ok(Some(events)) => Verdict::Found(calls(&events)),
 			Ok(None) => panic!("no history breaks {rule}"),
 			Err(exceeded) => panic!("unexpected bound: {exceeded}"),

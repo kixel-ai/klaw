@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
+use crate::coverage::Offer;
 use crate::panic::{blame, context};
 
 /// Run `f`, the model's `what`, naming the events to here, and `event` if stepping, if it panics.
@@ -10,7 +11,7 @@ fn guard<T>(what: &str, here: impl FnOnce() -> String, event: Option<&dyn fmt::D
 }
 
 type Verdict = Result<(), &'static str>;
-pub(crate) type Answers = Vec<(&'static str, bool)>;
+type Answers = Vec<(&'static str, bool)>;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Behavior {
@@ -20,7 +21,7 @@ struct Behavior {
 	/// What each liveness property marks the state.
 	marks: Vec<u32>,
 	// Key indices let diagnostics name even keys without Debug.
-	successors: HashSet<(usize, Verdict, Option<Taken>)>,
+	successors: HashSet<(usize, Verdict, Answers, Option<Taken>)>,
 }
 
 /// What a liveness search reads of a step into another state.
@@ -180,12 +181,12 @@ fn step<M: Explore>(state: &M, event: &M::Event, here: impl Fn() -> String) -> O
 	Some((next, verdict))
 }
 
-impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
+impl<M: Explore, S, C: Canonical<M>> Checker<'_, M, S, C> {
 	/// Audit the model if asked, and what `live` says a liveness search reads of it.
-	pub(crate) fn validate(
+	pub(crate) fn validate<P: Fn(&Offer<'_, M>) -> bool + ?Sized>(
 		&self,
 		rules: bool,
-		goals: impl Fn(&M, bool) -> Answers,
+		goals: &[(&'static str, Box<P>)],
 		mut live: Option<&mut dyn Temporal<M>>,
 	) {
 		let limit = match self.audit {
@@ -196,6 +197,8 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 		if limit == Some(0) || self.bounds.states == Some(0) {
 			return;
 		}
+		let ask =
+			|offer: &Offer<'_, M>| -> Answers { goals.iter().map(|(name, holds)| (*name, holds(offer))).collect() };
 		let engine = Engine::detect();
 		let kind = if C::REDUCED && C::BISIMILAR {
 			"quotient"
@@ -251,6 +254,23 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 				if rules && verdict.is_err() && !C::REDUCED {
 					continue;
 				}
+				// A check asks goals only about a step that keeps the rules, into a state that does.
+				let reached = || path(&links, index, Some(&event));
+				let sound = || verdict.is_ok() && guard("`invariant`", reached, None, || next.invariant()).is_ok();
+				let answers = if !goals.is_empty() && (!rules || sound()) {
+					let offer = Offer::step(&state, &event, &next);
+					let answers = || guard("a goal", || path(&links, index, None), Some(&event), || ask(&offer));
+					let first = answers();
+					assert_eq!(
+						first,
+						answers(),
+						"goal for {event:?} after {}",
+						path(&links, index, None)
+					);
+					first
+				} else {
+					Vec::new()
+				};
 				let target = guard(&keying, || path(&links, index, None), Some(&event), || key(&next));
 				let fingerprint = self.fingerprint.then(|| Wide::probe(engine, &target));
 				if let Some(fingerprint) = fingerprint
@@ -291,9 +311,10 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 					_ => None,
 				};
 				// A bisimulation lets one state stutter where another refuses, so long as no rule
-				// breaks, but not where another steps within the key.
-				if C::REDUCED && !(C::BISIMILAR && stutter && verdict.is_ok()) {
-					successors.insert((id, verdict, taken));
+				// breaks and no goal holds of it, but not where another steps within the key.
+				let idle = stutter && verdict.is_ok() && !answers.iter().any(|(_, holds)| *holds);
+				if C::REDUCED && !(C::BISIMILAR && idle) {
+					successors.insert((id, verdict, answers, taken));
 				}
 				if !within {
 					continue;
@@ -319,7 +340,14 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 				rule
 			});
 			let answers = if valid {
-				let answers = || guard("a goal", here, None, || goals(&state, terminal));
+				let answers = || {
+					guard("a goal", here, None, || {
+						ask(&Offer::State {
+							state: &state,
+							quiet: terminal,
+						})
+					})
+				};
 				let first = answers();
 				assert_eq!(first, answers(), "goal after {}", here());
 				first

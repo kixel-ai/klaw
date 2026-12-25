@@ -105,6 +105,9 @@ def harness_module(text, name, extra, by_ref, observed):
 	text = split_step(text, name, by_ref)
 	for observed_type in observed:
 		text = replace_once(text, f"\nstruct {observed_type} {{", f"\npub struct {observed_type} {{", name)
+	# The pinned models predate `check` returning a report and `trace` becoming a method.
+	text = text.replace("\t\tOk(stats) => stats,\n", "\t\tOk(report) => report.stats,\n")
+	text = text.replace("violation.trace.replay()", "violation.trace().replay()")
 	replay = re.compile(r"(fn replay\(ops: &\[Op\]\) -> Option<(.+)> \{\n)")
 	found = replay.findall(text)
 	if len(found) != 1:

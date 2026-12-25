@@ -225,8 +225,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let covered = klaw::history(Model { forward_on_drop: true })
 		.max_depth(9)
 		.audit()
-		.cover("all_done", |_, obs, _| obs.tasks.all_done())
-		.cover("forwarded_on_cancel", |_, obs, _| {
+		.cover("all_done", |_, obs| obs.tasks.all_done())
+		.cover("forwarded_on_cancel", |_, obs| {
 			obs.forwarded_on_cancel && obs.tasks.is_settled()
 		})
 		.check()?;

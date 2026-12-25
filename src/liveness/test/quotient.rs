@@ -1,7 +1,7 @@
 //! Searches matching by a quotient key against the unreduced graph's brute force.
 
 use super::*;
-use crate::{Quotient, Stats};
+use crate::{Quotient, Report};
 
 /// A walk whose nodes are copies of a smaller graph's, `key` mapping each to the one it copies.
 struct Copies {
@@ -83,15 +83,15 @@ fn edges(next: &mut impl FnMut(u64) -> u64, nodes: u8, copies: u8) -> Vec<Edge> 
 }
 
 impl Copies {
-	fn checker(&self) -> Checker<Walk, crate::Full, Quotient<impl Fn(&Walk) -> u8 + use<>>> {
+	fn checker(&self) -> Checker<'static, Walk, crate::Full, Quotient<impl Fn(&Walk) -> u8 + use<>>> {
 		let key = self.key;
 		checker(self.init.clone()).quotient(move |w: &Walk| key[w.at as usize])
 	}
 
-	fn live(
+	fn live<'a>(
 		&self,
-		checker: Checker<Walk, crate::Full, Quotient<impl Fn(&Walk) -> u8>>,
-	) -> Result<Stats, Error<Trace<Walk>>> {
+		checker: Checker<'a, Walk, crate::Full, Quotient<impl Fn(&Walk) -> u8 + 'a>>,
+	) -> Result<Report<'a, Walk>, Error<Trace<Walk>>> {
 		checker.live(&[self.prop.property()])
 	}
 
@@ -354,7 +354,7 @@ fn coverage_and_bounds_count_keys() {
 	let live = |states| {
 		ring.checker()
 			.max_states(states)
-			.cover("two", |w, _| w.at >= 4)
+			.cover("two", |w| w.at >= 4)
 			.live(&[ring.prop.property()])
 	};
 	let report = live(3).unwrap();

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use klaw::{Bound, Disabled, Error, Explore, Machine, Stats, Trace, checker};
+use klaw::{Bound, Disabled, Error, Explore, Machine, Report, Trace, checker};
 
 use Event::{Complete, ConfirmCancel, RequestCancel, Start};
 
@@ -70,7 +70,7 @@ impl<const FIXED: bool> Explore for Job<FIXED> {
 	}
 }
 
-fn check<const FIXED: bool>() -> Result<Stats, Error<Trace<Job<FIXED>>>> {
+fn check<const FIXED: bool>() -> Result<Report<'static, Job<FIXED>>, Error<Trace<Job<FIXED>>>> {
 	checker(Job::default()).audit().check()
 }
 // site:end
@@ -254,7 +254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	assert_eq!(exceeded.levels, [1, 2, 3, 2]);
 
 	// With the fix, every order of the events passes.
-	let stats = check::<true>()?;
+	let stats = check::<true>()?.stats;
 	assert_eq!(
 		(stats.distinct, stats.generated, stats.depth, stats.quiet),
 		(8, 10, 3, 2)

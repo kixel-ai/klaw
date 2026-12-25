@@ -58,7 +58,7 @@ where
 
 fn measure_klaw<M: Fair + Debug + Send + Sync>(mode: &str, model: M, property: Property<'_, M>) {
 	let start = Instant::now();
-	let stats = match mode {
+	let report = match mode {
 		"klaw-check-1" => klaw::checker(model).fingerprint().check().unwrap(),
 		"klaw-check-8" => klaw::checker(model)
 			.fingerprint()
@@ -75,7 +75,7 @@ fn measure_klaw<M: Fair + Debug + Send + Sync>(mode: &str, model: M, property: P
 	};
 	let seconds = start.elapsed().as_secs_f64();
 	let peak = peak_rss();
-	println!("pass,{},{seconds:.9},{peak}", stats.distinct);
+	println!("pass,{},{seconds:.9},{peak}", report.stats.distinct);
 }
 
 fn measure_stateright<M>(threads: usize, model: M)

@@ -155,11 +155,20 @@ fn machine_contracts() {
 		let _ = checker(Model(0, Fault::Events)).audit().live(&[never()]);
 	});
 	rejects("find", || {
-		let _ = checker(Model(0, Fault::None)).audit().find(|_, _| flip());
+		let _ = checker(Model(0, Fault::None)).audit().find(|_| flip());
+	});
+	rejects("goal for", || {
+		let _ = checker(Model(0, Fault::None)).audit().find_step(|_, _, _| flip());
+	});
+	rejects("unstable step", || {
+		let _ = checker(Model(0, Fault::None))
+			.cover_step("unstable step", |_, _, _| flip())
+			.audit()
+			.check();
 	});
 	rejects("unstable", || {
 		let _ = checker(Model(0, Fault::None))
-			.cover("unstable", |_, _| flip())
+			.cover("unstable", |_| flip())
 			.audit()
 			.live(&[never()]);
 	});
@@ -197,7 +206,7 @@ fn liveness_contracts() {
 	rejects("property \"late\" after [2, 4]", || {
 		let late = Property::settles("late", |s: &Model| s.0 != 4 || flip());
 		let _ = checker(Model(0, Fault::None))
-			.cover("any", |_, _| true)
+			.cover("any", |_| true)
 			.audit()
 			.live(&[late]);
 	});
@@ -230,7 +239,7 @@ fn live_needs_a_property() {
 		drop(checker(Model(0, Fault::None)).max_states(0).live(&[]));
 	});
 	rejects("no properties", || {
-		drop(checker(Model(0, Fault::None)).cover("any", |_, _| true).live(&[]));
+		drop(checker(Model(0, Fault::None)).cover("any", |_| true).live(&[]));
 	});
 }
 
@@ -249,10 +258,20 @@ fn every_concrete_member_matters() {
 	}
 	let run = || checker(Model(0, Fault::None)).audit().canonical(group);
 	rejects("find", || {
-		let _ = run().find(|s, _| s.0 == 1);
+		let _ = run().find(|s| s.0 == 1);
 	});
+	// 1 steps to 3 where 2, which shares its key, steps to 4, which shares 3's.
+	let asymmetric = |before: &Model, _: &u8, after: &Model| (before.0, after.0) == (2, 4);
+	rejects("canonical key", || {
+		let _ = run().find_step(asymmetric);
+	});
+	rejects("two to four", || {
+		let _ = run().cover_step("two to four", asymmetric).check();
+	});
+	let symmetric = |before: &Model, _: &u8, after: &Model| (group(before), group(after)) == (1, 2);
+	assert_eq!(run().find_step(symmetric).unwrap().unwrap().events, [1, 3]);
 	rejects("leaf", || {
-		let _ = run().cover("leaf", |s, q| q && s.0 == 4).parallel().check();
+		let _ = run().parallel().cover_quiet("leaf", |s| s.0 == 4).check();
 	});
 }
 
@@ -269,8 +288,8 @@ fn safety_stops_before_invalid_states() {
 #[test]
 fn preserves_results() {
 	let run = || checker(Model(0, Fault::Hash));
-	assert_eq!(run().check().unwrap(), run().audit().check().unwrap());
-	let covered = || run().cover("leaf", |_, q| q).canonical(group).parallel();
+	assert_eq!(run().check().unwrap().stats, run().audit().check().unwrap().stats);
+	let covered = || run().parallel().cover_quiet("leaf", |_| true).canonical(group);
 	let plain = covered().check().unwrap();
 	let audited = covered().audit().check().unwrap();
 	assert_eq!(plain.stats, audited.stats);
@@ -292,7 +311,7 @@ fn preserves_results() {
 		format!("{:?}", run().live(&live)),
 		format!("{:?}", run().audit().live(&live))
 	);
-	let find = |s: &Model, _| s.0 == 4;
+	let find = |s: &Model| s.0 == 4;
 	assert_eq!(
 		run().find(find).unwrap().unwrap().events,
 		run().audit().find(find).unwrap().unwrap().events
@@ -350,13 +369,13 @@ fn opaque_histories() {
 		});
 	}
 	rejects("find", || {
-		let _ = history(Fault::None).up_to(2).audit().find(|_, _, _| flip());
+		let _ = history(Fault::None).up_to(2).audit().find(|_, _| flip());
 	});
 	rejects("unstable", || {
 		let _ = history(Fault::None)
 			.up_to(2)
 			.audit()
-			.cover("unstable", |_, _, _| flip())
+			.cover("unstable", |_, _| flip())
 			.check();
 	});
 	// A goal is compared on every replay, even after its witness.
@@ -364,13 +383,13 @@ fn opaque_histories() {
 		let _ = history(Fault::None)
 			.up_to(2)
 			.audit()
-			.cover("witnessed", |_, o, quiet| !o.0 || (quiet && flip()))
+			.cover("witnessed", |_, o| !o.0 || flip())
 			.check();
 	});
-	let run = || history(Fault::None).up_to(2).cover("nonempty", |_, o, _| o.0);
+	let run = || history(Fault::None).up_to(2).cover("nonempty", |_, o| o.0);
 	assert_eq!(run().check(), run().audit().check());
 	assert_eq!(
-		history(Fault::None).up_to(2).audit().find(|_, o, _| o.0),
+		history(Fault::None).up_to(2).audit().find(|_, o| o.0),
 		Ok(Some(vec![true]))
 	);
 
@@ -562,7 +581,7 @@ fn max_states_counts_keys() {
 		.canonical(sorted)
 		.max_states(10)
 		.audit()
-		.find(|pool, _| {
+		.find(|pool| {
 			audited.borrow_mut().insert(pool.0);
 			false
 		});
@@ -591,12 +610,12 @@ fn limit_never_changes_the_search() {
 					}
 					checker
 				};
-				let covered = || run().cover("full", |pool, _| pool.0 == [2; 3]);
+				let covered = || run().cover("full", |pool| pool.0 == [2; 3]);
 				assert_eq!(
 					format!("{:?}", covered().check()),
 					format!("{:?}", covered().audit_limit(limit).check())
 				);
-				let find = |pool: &Pool, _| pool.0 == [0, 1, 1];
+				let find = |pool: &Pool| pool.0 == [0, 1, 1];
 				assert_eq!(
 					format!("{:?}", run().find(find)),
 					format!("{:?}", run().audit_limit(limit).find(find))
@@ -640,6 +659,8 @@ enum Split {
 	Stutter,
 	/// It steps on to 4.
 	Next,
+	/// It takes 2, which its twin refuses, as a stutter.
+	Idle,
 }
 
 impl Machine for Twins {
@@ -647,7 +668,8 @@ impl Machine for Twins {
 	type Output = ();
 	fn step(&mut self, event: u8, _: &mut Vec<()>) -> Result<(), Disabled> {
 		self.0 = match (self.0, event) {
-			(0, _) => 1 + event,
+			(0, 0 | 1) => 1 + event,
+			(2, 2) if self.1 == Split::Idle => 2,
 			(2, 0) if self.1 == Split::Stutter => 2,
 			(1 | 2, 0) => 3 - self.0,
 			(2, 1) if self.1 == Split::Next => 4,
@@ -661,7 +683,7 @@ impl Machine for Twins {
 
 impl Explore for Twins {
 	fn events(&self, out: &mut Vec<u8>) {
-		out.extend([0, 1]);
+		out.extend([0, 1, 2]);
 	}
 	fn quiet(&self) -> Result<(), &'static str> {
 		Ok(())
@@ -690,7 +712,7 @@ fn quotients_must_be_fair_bisimulations() {
 		Property::leads_to("Leaves", |t: &Twins| t.0 == 1 || t.0 == 2, |t: &Twins| t.0 == 3),
 		Property::steps_settle("Stops", |a: &Twins, b: &Twins| a.0 == b.0),
 	];
-	assert_eq!(run(Split::None).audit().live(&sound).unwrap().distinct, 4);
+	assert_eq!(run(Split::None).audit().live(&sound).unwrap().stats.distinct, 4);
 
 	for split in [Split::Inner, Split::Outer, Split::Stutter, Split::Next] {
 		// Unaudited, the search visits one twin alone.
@@ -721,8 +743,18 @@ fn quotients_must_be_fair_bisimulations() {
 		});
 	}
 	rejects("quotient key 1", || {
-		let covered = run(Split::None).cover("two", |t, _| t.0 == 2);
+		let covered = run(Split::None).cover("two", |t| t.0 == 2);
 		drop(covered.audit().live(&[settles()]));
+	});
+
+	// A stutter only one twin takes matters once a goal holds of it.
+	let idle = |event| run(Split::Idle).audit().cover_step("P", move |_, e, _| *e == event);
+	assert!(idle(1).check().is_ok());
+	assert!(idle(1).live(&sound).is_ok());
+	rejects("quotient key 1", || drop(idle(2).check()));
+	rejects("quotient key 1", || drop(idle(2).live(&sound)));
+	rejects("quotient key 1", || {
+		drop(run(Split::Idle).audit().find_step(|_, e, _| *e == 2));
 	});
 }
 
@@ -736,11 +768,11 @@ fn bounds_never_fail_a_sound_quotient() {
 			Property::steps_settle("Ticks", |a: &Clock, b: &Clock| a.now < b.now),
 		]
 	};
-	let plain = run().live(&ticks()).unwrap();
+	let plain = run().live(&ticks()).unwrap().stats;
 	assert_eq!(plain.distinct, 3);
 	for bound in 0..10 {
-		assert_eq!(run().audit_limit(bound).live(&ticks()).unwrap(), plain);
-		let deep = |run: klaw::Checker<Clock, _, _>| format!("{:?}", run.max_depth(bound).live(&ticks()));
+		assert_eq!(run().audit_limit(bound).live(&ticks()).unwrap().stats, plain);
+		let deep = |run: klaw::Checker<'_, Clock, _, _>| format!("{:?}", run.max_depth(bound).live(&ticks()));
 		assert_eq!(deep(run()), deep(run().audit()));
 	}
 	// The clock ticks forever, though its key settles.

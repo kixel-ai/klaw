@@ -77,16 +77,14 @@ impl History for Channel {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-	let stats = klaw::history(Channel { capacity: 2 }).up_to(6).check()?;
+	let stats = klaw::history(Channel { capacity: 2 }).up_to(6).check()?.stats;
 	println!("Fifo holds on all {} histories of up to 6 operations", stats.distinct);
 
 	// A shortest history that received a value and then filled the channel again, against the
 	// model's own capacity.
 	let refilled = klaw::history(Channel { capacity: 2 })
 		.up_to(6)
-		.find(|channel, seen, _| {
-			!seen.received.is_empty() && seen.sent.len() - seen.received.len() == channel.capacity
-		})?
+		.find(|channel, seen| !seen.received.is_empty() && seen.sent.len() - seen.received.len() == channel.capacity)?
 		.expect("six operations refill the channel");
 	println!("refilled after {refilled:?}");
 	assert_eq!(refilled.len(), 4);

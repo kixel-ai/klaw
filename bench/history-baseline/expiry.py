@@ -70,13 +70,14 @@ TIMED = """		use std::sync::{Arc, Mutex};
 			let checked = match std::num::NonZeroUsize::new(threads) {
 				None => search.check(),
 				Some(threads) => search.threads(threads).check(),
-			};
+			}
+			.map(|report| report.stats);
 			eprintln!("KLAW {name} {:.4} {checked:?}", start.elapsed().as_secs_f64());
 			checked
 		}
 		if std::env::var_os("KLAW_LATE").is_some() {
 			let last = Arc::new(Mutex::new(Vec::new()));
-			let stats = klaw::history(Late { model, at: None, last: last.clone() }).up_to(depth).check().unwrap();
+			let stats = klaw::history(Late { model, at: None, last: last.clone() }).up_to(depth).check().unwrap().stats;
 			let at = Some(last.lock().unwrap().clone());
 			assert_eq!(at.as_ref().map(Vec::len), Some(depth));
 			timed("late", klaw::history(Late { model, at, last }).up_to(depth)).unwrap_err();

@@ -71,7 +71,7 @@ fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, properti
 	} else {
 		klaw::checker(model).fingerprint()
 	};
-	let stats = match run.search {
+	let klaw::Report { stats, .. } = match run.search {
 		Search::Check => checker.check().unwrap(),
 		Search::Live => checker.live(properties).unwrap(),
 		Search::Threads(n) => checker.threads(n).check().unwrap(),

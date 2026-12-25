@@ -29,10 +29,14 @@ use lasso::{Form, Levels};
 use recall::Recall;
 use store::Index;
 
-use crate::audit::{Answers, Promises};
+use crate::audit::Promises;
+use crate::coverage::{Offer, require};
 use crate::hash::Engine;
 use crate::matching::{LiveCanonical, matching};
-use crate::{Check, Checker, Counterexample, Error, Explore, Node, Record, Run, Stats, Trace, Violation, path};
+use crate::{
+	Check, Checker, Counterexample, End, Error, Explore, Node, Record, Report, Run, Stats, Trace, Violation, path,
+	trace,
+};
 
 /// A machine whose environment promises some of its events fairness.
 pub trait Fair: Explore {
@@ -184,10 +188,13 @@ impl<'a, M> Property<'a, M> {
 	}
 }
 
-impl<M: Fair, C: LiveCanonical<M>> Checker<M, crate::Full, C> {
+impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property over every behavior the machine's fairness allows, and stop
 	/// at the first broken one with a lasso: a shortest stem and a cycle it repeats forever.
+	///
+	/// A pass also requires every [`cover`](Checker::cover) goal. Its [`Report`] keeps each
+	/// state's way in, so replaying a witness searches nothing.
 	///
 	/// It keeps the state graph, which a safety check does not: a step costs 4 bytes and the
 	/// few bits naming its class, and a state about 20 bytes more than in
@@ -275,35 +282,39 @@ impl<M: Fair, C: LiveCanonical<M>> Checker<M, crate::Full, C> {
 	/// assert!(violation.trace().events.is_empty());
 	/// assert_eq!(violation.cycle().unwrap().len(), 2);
 	/// ```
-	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Stats, Error<Trace<M>>> {
-		self.validate_live(properties, |_, _| Vec::new());
-		self.run_live(properties, |_, _, _, _| false).map(|(stats, _)| stats)
-	}
-}
-
-impl<M: Fair, C: LiveCanonical<M>, G> Checker<M, crate::Full, C, G> {
-	/// Audit the model if asked, before a [`run_live`](Self::run_live) of `properties`.
-	pub(crate) fn validate_live(&self, properties: &[Property<'_, M>], goals: impl Fn(&M, bool) -> Answers) {
+	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
 		assert!(
 			!properties.is_empty(),
 			"`live` was given no properties: use `check` to check the rules alone"
 		);
-		self.validate(true, goals, Some(&mut Promises::new(properties)));
-	}
-
-	pub(crate) fn run_live(
-		&self,
-		properties: &[Property<'_, M>],
-		observe: impl FnMut(&M, bool, usize, u32) -> bool,
-	) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
-		matching!(self.fingerprint, K => live::<M, C, K>(self.run(Check), properties, observe))
+		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
+		let goals = &self.goals.0;
+		// Each goal's first hit, and the events to it.
+		let mut hits: Vec<Option<(usize, End<M>)>> = goals.iter().map(|_| None).collect();
+		let observe = |offer: &Offer<'_, M>, depth, index| {
+			for ((_, holds), hit) in goals.iter().zip(&mut hits) {
+				if hit.is_none() && holds(offer) {
+					*hit = Some((depth, offer.end(index)));
+				}
+			}
+			false
+		};
+		let (stats, nodes) = matching!(self.fingerprint, K => live::<M, C, K>(self.run(Check), properties, observe))?;
+		let names = self.goals.names();
+		let depths = hits.iter().map(|hit| hit.as_ref().map(|(depth, _)| *depth));
+		require(stats, names.iter().copied().zip(depths)).map_err(Error::Uncovered)?;
+		let init = self.init;
+		Ok(Report::new(stats, names, move || {
+			let ends = hits.into_iter().flatten();
+			ends.map(|(_, end)| trace(&init, &nodes, end)).collect()
+		}))
 	}
 }
 
 fn live<M: Fair, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M>],
-	observe: impl FnMut(&M, bool, usize, u32) -> bool,
+	observe: impl FnMut(&Offer<'_, M>, usize, u32) -> bool,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
 	let mut recorder = Recorder::<M, C::Key, K>::new(properties);
 	let mut nodes = Vec::new();

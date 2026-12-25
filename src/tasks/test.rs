@@ -367,10 +367,8 @@ fn surviving_or_background_wakers_are_not_orphaned() {
 		let covered = history(model)
 			.max_depth(7)
 			.audit()
-			.cover("parked", |_, tasks, _| {
-				tasks.state(TaskId(0)) == Some(TaskState::Parked)
-			})
-			.cover("all_done", |_, tasks, _| tasks.all_done())
+			.cover("parked", |_, tasks| tasks.state(TaskId(0)) == Some(TaskState::Parked))
+			.cover("all_done", |_, tasks| tasks.all_done())
 			.check()
 			.unwrap();
 		assert_eq!(covered.stats.refused, 0);
@@ -488,8 +486,8 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 	let covered = history(LockModel { wake_on_drop: true })
 		.max_depth(6)
 		.audit()
-		.cover("both_done", |_, t, _| t.all_done())
-		.cover("cancel_wakes_peer", |_, t, _| {
+		.cover("both_done", |_, t| t.all_done())
+		.cover("cancel_wakes_peer", |_, t| {
 			t.state(TaskId(0)) == Some(TaskState::Cancelled) && t.state(TaskId(1)) == Some(TaskState::Done)
 		})
 		.check()

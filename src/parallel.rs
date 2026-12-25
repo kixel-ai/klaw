@@ -9,6 +9,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
+use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Seen};
 use crate::{Explore, Mode, Run, Safety, Stats, Stepper};
@@ -41,7 +42,7 @@ where
 {
 	/// Visit every reachable state level by level on the threads of `workers`, matching states
 	/// by their canonical keys, until the [`Mode`] or a bound stops the search.
-	pub(crate) fn pass<K>(self, workers: Safety, goal: &(impl Fn(&M, bool, usize) -> bool + Sync)) -> Pass
+	pub(crate) fn pass<K>(self, workers: Safety, goal: &(impl Fn(&Offer<'_, M>, usize) -> bool + Sync)) -> Pass
 	where
 		K: Matching<C::Key>,
 		K::Key: Send,
@@ -184,7 +185,7 @@ where
 	K: Matching<C::Key>,
 	K::Key: Send,
 	D: Mode + Sync,
-	G: Fn(&M, bool, usize) -> bool + Sync,
+	G: Fn(&Offer<'_, M>, usize) -> bool + Sync,
 {
 	/// Expand every state of `level` on `workers` threads, returning the new states each
 	/// reached and the steps taken, or the first thread's panic.
@@ -268,11 +269,17 @@ where
 		scratch.events.clear();
 		state.events(&mut scratch.events);
 		let mut stepper = Stepper::new(state, &mut scratch.out);
+		let ask = |event: &M::Event, after: &M| (self.goal)(&Offer::step(state, event, after), self.depth + 1);
+		// As in the one-thread search, a check asks only once `next` keeps the invariant.
+		let finding = mode.found().is_some();
 		for event in scratch.events.drain(..) {
 			let Some(stepped) = stepper.step(&event, &mut scratch.stats) else {
 				continue;
 			};
 			if mode.rule(|| stepped.transition(&event)).is_some() {
+				return false;
+			}
+			if finding && ask(&event, stepped.next()) {
 				return false;
 			}
 			let key = canonical.key(stepped.next());
@@ -281,9 +288,15 @@ where
 				if !self.seen.contains(&key, probe) {
 					return false;
 				}
+				if !finding {
+					ask(&event, stepped.next());
+				}
 				continue;
 			}
 			if !self.seen.insert(&key, probe) {
+				if !finding {
+					ask(&event, stepped.next());
+				}
 				continue;
 			}
 			drop(key);
@@ -295,11 +308,14 @@ where
 			if mode.rule(|| next.invariant()).is_some() {
 				return false;
 			}
+			if !finding {
+				ask(&event, &next);
+			}
 			scratch.next.push(next);
 		}
 		let quiet = stepper.quiet;
 		scratch.stats.quiet += usize::from(quiet);
-		let found = (self.goal)(state, quiet, self.depth) && mode.found().is_some();
+		let found = (self.goal)(&Offer::State { state, quiet }, self.depth) && finding;
 		!(found || quiet && mode.rule(|| state.quiet()).is_some())
 	}
 }

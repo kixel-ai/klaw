@@ -5,11 +5,12 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use crate::tests::spread;
 use crate::{
-	Bound, Checker, Counterexample, Disabled, Error, Exceeded, Explore, Machine, Safety, Stats, Trace, checker,
+	Bound, Counterexample, Disabled, Error, Exceeded, Explore, Fair, Fairness, Machine, Property, Report, Stats, Trace,
+	checker,
 };
 
 /// Every ordered list of up to `EDGES` edges among `NODES` nodes, each emitting one of `TAGS`
@@ -32,9 +33,19 @@ struct Graph {
 	/// Whether a step emitting [`BAD`] breaks the transition rule.
 	bad: bool,
 	goal: u8,
-	/// Whether the goal holds only where no edge leaves the node.
-	goal_quiet: bool,
 }
+
+/// What a goal is asked of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Goal {
+	State,
+	/// Only a node no edge leaves.
+	Quiet,
+	/// An edge into the node, if it emits [`BAD`].
+	Step,
+}
+
+const GOALS: [Goal; 3] = [Goal::State, Goal::Quiet, Goal::Step];
 
 fn bit(mask: u8, node: u8) -> bool {
 	mask >> node & 1 == 1
@@ -54,8 +65,8 @@ impl Graph {
 		self.out(node).next().is_none()
 	}
 
-	fn goal(&self, node: u8, quiet: bool) -> bool {
-		bit(self.goal, node) && (quiet || !self.goal_quiet)
+	fn step_goal(&self, edge: usize) -> bool {
+		bit(self.goal, self.edges[edge].1) && self.edges[edge].2 == BAD
 	}
 }
 
@@ -132,6 +143,14 @@ impl Explore for Walk {
 	}
 }
 
+impl Fair for Walk {
+	type Class = ();
+
+	fn fairness(&self, _: &usize) -> Fairness {
+		Fairness::Unfair
+	}
+}
+
 /// The reachable nodes in breadth-first order, each node's edges taken in order, with each
 /// node's distance from node 0 and the edge first reaching it.
 struct Order {
@@ -175,6 +194,23 @@ impl Order {
 		}
 		path.reverse();
 		path
+	}
+
+	/// The path to the first of the first `count` nodes `holds` of.
+	fn state(&self, graph: &Graph, count: usize, holds: impl Fn(u8) -> bool) -> Option<Vec<usize>> {
+		let node = self.nodes[..count].iter().copied().find(|&node| holds(node))?;
+		Some(self.path(graph, node))
+	}
+
+	/// The path ending with the first edge `holds` of, taking each of `nodes` in order.
+	fn step(&self, graph: &Graph, nodes: &[u8], holds: impl Fn(usize) -> bool) -> Option<Vec<usize>> {
+		let edge = nodes
+			.iter()
+			.flat_map(|&node| graph.out(node))
+			.find(|&edge| holds(edge))?;
+		let mut path = self.path(graph, graph.edges[edge].0);
+		path.push(edge);
+		Some(path)
 	}
 
 	fn position(&self, node: u8) -> usize {
@@ -283,10 +319,8 @@ enum Expected {
 		len: usize,
 		rules: Vec<&'static str>,
 	},
-	/// A shortest trace of `len` steps to a goal.
-	Found {
-		len: usize,
-	},
+	/// Exactly the first shortest trace to a goal, in offer order.
+	Found(Vec<usize>),
 	Unreachable,
 	/// Exactly this bound, these counts and levels, and this path to the first node past the
 	/// bound.
@@ -372,22 +406,31 @@ fn expect_check(graph: &Graph, order: &Order, limits: Limits) -> Expected {
 	}
 }
 
-fn expect_find(graph: &Graph, order: &Order, limits: Limits) -> Expected {
+fn expect_find(graph: &Graph, order: &Order, limits: Limits, goal: Goal) -> Expected {
 	if limits.states == Some(0) {
 		return nothing_admitted();
 	}
 	let Admitted { count, past } = Admitted::new(graph, order, limits);
-	let found = order.nodes[..count]
-		.iter()
-		.filter(|&&node| graph.goal(node, graph.stuck(node)))
-		.map(|&node| order.depth(node))
-		.min();
+	let found = match goal {
+		Goal::State => order.state(graph, count, |node| bit(graph.goal, node)),
+		Goal::Quiet => order.state(graph, count, |node| bit(graph.goal, node) && graph.stuck(node)),
+		Goal::Step => {
+			// As for the transition rule: steps out of the level that passes a bound count, even
+			// into nodes left out, but none out of a deeper level.
+			let asked = |&&node: &&u8| past.as_ref().is_none_or(|past| order.depth(node) <= past.level);
+			let asked: Vec<u8> = order.nodes[..count].iter().filter(asked).copied().collect();
+			order.step(graph, &asked, |edge| graph.step_goal(edge))
+		}
+	};
 	match (found, past) {
-		(Some(len), _) => Expected::Found { len },
+		(Some(events), _) => Expected::Found(events),
 		(None, Some(past)) => exceeded(graph, order, count, past),
 		(None, None) => Expected::Unreachable,
 	}
 }
+
+/// The names of the goals no search reaches, which leave its verdict and counts alone.
+const NEVER: [&str; 3] = ["never", "never quiet", "never step"];
 
 /// What a search reported.
 enum Got {
@@ -399,16 +442,19 @@ enum Got {
 }
 
 impl Got {
-	fn check(result: Result<Stats, Error<Trace<Walk>>>) -> Self {
+	fn check(result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> Self {
 		match result {
-			Ok(stats) => Self::Pass(stats),
+			Ok(report) => Self::Pass(report.stats),
 			Err(Error::Violation(violation)) => {
 				let Counterexample::Trace(trace) = violation.path else {
 					panic!("a rule broken with a cycle");
 				};
 				Self::Broken(violation.rule, trace)
 			}
-			Err(Error::Uncovered(_)) => unreachable!(),
+			Err(Error::Uncovered(uncovered)) => {
+				assert_eq!(uncovered.missing, NEVER);
+				Self::Pass(uncovered.stats)
+			}
 			Err(Error::Exceeded(exceeded)) => Self::Exceeded(exceeded),
 		}
 	}
@@ -474,10 +520,9 @@ fn compare(graph: &Graph, expected: &Expected, got: Got, threaded: bool) {
 			};
 			assert!(breaks, "the trace does not break {rule}");
 		}
-		(Expected::Found { len }, Got::Found(trace)) => {
-			assert_eq!(trace.events.len(), *len, "not a shortest witness");
-			let (at, _) = walk(graph, trace);
-			assert!(graph.goal(at, graph.stuck(at)), "the goal does not hold at {at}");
+		(Expected::Found(events), Got::Found(trace)) => {
+			assert_eq!(&trace.events, events, "not the first shortest witness");
+			walk(graph, trace);
 		}
 		(Expected::Unreachable, Got::Unreachable) => {}
 		(
@@ -528,8 +573,8 @@ fn kind(expected: &Expected, past: bool) -> String {
 		Expected::Pass { .. } => "pass".to_string(),
 		Expected::Broken { len: 0, rules } => format!("{} at 0", rules[0]),
 		Expected::Broken { rules, .. } => rules[0].to_string(),
-		Expected::Found { len: 0 } => "found at 0".to_string(),
-		Expected::Found { .. } => "found".to_string(),
+		Expected::Found(events) if events.is_empty() => "found at 0".to_string(),
+		Expected::Found(_) => "found".to_string(),
 		Expected::Unreachable => "unreachable".to_string(),
 		// Always past a bound.
 		Expected::Exceeded { bound, .. } => return format!("{bound:?}").split('(').next().expect("a name").to_string(),
@@ -564,20 +609,46 @@ fn safety_verdicts_match_tiny_graphs() {
 				quiet,
 				bad: next(2) == 0,
 				goal,
-				goal_quiet: next(2) == 0,
 			});
+			// Spawning threads costs far more than the search, so several threads find one kind.
+			let turn = next(3);
 			let limits = Limits {
 				states: (next(2) == 0).then(|| next(NODES as u64 + 1)),
 				depth: (next(2) == 0).then(|| next(NODES as u64)),
 			};
 			let order = Order::new(&graph);
 			let check = expect_check(&graph, &order, limits);
-			let find = expect_find(&graph, &order, limits);
+			let finds = GOALS.map(|goal| (goal, expect_find(&graph, &order, limits, goal)));
 			let past = limits.states != Some(0) && Admitted::new(&graph, &order, limits).past.is_some();
 			*seen.entry(kind(&check, past)).or_default() += 1;
-			*seen.entry(format!("find {}", kind(&find, past))).or_default() += 1;
+			for (goal, find) in &finds {
+				*seen.entry(format!("{goal:?} {}", kind(find, past))).or_default() += 1;
+			}
 
-			let goal = |walk: &Walk, quiet: bool| walk.graph.goal(walk.at, quiet);
+			let at = |walk: &Walk| bit(walk.graph.goal, walk.at);
+			let into = |walk: &Walk, edge: &usize, _: &Walk| walk.graph.step_goal(*edge);
+			// The two kinds of checker share no type, so each search is written once here.
+			macro_rules! compare_all {
+				($checker:expr, $threaded:expr, $finds:expr) => {{
+					let checker = || $checker;
+					compare(&graph, &check, Got::check(checker().check()), $threaded);
+					let covered = checker()
+						.cover(NEVER[0], |_| false)
+						.cover_quiet(NEVER[1], |_| false)
+						.cover_step(NEVER[2], |_, _, _| false)
+						.check();
+					assert!(covered.is_err());
+					compare(&graph, &check, Got::check(covered), $threaded);
+					for (goal, find) in $finds {
+						let got = match goal {
+							Goal::State => checker().find(at),
+							Goal::Quiet => checker().find_quiet(at),
+							Goal::Step => checker().find_step(into),
+						};
+						compare(&graph, find, Got::find(got), $threaded);
+					}
+				}};
+			}
 			for exact in [false, true] {
 				let one = || {
 					let mut one = checker(Walk {
@@ -589,42 +660,16 @@ fn safety_verdicts_match_tiny_graphs() {
 					one.bounds.depth = limits.depth;
 					one
 				};
-				let compare_covered = |result: Result<crate::Coverage<Trace<Walk>>, Error<Trace<Walk>>>, threaded| {
-					let got = match result {
-						Err(Error::Uncovered(e)) => {
-							assert_eq!(e.missing, ["never"]);
-							Got::Pass(e.stats)
-						}
-						Err(error) => Got::check(Err(error)),
-						Ok(_) => panic!("an impossible goal passed"),
-					};
-					compare(&graph, &check, got, threaded);
-				};
-				compare_covered(one().cover("never", |_, _| false).check(), false);
 				let context = || format!("{:?} {limits:?} exact {exact}", graph_context(&graph));
-				let run = |threads: Option<usize>| {
-					let Some(threads) = threads else {
-						compare(&graph, &check, Got::check(one().check()), false);
-						compare(&graph, &find, Got::find(one().find(goal)), false);
+				let run = |threads: Option<usize>| match threads {
+					Some(1) => compare_all!(spread(one(), 1), true, &finds),
+					Some(threads) => compare_all!(spread(one(), threads), true, &finds[turn..=turn]),
+					None => {
+						compare_all!(one(), false, &finds);
 						// Keyed by node alone, as states already are, so a canonical search
 						// reports the same.
-						let canonical = || one().canonical(|walk: &Walk| walk.at);
-						compare(&graph, &check, Got::check(canonical().check()), false);
-						compare(&graph, &find, Got::find(canonical().find(goal)), false);
-						return;
-					};
-					let many = || Checker {
-						searches: Safety {
-							threads: NonZeroUsize::new(threads).expect("threads"),
-							spread: 1,
-						},
-						..one().threads(NonZeroUsize::MIN)
-					};
-					if threads > 1 {
-						compare_covered(many().cover("never", |_, _| false).check(), true);
+						compare_all!(one().canonical(|walk: &Walk| walk.at), false, &finds);
 					}
-					compare(&graph, &check, Got::check(many().check()), true);
-					compare(&graph, &find, Got::find(many().find(goal)), true);
 				};
 				for threads in [None, Some(1), Some(3)] {
 					let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(threads)));
@@ -648,12 +693,21 @@ fn safety_verdicts_match_tiny_graphs() {
 		"quiet past a bound",
 		"States",
 		"Depth",
-		"find found at 0",
-		"find found",
-		"find unreachable",
-		"find found past a bound",
-		"find States",
-		"find Depth",
+		"State found at 0",
+		"State found",
+		"State unreachable",
+		"State found past a bound",
+		"State States",
+		"State Depth",
+		"Quiet found at 0",
+		"Quiet found",
+		"Quiet unreachable",
+		"Quiet found past a bound",
+		"Step found",
+		"Step unreachable",
+		"Step found past a bound",
+		"Step States",
+		"Step Depth",
 	] {
 		assert!(seen.get(kind).is_some_and(|&n| n >= 10), "{kind}: {seen:?}");
 	}
@@ -662,77 +716,129 @@ fn safety_verdicts_match_tiny_graphs() {
 /// A graph as its edges and rule masks, for a failure message.
 fn graph_context(graph: &Graph) -> String {
 	format!(
-		"edges {:?} invariant {:#b} quiet {:#b} bad {} goal {:#b} goal_quiet {}",
-		graph.edges, graph.invariant, graph.quiet, graph.bad, graph.goal, graph.goal_quiet
+		"edges {:?} invariant {:#b} quiet {:#b} bad {} goal {:#b}",
+		graph.edges, graph.invariant, graph.quiet, graph.bad, graph.goal
 	)
 }
 
+/// Every small graph: a passing check or liveness run with goals of every kind, on one thread
+/// and several, by fingerprint, exactly, and by a key, replays each goal's first shortest
+/// witness in offer order, or names every goal missed and how far the rest are.
 #[test]
 fn coverage_matches_offer_order() {
-	for edges in edge_lists()
-		.into_iter()
-		.filter(|edges| edges.iter().all(|edge| edge.2 == 0))
-	{
+	let (mut covered, mut uncovered, mut revisits) = (0, 0, 0);
+	let mut threaded = [0; 4];
+	for (index, edges) in edge_lists().into_iter().enumerate() {
 		let graph = Arc::new(Graph {
 			edges,
 			invariant: 0,
 			quiet: 0,
 			bad: false,
 			goal: 0,
-			goal_quiet: false,
 		});
 		let order = Order::new(&graph);
-		let expected = [
-			("two", order.nodes.iter().copied().find(|&n| n == 2)),
-			("root", Some(0)),
-			("quiet", order.nodes.iter().copied().find(|&n| graph.stuck(n))),
-			("away", order.nodes.iter().copied().find(|&n| n != 0)),
+		let state = |holds: &dyn Fn(u8) -> bool| order.state(&graph, order.nodes.len(), holds);
+		let step = |holds: &dyn Fn(usize) -> bool| order.step(&graph, &order.nodes, holds);
+		// A few subsets, so that some leave no goal missing.
+		let all = [
+			("root", state(&|_| true)),
+			("away", state(&|node| node != 0)),
+			("quiet", state(&|node| graph.stuck(node))),
+			("quiet two", state(&|node| graph.stuck(node) && node == 2)),
+			("step", step(&|_| true)),
+			// Never the step that first reaches a state.
+			("back", step(&|edge| graph.edges[edge].1 == 0)),
+			// Told from a parallel edge between the same nodes only by its event.
+			("bad", step(&|edge| graph.edges[edge].2 == BAD)),
 		];
-		let missing: Vec<_> = expected
-			.iter()
-			.filter_map(|&(name, node)| node.is_none().then_some(name))
-			.collect();
-		for exact in [false, true] {
-			let init = Walk {
-				at: 0,
-				graph: graph.clone(),
+		revisits += usize::from(all[5].1.is_some());
+		macro_rules! cover {
+			($checker:expr, $names:expr) => {{
+				let mut checker = $checker;
+				for &name in $names {
+					checker = match name {
+						"root" => checker.cover(name, |_| true),
+						"away" => checker.cover(name, |s| s.at != 0),
+						"quiet" => checker.cover_quiet(name, |_| true),
+						"quiet two" => checker.cover_quiet(name, |s| s.at == 2),
+						"step" => checker.cover_step(name, |_, _, _| true),
+						"back" => checker.cover_step(name, |_, _, after| after.at == 0),
+						"bad" => checker.cover_step(name, |before, edge, _| before.graph.edges[*edge].2 == BAD),
+						_ => unreachable!(),
+					};
+				}
+				checker
+			}};
+		}
+		let names: [&[&'static str]; 4] = [
+			&["bad", "root", "back", "quiet two", "away", "step", "quiet"],
+			&["quiet", "root"],
+			&["back", "away"],
+			&["step", "bad"],
+		];
+		// Vary how states are matched, and which goals several threads cover, from graph to graph:
+		// running every combination on every graph would mostly repeat itself.
+		let turn = (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+		for (set, names) in names.into_iter().enumerate() {
+			let expected: Vec<_> = (names.iter())
+				.map(|name| all.iter().find(|(goal, _)| goal == name).expect("a goal"))
+				.collect();
+			let missing: Vec<_> = (expected.iter())
+				.filter(|(_, path)| path.is_none())
+				.map(|(name, _)| *name)
+				.collect();
+			let exact = (turn / 8 + set as u64).is_multiple_of(2);
+			let one = || {
+				let mut one = checker(Walk {
+					at: 0,
+					graph: graph.clone(),
+				});
+				one.fingerprint = !exact;
+				one
 			};
-			let mut one = checker(init)
-				.cover("two", |s, _| s.at == 2)
-				.max_depth(2)
-				.cover("root", |_, _| true)
-				.max_states(3)
-				.cover("quiet", |_, q| q)
-				.cover("away", |s, _| s.at != 0);
-			if !exact {
-				one = one.fingerprint();
+			let passes = || [Property::eventually("root", |s: &Walk| s.at == 0)];
+			let mut results = vec![
+				cover!(one(), names).max_depth(2).max_states(3).check(),
+				cover!(one(), names).canonical(|s: &Walk| s.at).check(),
+				cover!(one(), names).live(&passes()),
+				cover!(one(), names).quotient(|s: &Walk| s.at).live(&passes()),
+				cover!(spread(one(), 1), names).check(),
+			];
+			if turn % 4 == set as u64 {
+				threaded[set] += 1;
+				results.push(if (turn / 4).is_multiple_of(2) {
+					cover!(spread(one(), 3), names).check()
+				} else {
+					cover!(spread(one(), 3).canonical(|s: &Walk| s.at), names).check()
+				});
 			}
-			let mut many = checker(Walk {
-				at: 0,
-				graph: graph.clone(),
-			})
-			.threads(NonZeroUsize::new(3).unwrap())
-			.cover("two", |s, _| s.at == 2)
-			.canonical(|s| s.at)
-			.cover("root", |_, _| true)
-			.cover("quiet", |_, q| q)
-			.cover("away", |s, _| s.at != 0);
-			many.searches.spread = 1;
-			if !exact {
-				many = many.fingerprint();
-			}
-			for result in [one.check(), many.check()] {
-				let (stats, witnesses) = match result {
+			for result in results {
+				let stats = match result {
 					Ok(report) => {
-						assert!(missing.is_empty());
-						assert!(report.witness("root").unwrap().events.is_empty());
+						assert!(missing.is_empty(), "{missing:?} {:?}", graph.edges);
 						assert!(report.witness("absent").is_none());
-						(report.stats, report.witnesses)
+						assert_eq!(report.witnesses().len(), expected.len());
+						for (got, (name, path)) in report.witnesses().iter().zip(&expected) {
+							assert_eq!(
+								(&got.name, Some(&got.path.events)),
+								(name, path.as_ref()),
+								"{:?}",
+								graph.edges
+							);
+							assert_eq!(report.witness(name).unwrap().events, got.path.events);
+							walk(&graph, &got.path);
+						}
+						covered += 1;
+						report.stats
 					}
 					Err(Error::Uncovered(e)) => {
-						assert!(!missing.is_empty());
+						assert!(!missing.is_empty(), "{:?}", graph.edges);
 						assert_eq!(e.missing, missing);
-						(e.stats, e.reached)
+						let reached = e.reached.iter().map(|goal| (goal.name, goal.depth));
+						let want = (expected.iter()).filter_map(|(name, path)| Some((*name, path.as_ref()?.len())));
+						assert!(reached.eq(want), "{e:?} {:?}", graph.edges);
+						uncovered += 1;
+						e.stats
 					}
 					Err(e) => panic!("{e}"),
 				};
@@ -741,16 +847,12 @@ fn coverage_matches_offer_order() {
 					(stats.distinct, stats.generated, stats.depth, stats.refused, stats.quiet),
 					(want.distinct, want.generated, want.depth, want.refused, want.quiet)
 				);
-				assert_eq!(witnesses.len() + missing.len(), expected.len());
-				for (w, (name, node)) in witnesses
-					.iter()
-					.zip(expected.iter().filter_map(|&(name, n)| Some((name, n?))))
-				{
-					assert_eq!(w.name, name);
-					assert_eq!(w.path.events, order.path(&graph, node));
-					assert_eq!(walk(&graph, &w.path).0, node);
-				}
 			}
 		}
 	}
+	assert!(threaded.iter().all(|&n| n > 1_000), "{threaded:?}");
+	assert!(
+		covered > 1_000 && uncovered > 1_000 && revisits > 1_000,
+		"{covered} {uncovered} {revisits}"
+	);
 }

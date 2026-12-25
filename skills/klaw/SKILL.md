@@ -13,7 +13,7 @@ Work in order of production impact:
 
 1. **Name the rule** in one sentence against production behavior. Skip what the type system enforces.
 2. **Pick a mode** and call the shipped code directly (`cargo add --dev klaw`); never reimplement it. Reach `pub(super)` internals with `#[cfg(test)] #[path = "..."] mod`; prefer `#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]` on a production type over copying it.
-3. **Prove reachability** with `.cover(name, pred).check()` for every precondition a rule depends on (or `.find(...)` for one-off witnesses). Inspect each witness trace to verify it hits the real interleaving, not trivial setup. A `find` or `cover` stopped by `Exceeded` is inconclusive, not proof a goal is unreachable.
+3. **Prove reachability** with `.cover(name, pred).check()` for every precondition a rule depends on (or `.find(pred)` for one-off witnesses). `check()` returns a `Report`; read `report.witness(name)`, which replays only when asked. Inspect each witness trace to verify it hits the real interleaving, not trivial setup. A `find` or `cover` stopped by `Exceeded` is inconclusive, not proof a goal is unreachable.
 4. **Audit** with `.audit()` on a small instance while developing and fix every panic before trusting a verdict. On a large `checker` model, keep `.audit_limit(n)` on: it audits only the first `n` concrete states and never bounds the search.
 5. **Classify counterexamples**: first verify whether an outer protocol/type/caller contract forbids the sequence (if so, gate it with `Disabled` as a named assumption). Otherwise fix the root cause and keep the trace as a plain `#[test]` regression.
 6. **Report** verdict, bounds, assumptions, witnesses, any committed negative tests, `.audit()` scope, and what stays unchecked.
@@ -29,16 +29,16 @@ Work in order of production impact:
 - Refused `Machine::step` (`Err(Disabled)`) must leave `self` and `out` unchanged.
 - `Explore::quiet` runs where no event is enabled and defaults to `Err("Deadlock")`; override only to accept legitimate terminal states and assert nothing is left undone.
 - Treat `Error::Exceeded` as inconclusive (`levels` and `stats.refused` show what grows the graph). `Explore::events` may skip only events `step` always refuses.
-- Avoid storing ghost witness booleans in `Machine` state — they multiply reachable states.
+- Avoid storing ghost witness booleans in `Machine` state — they multiply reachable states. `.cover_step(name, |before, event, after| ...)` asks whether a step happened, and `.cover_quiet(name, pred)` whether a terminal state is reached.
 - States are matched exactly, by `Eq`. Where a large model runs out of memory, `.fingerprint()` keeps 128-bit hashes instead: it needs `Hash` to cover every field `Eq` compares, and assumes no collisions (`~n² / 2¹²⁹`).
 - `.canonical(|s| key)` collapses interchangeable parts (workers, peers, streams): every state sharing `key` must agree on invariants, `quiet`, goals, and renamed enabled transitions (`.audit()` checks concrete states; `max_states` counts keys, so a key covering infinitely many needs `max_depth` or `.audit_limit(n)`). Not offered under `.live()`, since symmetry may rename fairness classes.
-- `.quotient(|s| key)` drops what no behavior reads (time past the last deadline, finished tasks) without a manual `Eq`/`Hash`, which would hide it from `.audit()`. It works under `.live()` too: states sharing `key` must agree on rules, goals, properties, and each non-stuttering step's target key, fairness class, and `steps_settle` answer.
+- `.quotient(|s| key)` drops what no behavior reads (time past the last deadline, finished tasks) without a manual `Eq`/`Hash`, which would hide it from `.audit()`. It works under `.live()` too: states sharing `key` must agree on rules, goals, properties, and each non-stuttering step's target key, fairness class, and `cover_step` and `steps_settle` answers.
 
 ## Bounded histories (`history`)
 
 - Filter `History::events(history, obs, out)` using `obs`: every `Disabled` refusal pays a full prefix replay. The empty history must replay.
 - `History::quiet(obs)` runs only on terminal histories strictly shorter than `depth` (never at `len == depth`). If `depth` is too shallow or an event (like retransmit) stays enabled, `quiet` never runs (`stats.quiet == 0` shows it) — put end-state conservation checks in `invariant` guarded by an "everything done" predicate when possible; `stats.depth < depth` proves every history terminated.
-- `.cover(name, |model, obs, quiet| goal)` and `.find(...)` get `quiet = true` only on terminal histories shorter than `depth`. A `.cover(...).check()` goal requiring `quiet` proves `History::quiet` ran and passed there; `find` checks no rules, so its witness proves only reachability.
+- `.cover(name, |model, obs| goal)` and `.find(...)` ask about every accepted history, `.cover_quiet(...)` and `.find_quiet(...)` only about terminal ones shorter than `depth`. A `.cover_quiet(...).check()` goal proves `History::quiet` ran and passed there; `find*` checks no rules, so its witness proves only reachability.
 - Where each replay takes milliseconds, `.threads(n).check()` returns the same result several times sooner; microsecond replays can lose, and `.parallel()` competes with the other tests `cargo test` runs.
 - Pick the smallest `depth` reaching every witness, then 1–2 deeper. For deeper runs, use `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo test --release` so production `debug_assert!`s stay live at release speed.
 

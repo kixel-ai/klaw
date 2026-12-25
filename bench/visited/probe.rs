@@ -54,14 +54,14 @@ fn main() {
 		// 20,000 searches per run.
 		"tiny" => best(20_000 * states, || {
 			(0..20_000)
-				.map(|_| grid().fingerprint().check().expect("passes").distinct)
+				.map(|_| grid().fingerprint().check().expect("passes").stats.distinct)
 				.sum()
 		}),
-		"wide" => best(states, || grid().fingerprint().check().expect("passes").distinct),
-		"exact" => best(states, || grid().check().expect("passes").distinct),
+		"wide" => best(states, || grid().fingerprint().check().expect("passes").stats.distinct),
+		"exact" => best(states, || grid().check().expect("passes").stats.distinct),
 		"large" => best(states, || {
 			let large = checker(Grid([0; 3], side, [0; 504]));
-			large.fingerprint().check().expect("passes").distinct
+			large.fingerprint().check().expect("passes").stats.distinct
 		}),
 		mode => panic!("unknown mode {mode}"),
 	};

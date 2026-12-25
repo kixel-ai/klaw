@@ -128,11 +128,11 @@ fn checker_names_the_shortest_panicking_trace() {
 		let runs: [Run<'_>; 8] = [
 			("check", Box::new(|| drop(checker(init()).check()))),
 			("audit", Box::new(|| drop(checker(init()).audit().check()))),
-			("find", Box::new(|| drop(checker(init()).find(|_, _| false)))),
+			("find", Box::new(|| drop(checker(init()).find(|_| false)))),
 			("parallel", Box::new(|| drop(checker(init()).threads(two).check()))),
 			(
 				"parallel find",
-				Box::new(|| drop(checker(init()).threads(two).find(|_, _| false))),
+				Box::new(|| drop(checker(init()).threads(two).find(|_| false))),
 			),
 			(
 				"live",
@@ -150,7 +150,7 @@ fn checker_names_the_shortest_panicking_trace() {
 			),
 			(
 				"cover",
-				Box::new(|| drop(checker(init()).cover("three", |c, _| c.0 == 3).check())),
+				Box::new(|| drop(checker(init()).cover("three", |c| c.0 == 3).check())),
 			),
 		];
 		for (run, check) in runs {
@@ -169,7 +169,7 @@ fn checker_names_the_shortest_panicking_trace() {
 
 #[test]
 fn checker_names_a_panicking_goal() {
-	let goal = |c: &Counter, _: bool| {
+	let goal = |c: &Counter| {
 		assert!(c.0 != 2, "goal boom");
 		false
 	};
@@ -184,6 +184,38 @@ fn checker_names_a_panicking_goal() {
 		message(|| drop(checker(init()).threads(two).cover("two", goal).check())),
 		expected
 	);
+
+	let step = |_: &Counter, _: &Add, after: &Counter| {
+		assert!(after.0 != 3, "step boom");
+		false
+	};
+	let expected = "klaw: a goal panicked on Two after events [One]: step boom";
+	let runs: [Run<'_>; 6] = [
+		("find", Box::new(|| drop(checker(init()).find_step(step)))),
+		("audit", Box::new(|| drop(checker(init()).audit().find_step(step)))),
+		(
+			"parallel find",
+			Box::new(|| drop(checker(init()).threads(two).find_step(step))),
+		),
+		(
+			"cover",
+			Box::new(|| drop(checker(init()).cover_step("three", step).check())),
+		),
+		(
+			"parallel cover",
+			Box::new(|| drop(checker(init()).threads(two).cover_step("three", step).check())),
+		),
+		(
+			"live",
+			Box::new(|| {
+				let three = Property::eventually("three", |c: &Counter| c.0 == 3);
+				drop(checker(init()).cover_step("three", step).live(&[three]));
+			}),
+		),
+	];
+	for (run, check) in runs {
+		assert_eq!(message(check), expected, "{run}");
+	}
 }
 
 #[test]
@@ -292,7 +324,7 @@ fn history_names_the_shortest_panicking_history() {
 		(Fault::Quiet, "`quiet`", "quiet boom"),
 		(Fault::Events, "`events`", "events boom"),
 	];
-	let goal = |pair: &Pair, history: &Vec<Ev>, _: bool| {
+	let goal = |pair: &Pair, history: &Vec<Ev>| {
 		assert!(!(pair.0 == Fault::Goal && doomed(history)), "goal boom");
 		false
 	};
