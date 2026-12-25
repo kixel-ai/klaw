@@ -44,6 +44,19 @@ def probe(side, tree):
 	return crate / "target" / "release" / "probe"
 
 
+def checkout(ref):
+	"""Check out `ref` as the base worktree, returning its path."""
+	# Resolved here, as a relative ref would resolve against the base worktree's own HEAD.
+	rev, _ = run("git", "rev-parse", "--verify", f"{ref}^{{commit}}", cwd=ROOT)
+	base = TMP / "base"
+	run("git", "worktree", "prune", cwd=ROOT)
+	if not base.exists():
+		run("git", "worktree", "add", "--detach", str(base), rev.strip(), cwd=ROOT)
+	run("git", "checkout", "--detach", "--quiet", rev.strip(), cwd=base)
+	print(f"base {rev.strip()}")
+	return base
+
+
 def main():
 	parser = argparse.ArgumentParser(description=__doc__)
 	parser.add_argument("--base", default="origin/main")
@@ -51,14 +64,7 @@ def main():
 	args = parser.parse_args()
 	if os.name != "posix":
 		sys.exit("run.py measures peak RSS with os.wait4, which only POSIX has")
-	# Resolved here, as a relative ref would resolve against the base worktree's own HEAD.
-	rev, _ = run("git", "rev-parse", "--verify", f"{args.base}^{{commit}}", cwd=ROOT)
-	base = TMP / "base"
-	run("git", "worktree", "prune", cwd=ROOT)
-	if not base.exists():
-		run("git", "worktree", "add", "--detach", str(base), rev.strip(), cwd=ROOT)
-	run("git", "checkout", "--detach", "--quiet", rev.strip(), cwd=base)
-	print(f"base {rev.strip()}")
+	base = checkout(args.base)
 	trees = {"base": base, "head": ROOT}
 	binaries = {side: probe(side, tree) for side, tree in trees.items()}
 	for tree in trees.values():

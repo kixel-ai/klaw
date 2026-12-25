@@ -44,4 +44,3 @@ Public API: breaking (`.exact()` replaced by exact-by-default + opt-in `.fingerp
 ## Related
 
 - [Fix audit() unbounded canonical loop and add bounded audit](/quest/m0/audit-canonical-bounds.md) - ensures bounded `.quotient().audit()` terminates on infinite concrete fibers
-- [De-genericize Wide 128-bit visited tables](/quest/m1/wide-visited-tables.md) - optimizes the `Wide` tables backing `.fingerprint()` in `src/matching.rs`

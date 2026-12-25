@@ -22,3 +22,23 @@ Sampling the base oracle test showed most of its time in `Seen::default` and its
 At these sizes, a single table that never moves peaked lower than the shards did. But at 11 million states the shards cut peak memory, because a growing single table holds its old and new copies at once. Keeping 1,024 lock-free shards in place of `Seen` took 5.3 s on the oracle test, and ran exact matching about 15% slower at 1,000,000 states.
 
 The rest of the oracle test's time goes mostly to the parallel passes. Their threads share the visited set, so each one still builds a sharded `Seen` for every search.
+
+## Downstream dev builds
+
+A crate checking models compiles klaw's generic code itself, at its own `opt-level`, so `[profile.dev.package.klaw] opt-level = 3` alone leaves that code slow. Fingerprint matching never reads the state, so its table operations are concrete functions compiled once inside klaw, at klaw's `opt-level`. Exact matching compares states, so it stays generic.
+
+`quest gate python3 bench/visited/dev.py [--base REF]` (POSIX only) builds [dev.rs](dev.rs), with 1 and then 8 models, at `opt-level = 0` against klaw, hashbrown and siphasher at 3. It times rebuilding that crate alone, then one model's 64,000-state searches, each run reporting its fastest of 3.
+
+These results compare base 0aab911 with the concrete operations, using 5 alternating trials on Linux arm64 (a shared host) with Rust 1.100. Each row gives the median and range.
+
+| Case | Base | Head |
+| --- | ---: | ---: |
+| `check` | 96.2 ms (96.0-96.7) | 59.7 ms (59.6-59.7) |
+| `threads(2)` | 65.8 ms (65.0-69.4) | 47.1 ms (46.7-48.2) |
+| `live` | 140.4 ms (139.4-141.4) | 95.7 ms (95.2-96.6) |
+| Build, 1 model | 0.276 s (0.260-0.452) | 0.284 s (0.252-0.471) |
+| Build, 8 models | 0.471 s (0.467-1.216) | 0.460 s (0.434-1.216) |
+| Binary, 1 model | 1,716 KiB | 1,708 KiB |
+| Binary, 8 models | 7,259 KiB | 7,071 KiB |
+
+Build times overlap, so they show no change. Release searches, which `run.py` times, also overlap with the base.

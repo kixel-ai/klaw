@@ -16,7 +16,7 @@ Measured baseline (`--release`, isolated-process peak RSS): default 128-bit safe
 ### Implementation
 
 1. **Quotiented compact `Wide` table (strictly non-generic over `M`)**:
-   - Keep `Wide`'s table code non-generic over `M` (preserving `[profile.dev.package.klaw] opt-level = 3` optimization from `/quest/m1/wide-visited-tables.md`).
+   - Keep `Wide`'s table code non-generic over `M` (preserving `[profile.dev.package.klaw] opt-level = 3` optimization measured by `bench/visited/dev.py`).
    - Keep the `SPLIT` single-table fast path for small searches so tiny searches (such as `oracle::safety_verdicts_match_tiny_graphs` and `bench/visited`) pay no shard-setup overhead.
    - Inside sharded `Wide` tables, eliminate both redundant hash bits and synchronized 2x doubling cliffs (with zero overflow nodes or bucket pointers) using **two-tier (primary + secondary) Cleary/Bender quotient-filter shards**:
      - Each quotient filter of `2^k` slots stores `128 - (s + k)` packed remainder bits plus 3 standard metadata bits per slot (`is_occupied`, `is_continuation`, `is_shifted`) in a contiguous array with no overflow heap nodes. Standard quotient-filter run tracking uniquely identifies every entry's home slot `h in 0..2^k`, so `(shard, h, remainder)` always reconstructs the exact 128-bit `[u64; 2]` digest losslessly on lookup and merge.
@@ -40,5 +40,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [De-genericize Wide 128-bit visited tables](/quest/m1/wide-visited-tables.md) - keep the new compact `Wide` table non-generic over `M` so dev `opt-level = 3` stays effective
 - [Persistent worker pool and owner-partitioned (BSP) parallel BFS](/quest/m1/engine-scaling/bsp-parallel-bfs.md) - runs these shard tables under worker-owned lock-free BSP partitioning

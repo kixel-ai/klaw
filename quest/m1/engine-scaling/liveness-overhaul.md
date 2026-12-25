@@ -21,7 +21,7 @@ Measured baseline (`--release`) and layout floor accounting:
 1. **Single-probe `Record::visit` (`src/lib.rs:1322`, `src/liveness.rs:290,309`)**:
    - Change `Record::visit` to return `Result<u32, u32>` (`Ok(child)` when newly inserted, `Err(existing)` when already visited) and pass `to: u32` directly into `Record::step`, cutting liveness hash-table lookups by 50% (saving 35.2M lookups on `credit-four` and 12.74M on `Abp`).
 2. **Shard `Graph::index`, drop hash tables before `lasso()`, and preserve mode-exact nondeterminism checks**:
-   - Back `Graph::index` with a sharded table (non-generic over `M` for `Wide` per `/quest/m1/wide-visited-tables.md`) to eliminate single-table doubling spikes.
+   - Back `Graph::index` with a sharded table (non-generic over `M` for `Wide` as `src/matching.rs` does) to eliminate single-table doubling spikes.
    - **Default `Wide` (128-bit) mode**: fold each admitted `(index, probe128)` into a 16-byte rolling `search_digest: [u64; 2]` during BFS, then destructure `Graph` and `drop(index)` before allocating `depth`/`dist`/`via`/`Tarjan`. On the rare violation path where `lasso()` returns `Some(lasso)`, drop `lasso()`'s scratch arrays first so peak RAM never stacks, then run a verification BFS asserting `replay_digest == search_digest` and capturing the recorded `probe128` for the `<= |lasso|` vertices (`lasso.start` and each hop `to`) so `Graph::replay` (`src/liveness.rs:651`) checks every replayed state against Pass 1's recorded fingerprints.
    - **`.exact()` mode**: store distinct visited `M` states in a dense `Vec<M>` indexed by `u32` state ID (0..n), drop only the hash lookup table before `lasso()`, and keep the `Vec<M>` state array so `Graph::replay` checks `state == recorded[lasso.start]` and `next == recorded[to]` directly by exact `Eq` against the Pass-1 states — preserving exact nondeterminism detection even when a custom `Hash` intentionally collides, with zero second BFS.
 3. **Compact `Fair` CSR & `lasso()`/`Tarjan` layout**:
@@ -44,5 +44,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Add Fair-free graph properties and branching-time recoverability](/quest/m2/graph-properties/recoverability.md) - refactors `Graph` for Fair-free properties (`NoFair` 4 B edges); coordinate struct naming if both are active
-- [De-genericize Wide 128-bit visited tables](/quest/m1/wide-visited-tables.md) - keep sharded `Wide` liveness index non-generic over `M`
 - [Unlock .parallel().live() with parallel deterministic CSR construction and Parallel marker rename](/quest/m1/engine-scaling/parallel-live.md) - builds parallel CSR assembly on top of this compact graph

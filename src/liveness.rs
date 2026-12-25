@@ -273,7 +273,7 @@ struct Edge {
 struct Graph<'p, M: Fair, K: Matching<M>> {
 	properties: &'p [Property<M>],
 	/// Each visited state's index.
-	index: States<M, K, u32>,
+	index: States<M, K>,
 	/// Each state's first edge, then the end of the last state's.
 	offsets: Vec<usize>,
 	edges: Vec<Edge>,
@@ -308,7 +308,7 @@ impl<M: Fair, K: Matching<M>> Record<M, M, K> for Graph<'_, M, K> {
 
 	fn step(&mut self, state: &M, event: &M::Event, next: &M, probe: K::Probe) {
 		let from = self.offsets.len() - 1;
-		let to = *self.index.get(next, probe).expect("a step's target is visited");
+		let to = self.index.get(next, probe).expect("a step's target is visited");
 		if to as usize == from {
 			return;
 		}
@@ -651,7 +651,7 @@ impl<'p, M: Fair, K: Matching<M>> Graph<'p, M, K> {
 	fn replay(&self, init: &M, nodes: &[Node], lasso: Lasso, rule: &'static str) -> Violation<M> {
 		let (mut events, mut state) = path(init, nodes, lasso.start);
 		assert!(
-			self.index.get(&state, K::probe(&state)) == Some(&lasso.start),
+			self.index.get(&state, K::probe(&state)) == Some(lasso.start),
 			"a replayed path reached a different state: `events` or `step` is not deterministic"
 		);
 		let mut offered = Vec::new();
@@ -663,8 +663,7 @@ impl<'p, M: Fair, K: Matching<M>> Graph<'p, M, K> {
 			for event in offered.drain(..) {
 				let mut next = state.clone();
 				outputs.clear();
-				if next.step(event.clone(), &mut outputs).is_err()
-					|| self.index.get(&next, K::probe(&next)) != Some(&to)
+				if next.step(event.clone(), &mut outputs).is_err() || self.index.get(&next, K::probe(&next)) != Some(to)
 				{
 					continue;
 				}

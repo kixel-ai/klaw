@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::{Exact, Matching, SPLIT, Visited, Wide};
+use super::{Exact, Matching, SPLIT, Tables, Visited, Wide};
 
 /// Insert a stream with repeats running well past the move into shards, checking every answer
 /// against a plain set before and after it.
@@ -19,7 +19,7 @@ fn matches_a_set<K: Matching<u64>>() {
 		assert_eq!(visited.insert(&state, probe), set.insert(state), "{state}");
 		assert!(visited.contains(&state, probe));
 	}
-	assert!(matches!(visited, Visited::Sharded(_)), "never sharded");
+	assert!(matches!(visited.0, Tables::Sharded(_)), "never sharded");
 	for state in 0..3 * SPLIT as u64 {
 		assert_eq!(
 			visited.contains(&state, K::probe(&state)),
