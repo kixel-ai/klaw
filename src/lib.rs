@@ -152,6 +152,10 @@
 //! # }
 //! ```
 
+#![doc(
+	html_logo_url = "https://klaw.kixel.me/klaw.svg",
+	html_favicon_url = "https://klaw.kixel.me/crab.svg"
+)]
 #![doc(test(attr(deny(warnings))))]
 
 mod audit;

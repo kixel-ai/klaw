@@ -1,0 +1,173 @@
+# Changelog
+
+Notable changes to klaw, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor version may break the API.
+
+## [Unreleased]
+
+## [0.7.0] - Unreleased
+
+One breaking release that makes the sound choice the default: states match exactly, a history says what its depth
+means, and a coverage goal costs no second search.
+
+### Migrating from 0.6.0
+
+**`Machine` and `Explore` are one trait.** Move `events`, `transition` and `quiet` into `impl Machine`, and delete
+`impl Explore` and `type Output`. `step` takes `&self` and acts through a `Step`: refuse before touching it, change
+`cx.mutate()`, and emit outputs with `cx.emit`.
+
+```rust
+// 0.6
+fn step(&mut self, event: Event, out: &mut Vec<Output>) -> Result<(), Disabled> {
+    if self.closed {
+        return Err(Disabled);
+    }
+    self.sent += 1;
+    out.push(Output::Send(event));
+    Ok(())
+}
+
+// 0.7
+fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+    if self.closed {
+        return Err(Disabled);
+    }
+    cx.mutate().sent += 1;
+    cx.emit(|| Output::Send(event));
+    Ok(())
+}
+```
+
+- `transition(event, next, out)` loses `out`. Check a rule about an output where `step` computes it, with
+  `cx.require(holds, "Rule")`.
+- Replayed outputs are `Debug` strings, and the `Step` that `Replay::steps` returned is now `TraceStep`.
+- Only klaw makes a `Step`. A test that called `step` directly walks a fixed schedule with
+  `klaw::walk(init).run(events)?`, which checks every rule and reports a refusal, or calls an inherent method that
+  `step` shares.
+
+**States match exactly by default.** Delete `.exact()`. Where a large model runs out of memory, add `.fingerprint()` for
+the 128-bit hashes 0.6 used, which need `Hash` to cover every field `Eq` compares.
+
+**`.cover()` runs in the one search, and `check` returns a `Report`.**
+
+| 0.6 | 0.7 |
+| :--- | :--- |
+| `check()?.distinct` | `check()?.stats.distinct` |
+| `Coverage` | `Report`, whose `witness(name)` replays only when read |
+| `cover(name, \|state, quiet\| ...)` | `cover(name, \|state\| ...)` or `cover_quiet(name, \|state\| ...)` |
+| `find(\|state, quiet\| ...)` | `find(\|state\| ...)` or `find_quiet(\|state\| ...)` |
+| a ghost field recording that a step happened | `cover_step(name, \|before, event, after\| ...)` or `find_step(...)` |
+
+On one thread goals may borrow anything, such as a `Cell`. For several threads, call `.parallel()` or `.threads(n)`
+before `.cover()`, whose goals must then be `Sync`.
+
+**`Fair::fairness` pushes promises, and `Fair::strong` is gone.** A step may promise several classes, and may read the
+state it leads to.
+
+```rust
+// 0.6
+fn fairness(&self, event: &Event) -> Option<Class> {
+    matches!(event, Event::Deliver).then_some(Class::Deliver)
+}
+fn strong(class: &Class) -> bool {
+    matches!(class, Class::Deliver)
+}
+
+// 0.7
+fn fairness(&self, event: &Event, _next: &Self, out: &mut Vec<Fairness<Class>>) {
+    if matches!(event, Event::Deliver) {
+        out.push(Fairness::Strong(Class::Deliver));
+    }
+}
+```
+
+`Property` closures may borrow, and must be `Sync`.
+
+**A history search says what its depth means.** Replace `history(model, depth)` with one of:
+
+- `history(model).max_depth(depth)`, which fails with `Error::Exceeded` if any history goes on past the depth.
+- `history(model).up_to(depth)`, which leaves longer histories out, as 0.6 did.
+
+`History::replay` also takes a `&mut ReplayCx`, whose `cx.require(holds, "Rule")` names a rule broken partway through.
+`find` returns `Ok(None)` where it returned `Unreached`.
+
+**Graph and history searches share `Error<P>` and `Violation<P>`**, where `P` is a `Trace<M>` or a `Vec<Event>`. The
+payloads are boxed.
+
+| 0.6 | 0.7 |
+| :--- | :--- |
+| `Error<M>` | `Error<Trace<M>>` |
+| `history::Error<E>` | `Error<Vec<E>>` |
+| `history::Error::Broken`, `broken()`, `into_broken()` | `Error::Violation`, `violation()`, `into_violation()` |
+| `violation.trace`, `broken.events` | `violation.trace()` |
+| `violation.cycle` | `violation.cycle()` |
+
+**`Tasks` catches more broken futures.** Every poll passes a fresh `Waker`, so a future that keeps an earlier one is
+`orphaned()`, which also makes `is_stuck()` true. `TaskId` is opaque: keep the one `spawn` returns, and read its position
+with `index()`. Polling or cancelling a task the pool never spawned panics instead of returning `Disabled`.
+
+**`Safety` is now `Parallel`**, the type of a checker on several threads.
+
+### Added
+
+- `Checker::quotient`, which matches states by a key that drops what no behavior reads, under `live` and `properties` too.
+- `Checker::properties`, which checks the state graph of any `Machine` without a `Fair` impl: `Property::recoverable` and
+  `can_reach`, their `_within` forms, the deadlines `eventually_within` and `leads_to_within`, and the past-time rules
+  `once`, `historically` and `since`. `live` takes them too.
+- `klaw::walk`, which steps a machine through a fixed schedule and checks its rules.
+- `live` on several threads, after `.parallel()` or `.threads(n)`, with one thread's verdict and trace.
+- `Histories::threads` and `parallel`, `find_quiet` and `cover_quiet`.
+- `Checker::audit_limit`, which caps the concrete states an audit covers.
+- `TaskStep`, with `Tasks::apply`, `replay`, `offer` and `offer_with_cancels`, plus `spawn_background`, `poll_spurious`,
+  `orphaned`, `check_stuck` and `check_settled`.
+- `Stats::quiet`, which counts the states or histories a quiet rule was checked on.
+- The shortest events reaching a panic inside a model, named before its message.
+- `CHANGELOG.md` and `skills/klaw/SKILL.md` in the published crate.
+
+### Changed
+
+- Searches keep less memory per state, hash with AES instructions, and build traces and witnesses on every thread.
+- `hashbrown` is the only dependency; `siphasher` is gone.
+- `live` and `audit` panic where they find equal states that `Hash` tells apart. Derive both, or make `Hash` agree with `Eq`.
+- `audit` under `.canonical()` also panics where states sharing a key take or refuse different numbers of events.
+
+### Fixed
+
+- `audit` ends under `max_depth` even where infinitely many concrete states share a canonical key.
+
+## [0.6.0] - 2026-12-16
+
+### Added
+
+- `klaw::tasks`, which polls and cancels real futures in a `History` with no async runtime.
+- `rule`, `violation`, `into_violation`, `broken` and `into_broken` accessors on errors.
+
+### Changed
+
+- **Breaking:** `History::events` also takes what the history's replay observed.
+
+## [0.5.0] - 2026-12-13
+
+### Added
+
+- `cover`, which requires named goals and returns their shortest witnesses.
+- `audit`, which panics where a model is not deterministic, or its fingerprints or canonical keys are wrong.
+- `History::quiet`, a rule for histories that no event extends.
+- `Stats::refused` and `Exceeded::levels`, which show what grows a search.
+
+### Changed
+
+- **Breaking:** a terminal history shorter than the depth is a `"Deadlock"` unless `History::quiet` accepts it.
+- **Breaking:** a history `check` fails with `history::Error`, whose `Broken` variant holds the rule and its events.
+- Small searches on one thread run several times faster.
+
+## [0.4.1] - 2026-12-12
+
+### Added
+
+- `klaw::history`, which checks every event history up to a depth by replaying code that cannot be cloned or hashed.
+- `Display` and `std::error::Error` for the graph checker's errors.
+
+## [0.4.0] - 2026-12-12
+
+The first release as `klaw`, renamed from `kla`.

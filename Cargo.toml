@@ -1,15 +1,19 @@
 [package]
 name = "klaw"
-description = "An exhaustive model checker for pure Rust state machines"
+description = "An exhaustive model checker for pure Rust state machines, bounded event histories, and async futures"
 version = "0.6.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 homepage = "https://klaw.kixel.me"
+documentation = "https://docs.rs/klaw"
 repository = "https://github.com/kixel-ai/klaw"
-keywords = ["model-checking", "state-machine", "verification", "tla"]
-categories = ["development-tools::testing"]
-include = ["/Cargo.toml", "/LICENSE-APACHE", "/LICENSE-MIT", "/README.md", "/assets/klaw.svg", "/examples", "/src", "/tests"]
+keywords = ["model-checking", "state-machine", "verification", "tla", "concurrency"]
+categories = ["development-tools::testing", "concurrency"]
+include = ["/CHANGELOG.md", "/Cargo.toml", "/LICENSE-APACHE", "/LICENSE-MIT", "/README.md", "/examples", "/skills/klaw/SKILL.md", "/src", "/tests"]
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [workspace]
 resolver = "3"

@@ -9,9 +9,9 @@ default:
 ci *args:
     quest test --tier gate --all {{ args }}
 
-# Lint and format-check the crate, workflows, dependency tree, and quest tree.
+# Lint and format-check the crate, its docs, workflows, dependency tree, and quest tree.
 check *args:
-    quest test --all --only lint --only actionlint --only deny --only clippy --only quest-check {{ args }}
+    quest test --all --only lint --only actionlint --only deny --only clippy --only doc --only quest-check {{ args }}
 
 # Run unit, integration, and doc tests, and the examples.
 test *args:

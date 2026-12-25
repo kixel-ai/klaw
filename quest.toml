@@ -77,6 +77,13 @@ cargo run --locked --example async_tasks
 cargo run --locked --example job_cancel
 """
 
+# Broken intra-doc links and other rustdoc warnings, which docs.rs would publish silently.
+[tests.doc]
+tier = "gate"
+paths = ["src/", "Cargo.toml", "Cargo.lock", ".cargo/", "README.md"]
+caches = ["mbx"]
+run = 'CARGO_TARGET_DIR=.tmp/target-doc RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps'
+
 [tests.doctest]
 tier = "gate"
 cpu_features = true

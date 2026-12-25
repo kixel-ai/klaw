@@ -1,8 +1,9 @@
 name: Release
 
-# Publishes klaw to crates.io when main carries a version crates.io lacks.
+# Publishes klaw to crates.io when main carries a version crates.io lacks, then tags it and cuts its
+# GitHub Release from CHANGELOG.md.
 # Packaging runs in an unprivileged job before publishing so build scripts never run beside
-# the OIDC token.
+# the OIDC token, and only the last job, which holds no OIDC token, may write to the repository.
 on:
   push:
     branches: [main]
@@ -23,6 +24,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,6 +40,7 @@ jobs:
               else "new"
               end')
           echo "klaw $version: $state"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           if [ "$state" = new ]; then
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else
@@ -53,6 +56,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Require release notes
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: .github/scripts/release-notes.sh "$VERSION" CHANGELOG.md
       - uses: ./.github/actions/nix
       - run: nix develop --command cargo package --locked --all-features
 
@@ -75,3 +82,28 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked --no-verify
+
+  # Runs only after this run published, so it tags exactly the commit crates.io received.
+  github-release:
+    needs: [plan, publish]
+    if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main' && needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag and release klaw
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          tag=$(git ls-remote origin "refs/tags/v$VERSION")
+          if [ -n "$tag" ]; then
+            echo "v$VERSION is already tagged: $tag"
+            exit 0
+          fi
+          .github/scripts/release-notes.sh "$VERSION" CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
