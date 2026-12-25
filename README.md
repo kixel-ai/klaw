@@ -33,19 +33,41 @@ With klaw, you don’t have to guess which order that is.
 - **Reproduce rare bugs.** Get the shortest sequence of events that breaks a safety rule.
   Replay it to see what went wrong and verify your fix.
 
-## 100x faster than TLC, matching state count
+## 250x faster than TLC, matching state count
 
-Both checkers passed MoQ’s SendCreditStreams safety check and counted **296,373 distinct states**.
-klaw used **under 0.5%** of TLC’s peak memory.
+Both checkers passed MoQ’s SendCreditStreams model and counted **296,373 distinct states**.
+On one thread, klaw’s default exact matching checked its safety rules **264x** as fast and its liveness under
+weak fairness (`WF`) **298x** as fast, in **about 1%** of TLC’s peak memory.
 
-| Checker | Time | Peak memory |
-| :--- | ---: | ---: |
-| **klaw** | **0.159 s** | **15.3 MiB** |
-| TLC | 16.293 s | 3.34 GiB |
+| Checker | States matched by | Safety | Liveness (`WF`) |
+| :--- | :--- | ---: | ---: |
+| **klaw** (default) | Exact `Eq` | **0.214 s**, 29.4 MiB | **0.215 s**, 35.1 MiB |
+| klaw `.fingerprint()` | 128-bit hash | 0.187 s, 13.1 MiB | 0.214 s, 21.9 MiB |
+| TLC 1.7.4 | 64-bit hash | 56.656 s, 2.74 GiB | 64.001 s, 2.73 GiB |
 
-<sub>Medians of three single-worker safety checks on Linux. klaw 0.4.0 (then named kla) timed the in-process search with
-128-bit fingerprints, now opt-in with `.fingerprint()`. Its exact matching, the default since 0.7, took 0.320 s and 35.9 MiB: 51x faster
-than TLC in about 1% of the memory. Timing for TLC 1.7.4, the TLA+ model checker, includes JVM startup. Memory is peak RSS.</sub>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-tlc-dark.svg">
+  <img src="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-tlc-light.svg" alt="Search throughput and peak memory of klaw's exact and 128-bit matching and TLC on SendCreditStreams, for safety and liveness on 1 and 8 threads" width="100%">
+</picture>
+
+<sub>Medians of three runs on a shared Linux host with klaw 0.7.0. klaw checks a compiled Rust port of the TLA+ spec, which TLC interprets.
+TLC’s time is the one it reports, which leaves out JVM startup; with it, TLC took 57.177 s and 64.647 s. Memory is peak RSS.</sub>
+
+**Against [Stateright](https://github.com/stateright/stateright)**, on the same Rust models and one thread, exact matching was 1.2x to 1.3x
+as fast, though Stateright matches states by a 64-bit hash. `.fingerprint()` took 35% to 43% of its memory. On 8 threads Stateright beat
+exact matching on two of the three models. Exact matching costs most where states live on the heap: 2.9x Stateright’s memory on the alternating bit.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-stateright-dark.svg">
+  <img src="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-stateright-light.svg" alt="Single-thread safety throughput and memory per state of klaw's exact and 128-bit matching and Stateright on three models" width="100%">
+</picture>
+
+**On 8 threads**, klaw checked 10.97 million states in 1.34 s, 7.4x as fast as the same parallel search on one.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/scaling-dark.svg">
+  <img src="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/scaling-light.svg" alt="klaw's exact and 128-bit throughput on 1, 2, 4, and 8 threads on 10.97 million states" width="100%">
+</picture>
 
 [See the measurements](bench/compare/README.md#methodology) · [Raw results](bench/compare/results.csv)
 

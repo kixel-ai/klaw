@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Type-check the benchmarks that need only klaw, so an API change fails the gate instead of their next run.
+"""Type-check the benchmarks that need only klaw and test their models, so a change to klaw fails the gate instead of
+their next run.
 
 Runs offline, once `cargo fetch --locked` has filled Cargo's cache.
 """
@@ -15,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "bench"
 CRATE = ROOT / ".tmp" / "bench-check"
+MODELS = BENCH / "compare" / "models"
 TARGET = ROOT / ".tmp" / "target-bench-check"
 
 MANIFEST = """[package]
@@ -27,7 +29,7 @@ klaw = { path = "../.." }
 
 [workspace]
 """
-LIB = "pub mod abp;\npub mod expiry;\npub mod grid;\npub mod legacy;\n"
+LIB = "pub mod abp;\npub mod async_sem;\npub mod expiry;\npub mod grid;\npub mod legacy;\npub mod send_credit;\n"
 # What `visited/dev.py` appends, for one model.
 SEARCHES = "\nconst SEARCHES: [fn(&str) -> usize; 1] = [search::<0>];\n"
 # The parts of MoQ's `publisher_accounting.rs` that `history-baseline/expiry.py` edits or its edits use, as MoQ
@@ -117,19 +119,25 @@ def main():
 		"src/expiry.rs": expiry(),
 		"src/grid.rs": (BENCH / "state-matching" / "grid.rs").read_text(encoding="utf-8"),
 		"src/legacy.rs": (BENCH / "legacy.rs").read_text(encoding="utf-8"),
+		**{
+			f"src/{model.relative_to(MODELS).as_posix()}": model.read_text(encoding="utf-8")
+			for model in MODELS.rglob("*.rs")
+		},
 		"src/bin/dev.rs": (BENCH / "visited" / "dev.rs").read_text(encoding="utf-8") + SEARCHES,
 		"src/bin/probe.rs": (BENCH / "visited" / "probe.rs").read_text(encoding="utf-8"),
 	}
 	if CRATE.exists():
 		shutil.rmtree(CRATE)
-	(CRATE / "src" / "bin").mkdir(parents=True)
 	for name, text in files.items():
+		(CRATE / name).parent.mkdir(parents=True, exist_ok=True)
 		(CRATE / name).write_text(text, encoding="utf-8")
-	checked = subprocess.run(
-		("cargo", "check", "--offline", "--all-targets"), cwd=CRATE, env=dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
-	)
-	if checked.returncode:
-		sys.exit("bench/ no longer compiles against klaw")
+	# The models' tests check them against TLC's state counts.
+	for step in (("check", "--all-targets"), ("test", "--lib")):
+		done = subprocess.run(
+			("cargo", *step, "--offline"), cwd=CRATE, env=dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
+		)
+		if done.returncode:
+			sys.exit(f"bench/ no longer passes `cargo {step[0]}` against klaw")
 	if strays := external(CRATE / "Cargo.lock") - external(ROOT / "Cargo.lock"):
 		sys.exit(f"checked against packages the root Cargo.lock does not pin: {sorted(strays)}")
 

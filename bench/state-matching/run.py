@@ -18,7 +18,7 @@ from urllib.request import urlopen
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 LEGACY = ROOT / "bench" / "legacy.rs"
-KIO = "83330d603dbf330eee226e95672456e012776d57"
+CREDIT = ROOT / "bench" / "compare" / "models"
 MOQ = "6287d5a4e501103ea420583381a78dd3e3da0389"
 CASES = {
 	"spans": None, "abp": 810_000, "abp-settles": 810_000, "grid": 1_000_000,
@@ -93,14 +93,10 @@ def prepare(work, klaw):
 	runner.mkdir(parents=True, exist_ok=True)
 	add_spans(work, runner, klaw)
 
-	# Use only the model and its environment from kio's lab.
-	source = f"https://raw.githubusercontent.com/kixel-ai/kio/{KIO}/lab/pure-machine/src"
-	for name in ("send_credit.rs", "send_credit/world.rs"):
-		path = runner / "src" / name
-		path.parent.mkdir(parents=True, exist_ok=True)
-		with urlopen(f"{source}/{name}") as response:
-			path.write_bytes(response.read().replace(b"kio::model", b"crate::legacy"))
-	shutil.copyfile(LEGACY, runner / "src" / "legacy.rs")
+	# Afresh, so no source an earlier checkout left here is built.
+	shutil.rmtree(runner / "src", ignore_errors=True)
+	shutil.copytree(CREDIT / "send_credit", runner / "src" / "send_credit")
+	shutil.copyfile(CREDIT / "send_credit.rs", runner / "src" / "send_credit.rs")
 	for name in ("main.rs", "abp.rs", "grid.rs"):
 		shutil.copyfile(HERE / name, runner / "src" / name)
 	(runner / "Cargo.toml").write_text(

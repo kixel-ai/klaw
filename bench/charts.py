@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Generate dark and light SVG benchmark charts from bench/*/results.csv."""
+"""Generate dark and light SVG benchmark charts from the recorded runs under bench/."""
 
 import csv
+import math
 from pathlib import Path
 import statistics
 from collections import defaultdict
@@ -64,35 +65,22 @@ def esc(text):
 	)
 
 
-def load_compare():
+def medians(path, key):
+	"""Return the median of each measure over the runs sharing the columns `key` names."""
 	rows = defaultdict(list)
-	with (ROOT / "bench" / "compare" / "results.csv").open(encoding="utf-8") as f:
+	with (ROOT / "bench" / path).open(encoding="utf-8") as f:
 		for r in csv.DictReader(f):
-			# Preserve the recorded run IDs from before the crate rename.
-			tool = r["tool"].replace("kla-", "klaw-", 1)
-			rows[(r["case"], tool)].append(r)
+			rows[tuple(r[k] for k in key)].append(r)
+
+	def median(rs, column):
+		return statistics.median(float(r[column]) for r in rs)
+
 	med = {}
-	for key, rs in rows.items():
+	for k, rs in rows.items():
+		sec = median(rs, "search_seconds" if "search_seconds" in rs[0] else "seconds")
+		rss = median(rs, "peak_rss_bytes")
 		states = int(rs[0]["states"])
-		sec = statistics.median(float(r["seconds"]) for r in rs)
-		rss_mb = statistics.median(int(r["peak_rss_bytes"]) for r in rs) / (1024 * 1024)
-		bps = statistics.median(float(r["peak_bytes_per_state"]) for r in rs)
-		med[key] = {"states": states, "sec": sec, "sps": states / sec, "rss_mb": rss_mb, "bps": bps}
-	return med
-
-
-def load_parallel():
-	rows = defaultdict(list)
-	with (ROOT / "bench" / "state-matching" / "parallel.csv").open(encoding="utf-8") as f:
-		for r in csv.DictReader(f):
-			if r["build"] == "after" and r["case"] == "credit-four":
-				rows[(r["checker"], r["matching"])].append(r)
-	med = {}
-	for key, rs in rows.items():
-		sec = statistics.median(float(r["seconds"]) for r in rs)
-		sps = statistics.median(float(r["states_per_second"]) for r in rs)
-		bps = statistics.median(float(r["peak_bytes_per_state"]) for r in rs)
-		med[key] = {"sec": sec, "sps": sps, "bps": bps}
+		med[k] = {"states": states, "sec": sec, "sps": states / sec, "rss": rss, "bps": rss / states}
 	return med
 
 
@@ -104,10 +92,21 @@ def fmt_sps(v):
 	return f"{v / 1_000:.1f}k/s"
 
 
-def fmt_mb(v):
-	if v >= 1000:
-		return f"{v:,.0f} MB"
-	return f"{v:.1f} MB"
+def fmt_bytes(v):
+	if v >= 1024**3:
+		return f"{v / 1024**3:.2f} GiB"
+	return f"{v / 1024**2:.1f} MiB"
+
+
+def versus(ratio, more, less):
+	"""Say how many times better a ratio is, or worse, or that it is neither."""
+	if 0.95 < ratio < 1.05:
+		return "about even"
+	return f"{fmt_times(ratio)} {more}" if ratio > 1 else f"{fmt_times(1 / ratio)} {less}"
+
+
+def fmt_times(ratio):
+	return f"{ratio:.0f}x" if ratio >= 10 else f"{ratio:.1f}x"
 
 
 def pill_right(right_x, y, text, t):
@@ -130,230 +129,129 @@ def svg_wrap(w, h, t, body):
 	)
 
 
-def make_vs_tlc(compare, t):
-	w, h = 920, 356
-	k_s8 = compare[("credit-streams", "klaw-check-8")]
-	t_s8 = compare[("credit-streams", "tlc-safety-8")]
-	k_s1 = compare[("credit-streams", "klaw-check-1")]
-	t_s1 = compare[("credit-streams", "tlc-safety-1")]
-	k_l1 = compare[("credit-streams", "klaw-live-1")]
-	t_l1 = compare[("credit-streams", "tlc-live-1")]
-
+def heading(t, title, subtitle, legend):
+	"""Draw a chart's title over its subtitle, and the legend's `(x, color, label)` entries on a line below."""
 	parts = [
-		f'<text x="24" y="34" font-family="{FONT}" font-size="17" font-weight="700" fill="{t["text"]}">'
-		f"klaw vs. TLC 1.7.4 on SendCreditStreams (296,373 distinct states)</text>",
-		f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{t["muted"]}">'
-		f"Matching state counts. TLC includes JVM startup. Medians of 3 runs (Intel Core Ultra 7 270K Plus).</text>",
-		# Legend
-		f'<rect x="742" y="21" width="12" height="12" rx="3" fill="{t["klaw"]}"/>',
-		f'<text x="760" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">klaw 0.4</text>',
-		f'<rect x="822" y="21" width="12" height="12" rx="3" fill="{t["other"]}"/>',
-		f'<text x="840" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["muted"]}">TLC 1.7</text>',
+		f'<text x="24" y="34" font-family="{FONT}" font-size="17" font-weight="700" fill="{t["text"]}">{esc(title)}</text>',
+		f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{t["muted"]}">{esc(subtitle)}</text>',
 	]
+	for x, color, label in legend:
+		parts.append(f'<rect x="{x}" y="68" width="12" height="12" rx="3" fill="{t[color]}"/>')
+		parts.append(
+			f'<text x="{x + 18}" y="78" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">{esc(label)}</text>'
+		)
+	return parts
 
-	# Left card: Throughput (higher is better)
-	lx, ly, cw, ch = 20, 72, 432, 264
-	parts.append(
-		f'<rect x="{lx}" y="{ly}" width="{cw}" height="{ch}" rx="10" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="1"/>'
-	)
-	parts.append(
-		f'<text x="{lx + 18}" y="{ly + 26}" font-family="{FONT}" font-size="13.5" font-weight="700" fill="{t["text"]}">'
-		f"Throughput (states / sec, higher is better)</text>"
-	)
 
-	groups_left = [
-		("Safety (8 threads / 8 workers)", f"{t_s8['sec'] / k_s8['sec']:.0f}x faster", k_s8, t_s8),
-		("Safety (1 thread / 1 worker)", f"{t_s1['sec'] / k_s1['sec']:.0f}x faster", k_s1, t_s1),
-		("Liveness WF (klaw 1T vs TLC 1w)", f"{t_l1['sec'] / k_l1['sec']:.0f}x faster", k_l1, t_l1),
+# A panel's rows: a label and badge over one bar a checker.
+CARD_W, ROW_H, BAR_H = 432, 90, 13
+
+
+def panel_height(rows):
+	return 40 + ROW_H * rows
+
+
+def panel(t, x, y, title, rows, measure, describe):
+	"""Draw a card of `rows`, each `(label, badge, [(color, median)])`, with bars as long as `measure`."""
+	parts = [
+		f'<rect x="{x}" y="{y}" width="{CARD_W}" height="{panel_height(len(rows))}" rx="10" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="1"/>',
+		f'<text x="{x + 18}" y="{y + 26}" font-family="{FONT}" font-size="13.5" font-weight="700" fill="{t["text"]}">{esc(title)}</text>',
 	]
-	max_sps = max(k_s8["sps"], k_s1["sps"], k_l1["sps"])
-	bar_x = lx + 18
-	bar_w = 248
-
-	for idx, (label, badge, kv, tv) in enumerate(groups_left):
-		gy = ly + 56 + idx * 70
+	top = max(m[measure] for _, _, bars in rows for _, m in bars)
+	bar_x, bar_w = x + 18, 240
+	for idx, (label, badge, bars) in enumerate(rows):
+		gy = y + 56 + idx * ROW_H
 		parts.append(
 			f'<text x="{bar_x}" y="{gy}" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">{esc(label)}</text>'
 		)
-		parts.append(pill_right(lx + cw - 18, gy - 14, badge, t))
+		parts.append(pill_right(x + CARD_W - 18, gy - 14, badge, t))
+		for i, (color, m) in enumerate(bars):
+			by = gy + 10 + i * (BAR_H + 5)
+			width = max(3.0, bar_w * m[measure] / top)
+			ink = t["muted"] if color == "other" else t["text"]
+			parts.append(f'<rect x="{bar_x}" y="{by}" width="{bar_w}" height="{BAR_H}" rx="4" fill="{t["track"]}"/>')
+			parts.append(f'<rect x="{bar_x}" y="{by}" width="{width:.1f}" height="{BAR_H}" rx="4" fill="{t[color]}"/>')
+			parts.append(
+				f'<text x="{bar_x + bar_w + 10}" y="{by + 10.5}" font-family="{MONO}" font-size="11" fill="{ink}">{esc(describe(m))}</text>'
+			)
+	return parts
 
-		# klaw bar
-		kw = max(6.0, bar_w * (kv["sps"] / max_sps))
-		parts.append(f'<rect x="{bar_x}" y="{gy + 8}" width="{bar_w}" height="14" rx="4" fill="{t["track"]}"/>')
-		parts.append(f'<rect x="{bar_x}" y="{gy + 8}" width="{kw:.1f}" height="14" rx="4" fill="{t["klaw"]}"/>')
-		parts.append(
-			f'<text x="{bar_x + bar_w + 10}" y="{gy + 19}" font-family="{MONO}" font-size="11" font-weight="600" fill="{t["text"]}">'
-			f"{fmt_sps(kv['sps'])} ({kv['sec']:.2f}s)</text>"
-		)
 
-		# tlc bar
-		tw = max(3.0, bar_w * (tv["sps"] / max_sps))
-		parts.append(f'<rect x="{bar_x}" y="{gy + 27}" width="{bar_w}" height="14" rx="4" fill="{t["track"]}"/>')
-		parts.append(f'<rect x="{bar_x}" y="{gy + 27}" width="{tw:.1f}" height="14" rx="4" fill="{t["other"]}"/>')
-		parts.append(
-			f'<text x="{bar_x + bar_w + 10}" y="{gy + 38}" font-family="{MONO}" font-size="11" fill="{t["muted"]}">'
-			f"{fmt_sps(tv['sps'])} ({tv['sec']:.1f}s)</text>"
-		)
+def speed(m):
+	return f"{fmt_sps(m['sps'])} ({m['sec']:.3g}s)"
 
-	# Right card: Peak Memory (lower is better)
-	rx = 468
-	parts.append(
-		f'<rect x="{rx}" y="{ly}" width="{cw}" height="{ch}" rx="10" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="1"/>'
-	)
-	parts.append(
-		f'<text x="{rx + 18}" y="{ly + 26}" font-family="{FONT}" font-size="13.5" font-weight="700" fill="{t["text"]}">'
-		f"Peak Memory (MB, lower is better)</text>"
-	)
 
-	groups_right = [
-		("Safety (8 threads / 8 workers)", f"{t_s8['rss_mb'] / k_s8['rss_mb']:.0f}x less RAM", k_s8, t_s8),
-		("Safety (1 thread / 1 worker)", f"{t_s1['rss_mb'] / k_s1['rss_mb']:.0f}x less RAM", k_s1, t_s1),
-		("Liveness WF (klaw 1T vs TLC 1w)", f"{t_l1['rss_mb'] / k_l1['rss_mb']:.0f}x less RAM", k_l1, t_l1),
+def make_vs_tlc(compare, t):
+	checks = [
+		("Safety, 1 thread", "klaw-exact-1", "klaw-check-1", "tlc-safety-1"),
+		("Safety, 8 threads", "klaw-exact-8", "klaw-check-8", "tlc-safety-8"),
+		("Liveness (WF), 1 thread", "klaw-exact-live-1", "klaw-live-1", "tlc-live-1"),
+		("Liveness (WF), 8 threads", "klaw-exact-live-8", "klaw-live-8", "tlc-live-8"),
 	]
-	max_mb = max(t_s8["rss_mb"], t_s1["rss_mb"], t_l1["rss_mb"])
-	rbar_x = rx + 18
-	rbar_w = 248
-
-	for idx, (label, badge, kv, tv) in enumerate(groups_right):
-		gy = ly + 56 + idx * 70
-		parts.append(
-			f'<text x="{rbar_x}" y="{gy}" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">{esc(label)}</text>'
-		)
-		parts.append(pill_right(rx + cw - 18, gy - 14, badge, t))
-
-		kw = max(3.0, rbar_w * (kv["rss_mb"] / max_mb))
-		parts.append(f'<rect x="{rbar_x}" y="{gy + 8}" width="{rbar_w}" height="14" rx="4" fill="{t["track"]}"/>')
-		parts.append(f'<rect x="{rbar_x}" y="{gy + 8}" width="{kw:.1f}" height="14" rx="4" fill="{t["klaw"]}"/>')
-		parts.append(
-			f'<text x="{rbar_x + rbar_w + 10}" y="{gy + 19}" font-family="{MONO}" font-size="11" font-weight="600" fill="{t["text"]}">'
-			f"{fmt_mb(kv['rss_mb'])} ({kv['bps']:.0f} B/st)</text>"
-		)
-
-		tw = max(6.0, rbar_w * (tv["rss_mb"] / max_mb))
-		parts.append(f'<rect x="{rbar_x}" y="{gy + 27}" width="{rbar_w}" height="14" rx="4" fill="{t["track"]}"/>')
-		parts.append(f'<rect x="{rbar_x}" y="{gy + 27}" width="{tw:.1f}" height="14" rx="4" fill="{t["other"]}"/>')
-		parts.append(
-			f'<text x="{rbar_x + rbar_w + 10}" y="{gy + 38}" font-family="{MONO}" font-size="11" fill="{t["muted"]}">'
-			f"{fmt_mb(tv['rss_mb'])}</text>"
-		)
-
-	return svg_wrap(w, h, t, "\n".join(parts))
+	fast, small = [], []
+	for label, *tools in checks:
+		exact, digest, tlc = (compare[("credit-streams", tool)] for tool in tools)
+		bars = [("exact", exact), ("klaw", digest), ("other", tlc)]
+		fast.append((label, f"exact {versus(tlc['sec'] / exact['sec'], 'faster', 'slower')}", bars))
+		small.append((label, f"exact {versus(tlc['rss'] / exact['rss'], 'less RAM', 'more RAM')}", bars))
+	parts = heading(
+		t,
+		f"klaw vs. TLC 1.7.4 on SendCreditStreams ({exact['states']:,} distinct states)",
+		"Matching rules and state counts. Search time only: TLC's own reported time, without JVM startup. Medians of 3 runs.",
+		[(24, "exact", "klaw 0.7 (exact Eq, default)"), (222, "klaw", "klaw 0.7 (128-bit)"), (366, "other", "TLC 1.7.4 (64-bit)")],
+	)
+	parts += panel(t, 20, 94, "Throughput (states / sec, higher is better)", fast, "sps", speed)
+	parts += panel(t, 468, 94, "Peak memory (lower is better)", small, "rss", lambda m: fmt_bytes(m["rss"]))
+	return svg_wrap(920, 94 + panel_height(len(checks)) + 20, t, "\n".join(parts))
 
 
 def make_vs_stateright(compare, t):
-	w, h = 920, 368
 	cases = [
 		("SendCreditStreams (296k)", "credit-streams"),
-		("SendCredit 4-group (10.97M)", "credit-four"),
+		("SendCredit, 4 groups (10.97M)", "credit-four"),
 		("Alternating bit (810k, heap)", "abp"),
 	]
-	parts = [
-		f'<text x="24" y="34" font-family="{FONT}" font-size="17" font-weight="700" fill="{t["text"]}">'
-		f"klaw vs. Stateright 0.31.0 on identical Rust models (safety BFS)</text>",
-		f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{t["muted"]}">'
-		f"Exact same state machines and transitions. klaw uses 128-bit fingerprints vs. Stateright's 64-bit hashes.</text>",
-		f'<rect x="706" y="21" width="12" height="12" rx="3" fill="{t["klaw"]}"/>',
-		f'<text x="724" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">klaw 0.4</text>',
-		f'<rect x="786" y="21" width="12" height="12" rx="3" fill="{t["other"]}"/>',
-		f'<text x="804" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["muted"]}">Stateright</text>',
-	]
-
-	lx, ly, cw, ch = 20, 72, 432, 260
-	rx = 468
-	# Left card: Single-thread throughput
-	parts.append(
-		f'<rect x="{lx}" y="{ly}" width="{cw}" height="{ch}" rx="10" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="1"/>'
+	fast, small, eight = [], [], []
+	for label, case in cases:
+		exact, digest, other = (compare[(case, f"{tool}-1")] for tool in ("klaw-exact", "klaw-check", "stateright"))
+		bars = [("exact", exact), ("klaw", digest), ("other", other)]
+		fast.append((label, f"128-bit {versus(other['sec'] / digest['sec'], 'faster', 'slower')}", bars))
+		small.append((label, f"128-bit {versus(other['rss'] / digest['rss'], 'less RAM', 'more RAM')}", bars))
+		exact, digest, other = (compare[(case, f"{tool}-8")]["sec"] for tool in ("klaw-exact", "klaw-check", "stateright"))
+		eight.append(f"{label.split(' (')[0]} {exact:.3g} / {digest:.3g} / {other:.3g}")
+	parts = heading(
+		t,
+		"klaw vs. Stateright 0.31.0 on identical Rust models (safety, 1 thread)",
+		"The same machines and transitions. Medians of 3 runs.",
+		[
+			(24, "exact", "klaw 0.7 (exact Eq, default)"),
+			(222, "klaw", "klaw 0.7 (128-bit)"),
+			(366, "other", "Stateright (64-bit)"),
+		],
 	)
-	parts.append(
-		f'<text x="{lx + 18}" y="{ly + 26}" font-family="{FONT}" font-size="13.5" font-weight="700" fill="{t["text"]}">'
-		f"1-Thread Throughput (states / sec, higher is better)</text>"
+	parts += panel(t, 20, 94, "Throughput (states / sec, higher is better)", fast, "sps", speed)
+	parts += panel(
+		t, 468, 94, "Peak memory per state (lower is better)", small, "bps", lambda m: f"{m['bps']:.0f} B ({fmt_bytes(m['rss'])})"
 	)
-
-	max_sps = max(compare[(c, "klaw-check-1")]["sps"] for _, c in cases)
-	bar_x = lx + 18
-	bar_w = 246
-	for idx, (label, key) in enumerate(cases):
-		kv = compare[(key, "klaw-check-1")]
-		sv = compare[(key, "stateright-1")]
-		gy = ly + 56 + idx * 68
-		ratio = kv["sps"] / sv["sps"]
-		parts.append(
-			f'<text x="{bar_x}" y="{gy}" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">{esc(label)}</text>'
-		)
-		parts.append(pill_right(lx + cw - 18, gy - 14, f"{ratio:.1f}x faster", t))
-
-		kw = max(6.0, bar_w * (kv["sps"] / max_sps))
-		parts.append(f'<rect x="{bar_x}" y="{gy + 8}" width="{bar_w}" height="14" rx="4" fill="{t["track"]}"/>')
-		parts.append(f'<rect x="{bar_x}" y="{gy + 8}" width="{kw:.1f}" height="14" rx="4" fill="{t["klaw"]}"/>')
-		parts.append(
-			f'<text x="{bar_x + bar_w + 10}" y="{gy + 19}" font-family="{MONO}" font-size="11" font-weight="600" fill="{t["text"]}">'
-			f"{fmt_sps(kv['sps'])} ({kv['sec']:.2f}s)</text>"
-		)
-
-		sw = max(6.0, bar_w * (sv["sps"] / max_sps))
-		parts.append(f'<rect x="{bar_x}" y="{gy + 27}" width="{bar_w}" height="14" rx="4" fill="{t["track"]}"/>')
-		parts.append(f'<rect x="{bar_x}" y="{gy + 27}" width="{sw:.1f}" height="14" rx="4" fill="{t["other"]}"/>')
-		parts.append(
-			f'<text x="{bar_x + bar_w + 10}" y="{gy + 38}" font-family="{MONO}" font-size="11" fill="{t["muted"]}">'
-			f"{fmt_sps(sv['sps'])} ({sv['sec']:.2f}s)</text>"
-		)
-
-	# Right card: Peak Memory per State (lower is better)
+	bottom = 94 + panel_height(len(cases))
 	parts.append(
-		f'<rect x="{rx}" y="{ly}" width="{cw}" height="{ch}" rx="10" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="1"/>'
+		f'<text x="24" y="{bottom + 24}" font-family="{FONT}" font-size="11.5" fill="{t["muted"]}">'
+		f"Seconds on 8 threads, exact / 128-bit / Stateright: {esc('; '.join(eight))}.</text>"
 	)
-	parts.append(
-		f'<text x="{rx + 18}" y="{ly + 26}" font-family="{FONT}" font-size="13.5" font-weight="700" fill="{t["text"]}">'
-		f"Peak Memory per State (bytes, lower is better)</text>"
-	)
-
-	max_bps = max(compare[(c, "stateright-1")]["bps"] for _, c in cases)
-	rbar_x = rx + 18
-	rbar_w = 246
-	for idx, (label, key) in enumerate(cases):
-		kv = compare[(key, "klaw-check-1")]
-		sv = compare[(key, "stateright-1")]
-		gy = ly + 56 + idx * 68
-		ratio = sv["bps"] / kv["bps"]
-		parts.append(
-			f'<text x="{rbar_x}" y="{gy}" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">{esc(label)}</text>'
-		)
-		parts.append(pill_right(rx + cw - 18, gy - 14, f"{ratio:.1f}x less RAM", t))
-
-		kw = max(6.0, rbar_w * (kv["bps"] / max_bps))
-		parts.append(f'<rect x="{rbar_x}" y="{gy + 8}" width="{rbar_w}" height="14" rx="4" fill="{t["track"]}"/>')
-		parts.append(f'<rect x="{rbar_x}" y="{gy + 8}" width="{kw:.1f}" height="14" rx="4" fill="{t["klaw"]}"/>')
-		parts.append(
-			f'<text x="{rbar_x + rbar_w + 10}" y="{gy + 19}" font-family="{MONO}" font-size="11" font-weight="600" fill="{t["text"]}">'
-			f"{kv['bps']:.0f} B ({fmt_mb(kv['rss_mb'])})</text>"
-		)
-
-		sw = max(6.0, rbar_w * (sv["bps"] / max_bps))
-		parts.append(f'<rect x="{rbar_x}" y="{gy + 27}" width="{rbar_w}" height="14" rx="4" fill="{t["track"]}"/>')
-		parts.append(f'<rect x="{rbar_x}" y="{gy + 27}" width="{sw:.1f}" height="14" rx="4" fill="{t["other"]}"/>')
-		parts.append(
-			f'<text x="{rbar_x + rbar_w + 10}" y="{gy + 38}" font-family="{MONO}" font-size="11" fill="{t["muted"]}">'
-			f"{sv['bps']:.0f} B ({fmt_mb(sv['rss_mb'])})</text>"
-		)
-
-	parts.append(
-		f'<text x="24" y="352" font-family="{FONT}" font-size="11.5" fill="{t["muted"]}">'
-		f"8 threads: klaw wins on heap-backed ABP (0.37s vs 0.48s), ties on SendCreditStreams (0.058s vs 0.060s), trails on 10.97M inline states (3.13s vs 2.44s).</text>"
-	)
-	return svg_wrap(w, h, t, "\n".join(parts))
+	return svg_wrap(920, bottom + 40, t, "\n".join(parts))
 
 
-def make_scaling(parallel, t):
+def make_scaling(scaling, t):
 	w, h = 920, 326
 	threads = [1, 2, 4, 8]
-	s128 = [parallel[(f"threads-{n}", "128")] for n in threads]
-	sexact = [parallel[(f"threads-{n}", "exact")] for n in threads]
+	s128 = [scaling[(f"threads-{n}", "128")] for n in threads]
+	sexact = [scaling[(f"threads-{n}", "exact")] for n in threads]
 
 	parts = [
 		f'<text x="24" y="34" font-family="{FONT}" font-size="17" font-weight="700" fill="{t["text"]}">'
-		f"Multi-core Scaling on 10.97M States (SendCreditStreams, 4 groups)</text>",
+		f"klaw 0.7 multi-core scaling on SendCredit, 4 groups (10.97M states)</text>",
 		f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{t["muted"]}">'
-		f"Level-synchronous BFS over a 1,024-shard visited set (medians of 3 runs; bench/state-matching/parallel.csv).</text>",
+		f"Level-synchronous BFS that looks states up in batches of 64. Speedups are over threads(1), the same search on one thread. Medians of 3 runs.</text>",
 		f'<circle cx="672" cy="27" r="5" fill="{t["klaw"]}"/>',
 		f'<text x="684" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">128-bit</text>',
 		f'<circle cx="804" cy="27" r="5" fill="{t["exact"]}"/>',
@@ -366,11 +264,12 @@ def make_scaling(parallel, t):
 		f'<rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="10" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="1"/>'
 	)
 	px0, py0, pw, ph = cx + 62, cy + 28, 530, 162
-	max_y = 6_000_000.0
+	ticks = math.ceil(max(d["sps"] for d in s128 + sexact) / 1e6 * 1.1)
+	max_y = ticks * 1e6
 	xs = [px0 + 28 + (pw - 56) * (i / 3) for i in range(4)]
 
 	# Horizontal gridlines
-	for tick in range(0, 7):
+	for tick in range(ticks + 1):
 		val = tick * 1_000_000
 		y = py0 + ph - ph * (val / max_y)
 		parts.append(f'<line x1="{px0}" y1="{y:.1f}" x2="{px0 + pw}" y2="{y:.1f}" stroke="{t["grid"]}" stroke-width="1"/>')
@@ -387,7 +286,7 @@ def make_scaling(parallel, t):
 			f"{label}</text>"
 		)
 
-	def plot_series(data, color, fill, label_dy):
+	def plot_series(data, color, fill, label_dx, label_dy):
 		pts = [(x, py0 + ph - ph * (d["sps"] / max_y)) for x, d in zip(xs, data)]
 		area = (
 			f"M {pts[0][0]:.1f},{py0 + ph:.1f} "
@@ -402,31 +301,31 @@ def make_scaling(parallel, t):
 		for (x, y), d in zip(pts, data):
 			parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5" fill="{color}" stroke="{t["card"]}" stroke-width="2"/>')
 			parts.append(
-				f'<text x="{x:.1f}" y="{y + label_dy:.1f}" text-anchor="middle" font-family="{MONO}" font-size="10.5" font-weight="700" fill="{t["text"]}">'
+				f'<text x="{x + label_dx:.1f}" y="{y + label_dy:.1f}" text-anchor="middle" font-family="{MONO}" font-size="10.5" font-weight="700" fill="{t["text"]}">'
 				f"{d['sps'] / 1_000_000:.2f}M</text>"
 			)
 
-	plot_series(sexact, t["exact"], t["exact_fill"], 18)
-	plot_series(s128, t["klaw"], t["klaw_fill"], -11)
+	plot_series(sexact, t["exact"], t["exact_fill"], 27, 13)
+	plot_series(s128, t["klaw"], t["klaw_fill"], 0, -11)
 
 	# Right KPI cards
 	kx, kw = 656, 244
 	kpis = [
 		(
 			f"{s128[-1]['sps'] / 1e6:.2f}M states/s",
-			"8-thread throughput",
+			"128-bit throughput on 8 threads",
 			f"10.97M states in {s128[-1]['sec']:.2f}s ({s128[0]['sec'] / s128[-1]['sec']:.1f}x)",
 			t["klaw"],
 		),
 		(
 			f"{s128[-1]['bps']:.1f} B / state",
-			"128-bit peak RSS at 8T",
+			"128-bit peak memory on 8 threads",
 			"Includes the frontier and runtime",
 			t["klaw_soft"],
 		),
 		(
 			f"{sexact[0]['sec'] / sexact[-1]['sec']:.1f}x speedup",
-			"Exact Eq mode on 8T",
+			"Exact Eq (default) on 8 threads",
 			f"{sexact[-1]['sps'] / 1e6:.2f}M states/s in {sexact[-1]['sec']:.2f}s ({sexact[-1]['bps']:.0f} B/st)",
 			t["exact"],
 		),
@@ -452,12 +351,12 @@ def make_scaling(parallel, t):
 
 def main():
 	OUT.mkdir(parents=True, exist_ok=True)
-	compare = load_compare()
-	parallel = load_parallel()
+	compare = medians("compare/results.csv", ("case", "tool"))
+	scaling = medians("state-matching/scaling.csv", ("checker", "matching"))
 	for name, theme in THEMES.items():
 		(OUT / f"vs-tlc-{name}.svg").write_text(make_vs_tlc(compare, theme), encoding="utf-8")
 		(OUT / f"vs-stateright-{name}.svg").write_text(make_vs_stateright(compare, theme), encoding="utf-8")
-		(OUT / f"scaling-{name}.svg").write_text(make_scaling(parallel, theme), encoding="utf-8")
+		(OUT / f"scaling-{name}.svg").write_text(make_scaling(scaling, theme), encoding="utf-8")
 	print(f"Wrote 6 SVG charts to {OUT}")
 
 

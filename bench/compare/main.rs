@@ -1,5 +1,6 @@
 mod abp;
-mod legacy;
+mod async_sem;
+#[expect(dead_code, reason = "configs and regressions only its tests check")]
 mod send_credit;
 
 use std::fmt::Debug;
@@ -7,31 +8,22 @@ use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-use klaw::{Fair, Fairness, Machine, Property};
-use legacy::{Explore, Legacy, Machine as _};
-use send_credit::world::{Action, World, configs};
+use klaw::{Fair, Machine, Property};
+use send_credit::world::{self, Action, World, configs};
 use stateright::{Checker as _, Model};
-
-impl<const S: usize, const G: usize> Fair for Legacy<World<S, G>> {
-	type Class = ();
-
-	fn fairness(&self, _: &Action, _: &Self, out: &mut Vec<Fairness>) {
-		// SendCredit.tla promises WF_vars(System), one class for the whole disjunction.
-		out.push(Fairness::Weak(()));
-	}
-}
 
 /// One step outside klaw, by the code klaw steps, panicking if it breaks a rule.
 trait Next: Machine {
 	fn next(&self, event: Self::Event) -> Option<Self>;
 }
 
-impl<const S: usize, const G: usize> Next for Legacy<World<S, G>> {
+impl<const S: usize, const G: usize> Next for World<S, G> {
 	fn next(&self, action: Action) -> Option<Self> {
-		let mut next = self.0;
-		next.step(action, &mut Vec::new()).ok()?;
-		self.0.transition(&next).expect("transition rule violated");
-		Some(Self(next))
+		let mut next = None;
+		self.take(action, || next.insert(*self)).ok()?;
+		let next = next.expect("an accepted action steps");
+		self.transition(&action, &next).expect("transition rule violated");
+		Some(next)
 	}
 }
 
@@ -76,26 +68,30 @@ where
 	}
 }
 
-fn measure_klaw<M: Fair + Debug + Send + Sync>(mode: &str, model: M, property: Property<'_, M>) {
+fn measure_klaw<M: Fair<Class: Send> + Debug + Send + Sync>(mode: &str, model: M, property: Property<'_, M>) {
 	let start = Instant::now();
+	let checker = klaw::checker(model);
+	// Not `threads(1)`, which runs the parallel search on one thread.
+	let eight = NonZeroUsize::new(8).unwrap();
 	let report = match mode {
-		"klaw-check-1" => klaw::checker(model).fingerprint().check().unwrap(),
-		"klaw-check-8" => klaw::checker(model)
-			.fingerprint()
-			.threads(NonZeroUsize::new(8).unwrap())
-			.check()
-			.unwrap(),
-		"klaw-exact-1" => klaw::checker(model).check().unwrap(),
-		"klaw-exact-8" => klaw::checker(model)
-			.threads(NonZeroUsize::new(8).unwrap())
-			.check()
-			.unwrap(),
-		"klaw-live-1" => klaw::checker(model).fingerprint().live(&[property]).unwrap(),
+		"klaw-exact-1" => checker.check(),
+		"klaw-exact-8" => checker.threads(eight).check(),
+		"klaw-check-1" => checker.fingerprint().check(),
+		"klaw-check-8" => checker.fingerprint().threads(eight).check(),
+		"klaw-exact-live-1" => checker.live(&[property]),
+		"klaw-exact-live-8" => checker.threads(eight).live(&[property]),
+		"klaw-live-1" => checker.fingerprint().live(&[property]),
+		"klaw-live-8" => checker.fingerprint().threads(eight).live(&[property]),
 		_ => panic!("unknown klaw mode {mode}"),
-	};
+	}
+	.unwrap();
+	finish(start, report.stats.distinct);
+}
+
+/// Print how long since `start` the search that visited `distinct` states took, and its peak memory.
+fn finish(start: Instant, distinct: usize) {
 	let seconds = start.elapsed().as_secs_f64();
-	let peak = peak_rss();
-	println!("pass,{},{seconds:.9},{peak}", report.stats.distinct);
+	println!("pass,{distinct},{seconds:.9},{}", peak_rss());
 }
 
 fn measure_stateright<M>(threads: usize, model: M)
@@ -106,35 +102,29 @@ where
 	let start = Instant::now();
 	let checker = StaterightAdapter(model).checker().threads(threads).spawn_bfs().join();
 	checker.assert_properties();
-	let distinct = checker.unique_state_count();
-	let seconds = start.elapsed().as_secs_f64();
-	let peak = peak_rss();
-	println!("pass,{distinct},{seconds:.9},{peak}");
+	finish(start, checker.unique_state_count());
 }
 
-fn run_credit<const S: usize, const G: usize>(tool: &str, world: World<S, G>) {
-	let quiet = |Legacy(world): &Legacy<World<S, G>>| {
-		let mut actions = Vec::new();
-		world.events(&mut actions);
-		!actions.into_iter().any(|action| {
-			let mut next = *world;
-			next.step(action, &mut Vec::new()).is_ok()
-		})
-	};
-	match tool {
-		"stateright-1" => measure_stateright(1, Legacy(world)),
-		"stateright-8" => measure_stateright(8, Legacy(world)),
-		other => measure_klaw(other, Legacy(world), Property::eventually("Quiet", quiet)),
-	}
-}
-
-fn run_abp(tool: &str) {
-	let model = abp::Abp::<2, 4>::new();
+fn run<M: Next + Fair<Class: Send> + Debug + Send + Sync + 'static>(tool: &str, model: M, property: Property<'_, M>)
+where
+	M::Event: Clone + Debug + PartialEq + Eq + Hash + Send + Sync + 'static,
+{
 	match tool {
 		"stateright-1" => measure_stateright(1, model),
 		"stateright-8" => measure_stateright(8, model),
-		other => measure_klaw(other, model, abp::progress()),
+		mode => measure_klaw(mode, model, property),
 	}
+}
+
+fn run_async_sem(tool: &str) {
+	assert_eq!(tool, "klaw-history-1", "only klaw's histories poll futures");
+	let start = Instant::now();
+	// One check is too short to time.
+	let checks = (0..1_000).map(|_| {
+		let histories = klaw::history(async_sem::Model).max_depth(async_sem::DEPTH);
+		histories.check().unwrap().stats.distinct
+	});
+	finish(start, checks.sum());
 }
 
 #[cfg(target_os = "linux")]
@@ -154,10 +144,11 @@ fn main() {
 		panic!("expected: <case> <tool>");
 	};
 	match case.as_str() {
-		"credit-live" => run_credit(tool, configs::live(None)),
-		"credit-streams" => run_credit(tool, configs::streams(None)),
-		"credit-four" => run_credit::<2, 4>(tool, World::new(configs::streams(None).session.shape, [None, None])),
-		"abp" => run_abp(tool),
+		"credit-live" => run(tool, configs::live(None), world::quiets()),
+		"credit-streams" => run(tool, configs::streams(None), world::quiets()),
+		"credit-four" => run(tool, configs::four_groups(), world::quiets()),
+		"abp" => run(tool, abp::Abp::<2, 4>::new(), abp::progress()),
+		"async-sem" => run_async_sem(tool),
 		_ => panic!("unknown case {case}"),
 	}
 }

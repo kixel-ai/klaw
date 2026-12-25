@@ -169,6 +169,8 @@ th:first-child { text-align: left }
 thead { color: var(--dim); font-size: .95rem }
 td { font-family: var(--mono) }
 tbody tr:first-child { color: var(--mint) }
+.chart { grid-column: 1 / -1; margin-top: 2.5rem; overflow-x: auto }
+.chart img { display: block; width: 100%; min-width: 40rem; height: auto }
 .method { grid-column: 1 / -1; margin-top: 2rem; max-width: 56rem; font-size: .95rem }
 .skill-link { padding-block: 1.5rem; border-bottom: 1px solid var(--line) }
 .skill-link .text-link { display: inline-flex; margin-top: 0; margin-left: .4rem }

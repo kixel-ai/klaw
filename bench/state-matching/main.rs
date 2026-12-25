@@ -1,36 +1,18 @@
 mod abp;
 mod grid;
-mod legacy;
+#[expect(dead_code, reason = "configs and regressions only its tests check")]
 mod send_credit;
 
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use grid::Grid;
-use klaw::{Fair, Fairness, Property};
-use legacy::{Explore, Legacy, Machine};
+use klaw::{Fair, Property};
 use moq_net::matching_spans::{self, Spans};
-use send_credit::world::{Action, World, configs};
-
-impl<const S: usize, const G: usize> Fair for Legacy<World<S, G>> {
-	type Class = ();
-
-	fn fairness(&self, _: &Action, _: &Self, out: &mut Vec<Fairness>) {
-		// SendCredit.tla promises WF_vars(System), one class for the whole disjunction.
-		out.push(Fairness::Weak(()));
-	}
-}
+use send_credit::world::{self, World, configs};
 
 fn credit<const S: usize, const G: usize>(run: Run, world: World<S, G>) {
-	let quiet = |Legacy(world): &Legacy<World<S, G>>| {
-		let mut actions = Vec::new();
-		world.events(&mut actions);
-		!actions.into_iter().any(|action| {
-			let mut next = *world;
-			next.step(action, &mut Vec::new()).is_ok()
-		})
-	};
-	measure(run, Legacy(world), &[Property::eventually("Quiet", quiet)]);
+	measure(run, world, &[world::quiets()]);
 }
 
 fn abp<const N: usize, const C: usize>(run: Run) {
@@ -209,7 +191,7 @@ fn main() {
 		"grid-deep" => grid::<19, 19, 599>(run),
 		"credit-live" => credit(run, configs::live(None)),
 		"credit-streams" => credit(run, configs::streams(None)),
-		"credit-four" => credit::<_, 4>(run, World::new(configs::streams(None).session.shape, [None, None])),
+		"credit-four" => credit(run, configs::four_groups()),
 		_ => panic!("unknown case {case}"),
 	}
 }

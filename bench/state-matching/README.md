@@ -25,7 +25,7 @@ visited states, [described below](#compact-liveness).
   The four-group run extends the two-stream configuration from three groups per subscription to
   four. All three check that every fair behavior eventually reaches a quiet state. The fairness
   class covers the entire `System` disjunction, as `WF_vars(System)` does in the spec.
-  [Rust model and TLC counts](https://github.com/kixel-ai/kio/blob/83330d603dbf330eee226e95672456e012776d57/lab/pure-machine/src/send_credit/world.rs)
+  [Rust model and TLC counts](../compare/models/send_credit/world.rs)
   · [TLA+ specification](https://github.com/moq-dev/moq/blob/356509e8afce8f4de05189cb1fc7be85033aec02/rs/moq-net/verify/credit/SendCredit.tla)
 - **Alternating bit**, in [abp.rs](abp.rs), runs two independent links of the alternating bit
   protocol over lossy FIFO channels of four slots each. Unlike the moq workloads its state graph is
@@ -38,6 +38,30 @@ visited states, [described below](#compact-liveness).
 klaw's unit tests cover a model whose states 1 and 2 deliberately feed `Hash` the same input. Exact
 matching finds its safety violation and liveness cycle; fingerprint matching merges the two
 states and misses both.
+
+## Scaling in 0.7
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/scaling-dark.svg">
+  <img src="../../assets/charts/scaling-light.svg" alt="klaw's exact and 128-bit throughput on 1, 2, 4, and 8 threads on 10.97 million states" width="100%">
+</picture>
+
+Medians of three runs of `threads(n).check()` on SendCreditStreams with four groups, with klaw 0.7.0
+on Linux x86-64, Rust 1.101.0, and an Intel Core Ultra 7 270K Plus (24 cores), shared with other work
+at a load average of 14 to 24. Every run passed with the same states and steps. See each run in
+[scaling.csv](scaling.csv). One thread here is the parallel search too; the serial `check` that klaw runs
+by default is [slightly faster](../compare/README.md#results-medians-of-3-runs).
+
+| Threads | Exact seconds | States/s | Peak bytes/state | 128-bit seconds | States/s | Peak bytes/state |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 9.90 | 1,107,875 | 93.4 | 8.73 | 1,256,082 | 41.9 |
+| 2 | 4.93 | 2,227,272 | 93.6 | 4.54 | 2,418,400 | 41.7 |
+| 4 | 2.69 | 4,084,562 | 93.6 | 2.33 | 4,703,131 | 41.8 |
+| 8 | 1.34 | 8,163,407 | 93.6 | 1.22 | 8,984,950 | 42.0 |
+
+These are the only runs here of the send-credit model's [port to 0.7](../compare/README.md#workloads),
+whose refusals clone nothing. The sections below measured it through an adapter that cloned the
+state for each offered event, on the klaw of their time, so compare runs within a section only.
 
 ## Results
 
@@ -493,7 +517,7 @@ quest gate python bench/state-matching/run.py
 ```
 
 The runner builds one release binary against this checkout's klaw, in
-`.tmp/klaw-state-matching`, after pulling the pinned upstream models. It runs each sample in a
+`.tmp/klaw-state-matching`, after downloading the pinned MoQ source, whose real producers the Group spans workload runs. It runs each sample in a
 fresh process and rotates the leading mode across sequential repeats. `--case` selects an
 individual workload, `--runs` changes the repeat count, `--matching` selects one mode, and
 `--checker` selects `check`, `live`, `threads-N` or `live-N` for those on N threads, or a search that builds a trace, `cover`, `find`,

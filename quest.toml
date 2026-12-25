@@ -101,12 +101,14 @@ paths = ["src/", "Cargo.toml", "Cargo.lock", ".cargo/", "README.md", "skills/kla
 caches = ["mbx"]
 run = "CARGO_TARGET_DIR=.tmp/target-doctest cargo test --locked --doc"
 
-# Type-checks the benchmarks that need only klaw; the rest need crates or sources the gate does not download.
+# Type-checks the benchmarks that need only klaw and tests their models; the rest need crates or sources the gate does not download.
 [tests.bench-check]
 tier = "gate"
+cpu_features = true
 paths = [
     "bench/check.py",
     "bench/legacy.rs",
+    "bench/compare/models/",
     "bench/visited/dev.rs",
     "bench/visited/probe.rs",
     "bench/state-matching/abp.rs",
@@ -129,6 +131,7 @@ cpu_features = true
 paths = [
     "site/",
     "assets/klaw.svg",
+    "assets/charts/vs-tlc-dark.svg",
     "justfile",
     "examples/",
     "tests/site_graph.rs",

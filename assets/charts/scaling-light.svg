@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 326" width="920" height="326" role="img">
 <rect width="920" height="326" rx="12" fill="#ffffff"/>
-<text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328">Multi-core Scaling on 10.97M States (SendCreditStreams, 4 groups)</text>
-<text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#59636e">Level-synchronous BFS over a 1,024-shard visited set (medians of 3 runs; bench/state-matching/parallel.csv).</text>
+<text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#1f2328">klaw 0.7 multi-core scaling on SendCredit, 4 groups (10.97M states)</text>
+<text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#59636e">Level-synchronous BFS that looks states up in batches of 64. Speedups are over threads(1), the same search on one thread. Medians of 3 runs.</text>
 <circle cx="672" cy="27" r="5" fill="#ea580c"/>
 <text x="684" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#1f2328">128-bit</text>
 <circle cx="804" cy="27" r="5" fill="#0284c7"/>
@@ -9,55 +9,63 @@
 <rect x="20" y="72" width="620" height="234" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
 <line x1="82" y1="262.0" x2="612" y2="262.0" stroke="#e6ebf1" stroke-width="1"/>
 <text x="72" y="266.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">0M/s</text>
-<line x1="82" y1="235.0" x2="612" y2="235.0" stroke="#e6ebf1" stroke-width="1"/>
-<text x="72" y="239.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">1M/s</text>
-<line x1="82" y1="208.0" x2="612" y2="208.0" stroke="#e6ebf1" stroke-width="1"/>
-<text x="72" y="212.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">2M/s</text>
+<line x1="82" y1="245.8" x2="612" y2="245.8" stroke="#e6ebf1" stroke-width="1"/>
+<text x="72" y="249.8" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">1M/s</text>
+<line x1="82" y1="229.6" x2="612" y2="229.6" stroke="#e6ebf1" stroke-width="1"/>
+<text x="72" y="233.6" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">2M/s</text>
+<line x1="82" y1="213.4" x2="612" y2="213.4" stroke="#e6ebf1" stroke-width="1"/>
+<text x="72" y="217.4" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">3M/s</text>
+<line x1="82" y1="197.2" x2="612" y2="197.2" stroke="#e6ebf1" stroke-width="1"/>
+<text x="72" y="201.2" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">4M/s</text>
 <line x1="82" y1="181.0" x2="612" y2="181.0" stroke="#e6ebf1" stroke-width="1"/>
-<text x="72" y="185.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">3M/s</text>
-<line x1="82" y1="154.0" x2="612" y2="154.0" stroke="#e6ebf1" stroke-width="1"/>
-<text x="72" y="158.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">4M/s</text>
-<line x1="82" y1="127.0" x2="612" y2="127.0" stroke="#e6ebf1" stroke-width="1"/>
-<text x="72" y="131.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">5M/s</text>
+<text x="72" y="185.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">5M/s</text>
+<line x1="82" y1="164.8" x2="612" y2="164.8" stroke="#e6ebf1" stroke-width="1"/>
+<text x="72" y="168.8" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">6M/s</text>
+<line x1="82" y1="148.6" x2="612" y2="148.6" stroke="#e6ebf1" stroke-width="1"/>
+<text x="72" y="152.6" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">7M/s</text>
+<line x1="82" y1="132.4" x2="612" y2="132.4" stroke="#e6ebf1" stroke-width="1"/>
+<text x="72" y="136.4" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">8M/s</text>
+<line x1="82" y1="116.2" x2="612" y2="116.2" stroke="#e6ebf1" stroke-width="1"/>
+<text x="72" y="120.2" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">9M/s</text>
 <line x1="82" y1="100.0" x2="612" y2="100.0" stroke="#e6ebf1" stroke-width="1"/>
-<text x="72" y="104.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">6M/s</text>
+<text x="72" y="104.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#59636e">10M/s</text>
 <text x="110.0" y="286" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#59636e">1 thread</text>
 <text x="268.0" y="286" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#59636e">2 threads</text>
 <text x="426.0" y="286" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#59636e">4 threads</text>
 <text x="584.0" y="286" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#59636e">8 threads</text>
-<path d="M 110.0,262.0 L 110.0,246.8 L 268.0,234.1 L 426.0,207.7 L 584.0,166.1 L 584.0,262.0 Z" fill="rgba(2, 132, 199, 0.12)"/>
-<polyline points="110.0,246.8 268.0,234.1 426.0,207.7 584.0,166.1" fill="none" stroke="#0284c7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-<circle cx="110.0" cy="246.8" r="5" fill="#0284c7" stroke="#f6f8fa" stroke-width="2"/>
-<text x="110.0" y="264.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">0.56M</text>
-<circle cx="268.0" cy="234.1" r="5" fill="#0284c7" stroke="#f6f8fa" stroke-width="2"/>
-<text x="268.0" y="252.1" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">1.03M</text>
-<circle cx="426.0" cy="207.7" r="5" fill="#0284c7" stroke="#f6f8fa" stroke-width="2"/>
-<text x="426.0" y="225.7" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">2.01M</text>
-<circle cx="584.0" cy="166.1" r="5" fill="#0284c7" stroke="#f6f8fa" stroke-width="2"/>
-<text x="584.0" y="184.1" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">3.55M</text>
-<path d="M 110.0,262.0 L 110.0,236.4 L 268.0,217.6 L 426.0,174.4 L 584.0,119.9 L 584.0,262.0 Z" fill="rgba(234, 88, 12, 0.13)"/>
-<polyline points="110.0,236.4 268.0,217.6 426.0,174.4 584.0,119.9" fill="none" stroke="#ea580c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-<circle cx="110.0" cy="236.4" r="5" fill="#ea580c" stroke="#f6f8fa" stroke-width="2"/>
-<text x="110.0" y="225.4" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">0.95M</text>
-<circle cx="268.0" cy="217.6" r="5" fill="#ea580c" stroke="#f6f8fa" stroke-width="2"/>
-<text x="268.0" y="206.6" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">1.65M</text>
-<circle cx="426.0" cy="174.4" r="5" fill="#ea580c" stroke="#f6f8fa" stroke-width="2"/>
-<text x="426.0" y="163.4" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">3.25M</text>
-<circle cx="584.0" cy="119.9" r="5" fill="#ea580c" stroke="#f6f8fa" stroke-width="2"/>
-<text x="584.0" y="108.9" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">5.26M</text>
+<path d="M 110.0,262.0 L 110.0,244.1 L 268.0,225.9 L 426.0,195.8 L 584.0,129.8 L 584.0,262.0 Z" fill="rgba(2, 132, 199, 0.12)"/>
+<polyline points="110.0,244.1 268.0,225.9 426.0,195.8 584.0,129.8" fill="none" stroke="#0284c7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="110.0" cy="244.1" r="5" fill="#0284c7" stroke="#f6f8fa" stroke-width="2"/>
+<text x="137.0" y="257.1" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">1.11M</text>
+<circle cx="268.0" cy="225.9" r="5" fill="#0284c7" stroke="#f6f8fa" stroke-width="2"/>
+<text x="295.0" y="238.9" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">2.23M</text>
+<circle cx="426.0" cy="195.8" r="5" fill="#0284c7" stroke="#f6f8fa" stroke-width="2"/>
+<text x="453.0" y="208.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">4.08M</text>
+<circle cx="584.0" cy="129.8" r="5" fill="#0284c7" stroke="#f6f8fa" stroke-width="2"/>
+<text x="611.0" y="142.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">8.16M</text>
+<path d="M 110.0,262.0 L 110.0,241.7 L 268.0,222.8 L 426.0,185.8 L 584.0,116.4 L 584.0,262.0 Z" fill="rgba(234, 88, 12, 0.13)"/>
+<polyline points="110.0,241.7 268.0,222.8 426.0,185.8 584.0,116.4" fill="none" stroke="#ea580c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="110.0" cy="241.7" r="5" fill="#ea580c" stroke="#f6f8fa" stroke-width="2"/>
+<text x="110.0" y="230.7" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">1.26M</text>
+<circle cx="268.0" cy="222.8" r="5" fill="#ea580c" stroke="#f6f8fa" stroke-width="2"/>
+<text x="268.0" y="211.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">2.42M</text>
+<circle cx="426.0" cy="185.8" r="5" fill="#ea580c" stroke="#f6f8fa" stroke-width="2"/>
+<text x="426.0" y="174.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">4.70M</text>
+<circle cx="584.0" cy="116.4" r="5" fill="#ea580c" stroke="#f6f8fa" stroke-width="2"/>
+<text x="584.0" y="105.4" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#1f2328">8.98M</text>
 <rect x="656" y="72" width="244" height="72" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
 <rect x="656" y="84" width="4" height="48" rx="2" fill="#ea580c"/>
-<text x="672" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#1f2328">5.26M states/s</text>
-<text x="672" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328">8-thread throughput</text>
-<text x="672" y="133" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#59636e">10.97M states in 2.08s (5.6x)</text>
+<text x="672" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#1f2328">8.98M states/s</text>
+<text x="672" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328">128-bit throughput on 8 threads</text>
+<text x="672" y="133" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#59636e">10.97M states in 1.22s (7.2x)</text>
 <rect x="656" y="153" width="244" height="72" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
 <rect x="656" y="165" width="4" height="48" rx="2" fill="#f97316"/>
-<text x="672" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#1f2328">43.5 B / state</text>
-<text x="672" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328">128-bit peak RSS at 8T</text>
+<text x="672" y="182" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#1f2328">42.0 B / state</text>
+<text x="672" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328">128-bit peak memory on 8 threads</text>
 <text x="672" y="214" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#59636e">Includes the frontier and runtime</text>
 <rect x="656" y="234" width="244" height="72" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
 <rect x="656" y="246" width="4" height="48" rx="2" fill="#0284c7"/>
-<text x="672" y="263" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#1f2328">6.3x speedup</text>
-<text x="672" y="280" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328">Exact Eq mode on 8T</text>
-<text x="672" y="295" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#59636e">3.55M states/s in 3.09s (109 B/st)</text>
+<text x="672" y="263" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="800" fill="#1f2328">7.4x speedup</text>
+<text x="672" y="280" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1f2328">Exact Eq (default) on 8 threads</text>
+<text x="672" y="295" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#59636e">8.16M states/s in 1.34s (94 B/st)</text>
 </svg>

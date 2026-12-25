@@ -1,4 +1,4 @@
-"""Stage the public files for klaw.kixel.me: the vector logo in assets/klaw.svg, and the code and
+"""Stage the public files for klaw.kixel.me: the vector logo in assets/klaw.svg, a benchmark chart, the code and
 state graphs of examples/job_cancel.rs, which tests/site_graph.rs exports, and the plain-text docs
 agents read."""
 
@@ -60,6 +60,7 @@ for path in sorted((root / "examples").glob("*.rs")):
 
 logo = root / "assets/klaw.svg"
 shutil.copyfile(logo, out / "klaw.svg")
+shutil.copyfile(root / "assets/charts/vs-tlc-dark.svg", out / "vs-tlc-dark.svg")
 
 # Draw only the crab from the lockup. The sticker outline stays on the wordmark.
 svg = "http://www.w3.org/2000/svg"
