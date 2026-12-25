@@ -75,6 +75,9 @@ cargo nextest run --locked
 cargo run --locked --example history
 cargo run --locked --example async_tasks
 cargo run --locked --example job_cancel
+cargo run --locked --example liveness_fairness
+cargo run --locked --example graph_properties
+cargo run --locked --example parallel_symmetry
 """
 
 # Broken intra-doc links and other rustdoc warnings, which docs.rs would publish silently.
@@ -116,7 +119,7 @@ python3 bench/check.py
 [tests.site]
 tier = "gate"
 cpu_features = true
-paths = ["site/", "assets/klaw.svg", "justfile", "examples/job_cancel.rs", "src/", "Cargo.toml", "Cargo.lock", ".cargo/"]
+paths = ["site/", "assets/klaw.svg", "justfile", "examples/job_cancel.rs", "tests/site_graph.rs", "src/", "Cargo.toml", "Cargo.lock", ".cargo/"]
 caches = ["mbx"]
 run = "CARGO_TARGET_DIR=.tmp/target-site just site"
 

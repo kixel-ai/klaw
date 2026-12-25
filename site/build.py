@@ -1,10 +1,12 @@
 """Stage the public files for klaw.kixel.me: the vector logo in assets/klaw.svg, and the code and
-state graphs of examples/job_cancel.rs, which it runs."""
+state graphs of examples/job_cancel.rs, which tests/site_graph.rs exports."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 from html import escape
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -44,7 +46,7 @@ ET.ElementTree(icon).write(out / "crab.svg", encoding="utf-8")
 example = root / "examples/job_cancel.rs"
 TOKEN = re.compile(
 	r"""(?P<comment>//.*)|(?P<string>"[^"]*")|(?P<type>\b[A-Z]\w*)"""
-	r"""|(?P<keyword>\b(?:bool|const|false|fn|for|if|impl|let|match|mut|return|self|static|str|struct|true|type)\b)"""
+	r"""|(?P<keyword>\b(?:bool|const|false|fn|for|if|impl|let|match|mut|pub|return|self|static|str|struct|true|type)\b)"""
 )
 
 
@@ -151,8 +153,13 @@ def graph(run, title, hidden):
 
 def runs():
 	"""Both searches: each graph and its verdict. The page's script reveals the fixed graph."""
-	command = ["cargo", "run", "--locked", "--quiet", "--example", "job_cancel", "--", "--json"]
-	results = json.loads(subprocess.run(command, cwd=root, check=True, stdout=subprocess.PIPE).stdout)
+	command = ["cargo", "test", "--locked", "--quiet", "--test", "site_graph"]
+	command += ["--", "export_json", "--ignored", "--exact"]
+	# A fresh directory, so a run that writes nothing fails here instead of reading an old graph.
+	with tempfile.TemporaryDirectory(dir=root / ".tmp") as scratch:
+		file = Path(scratch) / "graph.json"
+		subprocess.run(command, cwd=root, check=True, env={**os.environ, "KLAW_SITE_GRAPH_OUT": str(file)})
+		results = json.loads(file.read_text())
 	broken, fixed = results["broken"], results["fixed"]
 	if broken["violation"] is None or fixed["violation"] is not None:
 		raise ValueError("Expected a violation in the broken run and none in the fixed run")

@@ -42,10 +42,6 @@ Settled design choices:
 
 Public API: none (adds verified `wasm32-unknown-unknown` target support). Wire: none.
 
-## Required
-
-- [Clean up examples and cover full 0.7.0 API surface](/quest/m1/examples-full-api.md) - aligns the live WASM models with the cleaned `0.7.0` examples
-
 ## Related
 
 - [Try and share klaw.kixel.me](/quest/m1/try-site.md) - deploys and exercises `klaw.kixel.me`

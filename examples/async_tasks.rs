@@ -5,9 +5,13 @@
 //! before its next poll, dropping its `Acquire` future must forward the wakeup to the next parked
 //! waiter — otherwise the permit sits free while another task stays parked forever.
 //!
+//! Then a background driver, which never finishes, hands packets from the network to a reader. A
+//! packet may always still arrive, so a parked task is no bug by itself, but one whose waker is
+//! gone is.
+//!
 //! Run with `cargo run --example async_tasks`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
@@ -219,7 +223,7 @@ impl History for Model {
 	}
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn check_semaphore() -> Result<(), Box<dyn std::error::Error>> {
 	// Fixed implementation: prove no lost wakeups or permit leaks through every terminal history
 	// (including quiet checks on the 7-step forwarding witness and 8-step cancellations).
 	let covered = klaw::history(Model { forward_on_drop: true })
@@ -266,4 +270,154 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	assert_eq!(obs.tasks.state(cancelled), Some(TaskState::Cancelled));
 	assert_eq!(obs.tasks.active().map(TaskId::index).collect::<Vec<_>>(), [2]);
 	Ok(())
+}
+
+/// Counts packets for one task to receive, waking it for each.
+struct Mailbox {
+	packets: Cell<usize>,
+	waker: RefCell<Option<Waker>>,
+	/// Whether to register each poll's waker, rather than only the first.
+	refresh_waker: bool,
+}
+
+impl Mailbox {
+	fn new(refresh_waker: bool) -> Rc<Self> {
+		Rc::new(Self {
+			packets: Cell::new(0),
+			waker: RefCell::new(None),
+			refresh_waker,
+		})
+	}
+
+	fn push(&self) {
+		self.packets.set(self.packets.get() + 1);
+		if let Some(waker) = &*self.waker.borrow() {
+			waker.wake_by_ref();
+		}
+	}
+
+	async fn recv(&self) {
+		poll_fn(|cx| {
+			if let Some(left) = self.packets.get().checked_sub(1) {
+				self.packets.set(left);
+				return Poll::Ready(());
+			}
+			let mut waker = self.waker.borrow_mut();
+			if self.refresh_waker || waker.is_none() {
+				*waker = Some(cx.waker().clone());
+			}
+			Poll::Pending
+		})
+		.await;
+	}
+}
+
+/// A schedule choice, or something that happens outside every task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IoEvent {
+	Task(TaskStep),
+	Packet,
+}
+
+fn packets(history: &[IoEvent]) -> usize {
+	history.iter().filter(|event| **event == IoEvent::Packet).count()
+}
+
+/// A background driver moving [`Reader::PACKETS`] packets from a socket to the task reading them.
+struct Reader {
+	refresh_waker: bool,
+}
+
+impl Reader {
+	const PACKETS: usize = 2;
+}
+
+impl History for Reader {
+	type Event = IoEvent;
+	type Observation = Tasks<'static>;
+
+	fn events(&self, history: &[IoEvent], tasks: &Tasks<'static>, out: &mut Vec<IoEvent>) {
+		out.extend(tasks.ready().map(|id| IoEvent::Task(TaskStep::Poll(id))));
+		if packets(history) < Self::PACKETS {
+			out.push(IoEvent::Packet);
+		}
+	}
+
+	fn replay(&self, history: &[IoEvent], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
+		let socket = Mailbox::new(true);
+		let queue = Mailbox::new(self.refresh_waker);
+		let mut tasks = Tasks::new();
+		tasks.spawn_background({
+			let (socket, queue) = (socket.clone(), queue.clone());
+			async move {
+				loop {
+					socket.recv().await;
+					queue.push();
+				}
+			}
+		});
+		tasks.spawn(async move {
+			for _ in 0..Self::PACKETS {
+				queue.recv().await;
+			}
+		});
+
+		for event in history {
+			match event {
+				IoEvent::Task(step) => tasks.apply(*step)?,
+				IoEvent::Packet => socket.push(),
+			}
+		}
+		Ok(tasks)
+	}
+
+	fn invariant(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
+		// Not `check_stuck`: every task may be parked until the next packet.
+		match tasks.orphaned() {
+			Some(_) => Err("Orphaned"),
+			None => Ok(()),
+		}
+	}
+
+	/// Once every packet has arrived, the reader is done. The driver may stay parked.
+	fn quiet(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
+		tasks.check_settled()
+	}
+}
+
+fn check_reader() -> Result<(), Box<dyn std::error::Error>> {
+	// Two packets, and at most three polls of each task.
+	let report = klaw::history(Reader { refresh_waker: true })
+		.max_depth(8)
+		.audit()
+		.cover_quiet("driver_outlives_reader", |_, tasks| {
+			tasks.all_done() && tasks.active().count() == 1
+		})
+		.check()?;
+	println!("Reader passed {} histories", report.stats.distinct);
+
+	// Negative control: the second poll leaves the first one's dead waker registered.
+	let error = klaw::history(Reader { refresh_waker: false })
+		.max_depth(8)
+		.audit()
+		.check()
+		.unwrap_err();
+	assert_eq!(error.rule(), Some("Orphaned"));
+	let stale = error.violation().unwrap().trace();
+	println!("Stale waker orphaned the reader after {stale:?}");
+	let tasks = Reader { refresh_waker: false }
+		.replay(stale, &mut ReplayCx::default())
+		.unwrap();
+	assert_eq!(tasks.orphaned().map(TaskId::index), Some(1));
+	assert_eq!(
+		packets(stale),
+		1,
+		"another packet may still arrive, yet could wake nobody"
+	);
+	Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+	check_semaphore()?;
+	check_reader()
 }

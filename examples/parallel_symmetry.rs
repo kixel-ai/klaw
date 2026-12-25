@@ -1,0 +1,146 @@
+//! Searching a larger model: symmetry reduction, several threads, and fingerprints.
+//!
+//! Five interchangeable workers share two permits. Which worker holds one never matters, only how
+//! many do, so [`klaw::Checker::canonical`] visits one state of each set that differs only in
+//! which worker is which. That shrinks the search, [`klaw::Checker::threads`] speeds it up, and
+//! [`klaw::Checker::fingerprint`] saves memory; none changes the verdict.
+//!
+//! Run with `cargo run --example parallel_symmetry`.
+
+use std::num::NonZeroUsize;
+
+use klaw::{Disabled, Machine, Step};
+
+const WORKERS: usize = 5;
+const PERMITS: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Worker {
+	Waiting,
+	Working,
+	Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Pool {
+	workers: [Worker; WORKERS],
+	permits: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Event {
+	Acquire(usize),
+	Finish(usize),
+}
+
+impl Pool {
+	fn new() -> Self {
+		Self {
+			workers: [Worker::Waiting; WORKERS],
+			permits: PERMITS,
+		}
+	}
+
+	fn count(&self, state: Worker) -> usize {
+		self.workers.iter().filter(|worker| **worker == state).count()
+	}
+
+	/// The same key for every pool that differs only in which worker is which.
+	fn sorted(&self) -> Self {
+		let mut pool = self.clone();
+		pool.workers.sort_unstable();
+		pool
+	}
+}
+
+impl Machine for Pool {
+	type Event = Event;
+
+	fn events(&self, out: &mut Vec<Event>) {
+		out.extend((0..WORKERS).flat_map(|id| [Event::Acquire(id), Event::Finish(id)]));
+	}
+
+	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		match event {
+			Event::Acquire(id) if self.workers[id] == Worker::Waiting && self.permits > 0 => {
+				let next = cx.mutate();
+				next.workers[id] = Worker::Working;
+				next.permits -= 1;
+			}
+			Event::Finish(id) if self.workers[id] == Worker::Working => {
+				let next = cx.mutate();
+				next.workers[id] = Worker::Done;
+				next.permits += 1;
+			}
+			_ => return Err(Disabled),
+		}
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		if self.permits + self.count(Worker::Working) == PERMITS {
+			Ok(())
+		} else {
+			Err("PermitsConserved")
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.count(Worker::Done) == WORKERS {
+			Ok(())
+		} else {
+			Err("Deadlock")
+		}
+	}
+}
+
+/// The last worker starts as another is still working.
+fn overlaps_last(_: &Pool, event: &Event, after: &Pool) -> bool {
+	matches!(event, Event::Acquire(_)) && after.count(Worker::Waiting) == 0 && after.count(Worker::Working) == 2
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+	let exact = klaw::checker(Pool::new()).check()?.stats;
+
+	// The audit visits every concrete state to test that the key really is a symmetry, so run it
+	// on a small instance.
+	let one = klaw::checker(Pool::new())
+		.canonical(Pool::sorted)
+		.audit()
+		.cover("exhausted", |pool| pool.permits == 0)
+		.cover_step("overlaps_last", overlaps_last)
+		.check()?;
+	println!(
+		"{} states exactly, {} up to symmetry",
+		exact.distinct, one.stats.distinct
+	);
+	assert_eq!((exact.distinct, one.stats.distinct), (192, 15));
+
+	// Choose the threads before any goal: they share its predicate, so it must be `Sync`.
+	// `.parallel()` picks as many threads as the host has.
+	let many = klaw::checker(Pool::new())
+		.canonical(Pool::sorted)
+		.fingerprint()
+		.threads(NonZeroUsize::new(4).expect("4 is not zero"))
+		.cover("exhausted", |pool| pool.permits == 0)
+		.cover_step("overlaps_last", overlaps_last)
+		.check()?;
+	assert_eq!(many.stats.distinct, one.stats.distinct);
+
+	// Witnesses are found the same way on any number of threads. Though states were matched by
+	// key, each is a trace the machine itself takes, so it replays.
+	let witness = many.witness("overlaps_last").expect("`check` covers it");
+	assert_eq!(witness.events, one.witness("overlaps_last").expect("as above").events);
+	let mut replay = witness.replay();
+	while let Some(event) = replay.step() {
+		println!("{}. {event:?}: {:?}", replay.taken(), replay.state().workers);
+	}
+
+	// `find` asks for one state, or proves that there is none.
+	let greedy = klaw::checker(Pool::new())
+		.canonical(Pool::sorted)
+		.parallel()
+		.find(|pool| pool.count(Worker::Working) > PERMITS)?;
+	assert!(greedy.is_none(), "no more than {PERMITS} workers work at once");
+	Ok(())
+}

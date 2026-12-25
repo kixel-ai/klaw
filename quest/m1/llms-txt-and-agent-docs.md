@@ -53,4 +53,3 @@ Public API: none. Wire: none.
 ## Required
 
 - [Document, polish, and release klaw 0.7.0](/quest/m1/v0.7/README.md) - finalizes `0.7.0` APIs and avoids merge conflicts on `SKILL.md`, `README.md`, and `site/index.html`
-- [Clean up examples and cover full 0.7.0 API surface](/quest/m1/examples-full-api.md) - `/llms-full.txt` bundles the cleaned full-API examples
