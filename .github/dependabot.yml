@@ -42,10 +42,5 @@ updates:
         patterns:
           - "*"
 
-  # rust-toolchain.toml, which flake.nix also reads.
-  - package-ecosystem: "rust-toolchain"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    cooldown:
-      default-days: 7
+  # No rust-toolchain entry: a bump must also update rust-overlay in flake.lock in the same PR
+  # (`nix flake update quest/rust-overlay`), which Dependabot cannot do.

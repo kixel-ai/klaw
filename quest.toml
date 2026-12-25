@@ -5,11 +5,19 @@
 [repo]
 # mkFlake builds the dev shell's toolchain from it.
 shell = ["rust-toolchain.toml"]
+# Hosts and queue runners share passes; only main and its protected queue candidate publish them.
+task_cache = "public"
+# No test reads `CI`, so a runner's pass serves hosts without it.
+ci = false
+
+# Tests in the fast phase finish before the rest start, so a cheap failure shows first. The Cargo tests run at once,
+# each in its own target directory so none waits on another's build lock; mbx shares compiled crates between them.
 
 # The files `quest fmt` (mkFlake's treefmt) formats, checked without writing, so no test rewrites what another reads,
 # then the Python and shell lints.
 [tests.lint]
 tier = "gate"
+phase = "fast"
 paths = ["**/*.rs", "**/*.sh", ".envrc", ".githooks/*", "**/*.nix", "**/*.toml", ".editorconfig", "**/*.py"]
 run = """
 # The working tree's files, as the test's cache hashes them: tracked and untracked, unignored, less those deleted unstaged.
@@ -28,6 +36,7 @@ listed '*.sh' | xargs -0 -r shellcheck
 
 [tests.actionlint]
 tier = "gate"
+phase = "fast"
 paths = [".github/"]
 run = """
 actionlint
@@ -37,6 +46,7 @@ zizmor --offline --quiet .github
 # Queries no live database (only crates.io for crates not yet cached); advisories runs in the nightly tier.
 [tests.deny]
 tier = "gate"
+phase = "fast"
 paths = ["Cargo.toml", "Cargo.lock", "deny.toml"]
 run = """
 cargo fetch --locked
@@ -48,22 +58,31 @@ tier = "gate"
 paths = ["src/", "tests/", "examples/", "Cargo.toml", "Cargo.lock", "clippy.toml", ".cargo/"]
 caches = ["mbx"]
 run = """
+export CARGO_TARGET_DIR=.tmp/target-clippy
 cargo clippy --locked --all-targets -- -D warnings
 cargo shear
 cargo sort --workspace --check --no-format
 """
 
+# `Engine::detect` in src/hash.rs picks AES instructions at runtime, so a pass holds only for the same CPU features.
 [tests.test]
 tier = "gate"
+cpu_features = true
 paths = ["src/", "tests/", "examples/", "Cargo.toml", "Cargo.lock", ".cargo/", ".config/nextest.toml"]
 caches = ["mbx"]
 run = """
 cargo nextest run --locked
-cargo test --locked --doc
 cargo run --locked --example history
 cargo run --locked --example async_tasks
 cargo run --locked --example job_cancel
 """
+
+[tests.doctest]
+tier = "gate"
+cpu_features = true
+paths = ["src/", "Cargo.toml", "Cargo.lock", ".cargo/"]
+caches = ["mbx"]
+run = "CARGO_TARGET_DIR=.tmp/target-doctest cargo test --locked --doc"
 
 # Type-checks the benchmarks that need only klaw; the rest need crates or sources the gate does not download.
 [tests.bench-check]
@@ -89,13 +108,15 @@ python3 bench/check.py
 
 [tests.site]
 tier = "gate"
+cpu_features = true
 paths = ["site/", "assets/klaw.svg", "justfile", "examples/job_cancel.rs", "src/", "Cargo.toml", "Cargo.lock", ".cargo/"]
 caches = ["mbx"]
-run = "just site"
+run = "CARGO_TARGET_DIR=.tmp/target-site just site"
 
 # Reads every quest and root file it links.
 [tests.quest-check]
 tier = "gate"
+phase = "fast"
 run = "quest check"
 
 # The locked dependency tree against today's RustSec advisories.
@@ -107,6 +128,7 @@ run = "cargo deny --locked check advisories"
 # klaw's verdicts against TLC's, which `just tlc-oracle` fetches from the locked nixpkgs, so the dev shell needs no JVM.
 [tests.tlc-oracle]
 tier = "nightly"
+cpu_features = true
 paths = ["src/", "tests/tlc_oracle.rs", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
 caches = ["mbx"]
 run = "just tlc-oracle"

@@ -18,14 +18,16 @@ Have at least these sections:
 
 # Landing
 
-CI runs no checks on pull requests; `queue.yml` runs `just ci` on each merge candidate before landing to `main`.
+CI runs no checks on pull requests; `queue.yml` runs `just ci --fail-fast` on each merge candidate before landing to `main`.
 `just ci` runs `quest.toml`'s gate tests, reusing a test's cached pass when the files it reads are unchanged; `just ci --no-cache` reruns them all.
+Passes are also shared through Kixel Quest's remote task cache, which only `main` and its protected queue candidate publish to.
 `just tlc-oracle` compares klaw's verdicts with TLC's on random graphs. It is in the nightly tier, as it fetches a JVM, so run it after changing what a search or property means.
 Dependabot runs nothing locally, so run `just ci` on its PR's head before landing it.
+It opens no Rust toolchain bumps: update `rust-toolchain.toml` and `rust-overlay` (`nix flake update quest/rust-overlay`) in one PR.
 The admin bypass of `main`'s rulesets is for emergencies.
 
 # Releases
 
-`release.yml` publishes `klaw` to crates.io on each push to `main` (or manual dispatch on `main`) whenever `Cargo.toml` holds a version crates.io lacks.
+`release.yml` publishes `klaw` to crates.io on each push to `main` that changes `Cargo.toml` (or manual dispatch on `main`), whenever it holds a version crates.io lacks.
 Packaging runs in an unprivileged job before publishing so build scripts never run beside the OIDC token.
 crates.io trusts only `.github/workflows/release.yml` in the `crates-io` environment, which only `main` may deploy to.

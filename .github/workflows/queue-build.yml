@@ -17,6 +17,9 @@ jobs:
       github.ref == 'refs/heads/quest-queue/main/candidate'
     runs-on: [self-hosted, Linux, X64, public]
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # quest publishes the candidate's passes to the remote task cache
     env:
       CARGO_INCREMENTAL: 0
     steps:
@@ -26,4 +29,7 @@ jobs:
         with:
           persist-credentials: false
       - run: mbx setup --yes
-      - run: nix develop --command just ci
+      - run: nix develop --command just ci --fail-fast
+        env:
+          # Every candidate waits on this build, so it never waits behind the host's other load.
+          QUEST_GATE_PRIORITY: 1

@@ -15,7 +15,7 @@ check *args:
 
 # Run unit, integration, and doc tests, and the examples.
 test *args:
-    quest test --all --only test {{ args }}
+    quest test --all --only test --only doctest {{ args }}
 
 # Run the state-matching benchmark harness; see bench/state-matching/README.md.
 bench *args:

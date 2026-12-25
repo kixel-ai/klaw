@@ -12,3 +12,6 @@ jobs:
     name: Queue
     # The public runner group admits only the reusable workflow on main.
     uses: kixel-ai/klaw/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses]
+    permissions:
+      contents: read
+      id-token: write # quest publishes the candidate's passes to the remote task cache

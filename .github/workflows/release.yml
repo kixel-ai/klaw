@@ -6,6 +6,7 @@ name: Release
 on:
   push:
     branches: [main]
+    paths: ['Cargo.toml']
   workflow_dispatch:
 
 permissions:
@@ -28,8 +29,7 @@ jobs:
           persist-credentials: false
       - id: plan
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 --locked |
-            jq -er '.packages[] | select(.name == "klaw") | .version')
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           state=$(curl --fail --silent --show-error --header 'Cache-Control: no-cache' https://index.crates.io/kl/aw/klaw |
             jq -ser --arg version "$version" '
               if length == 0 or any(.[]; .name != "klaw" or (.vers | type) != "string") then
