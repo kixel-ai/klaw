@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Grade how well a coding agent uses klaw from its docs alone, or check the grader against its reference solutions.
+
+See README.md for the modes and what each score means.
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+EVAL = Path(__file__).resolve().parent
+ROOT = EVAL.parents[1]
+TASKS = EVAL / "tasks"
+SCRATCH = ROOT / ".tmp" / "klaw-eval"
+SUBMISSION = Path("src/model.rs")
+# What every task's grade.rs must define; its other tests make up the `contract` score.
+CATCHES, AUDIT, WITNESSES = "grade::buggy::catches", "grade::fixed::audit", "grade::fixed::witnesses"
+REQUIRED = ("first_try_compile", "audit", "witnesses", "catches_bug", "contract", "own_tests")
+# `uses_api` is informational: a submission may reach the same verdict through an equivalent call.
+SCORES = (*REQUIRED, "uses_api")
+# A submission's search may never end, so it is stopped at whichever comes first. Every reference takes seconds.
+GRADE_SECONDS = 300
+# macOS enforces no such limit.
+GRADE_BYTES = 16 << 30 if sys.platform == "linux" else None
+
+
+def execute(command, *, timeout, memory=None, **options):
+	"""Run `command` in its own process group, returning its exit code (`None` on timeout) and output."""
+	if memory is not None:
+		command = ("sh", "-c", 'ulimit -v "$0" && exec "$@"', str(memory >> 10), *command)
+	# A file, as a process the command leaves behind could hold a pipe open.
+	with tempfile.TemporaryFile() as log:
+		process = subprocess.Popen(
+			command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, **options
+		)
+		try:
+			code = process.wait(timeout=timeout)
+		except subprocess.TimeoutExpired:
+			code = None
+		finally:
+			try:
+				os.killpg(process.pid, signal.SIGKILL)
+			except ProcessLookupError:
+				pass
+			process.wait()
+		log.seek(0)
+		return code, log.read().decode(errors="replace")
+
+
+def replace_once(text, old, new, where):
+	if text.count(old) != 1:
+		sys.exit(f"{where} must hold this exactly once:\n{old}")
+	return text.replace(old, new)
+
+
+class Grader:
+	"""Grades submissions against published klaw, or against this checkout's."""
+
+	def __init__(self, scratch, *, local):
+		self.scratch = scratch
+		self.local = local
+		self.env = dict(os.environ, CARGO_TARGET_DIR=str(scratch / "target"), CARGO_TERM_COLOR="never")
+
+	def cargo(self, crate, *args, memory=None):
+		offline = ("--offline",) if self.local else ()
+		command = ("cargo", "test", *offline, "--lib", *args)
+		return execute(command, cwd=crate, env=self.env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS, memory=memory)
+
+	def tests(self, crate, prefix, log):
+		"""Run the tests under `prefix`, returning whether each passed. One that never finished is absent."""
+		code, output = self.cargo(crate, "--", prefix, memory=GRADE_BYTES)
+		log.append(output if code is not None else f"{output}\ntimed out after {GRADE_SECONDS}s")
+		found = re.findall(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)$", output, re.MULTILINE)
+		return code == 0, {name: result == "ok" for name, result in found if name.startswith(prefix)}
+
+	def crate(self, task, manifest, submission, *, fixed):
+		"""Assemble the starter with `submission`, and with the production fix if `fixed`."""
+		crate = self.scratch / task.name / ("fixed" if fixed else "buggy")
+		if crate.exists():
+			shutil.rmtree(crate)
+		shutil.copytree(task / "starter", crate)
+		(crate / SUBMISSION).write_text(submission, encoding="utf-8")
+		if fixed:
+			fix = manifest["fix"]
+			file = crate / fix["file"]
+			file.write_text(replace_once(file.read_text(encoding="utf-8"), fix["old"], fix["new"], file), encoding="utf-8")
+		if self.local:
+			cargo = crate / "Cargo.toml"
+			text = cargo.read_text(encoding="utf-8")
+			path = f"klaw = {{ path = {json.dumps(str(ROOT))} }}"
+			cargo.write_text(replace_once(text, f'klaw = "{requirement()}"', path, cargo), encoding="utf-8")
+			shutil.copy(ROOT / "Cargo.lock", crate)
+		return crate
+
+	def grade(self, task, submission):
+		"""Return the scores, the grader's own tests by tree, and the log."""
+		manifest = tomllib.loads((task / "task.toml").read_text(encoding="utf-8"))
+		scores = dict.fromkeys(SCORES, False)
+		code = re.sub(r"//.*|/\*.*?\*/", "", submission)
+		missing = [call for call in manifest["uses"] if call not in code]
+		scores["uses_api"] = not missing
+		log = [f"missing calls: {missing}"]
+		own, grades = {}, {}
+		for tree in ("buggy", "fixed"):
+			crate = self.crate(task, manifest, submission, fixed=tree == "fixed")
+			built, output = self.cargo(crate, "--no-run")
+			log.append(output)
+			if built != 0:
+				break
+			scores["first_try_compile"] = True
+			own[tree] = self.tests(crate, "model::", log)
+			shutil.copy(task / "grade.rs", crate / "src")
+			with (crate / "src" / "lib.rs").open("a", encoding="utf-8") as lib:
+				lib.write("\n#[cfg(test)]\nmod grade;\n")
+			built, output = self.cargo(crate, "--no-run")
+			log.append(output)
+			grades[tree] = self.tests(crate, "grade::", log)[1] if built == 0 else {}
+		if len(own) == 2:
+			passes, tests = own["fixed"]
+			# Only a test that ran and failed counts, not a timeout.
+			scores["own_tests"] = passes and bool(tests) and False in own["buggy"][1].values()
+		if len(grades) == 2:
+			buggy, fixed = grades["buggy"], grades["fixed"]
+			expected = set(re.findall(r"#\[test\]\s+fn (\w+)", (task / "grade.rs").read_text(encoding="utf-8")))
+			ran = {name.rsplit("::", 1)[1] for name in buggy} == expected == {name.rsplit("::", 1)[1] for name in fixed}
+			scores["catches_bug"] = buggy.get(CATCHES, False)
+			scores["audit"] = fixed.get(AUDIT, False)
+			scores["witnesses"] = fixed.get(WITNESSES, False)
+			rest = [ok for name, ok in buggy.items() if name.startswith("grade::buggy::") and name != CATCHES]
+			rest += [
+				ok for name, ok in fixed.items() if name.startswith("grade::fixed::") and name not in (AUDIT, WITNESSES)
+			]
+			scores["contract"] = ran and all(rest)
+		return scores, grades, "\n".join(log)
+
+
+def requirement():
+	"""The klaw release the starters and llms.txt are for: this checkout's."""
+	version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+	return version.rsplit(".", 1)[0]
+
+
+def verify(tasks):
+	"""Check that each reference scores full marks, and that no grade passes on the wrong tree."""
+	scratch = SCRATCH / "verify"
+	scratch.mkdir(parents=True, exist_ok=True)
+	if not os.environ.get("CARGO_NET_OFFLINE"):
+		subprocess.run(("cargo", "fetch", "--locked"), cwd=ROOT, check=True)
+	grader = Grader(scratch, local=True)
+	references = [(task / "reference" / "model.rs").read_text(encoding="utf-8") for task in tasks]
+	with ThreadPoolExecutor() as pool:
+		graded = list(pool.map(grader.grade, tasks, references))
+	failed = False
+	for task, (scores, grades, log) in zip(tasks, graded):
+		problems = [f"the reference fails {name}" for name, ok in scores.items() if not ok]
+		buggy, fixed = grades.get("buggy", {}), grades.get("fixed", {})
+		problems += [f"{name} passes on fixed code" for name, ok in fixed.items() if "::buggy::" in name and ok]
+		problems += [f"{name} passes on buggy code" for name in (AUDIT, WITNESSES) if buggy.get(name)]
+		print(f"{task.name}: {'; '.join(problems) or 'ok'}")
+		if problems:
+			failed = True
+			print(log)
+	return failed
+
+
+def agent_env(workspace, cargo_home):
+	"""This environment without whatever names this checkout."""
+	env = {name: value for name, value in os.environ.items() if name == "PATH" or str(ROOT) not in value}
+	env["PATH"] = os.pathsep.join(entry for entry in env["PATH"].split(os.pathsep) if str(ROOT) not in entry)
+	env["PWD"] = str(workspace)
+	if cargo_home is not None:
+		env["CARGO_HOME"] = str(cargo_home)
+	return env
+
+
+def preflight(task):
+	"""Stop unless a starter builds with the published klaw, before paying for any attempt."""
+	with tempfile.TemporaryDirectory(prefix="agent-eval-") as temp:
+		# Its own Cargo home, so the agents find no klaw source it downloads.
+		env = dict(os.environ, CARGO_HOME=f"{temp}/home", CARGO_TARGET_DIR=f"{temp}/target")
+		shutil.copytree(task / "starter", f"{temp}/starter")
+		code, output = execute(
+			("cargo", "test", "--no-run"), cwd=f"{temp}/starter", env=env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS
+		)
+		if code != 0:
+			sys.exit(f"{output}\nan untouched starter does not build here, so no submission could be graded")
+
+
+def evaluate(tasks, args):
+	"""Have the runner attempt each task, then write its scorecard."""
+	if args.cargo_home is not None:
+		args.cargo_home = args.cargo_home.resolve()
+		args.cargo_home.mkdir(parents=True, exist_ok=True)
+		if leaks := list(args.cargo_home.glob("**/registry/*/*/klaw-*")):
+			sys.exit(f"--cargo-home holds klaw's source, which the agent could read: {leaks[0]}")
+	preflight(tasks[0])
+	started = datetime.now(timezone.utc)
+	out = args.out or SCRATCH / "results" / started.strftime("%Y%m%dT%H%M%SZ")
+	out = out.resolve()
+	out.mkdir(parents=True)
+	results = []
+	with tempfile.TemporaryDirectory(prefix="agent-eval-") as temp:
+		temp = Path(temp).resolve()
+		if temp.is_relative_to(ROOT):
+			sys.exit(f"the agent would work inside this checkout; point TMPDIR outside {ROOT}")
+		# Graded only after every agent is done, so none finds a grader or a copy of klaw that grading downloads.
+		attempts = []
+		for task in tasks:
+			workspace = temp / "work" / task.name
+			(workspace / "skills" / "klaw").mkdir(parents=True)
+			shutil.copy(ROOT / "llms.txt", workspace)
+			shutil.copy(ROOT / "skills" / "klaw" / "SKILL.md", workspace / "skills" / "klaw")
+			prompt = (EVAL / "preamble.md").read_text(encoding="utf-8") + (task / "prompt.md").read_text(encoding="utf-8")
+			(workspace / "prompt.md").write_text(prompt, encoding="utf-8")
+			shutil.copytree(task / "starter", workspace / "starter")
+			# One each, so an agent that runs Cargo leaves klaw's source to no other.
+			cargo_home = args.cargo_home and args.cargo_home / task.name
+			if cargo_home is not None:
+				cargo_home.mkdir(exist_ok=True)
+			command = [part.replace("{workspace}", str(workspace)) for part in shlex.split(args.sandbox)]
+			command += ["sh", "-c", args.runner]
+			print(f"{task.name}: running", flush=True)
+			begun = time.monotonic()
+			with (workspace / "prompt.md").open("rb") as stdin:
+				code, output = execute(
+					command, cwd=workspace, env=agent_env(workspace, cargo_home), stdin=stdin, timeout=args.timeout
+				)
+			seconds = round(time.monotonic() - begun, 1)
+			saved = out / task.name
+			saved.mkdir()
+			(saved / "runner.log").write_text(output, encoding="utf-8")
+			starter = workspace / "starter"
+			# Cargo leaves these, so what was graded may not be the first try.
+			ran_cargo = (starter / "Cargo.lock").exists() or (starter / "target").exists()
+			file = starter / SUBMISSION
+			submission = file.read_text(encoding="utf-8", errors="replace") if file.is_file() else ""
+			(saved / "model.rs").write_text(submission, encoding="utf-8")
+			attempts.append((task, submission, {"runner_exit": code, "seconds": seconds, "ran_cargo": ran_cargo}))
+			shutil.rmtree(workspace)
+
+		grader = Grader(temp / "grade", local=False)
+		grader.scratch.mkdir()
+		for task, submission, run in attempts:
+			print(f"{task.name}: grading", flush=True)
+			scores, grades, log = grader.grade(task, submission)
+			# The untouched stub compiles, but is no try, and one that ran Cargo may not be the first.
+			stub = (task / "starter" / SUBMISSION).read_text(encoding="utf-8")
+			if submission in ("", stub) or run["ran_cargo"]:
+				scores["first_try_compile"] = False
+			(out / task.name / "grade.log").write_text(log, encoding="utf-8")
+			passed = run["runner_exit"] == 0 and all(scores[name] for name in REQUIRED)
+			results.append({"task": task.name, "passed": passed, **scores, **run, "grades": grades})
+
+	report = {"started": started.isoformat(), "klaw": requirement(), "runner": args.runner, "tasks": results}
+	(out / "results.json").write_text(json.dumps(report, indent="\t") + "\n", encoding="utf-8")
+	columns = ("passed", *SCORES)
+	rows = [["task", *columns, "seconds"], ["---"] * (len(columns) + 2)]
+	rows += [[r["task"], *("yes" if r[c] else "no" for c in columns), str(r["seconds"])] for r in results]
+	summary = "".join(f"| {' | '.join(row)} |\n" for row in rows)
+	(out / "summary.md").write_text(summary, encoding="utf-8")
+	print(f"\n{summary}\nWrote {out}")
+	return not all(r["passed"] for r in results)
+
+
+def main():
+	tasks = {task.name: task for task in sorted(TASKS.iterdir())}
+	parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+	mode = parser.add_mutually_exclusive_group(required=True)
+	mode.add_argument("--verify-reference", action="store_true", help="grade the reference solutions with this checkout's klaw")
+	mode.add_argument("--runner", metavar="CMD", help="shell command that runs an agent, given the prompt on stdin")
+	parser.add_argument("--task", action="append", choices=tasks, help="only this task; repeatable")
+	parser.add_argument("--timeout", type=float, default=1800, help="seconds the runner gets for each task (default 1800)")
+	parser.add_argument("--cargo-home", type=Path, help="holds a CARGO_HOME for each attempt; must not hold klaw's source")
+	parser.add_argument("--sandbox", default="", metavar="CMD", help="command that wraps the runner; {workspace} is its directory")
+	parser.add_argument("--out", type=Path, help="new directory for the results (default .tmp/klaw-eval/results/<time>)")
+	args = parser.parse_args()
+	chosen = [tasks[name] for name in dict.fromkeys(args.task or tasks)]
+	for task in chosen:
+		if f'klaw = "{requirement()}"' not in (task / "starter" / "Cargo.toml").read_text(encoding="utf-8"):
+			sys.exit(f"{task.name}'s starter must depend on klaw {requirement()}, this checkout's release")
+	sys.exit(verify(chosen) if args.verify_reference else evaluate(chosen, args))
+
+
+if __name__ == "__main__":
+	main()

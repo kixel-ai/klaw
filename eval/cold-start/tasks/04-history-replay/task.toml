@@ -1,0 +1,8 @@
+# What the submission's code must call.
+uses = ["history(", ".audit(", ".max_depth(", ".up_to(", ".cover_quiet(", ".threads(", ".require("]
+
+# The production fix the grader applies. Nothing in this file is shown to the agent.
+[fix]
+file = "src/outbox.rs"
+old = "if self.in_flight >= self.window {"
+new = "if self.in_flight + size > self.window {"

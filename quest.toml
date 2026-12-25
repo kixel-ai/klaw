@@ -165,3 +165,10 @@ cpu_features = true
 paths = ["src/", "tests/tlc_oracle.rs", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
 caches = ["mbx"]
 run = "just tlc-oracle"
+
+# The cold-start agent eval's reference solutions and grader against this checkout. No agent runs.
+[tests.eval-check]
+tier = "nightly"
+paths = ["src/", "Cargo.toml", "Cargo.lock", "eval/cold-start/"]
+caches = ["mbx"]
+run = "just eval-check"

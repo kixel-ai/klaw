@@ -32,7 +32,7 @@ The admin bypass of `main`'s rulesets is for emergencies.
 Packaging runs in an unprivileged job before publishing so build scripts never run beside the OIDC token.
 crates.io trusts only `.github/workflows/release.yml` in the `crates-io` environment, which only `main` may deploy to.
 
-Record notable changes in `CHANGELOG.md`. A release's PR bumps `Cargo.toml` and dates that version's `## [X.Y.Z]` section; packaging fails before anything is published if the section is missing or empty.
+Record notable changes in `CHANGELOG.md`. A release's PR bumps `Cargo.toml` and dates that version's `## [X.Y.Z]` section, and a new minor version also updates `llms.txt` and each `eval/cold-start/tasks/*/starter/Cargo.toml`; packaging fails before anything is published if the section is missing or empty.
 A fix that leaves `Cargo.toml` alone starts no release, so dispatch `release.yml` on `main` once it lands.
 After publishing, the `github-release` job tags the published commit `vX.Y.Z` and cuts a GitHub Release from that section, doing nothing if the tag exists.
 If only that job fails, use **Re-run failed jobs** on the same run, which keeps its published commit and version. A new run finds the version on crates.io and skips the job.

@@ -1,0 +1,22 @@
+# What the submission's code must call.
+uses = [".audit(", ".cover_step(", "walk("]
+
+# The production fix the grader applies. Nothing in this file is shown to the agent.
+[fix]
+file = "src/queue.rs"
+old = '''
+		let Some(lease) = self.lease.take() else {
+			return false;
+		};
+		if lease.token != token {
+			return false;
+		}
+		self.done = true;
+'''
+new = '''
+		if self.lease.as_ref().is_none_or(|lease| lease.token != token) {
+			return false;
+		}
+		self.lease = None;
+		self.done = true;
+'''

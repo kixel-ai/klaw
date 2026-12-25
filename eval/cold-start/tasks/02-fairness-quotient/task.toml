@@ -1,0 +1,8 @@
+# What the submission's code must call.
+uses = [".audit_limit(", ".quotient(", ".live(", ".cover_step("]
+
+# The production fix the grader applies. Nothing in this file is shown to the agent.
+[fix]
+file = "src/sender.rs"
+old = "if number + 1 == self.next {"
+new = "if number < self.next {"

@@ -1,0 +1,8 @@
+# What the submission's code must call.
+uses = [".audit(", ".properties(", "once(", "eventually_within(", "recoverable("]
+
+# The production fix the grader applies. Nothing in this file is shown to the agent.
+[fix]
+file = "src/connection.rs"
+old = "Phase::Open => self.phase = Phase::Closed,"
+new = "Phase::Open => self.phase = Phase::Aborted,"

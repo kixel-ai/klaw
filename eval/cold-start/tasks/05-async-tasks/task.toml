@@ -1,0 +1,22 @@
+# What the submission's code must call.
+uses = ["history(", ".audit(", ".spawn_background(", ".apply(", ".check_stuck(", ".orphaned(", ".check_settled("]
+
+# The production fix the grader applies. Nothing in this file is shown to the agent.
+[fix]
+file = "src/pool.rs"
+old = '''
+		self.pool.0.borrow_mut().waiters.retain(|(waiter, _)| *waiter != id);
+	}
+'''
+new = '''
+		let mut inner = self.pool.0.borrow_mut();
+		let parked = inner.waiters.len();
+		inner.waiters.retain(|(waiter, _)| *waiter != id);
+		let woken = inner.waiters.len() == parked;
+		drop(inner);
+		// The wakeup was for an idle connection, which the next in line can take instead.
+		if woken {
+			self.pool.wake_next();
+		}
+	}
+'''
