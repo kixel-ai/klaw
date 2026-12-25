@@ -22,10 +22,15 @@
 //! the past reads none either: a search forward from the states whose past fails it finds the
 //! nearest state it breaks in.
 //!
+//! A deadline asks what every path does, fair or not, but only of its steps: a path misses one by
+//! taking too many, or by reaching a state no step leaves, before the target. Going backward
+//! through the states short of the target finds the longest path left from each, unbounded where
+//! it can reach a cycle, and the nearest such dead end, in time that the deadline does not grow.
+//!
 //! Everything past the recording is apart from the machine: `store` holds the graph's arrays,
 //! `graph` the graph, `fair` finds its fair components, `lasso` a counterexample among them,
-//! `recover` a state that cannot recover, `past` one whose past breaks a rule, and `recall` the states a counterexample passes, to
-//! replay it.
+//! `recover` a state that cannot recover, `deadline` a path that misses a deadline, `past` a state
+//! whose past breaks a rule, and `recall` the states a counterexample passes, to replay it.
 
 use std::cell::LazyCell;
 use std::collections::HashMap;
@@ -130,10 +135,13 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + 'a>;
 /// fair behavior, so they are [`Liveness`], for [`Checker::live`] on a [`Fair`] machine.
 ///
 /// [`recoverable`](Property::recoverable), [`can_reach`](Property::can_reach) and their `within`
-/// forms ask only what some path can reach, and [`once`](Property::once),
-/// [`historically`](Property::historically) and [`since`](Property::since) only what came before a
-/// state, so they need no fairness. Each is [`Graph`] or `Liveness`, as inferred from its use, for [`Checker::properties`] on any [`Machine`] or for
-/// `live` beside the others.
+/// forms ask only what some path can reach,
+/// [`eventually_within`](Property::eventually_within) and
+/// [`leads_to_within`](Property::leads_to_within) bound the steps of every path, fair or not, and
+/// [`once`](Property::once), [`historically`](Property::historically) and
+/// [`since`](Property::since) ask only what came before a state, so they need no fairness. Each is
+/// [`Graph`] or `Liveness`, as inferred from its use, for [`Checker::properties`] on any
+/// [`Machine`] or for `live` beside the others.
 ///
 /// Its predicates may borrow for `'a`:
 ///
@@ -174,9 +182,11 @@ pub struct Property<'a, M, F = Liveness> {
 }
 
 enum Kind<'a, M> {
-	Eventually(Predicate<'a, M>),
+	/// Within a number of steps, if some, rather than under fairness.
+	Eventually(Predicate<'a, M>, Option<usize>),
 	Settles(Predicate<'a, M>),
-	LeadsTo(Predicate<'a, M>, Predicate<'a, M>),
+	/// Bounded as `Eventually` is.
+	LeadsTo(Predicate<'a, M>, Predicate<'a, M>, Option<usize>),
 	StepsSettle(StepPredicate<'a, M>),
 	/// From each state the first holds in, some path of at most `steps`, if bounded, reaches one
 	/// the second holds in.
@@ -199,6 +209,8 @@ enum Query {
 	Lasso(Form),
 	/// A state that cannot reach the target, within this many steps if bounded.
 	Wedged(Option<usize>),
+	/// A path that takes this many steps, or gets stuck, before the target.
+	Missed(Form, usize),
 	/// A state whose past breaks the rule.
 	Past(Past),
 }
@@ -219,7 +231,7 @@ impl<'a, M> From<Property<'a, M, Graph>> for Property<'a, M> {
 impl<'a, M> Property<'a, M> {
 	/// `<>P`: every behavior reaches a state `p` holds in.
 	pub fn eventually(name: &'static str, p: impl Fn(&M) -> bool + 'a) -> Self {
-		Self::new(name, Kind::Eventually(Box::new(p)))
+		Self::new(name, Kind::Eventually(Box::new(p), None))
 	}
 
 	/// `<>[]P`: every behavior reaches a point from which `p` holds in every state.
@@ -230,7 +242,7 @@ impl<'a, M> Property<'a, M> {
 	/// `[](P => <>Q)`: every behavior through a state `p` holds in reaches one `q` holds in.
 	/// With `p` always true it says `q` keeps coming back (`[]<>Q`): no livelock away from it.
 	pub fn leads_to(name: &'static str, p: impl Fn(&M) -> bool + 'a, q: impl Fn(&M) -> bool + 'a) -> Self {
-		Self::new(name, Kind::LeadsTo(Box::new(p), Box::new(q)))
+		Self::new(name, Kind::LeadsTo(Box::new(p), Box::new(q), None))
 	}
 
 	/// `<>[][A]_vars`: every behavior reaches a point after which `a` holds on every step from
@@ -286,6 +298,76 @@ impl<'a, M, F> Property<'a, M, F> {
 		target: impl Fn(&M) -> bool + 'a,
 	) -> Self {
 		Self::reaches(name, Some(steps), from, target)
+	}
+
+	/// [`eventually`](Property::eventually) in at most `steps` steps: every path from the initial
+	/// state reaches a state `target` holds in by then. With zero, `target` holds in the initial
+	/// state.
+	///
+	/// A deadline counts steps, not time, and reads no fairness: every path must meet it, even by
+	/// steps the environment never promises. A step back into the same state is a stutter, which
+	/// counts for nothing, but one into another state that a [`quotient`](Checker::quotient)
+	/// merges with it counts. A state short of the target that no step leaves, stutters aside,
+	/// misses the deadline however many steps remain.
+	///
+	/// So a pass says that a behavior that keeps stepping gets there in time, not that it keeps
+	/// stepping: check `eventually` beside it in [`live`](Checker::live) to rule out one that
+	/// stops, or stutters, forever.
+	///
+	/// The counterexample is a shortest trace that misses the deadline. It holds up to `steps`
+	/// events past where the deadline starts, though checking one that is met takes no longer for
+	/// more steps.
+	///
+	/// ```
+	/// use klaw::{Disabled, Machine, Property, Step};
+	///
+	/// /// A queue drained one item, or a pair, at a time.
+	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// struct Queue(u8);
+	///
+	/// impl Machine for Queue {
+	///     type Event = u8;
+	///
+	///     fn events(&self, out: &mut Vec<u8>) {
+	///         out.extend([1, 2]);
+	///     }
+	///
+	///     fn step(&self, taken: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	///         let left = self.0.checked_sub(taken).ok_or(Disabled)?;
+	///         cx.mutate().0 = left;
+	///         Ok(())
+	///     }
+	///
+	///     fn quiet(&self) -> Result<(), &'static str> {
+	///         Ok(())
+	///     }
+	/// }
+	///
+	/// let drains = |steps| [Property::eventually_within("Drains", steps, |q: &Queue| q.0 == 0)];
+	/// klaw::checker(Queue(4)).properties(&drains(4)).unwrap();
+	///
+	/// // Taking pairs would do it in two, but not every path does.
+	/// let violation = klaw::checker(Queue(4)).properties(&drains(3)).unwrap_err().into_violation().unwrap();
+	/// assert_eq!(violation.trace().events, [1, 1, 1]);
+	/// ```
+	pub fn eventually_within(name: &'static str, steps: usize, target: impl Fn(&M) -> bool + 'a) -> Self {
+		Self::new(name, Kind::Eventually(Box::new(target), Some(steps)))
+	}
+
+	/// [`leads_to`](Property::leads_to) in at most `steps` steps: every path from a reachable
+	/// state `from` holds in reaches one `target` holds in by then, counted as
+	/// [`eventually_within`](Property::eventually_within) does. With zero, `target` holds
+	/// wherever `from` does.
+	///
+	/// Check `leads_to` beside it in [`live`](Checker::live) to rule out a behavior that stops
+	/// stepping short of the target.
+	pub fn leads_to_within(
+		name: &'static str,
+		steps: usize,
+		from: impl Fn(&M) -> bool + 'a,
+		target: impl Fn(&M) -> bool + 'a,
+	) -> Self {
+		Self::new(name, Kind::LeadsTo(Box::new(from), Box::new(target), Some(steps)))
 	}
 
 	fn reaches(
@@ -391,10 +473,14 @@ impl<'a, M, F> Property<'a, M, F> {
 	}
 
 	fn query(&self) -> Query {
+		let bounded = |form, steps: Option<usize>| match steps {
+			Some(steps) => Query::Missed(form, steps),
+			None => Query::Lasso(form),
+		};
 		match self.kind {
-			Kind::Eventually(_) => Query::Lasso(Form::Eventually),
+			Kind::Eventually(_, steps) => bounded(Form::Eventually, steps),
 			Kind::Settles(_) => Query::Lasso(Form::Settles),
-			Kind::LeadsTo(..) => Query::Lasso(Form::LeadsTo),
+			Kind::LeadsTo(_, _, steps) => bounded(Form::LeadsTo, steps),
 			Kind::StepsSettle(_) => Query::Lasso(Form::StepsSettle),
 			Kind::Reaches { steps, .. } => Query::Wedged(steps),
 			Kind::Once(..) => Query::Past(Past::Once),
@@ -407,8 +493,8 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// bit 2 the third.
 	pub(crate) fn mark(&self, state: &M) -> u32 {
 		match &self.kind {
-			Kind::Eventually(p) | Kind::Settles(p) => u32::from(p(state)),
-			Kind::LeadsTo(p, q)
+			Kind::Eventually(p, _) | Kind::Settles(p) => u32::from(p(state)),
+			Kind::LeadsTo(p, q, _)
 			| Kind::Reaches { from: p, target: q, .. }
 			| Kind::Once(p, q)
 			| Kind::Historically(p, q) => u32::from(p(state)) | u32::from(q(state)) << 1,
@@ -421,7 +507,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	pub(crate) fn holds(&self, state: &M, next: &M) -> Option<bool> {
 		match &self.kind {
 			Kind::StepsSettle(a) => Some(a(state, next)),
-			Kind::Eventually(_)
+			Kind::Eventually(..)
 			| Kind::Settles(_)
 			| Kind::LeadsTo(..)
 			| Kind::Reaches { .. }
@@ -539,16 +625,17 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property of the state graph, such as that every state
-	/// [can recover](Property::recoverable) or that one state comes only
-	/// [after another](Property::once), and stop at the first broken one with a shortest trace to
-	/// a state that breaks it.
+	/// [can recover](Property::recoverable), that every path meets
+	/// [a deadline](Property::eventually_within), or that one state comes only
+	/// [after another](Property::once), and stop at the first broken one with a shortest trace that
+	/// breaks it.
 	///
 	/// The machine need not be [`Fair`]; one that is checks these in [`live`](Checker::live)
 	/// beside its other properties, in one search. As there, a pass requires every
 	/// [`cover`](Checker::cover) goal, a step costs 4 bytes, and a broken property under
 	/// [`fingerprint`](Checker::fingerprint) takes a second search to replay. Searching backward
-	/// for a target takes 4 bytes a step and about 13 a state more once the search is done, and
-	/// searching for a broken past at most about 16 a state.
+	/// for a target takes 4 bytes a step and about 13 a state more once the search is done, or
+	/// about 20 a state for a deadline, and searching for a broken past at most about 16 a state.
 	///
 	/// ```
 	/// use klaw::{Disabled, Machine, Property, Step};
@@ -713,14 +800,15 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 		.then(|| lasso::everywhere(&graph));
 	for (i, property) in properties.iter().enumerate() {
 		let query = property.query();
+		let search = |form| lasso::Search {
+			graph: &graph,
+			property: i,
+			form,
+			levels: &levels,
+		};
 		let broken = match query {
-			Query::Lasso(form) => lasso::Search {
-				graph: &graph,
-				property: i,
-				form,
-				levels: &levels,
-			}
-			.run(shared.as_ref()),
+			Query::Lasso(form) => search(form).run(shared.as_ref()),
+			Query::Missed(form, steps) => deadline::missed(&search(form), steps, || &reverse),
 			Query::Wedged(steps) => recover::wedged(&graph, i, steps, || &reverse).map(|start| lasso::Path {
 				start,
 				stem: Vec::new(),
@@ -961,6 +1049,7 @@ impl Replay {
 	}
 }
 
+mod deadline;
 mod fair;
 mod graph;
 mod lasso;

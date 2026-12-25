@@ -762,6 +762,8 @@ fn quotients_must_be_fair_bisimulations() {
 		Property::settles("P", |t: &Twins| t.0 != 2),
 		Property::leads_to("P", |t: &Twins| t.0 == 2, |t: &Twins| t.0 == 4),
 		Property::leads_to("P", |t: &Twins| t.0 == 1, |t: &Twins| t.0 == 2),
+		Property::eventually_within("P", 9, |t: &Twins| t.0 == 2),
+		Property::leads_to_within("P", 9, |t: &Twins| t.0 == 1, |t: &Twins| t.0 == 2),
 		// Between the twins, then on from them.
 		Property::steps_settle("P", |a: &Twins, b: &Twins| (a.0, b.0) != (2, 1)),
 		Property::steps_settle("P", |a: &Twins, b: &Twins| (a.0, b.0) != (2, 3)),

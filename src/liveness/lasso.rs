@@ -88,7 +88,7 @@ impl Levels {
 		Self(levels)
 	}
 
-	fn depth(&self, state: u32) -> u32 {
+	pub(super) fn depth(&self, state: u32) -> u32 {
 		(self.0.partition_point(|&first| first <= state) - 1) as u32
 	}
 }
@@ -175,7 +175,7 @@ impl Stems {
 	}
 }
 
-/// The search for a lasso breaking one property.
+/// The search for a counterexample to one property.
 pub(super) struct Search<'g> {
 	pub(super) graph: &'g StateGraph,
 	/// The property's index into the graph's marks and steps, and its form.
@@ -195,12 +195,12 @@ impl Search<'_> {
 	}
 
 	/// Whether a counterexample, once started, may pass `state`.
-	fn stays(&self, state: u32) -> bool {
+	pub(super) fn stays(&self, state: u32) -> bool {
 		self.form.stays(self.mark(state))
 	}
 
 	/// Where a counterexample may start, in index order, which is depth order.
-	fn starts(&self) -> impl Iterator<Item = u32> {
+	pub(super) fn starts(&self) -> impl Iterator<Item = u32> {
 		let within = match self.form {
 			Form::LeadsTo => self.graph.states(),
 			_ => 0..1,

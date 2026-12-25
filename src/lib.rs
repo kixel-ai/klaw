@@ -21,8 +21,10 @@
 //! [`Checker::properties`] needs no fairness: it checks what the state graph alone answers, such
 //! as that some path always leads [back to a good state](Property::recoverable), possibly
 //! [within a number of steps](Property::recoverable_within), and returns a shortest trace to the
-//! first state with none. It also checks what came before a state, such as that a connection
-//! closes only after it [once](Property::once) drained, that something held
+//! first state with none, or that every path meets
+//! [a deadline counted in steps](Property::eventually_within), and returns a shortest trace that
+//! misses it. It also checks what came before a state, such as that a connection closes only
+//! after it [once](Property::once) drained, that something held
 //! [in every state so far](Property::historically), or that it held
 //! [since another did](Property::since), with no witness of the past in the machine to multiply
 //! its states. `live` checks all of these too, in the same search.
@@ -410,8 +412,9 @@ impl<M: Machine + fmt::Debug> fmt::Display for Trace<M> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Counterexample<P> {
 	/// The path to a broken rule; for a step rule its last step is the one that breaks it. Or the
-	/// path to a state that breaks a [property](Property) of the state graph, such as
-	/// [`recoverable`](Property::recoverable).
+	/// path that breaks a [property](Property) of the state graph: to a state that breaks
+	/// [`recoverable`](Property::recoverable), or past a deadline such as
+	/// [`eventually_within`](Property::eventually_within).
 	Trace(P),
 	/// A behavior that breaks a [property](Property) of fair behaviors, which only
 	/// [`live`](Checker::live) reports.

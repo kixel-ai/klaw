@@ -34,7 +34,7 @@ impl Reverse {
 		Self { offsets, from }
 	}
 
-	fn into(&self, state: u32) -> &[u32] {
+	pub(super) fn into(&self, state: u32) -> &[u32] {
 		&self.from[self.offsets[state as usize]..self.offsets[state as usize + 1]]
 	}
 }
