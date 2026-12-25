@@ -1,48 +1,65 @@
-# [L] Build live WASM interactive demos on klaw.kixel.me
+# [L] Build live WASM playground and trace explorer on klaw.kixel.me
 
 ## Goal
 
-Compile the real `klaw` engine to `wasm32-unknown-unknown`, gate WASM compilation in CI and `docs.rs`, and upgrade `https://klaw.kixel.me/` with a zero-install Web Worker interactive lab running real `klaw` safety, fairness-lasso, async-`Tasks`, and browser-scale speed demos live in the visitor's tab with zero server cost.
+Upgrade `https://klaw.kixel.me/` with a zero-install Web Worker WASM interactive playground running real `klaw` across 5 real-world distributed and concurrency models with one-line bug-vs-fix toggles, live `states/sec` exploration telemetry, cooperative tab-safe budgets, interactive counterexample/lasso/task stepping via the shared `klaw.trace.v1` viewer, and client-side local `.klaw-trace.json` loading — all at zero server cost while preserving the existing no-JS static fallback.
 
-Non-goals: adding WASM or JS dependencies to the published `klaw` crate; publishing an npm package (if ever published later, it must use a scoped name such as `@kixel/klaw-wasm` because `klaw` on npm is an unrelated package); building an arbitrary online Rust compiler.
+Non-goals: adding WASM, JS, or `wasm-bindgen` dependencies to root `Cargo.toml` or `site/wasm/`; publishing an npm package (if ever published later, it must use a scoped name such as `@kixel/klaw-wasm` because `klaw` on npm is an unrelated package); building an arbitrary online Rust compiler; requiring COOP/COEP headers (`SharedArrayBuffer`) on static hosting.
 
 ## Plan
 
 Settled design choices:
 
-- **Zero dependencies added to `klaw`**: ✅ Keep the `wasm-bindgen` wrapper in an isolated crate under `site/wasm/` excluded from the published `klaw` crate tarball (`Cargo.toml` `include`), linking `klaw = { path = "../.." }` with zero new dependencies in root `Cargo.toml` (rejected: adding optional `wasm-bindgen` features to `klaw`, which bloats the core crate).
-- **Web Worker execution + static fallback**: ✅ Run all live `klaw` WASM checks inside a Web Worker so larger models (`41k`–`296k` states) never freeze browser rendering, while preserving the existing server-free static pre-rendered SVG/HTML fallback when JS or WASM is disabled (rejected: running WASM on the UI main thread or requiring JS to render the page).
-- **CI-verified `wasm32-unknown-unknown` before `docs.rs` target listing**: ✅ Audit 32-bit `usize` shifts/arithmetic in `src/` (especially `src/matching/quotient.rs`) and add `cargo check --locked --target wasm32-unknown-unknown` to `quest.toml` before adding `"wasm32-unknown-unknown"` to `[package.metadata.docs.rs]` `targets` (rejected: listing an untested target on `docs.rs`).
+- **Zero-`wasm-bindgen` raw `cdylib` ABI in isolated `site/wasm/`**: ✅ Build `site/wasm/` as an isolated `cdylib` crate (own `[workspace]` and `Cargo.lock`, `exclude = ["site/wasm"]` in root `Cargo.toml`, excluded from root `Cargo.toml`'s `include`) depending *only* on `klaw` and `klaw-trace` via path dependencies, communicating with `site/worker.js` via packed `(ptr, len)` UTF-8 `klaw.trace.v1` JSON over `extern "C"` exports (`alloc`, `dealloc`, `list_models`, `run_model`) and 3 tiny host imports (`klaw_now_ms`, `klaw_progress`, `klaw_panic`) with safety comments and native round-trip ABI tests (rejected: `wasm-bindgen` + `wasm-bindgen-cli`, which adds proc-macro dependencies and fragile patch-version coupling with `nixpkgs`).
+- **Sync WASM in a Web Worker with cooperative + hard cancellation**: ✅ Run sync `klaw` inside `site/worker.js`, streaming 30 Hz `states/sec` + BFS frontier bars through `on_progress` → `klaw_progress` → `postMessage`, enforcing a soft `budget_ms` cutoff (`5000 ms` default) via `ControlFlow::Break(())`, and handling user **Stop** / model switches via instant `worker.terminate()` + fresh `Worker` respawn (also recovering cleanly on `panic = "abort"` WASM traps via `klaw_panic`) (rejected: main-thread execution, async BFS rewriting, or `SharedArrayBuffer` which requires COOP/COEP headers).
+- **Five real-world distributed/concurrency models + single-source viewer**: ✅ Ship 5 real-world models (MoQ Stream-Reset & Credit with Fairness Lasso + 41k/296k Speed Meter presets, Two-Phase Commit Recovery, Lock-Free MPMC Ring Buffer, Raft Leader Lease with `.quotient()`, and Async Rust Semaphore via `klaw::Tasks`), extract displayed Rust snippets and `// site:fix` line highlights directly from `site/wasm/src/models/*.rs` in `site/build.py`, mount the shared `crates/klaw-trace/assets/viewer.{js,css}` for both live WASM traces and client-side `.klaw-trace.json` loading, and preserve the build-time static `job_cancel` SVG fallback when JS or WASM is unavailable (rejected: keeping only toy demos, duplicating model code in HTML/JS, or building a site-only trace renderer).
 
 ### Implementation
 
-1. **`wasm32-unknown-unknown` soundness audit & CI gate (`src/`, `flake.nix`, `quest.toml`, `Cargo.toml`)**:
-   - Audit `src/` for 32-bit `usize` assumptions (e.g., `1usize << slot_bits` and `Filter::position` in `src/matching/quotient.rs`) and verify single-threaded `Checker::check`, `live`, `properties`, `find`, `klaw::history`, `klaw::Tasks`, and `klaw::walk` never touch `std::thread::spawn` and use portable SipHash-1-3-128 (`src/hash.rs`).
-   - Add `wasm32-unknown-unknown` target support to `flake.nix` / `rust-toolchain.toml` (only if lightweight; else wire via Nix/rustup in `flake.nix`) and add a `wasm-check` step running `cargo check --locked --target wasm32-unknown-unknown` in `quest.toml`.
-   - Add `targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]` to `[package.metadata.docs.rs]` in `Cargo.toml`.
-2. **Isolated WASM wrapper crate (`site/wasm/`)**:
-   - Create `site/wasm/Cargo.toml` (`publish = false`, own `[workspace]` and `Cargo.lock`) depending on `klaw = { path = "../.." }` and minimal `wasm-bindgen` + JSON output (zero bloated JS frameworks).
-   - Export clean functions returning structured JSON for 4 live models executed directly by `klaw`:
-     1. **Cancelable Job (Safety & Deadlock)**: toggles `fixed`, `override_quiet` (demonstrating default `"Deadlock"` catching an unhandled terminal state), and `jobs` (`1..=2`), returning live BFS graph nodes/edges, stats, and shortest trace.
-     2. **Fairness Lasso Lab (`WF` vs `SF`)**: runs `klaw::checker(...).live(...)` on the retrying lossy-link model; toggles `Ack` fairness across `Unfair` / `Weak` / `Strong` (and overlapping fairness), returning either `Proved` stats or the live stem + infinite cycle lasso.
-     3. **Async Future Cancel-Safety Lab (`klaw::Tasks`)**: compiles real Rust `async fn` semaphore futures to WASM and runs `klaw::history` + `klaw::Tasks`; toggles `forward_on_drop`, `waiters` (`2..=4`), and `max_cancels` (`0..=2`), returning per-step `TaskState` transitions (`Ready`/`Parked`/`Done`/`Cancelled`) and highlighting the shortest `LostWakeup` trace.
-     4. **Browser Speed Meter (`SendCredit` / `ABP`)**: preset selector (`~1k`, `41,622`, `296,373` states) + Exact `Eq` vs 128-bit `.fingerprint()` toggle, returning live distinct states, generated steps, elapsed ms, and states/sec in the browser tab.
-3. **Web Worker UI & site staging (`site/index.html`, `site/site.js`, `site/worker.js`, `site/style.css`, `site/build.py`)**:
-   - Build `site/wasm/` in `site/build.py` (with release size optimization `opt-level = "s"` / `lto = true`, keeping the `.wasm` asset well under 500 KiB) and stage `.wasm` + JS glue + `worker.js` into `.tmp/klaw-site/`.
-   - Upgrade `#how` in `site/index.html` into a 4-tab interactive lab driven by `worker.js` (progressive enhancement over the existing no-JS static SVG fallback for tab 1), rendering live graphs, lasso cycle highlights, per-task async timelines, and speed readouts cleanly on desktop and mobile.
-   - Keep `just site` and `quest.toml` `[tests.site]` verifying the full site build cleanly.
+1. **Isolated WASM playground crate (`site/wasm/`)**:
+   - Create `site/wasm/Cargo.toml` (`publish = false`, `[lib] crate-type = ["cdylib", "rlib"]`, release profile `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"`) depending only on `klaw = { path = "../.." }` and `klaw-trace = { path = "../../crates/klaw-trace" }`, and add `exclude = ["site/wasm"]` to root `Cargo.toml`.
+   - Gate `extern "C"` host imports/exports behind `#[cfg(target_arch = "wasm32")] mod abi;` (keeping pure buffer packing/unpacking testable natively) so `cargo test --manifest-path site/wasm/Cargo.toml --locked` tests all 5 models natively without unresolved imports.
+   - Install a `std::panic::set_hook` in `abi` forwarding panic messages through `klaw_panic` before WASM traps.
+   - Implement 5 real-world models in `site/wasm/src/models/` (each with `// site:start`, `// site:end`, `// site:fix` markers, actor/flow metadata for sequence diagrams, `.cover*()` non-vacuity witnesses on fixed runs, and `klaw.trace.v1` JSON output via `klaw-trace`):
+     1. **MoQ Stream-Reset & Credit Accounting**: models `moq-dev/moq`-style send-credit streams across `Publisher` / `QUIC` / `Subscriber`; 1-line bug toggle (double credit release on `ResetStream` + delayed `StopSending` or credit leak causing quiet `Deadlock` vs idempotent per-stream release); exposes Safety / Liveness (`WF` vs `SF` producing a live `Counterexample::Lasso`) and a Scale preset (`Small ~200`, `SendCreditLive 41,622`, `SendCreditStreams 296,373` with Exact `Eq` vs 128-bit `.fingerprint()` speed meter).
+     2. **Two-Phase Commit (2PC) Crash Recovery**: models `Coordinator`, `WAL`, and `2..=3` participants; 1-line bug toggle (sending `Commit` before flushing `Committed` to WAL vs WAL-first write); exercises `invariant` (`AtomicCommit`) plus `Checker::properties` (`Property::once("CommitAfterAllPrepared")`, `Property::recoverable("AllDecided")`) with zero ghost state.
+     3. **Lock-Free MPMC Ring Buffer Race**: models split-phase atomic ops (`LoadTail` → `WriteSlot` → `StoreTail`) across concurrent producers and a consumer (`cap = 2 | 4`); 1-line bug toggle (non-atomic reserve/overwrite or masked-index wraparound drop vs CAS slot reservation); exercises `Step::require` and `Step::emit`.
+     4. **Raft Leader Lease Stale-Read Violation**: models a 3-node cluster (`max_term = 2 | 3`) with network partitions; 1-line bug toggle (local leader lease serving stale read after partition vs `ReadIndex` quorum heartbeat); exercises `.quotient()` with a live toggle comparing exact vs quotient state counts.
+     5. **Async Rust Semaphore Cancel-Safety**: runs real Rust `async fn` semaphore futures (aligned with `examples/async_tasks.rs`) through `klaw::history` + `klaw::Tasks` + `max_histories` cap; toggles `forward_on_drop`, `waiters` (`2..=4`), `max_cancels` (`1..=2`), and spurious polls; emits per-step task snapshots via `klaw-trace` to render the task swimlane timeline and 5-step `LostWakeup` counterexample.
+2. **Web Worker runtime (`site/worker.js`)**:
+   - Load `klaw_playground.wasm` with `WebAssembly.instantiateStreaming` (with `ArrayBuffer` fallback for hosts without `application/wasm` streaming), wire `klaw_now_ms` (`performance.now()`), `klaw_progress` (throttled to ~30 Hz `postMessage`, returning `1` when elapsed time reaches `budget_ms`), and `klaw_panic`.
+   - Enforce safe default limits (`max_states = 500_000`, `max_histories = 50_000`, `budget_ms = 5_000`) with explicit override for the `296,373`-state benchmark preset.
+   - Surface clean error/recovery events to the UI if WASM traps, letting the page terminate and respawn the Worker transparently.
+3. **Interactive playground UI & staging (`site/index.html`, `site/site.js`, `site/style.css`, `site/build.py`, `quest.toml`)**:
+   - Upgrade `#how` in `site/index.html` (preserving the pre-rendered static `job_cancel` SVG/trace fallback when JS or WASM is disabled) into the 5-model interactive lab with:
+     - Model selector pills, 1-line `[ Buggy | Fixed ]` toggle, per-model parameter knobs, `Run` / `Stop`, and `"Load .klaw-trace.json"` client-side dropzone/file picker.
+     - Live exploration HUD (`distinct states`, `transitions`, `states/sec`, `depth`, and frontier-width bar chart) streaming during Worker runs.
+     - Synchronized code pane (highlighting the toggled fix line) beside the shared `viewer.js` trace/diff/sequence/task/lasso explorer and clickable `.cover()` witness buttons on passing runs.
+   - Update `site/build.py` to compile `site/wasm/` for `wasm32-unknown-unknown --release` (running `wasm-opt -Os` if available on `PATH`), verify the staged `.wasm` stays under `500 KiB`, extract syntax-highlighted snippets from `site/wasm/src/models/*.rs`, and stage `klaw_playground.wasm`, `worker.js`, `viewer.js`, and `viewer.css` into `.tmp/klaw-site/`.
+   - Update `[tests.site]` in `quest.toml` to watch `site/wasm/` and `crates/klaw-trace/` and run `cargo test --manifest-path site/wasm/Cargo.toml --locked` alongside `just site`.
 
 ### Verification
 
-- Run `cargo check --locked --target wasm32-unknown-unknown` and unit tests covering all 4 exported demo runners in `site/wasm/`.
-- Run `just site` and verify in a real headless/desktop browser (via local static server, zero console errors) that all 4 tabs run in the Web Worker, toggle between violation/lasso/pass states live, report real states/sec on the speed meter, and gracefully display the static fallback with JS disabled.
-- Check staged `.wasm` size stays compact (`< 500 KiB`) and `cargo package --locked --list` still excludes `site/`.
+- Run `cargo test --manifest-path site/wasm/Cargo.toml --locked` verifying all 5 models natively (exact broken rules, shortest counterexample lengths, fixed exhaustive counts, `.cover()` witnesses, and valid `klaw.trace.v1` JSON via `klaw_trace::validate`).
+- Run `just site` and verify the staged `.wasm` size stays under `500 KiB` and `cargo package --locked --list` still excludes `site/`.
+- Verify in a real headless/desktop browser against a local static server (zero console errors):
+  - All 5 models run in the Web Worker, stream live `states/sec`, toggle Buggy ↔ Fixed cleanly, render synchronized state diffs + sequence/task/lasso diagrams, and allow stepping through `.cover()` witnesses.
+  - Clicking **Stop** mid-run on the large preset terminates and respawns the Worker cleanly without freezing the UI.
+  - Loading a local `.klaw-trace.json` file exported from `klaw-trace` opens cleanly client-side.
+  - Disabling JS renders the static `job_cancel` SVG fallback cleanly on desktop and mobile viewports.
 - Run `just ci`.
-- On merge, file a GitHub issue asking the maintainer to deploy (`just deploy-site`) and try the live WASM playground (per quest launch hygiene).
+- On merge, file a GitHub issue asking the maintainer to deploy (`just deploy-site`) and try the live WASM playground.
 
-Public API: none (adds verified `wasm32-unknown-unknown` target support). Wire: none.
+Public API: none. Wire: none.
+
+## Required
+
+- [Gate wasm32-unknown-unknown target in CI and docs.rs](/quest/m2/wasm32-target-support.md) - provides verified `wasm32-unknown-unknown` target support, fail-loud WASM thread guards, and toolchain/CI wiring
+- [Canonical klaw.trace.v1 JSON exporter and shared trace viewer](/quest/m2/canonical-trace-json-and-viewer.md) - provides `klaw-trace` JSON export and the shared `viewer.js` explorer mounted by the playground
 
 ## Related
 
+- [Engine progress telemetry, cooperative budgets, and violation metadata](/quest/m2/progress-budgets-and-violation-metadata.md) - supplies `on_progress`, `Bound::Stopped`, and `Histories::max_histories` used by the Web Worker runtime
+- [Ship klaw trace CLI for terminal diffs and offline HTML reports](/quest/m2/klaw-trace-cli.md) - parallel CLI consumer of `klaw-trace`
 - [Try and share klaw.kixel.me](/quest/m1/try-site.md) - deploys and exercises `klaw.kixel.me`
 - [Ship CI-verified llms.txt, raw SKILL.md, and close cold-start agent pitfalls](/quest/m1/llms-txt-and-agent-docs.md) - also stages files on `klaw.kixel.me` via `site/build.py`
