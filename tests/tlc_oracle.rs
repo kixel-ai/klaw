@@ -33,8 +33,8 @@ const PROPERTIES: [&str; 4] = ["Eventually", "Settles", "LeadsTo", "StepsSettle"
 struct Edge {
 	from: u8,
 	to: u8,
-	/// The fairness class it belongs to, if any.
-	class: Option<usize>,
+	/// The fairness classes it belongs to wherever it leads, a bit each.
+	classes: u8,
 }
 
 /// A graph explored from node 0, and what to check of it. A set of nodes is a mask with a bit each.
@@ -44,6 +44,8 @@ struct Graph {
 	edges: Vec<Edge>,
 	/// Whether each class is strongly fair, rather than weakly.
 	strong: [bool; CLASSES],
+	/// The nodes each class also covers every step into, whichever edge takes it.
+	into: [u8; CLASSES],
 	/// The nodes that break the invariant.
 	broken: u8,
 	/// The steps that break the action rule.
@@ -56,8 +58,9 @@ struct Graph {
 	busy: Vec<(u8, u8)>,
 }
 
-fn has(mask: u8, node: u8) -> bool {
-	mask >> node & 1 == 1
+/// Whether a mask has the bit of a node or a class.
+fn has(mask: u8, bit: u8) -> bool {
+	mask >> bit & 1 == 1
 }
 
 /// A node of a graph, which stays the same throughout a search, so `Eq` and `Hash` leave it out.
@@ -125,12 +128,19 @@ impl Machine for At<'_> {
 impl Fair for At<'_> {
 	type Class = usize;
 
-	fn fairness(&self, event: &usize, _: &Self, out: &mut Vec<Fairness<usize>>) {
-		out.push(match self.graph.edges[*event].class {
-			None => Fairness::Unfair,
-			Some(class) if self.graph.strong[class] => Fairness::Strong(class),
-			Some(class) => Fairness::Weak(class),
-		});
+	fn fairness(&self, event: &usize, next: &Self, out: &mut Vec<Fairness<usize>>) {
+		let edge = self.graph.edges[*event];
+		assert_eq!((self.node, next.node), (edge.from, edge.to), "asked about another step");
+		for (class, strong) in self.graph.strong.into_iter().enumerate() {
+			// Read off `next` rather than the edge, as a machine whose fairness depends on the outcome does.
+			if has(edge.classes, class as u8) || has(self.graph.into[class], next.node) {
+				out.push(if strong {
+					Fairness::Strong(class)
+				} else {
+					Fairness::Weak(class)
+				});
+			}
+		}
 	}
 }
 
@@ -168,22 +178,24 @@ impl Graph {
 	fn random(seed: u64) -> Self {
 		let mut random = Random(seed);
 		let nodes = 4 + random.below(3) as u8;
+		// A quarter of the cases have class 0 as `WF_s(Next)`, which covers whatever the others do.
+		let coarse = random.below(4) == 0;
 		let mut edges: Vec<Edge> = Vec::new();
 		for _ in 0..nodes as u64 - 1 + random.below(nodes as u64 * 2) {
-			let class = random.below(CLASSES as u64 + 1) as usize;
+			let classes = random.below(1 << CLASSES) as u8 | u8::from(coarse);
 			let (from, to) = match edges.last() {
-				// A parallel edge, often of another class.
+				// A parallel edge, often of other classes.
 				Some(last) if random.below(8) == 0 => (last.from, last.to),
 				_ => (random.below(nodes.into()) as u8, random.below(nodes.into()) as u8),
 			};
-			let class = (class < CLASSES).then_some(class);
-			edges.push(Edge { from, to, class });
+			edges.push(Edge { from, to, classes });
 		}
 		// A quarter of the cases check each safety rule alone, to compare which breaks and how soon.
 		let rules = seed % 4;
 		Self {
 			nodes,
-			strong: std::array::from_fn(|_| random.below(2) == 0),
+			strong: std::array::from_fn(|class| random.below(2) == 0 && !(coarse && class == 0)),
+			into: std::array::from_fn(|_| if random.below(4) == 0 { random.mask(nodes, 4) } else { 0 }),
 			broken: if matches!(rules, 0 | 3) {
 				random.mask(nodes, 6)
 			} else {
@@ -207,10 +219,23 @@ impl Graph {
 		usize::from(self.broken != 0) + usize::from(!self.banned.is_empty()) + usize::from(self.deadlock)
 	}
 
+	/// Whether a class covers `edge`.
+	fn covers(&self, class: usize, edge: &Edge) -> bool {
+		has(edge.classes, class as u8) || has(self.into[class], edge.to)
+	}
+
+	/// Whether some step is covered by both a weakly and a strongly fair class.
+	fn mixes(&self) -> bool {
+		self.edges.iter().any(|edge| {
+			let covered = |strong| (0..CLASSES).any(|class| self.strong[class] == strong && self.covers(class, edge));
+			edge.from != edge.to && covered(false) && covered(true)
+		})
+	}
+
 	/// Whether `node` enables a class, which a step back into the same node never does.
 	fn enables(&self, class: usize, node: u8) -> bool {
 		let mut edges = self.edges.iter();
-		edges.any(|edge| edge.class == Some(class) && edge.from == node && edge.to != node)
+		edges.any(|edge| self.covers(class, edge) && edge.from == node && edge.to != node)
 	}
 
 	/// The nodes `events` pass from `node`, which must be the edges of one path.
@@ -248,9 +273,9 @@ impl Graph {
 		let cycle = self.walk(last, taken);
 		assert_eq!(cycle.last(), Some(&last), "the cycle does not close");
 		for class in 0..CLASSES {
-			// By the edges klaw took, as a parallel edge of another class is another event.
+			// By the edges klaw took, as a parallel edge of other classes is another event.
 			let mut taken = taken.iter().map(|&event| self.edges[event]);
-			let taken = taken.any(|edge| edge.class == Some(class) && edge.from != edge.to);
+			let taken = taken.any(|edge| self.covers(class, &edge) && edge.from != edge.to);
 			let mut enabled = cycle.iter().map(|&node| self.enables(class, node));
 			let owed = if self.strong[class] {
 				enabled.any(|on| on)
@@ -277,8 +302,8 @@ impl Graph {
 
 	/// The TLA+ module `Case`, with the rules and properties under the names klaw reports.
 	fn module(&self) -> String {
-		let action = |class| {
-			let edges = self.edges.iter().filter(|edge| edge.class == class);
+		let action = |within: &dyn Fn(&Edge) -> bool| {
+			let edges = self.edges.iter().filter(|edge| within(edge));
 			let steps: String = edges
 				.map(|edge| format!(" \\/ (s = {} /\\ s' = {})", edge.from, edge.to))
 				.collect();
@@ -299,12 +324,13 @@ impl Graph {
 		let mut next = String::from("Free");
 		let mut fair = String::new();
 		for (class, strong) in self.strong.into_iter().enumerate() {
-			out += &format!("Class{class} == {}\n", action(Some(class)));
+			out += &format!("Class{class} == {}\n", action(&|edge| self.covers(class, edge)));
 			next += &format!(" \\/ Class{class}");
 			fair += &format!(" /\\ {}F_s(Class{class})", if strong { 'S' } else { 'W' });
 		}
 		let (p, q) = (nodes(self.p), nodes(self.q));
-		out += &format!("Free == {}\nNext == {next}\n", action(None));
+		let free = action(&|edge| (0..CLASSES).all(|class| !self.covers(class, edge)));
+		out += &format!("Free == {free}\nNext == {next}\n");
 		out += &format!("Safe == s = 0 /\\ [][Next]_s\nLive == Safe{fair}\n");
 		out += &format!(
 			"{INVARIANT} == ~({})\n{ACTION} == {}\n",
@@ -468,10 +494,10 @@ fn tlc(graph: &Graph, property: Option<&str>, dir: &Path) -> Verdict {
 
 /// Hand-written cases, with the rule or property to check and whether it holds.
 fn controls() -> Vec<(&'static str, Graph, Option<&'static str>, bool)> {
-	let edge = |from, to, class| Edge { from, to, class };
+	let edge = |from, to, classes| Edge { from, to, classes };
 	let safe = Graph {
 		nodes: 4,
-		edges: vec![edge(0, 1, None), edge(1, 2, None), edge(2, 0, None), edge(1, 1, None)],
+		edges: vec![edge(0, 1, 0), edge(1, 2, 0), edge(2, 0, 0), edge(1, 1, 0)],
 		deadlock: true,
 		..Graph::default()
 	};
@@ -484,17 +510,40 @@ fn controls() -> Vec<(&'static str, Graph, Option<&'static str>, bool)> {
 		..safe.clone()
 	};
 	let mut deadlock = safe.clone();
-	deadlock.edges.push(edge(2, 3, None));
+	deadlock.edges.push(edge(2, 3, 0));
 	// Class 1 leaves the loop between 0 and 1 for 2, but is enabled only in 1.
 	let weak = Graph {
 		nodes: 4,
-		edges: vec![edge(0, 1, Some(0)), edge(1, 0, None), edge(1, 2, Some(1))],
+		edges: vec![edge(0, 1, 0b001), edge(1, 0, 0), edge(1, 2, 0b010)],
 		p: 0b0100,
 		..Graph::default()
 	};
 	let strong = Graph {
 		strong: [false, true, false],
 		..weak.clone()
+	};
+	// `WF_s(Next) /\ SF_s(Loop)`: going around between 0 and 1 takes both, so nothing owes the exit to 2.
+	let overlap = Graph {
+		nodes: 3,
+		edges: vec![
+			edge(0, 1, 0b011),
+			edge(1, 0, 0b011),
+			edge(0, 2, 0b001),
+			edge(1, 2, 0b001),
+		],
+		strong: [false, true, false],
+		p: 0b0100,
+		..Graph::default()
+	};
+	// `WF_s(Next) /\ SF_s(Next /\ s' = 2)`, whose strong class depends only on where a step leads.
+	let outcome = Graph {
+		edges: vec![edge(0, 1, 0b001), edge(1, 0, 0b001), edge(1, 2, 0b001)],
+		into: [0, 0b0100, 0],
+		..overlap.clone()
+	};
+	let weak_outcome = Graph {
+		strong: [false; CLASSES],
+		..outcome.clone()
 	};
 	vec![
 		("no broken rule", safe, None, true),
@@ -503,6 +552,9 @@ fn controls() -> Vec<(&'static str, Graph, Option<&'static str>, bool)> {
 		("deadlock", deadlock, None, false),
 		("weakly fair exit", weak, Some("Eventually"), false),
 		("strongly fair exit", strong, Some("Eventually"), true),
+		("strong loop within weak next", overlap, Some("Eventually"), false),
+		("strongly fair outcome", outcome, Some("Eventually"), true),
+		("weakly fair outcome", weak_outcome, Some("Eventually"), false),
 	]
 }
 
@@ -528,8 +580,10 @@ fn cases() -> Vec<Case> {
 		});
 	}
 	let mut tally = BTreeMap::new();
+	let mut mixed = 0;
 	for seed in 0..CASES {
 		let graph = Graph::random(seed);
+		mixed += usize::from(graph.mixes());
 		for property in [None].into_iter().chain(PROPERTIES.map(Some)) {
 			let klaw = check(&graph, property);
 			let outcome = match &klaw {
@@ -552,7 +606,8 @@ fn cases() -> Vec<Case> {
 			});
 		}
 	}
-	println!("{tally:?}");
+	println!("{tally:?}, {mixed} graphs mix weak and strong classes on a step");
+	assert!(mixed >= 10, "too few graphs mix weak and strong classes on a step");
 	let kinds = [INVARIANT, ACTION, DEADLOCK].map(|name| (name, "broken")).into_iter();
 	let kinds = kinds.chain([("rules", "holds")]);
 	let kinds = kinds.chain(

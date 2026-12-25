@@ -45,5 +45,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Check overlapping fairness classes against TLC](/quest/m1/tlc-overlapping-fairness.md) - extends `[tests.tlc-oracle]` executed by `nightly.yml`
 - [Build 5-task cold-start coding-agent eval harness](/quest/m2/cold-start-agent-eval.md) - adds `[tests.eval-check]` to the `nightly` tier executed by `nightly.yml`
