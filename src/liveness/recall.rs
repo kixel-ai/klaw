@@ -1,0 +1,171 @@
+//! How a liveness search numbers the states it visits, and recalls the ones a lasso passes once
+//! it has freed the tables, so that replaying the lasso still detects a machine that is not
+//! deterministic.
+
+use std::collections::{BTreeSet, HashMap};
+
+use super::store::{Chunks, Index, Tag};
+use crate::matching::{Exact, Matching, Visited, Wide};
+use crate::{Bounds, Explore, Identity, Record, Search, search};
+
+pub(super) trait Recall<M: Explore>: Matching<M> {
+	/// What its index keeps of each hash.
+	type Tag: Tag;
+	/// What is kept of the visited states while the graph is analyzed.
+	type Kept;
+
+	/// Number `state` as the next, or else return, as `Err`, its number.
+	fn number(index: &mut Index<Self::Key, Self::Tag>, state: &M, probe: Self::Probe) -> Result<u32, u32>;
+
+	fn find(index: &Index<Self::Key, Self::Tag>, state: &M, probe: Self::Probe) -> Option<u32>;
+
+	/// Free the tables.
+	fn keep(index: Index<Self::Key, Self::Tag>) -> Self::Kept;
+
+	/// The key kept of each of the visited `states` as it was first visited.
+	fn recall(kept: Self::Kept, init: &M, bounds: Bounds, states: impl Iterator<Item = u32>)
+	-> HashMap<u32, Self::Key>;
+}
+
+/// The states themselves, compared by `Eq`.
+impl<M: Explore> Recall<M> for Exact {
+	type Tag = u32;
+	type Kept = Chunks<M>;
+
+	fn number(index: &mut Index<M, u32>, state: &M, probe: u64) -> Result<u32, u32> {
+		insert::<M, Self, _>(index, state, probe)
+	}
+
+	fn find(index: &Index<M, u32>, state: &M, probe: u64) -> Option<u32> {
+		find::<M, Self, _>(index, state, probe)
+	}
+
+	fn keep(index: Index<M, u32>) -> Chunks<M> {
+		index.keys
+	}
+
+	fn recall(kept: Chunks<M>, _: &M, _: Bounds, states: impl Iterator<Item = u32>) -> HashMap<u32, M> {
+		states.map(|s| (s, kept.get(s as usize).clone())).collect()
+	}
+}
+
+/// A digest of every fingerprint in the order visited. Recalling any searches again, which must
+/// visit the same.
+impl<M: Explore> Recall<M> for Wide {
+	type Tag = ();
+	type Kept = Digest;
+
+	fn number(index: &mut Index<[u64; 2], ()>, _: &M, probe: [u64; 2]) -> Result<u32, u32> {
+		insert_wide(index, probe)
+	}
+
+	fn find(index: &Index<[u64; 2], ()>, _: &M, probe: [u64; 2]) -> Option<u32> {
+		find_wide(index, probe)
+	}
+
+	fn keep(index: Index<[u64; 2], ()>) -> Digest {
+		digest(index.keys)
+	}
+
+	fn recall(kept: Digest, init: &M, bounds: Bounds, states: impl Iterator<Item = u32>) -> HashMap<u32, [u64; 2]> {
+		let mut again = Again {
+			seen: Visited::<M, Self>::default(),
+			digest: Digest::default(),
+			wanted: states.collect(),
+			found: HashMap::new(),
+		};
+		// Every rule held of these states already.
+		let done = search(init, bounds, false, |_, _, _, _| false, &Identity, &mut again, &mut ());
+		assert!(
+			matches!(done, Search::Done(_)) && again.digest == kept,
+			"a second search visited different states: `events` or `step` is not deterministic"
+		);
+		again.found
+	}
+}
+
+// Generic over no machine and never inlined, so compiled as this crate is rather than as the
+// machine's.
+#[inline(never)]
+fn insert_wide(index: &mut Index<[u64; 2], ()>, probe: [u64; 2]) -> Result<u32, u32> {
+	insert::<(), Wide, _>(index, &(), probe)
+}
+
+#[inline(never)]
+fn find_wide(index: &Index<[u64; 2], ()>, probe: [u64; 2]) -> Option<u32> {
+	find::<(), Wide, _>(index, &(), probe)
+}
+
+#[inline(never)]
+fn digest(keys: Chunks<[u64; 2]>) -> Digest {
+	let mut digest = Digest::default();
+	for key in keys.iter() {
+		digest.add(*key);
+	}
+	digest
+}
+
+#[inline]
+fn insert<M, K: Matching<M>, H: Tag>(index: &mut Index<K::Key, H>, state: &M, probe: K::Probe) -> Result<u32, u32> {
+	index.insert(
+		K::hash(probe),
+		K::shard(probe),
+		|key| K::matches(key, state, probe),
+		K::rehash,
+		|key| K::shard(K::reprobe(key)),
+		|| K::key(state, probe),
+	)
+}
+
+fn find<M, K: Matching<M>, H: Tag>(index: &Index<K::Key, H>, state: &M, probe: K::Probe) -> Option<u32> {
+	index.find(K::hash(probe), K::shard(probe), |key| K::matches(key, state, probe))
+}
+
+/// A digest of a sequence of fingerprints, as wide as each.
+///
+/// Adding a fingerprint is a bijection of the digest before it, so sequences differing in one
+/// never share a digest, and those differing in more, whose fingerprints are as good as random,
+/// do as rarely as two states share a fingerprint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Digest(u128);
+
+impl Digest {
+	fn add(&mut self, key: [u64; 2]) {
+		// Any odd factor with bits throughout: this is the fraction of the golden ratio.
+		const FACTOR: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
+		let key = u128::from(key[1]) << 64 | u128::from(key[0]);
+		// A product's low bits depend on low bits alone, so swap the halves.
+		self.0 = ((self.0 ^ key).wrapping_add(1)).wrapping_mul(FACTOR).rotate_left(64);
+	}
+}
+
+/// The record of a second search, keeping the fingerprints wanted.
+struct Again<M: Explore> {
+	seen: Visited<M, Wide>,
+	digest: Digest,
+	wanted: BTreeSet<u32>,
+	found: HashMap<u32, [u64; 2]>,
+}
+
+impl<M: Explore> Record<M, M, Wide> for Again<M> {
+	type Id = ();
+
+	fn visit(&mut self, state: &M, probe: [u64; 2], index: u32) -> Result<(), ()> {
+		if !self.seen.insert(state, probe) {
+			return Err(());
+		}
+		self.digest.add(probe);
+		if self.wanted.contains(&index) {
+			self.found.insert(index, probe);
+		}
+		Ok(())
+	}
+
+	fn seen(&self, state: &M, probe: [u64; 2]) -> Option<()> {
+		self.seen.contains(state, probe).then_some(())
+	}
+
+	fn expand(&mut self, _: &M) {}
+
+	fn step(&mut self, _: &M, _: &M::Event, _: &M, (): ()) {}
+}

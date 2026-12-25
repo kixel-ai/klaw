@@ -1,5 +1,9 @@
+use std::cell::Cell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
+use super::fair::{self, SEARCHED};
+use super::store::{Chunks, Id, Offsets, Packed, Tag};
 use super::*;
 use crate::tests::{Colliding, violation};
 use crate::{Disabled, Machine, checker};
@@ -123,15 +127,26 @@ enum Prop {
 
 impl Prop {
 	fn property(self) -> Property<Walk> {
+		self.named("prop")
+	}
+
+	fn named(self, name: &'static str) -> Property<Walk> {
 		match self {
-			Prop::Eventually(p) => Property::eventually("prop", move |w: &Walk| has(p, w.at)),
-			Prop::Settles(p) => Property::settles("prop", move |w: &Walk| has(p, w.at)),
-			Prop::LeadsTo(p, q) => {
-				Property::leads_to("prop", move |w: &Walk| has(p, w.at), move |w: &Walk| has(q, w.at))
-			}
+			Prop::Eventually(p) => Property::eventually(name, move |w: &Walk| has(p, w.at)),
+			Prop::Settles(p) => Property::settles(name, move |w: &Walk| has(p, w.at)),
+			Prop::LeadsTo(p, q) => Property::leads_to(name, move |w: &Walk| has(p, w.at), move |w: &Walk| has(q, w.at)),
 			Prop::StepsSettle(bad) => {
-				Property::steps_settle("prop", move |a: &Walk, b: &Walk| !has(bad, a.at * 8 + b.at))
+				Property::steps_settle(name, move |a: &Walk, b: &Walk| !has(bad, a.at * 8 + b.at))
 			}
+		}
+	}
+
+	fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {
+		match next(4) {
+			0 => Prop::Eventually(next(1 << nodes)),
+			1 => Prop::Settles(next(1 << nodes)),
+			2 => Prop::LeadsTo(next(1 << nodes), next(1 << nodes)),
+			_ => Prop::StepsSettle(next(1 << 48)),
 		}
 	}
 }
@@ -462,16 +477,20 @@ fn live_stops_at_a_bound() {
 	assert_eq!((exceeded.stats.refused, &exceeded.levels[..]), (2 * 2, &[1, 1][..]));
 }
 
-/// Random graphs of up to six nodes, every property kind, against [`oracle`].
-#[test]
-fn matches_brute_force_on_random_graphs() {
-	let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-	let mut next = move |bound: u64| {
+/// A pseudorandom number below its argument each call.
+fn random(mut seed: u64) -> impl FnMut(u64) -> u64 {
+	move |bound| {
 		seed ^= seed << 13;
 		seed ^= seed >> 7;
 		seed ^= seed << 17;
 		seed % bound
-	};
+	}
+}
+
+/// Random graphs of up to six nodes, every property kind, against [`oracle`].
+#[test]
+fn matches_brute_force_on_random_graphs() {
+	let mut next = random(0x9e37_79b9_7f4a_7c15);
 	let mut broken = 0;
 	let cases = 10_000;
 	for _ in 0..cases {
@@ -488,12 +507,7 @@ fn matches_brute_force_on_random_graphs() {
 			})
 			.collect();
 		let init = walk(nodes, &steps);
-		let prop = match next(4) {
-			0 => Prop::Eventually(next(1 << nodes)),
-			1 => Prop::Settles(next(1 << nodes)),
-			2 => Prop::LeadsTo(next(1 << nodes), next(1 << nodes)),
-			_ => Prop::StepsSettle(next(1 << 48)),
-		};
+		let prop = Prop::random(&mut next, nodes);
 		let expected = oracle(&init.spec, prop);
 		let got = run(&init, prop).map(|(stem, _)| stem.len());
 		assert_eq!(got, expected, "{prop:?} on {steps:?}");
@@ -506,39 +520,477 @@ fn matches_brute_force_on_random_graphs() {
 	);
 }
 
-/// `search` admits indices up to `u32::MAX`, so a graph may hold 2^32 states; every one must
-/// be enumerated, and one more is a broken graph rather than a wrapped, empty range.
-#[cfg(target_pointer_width = "64")]
-#[test]
-fn enumerates_every_index_at_the_limit() {
-	let limit = 1usize << 32;
-	let mut all = states(limit);
-	assert_eq!(all.len(), limit);
-	assert_eq!(all.next(), Some(0));
-	assert_eq!(all.next_back(), Some(u32::MAX));
-	assert!(std::panic::catch_unwind(|| states(limit + 1).next_back()).is_err());
+/// Check `props` together on `init`, both ways to match states, against [`oracle`] of each: the
+/// first broken one is reported, with a lasso as short as when checked alone. Returns its index.
+fn matches_oracle_together(init: &Walk, props: &[Prop]) -> Option<usize> {
+	const NAMES: [&str; 5] = ["0", "1", "2", "3", "4"];
+	let expected = props
+		.iter()
+		.enumerate()
+		.find_map(|(i, &prop)| oracle(&init.spec, prop).map(|stem| (i, stem)));
+	for exact in [false, true] {
+		let properties: Vec<_> = props.iter().zip(NAMES).map(|(prop, name)| prop.named(name)).collect();
+		let mut checker = checker(init.clone());
+		checker.exact = exact;
+		let result = checker.live(&properties);
+		let Some((i, stem)) = expected else {
+			assert!(result.is_ok(), "{props:?} on {:?}", init.spec.steps);
+			continue;
+		};
+		let violation = violation(result);
+		assert_eq!(
+			(violation.rule, violation.trace.events.len()),
+			(NAMES[i], stem),
+			"{props:?} on {:?}",
+			init.spec.steps
+		);
+		validate(init, props[i], &violation);
+	}
+	expected.map(|(i, _)| i)
 }
 
-/// Tarjan's counter reaches 2^32 after opening the last state of a full run, and stops
-/// explicitly rather than reusing an index after that.
-#[cfg(target_pointer_width = "64")]
+/// Several properties sharing one graph, on graphs with and without cycles.
 #[test]
-fn tarjan_indexes_up_to_the_limit() {
-	let properties = [];
-	let mut graph = Graph::<Walk, Exact>::new(&properties);
-	graph.offsets = vec![0, 0, 0];
-	let mut tarjan = Tarjan::new(2);
-	tarjan.counter = u32::MAX as usize;
-	tarjan.open(0, &graph);
-	assert_eq!(tarjan.index[0], Some(u32::MAX));
-	assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tarjan.open(1, &graph))).is_err());
+fn matches_brute_force_with_several_properties() {
+	let mut next = random(0x6a09_e667_f3bc_c908);
+	// How often each position was the first broken, and how often none was.
+	let mut first = [0; 6];
+	for case in 0..6_000 {
+		let nodes = 2 + next(5) as u8;
+		let steps: Vec<WalkStep> = (0..next(12))
+			.map(|_| {
+				let class = match next(4) {
+					0 => None,
+					1 | 2 => Some(Promise::Weak(next(3) as u8)),
+					_ => Some(Promise::Strong(next(2) as u8)),
+				};
+				let (from, to) = (next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8);
+				// Every other graph is acyclic but for stutters.
+				let (from, to) = if case % 2 == 0 {
+					(from.min(to), from.max(to))
+				} else {
+					(from, to)
+				};
+				(from, to, class)
+			})
+			.collect();
+		let init = walk(nodes, &steps);
+		// Some trivially true, so later ones are often reached.
+		let props: Vec<Prop> = (0..1 + next(5))
+			.map(|_| match next(8) {
+				0 => Prop::Settles(u64::MAX),
+				1 => Prop::StepsSettle(0),
+				2 => Prop::LeadsTo(0, 0),
+				3 => Prop::Eventually(1),
+				_ => Prop::random(&mut next, nodes),
+			})
+			.collect();
+		first[matches_oracle_together(&init, &props).unwrap_or(5)] += 1;
+	}
+	assert!(first.iter().all(|&n| n >= 50), "{first:?}");
 }
 
-/// Groups, which may outnumber states, and edges stay as compact as a `u32` index.
+/// As many classes as each width a packed class takes, up to past a byte.
 #[test]
-fn compact() {
-	assert_eq!(size_of::<Option<Group>>(), 8);
-	assert_eq!(size_of::<Edge>(), 8);
+fn matches_brute_force_with_many_classes() {
+	let mut next = random(0xbb67_ae85_84ca_a73b);
+	let mut broken = 0;
+	// Fewer of the large ones, whose brute force takes time quadratic in the classes.
+	for (classes, cases) in [
+		(0u64, 60),
+		(1, 60),
+		(2, 60),
+		(3, 60),
+		(4, 60),
+		(15, 60),
+		(16, 60),
+		(255, 8),
+		(256, 8),
+		(300, 8),
+	] {
+		for case in 0..cases {
+			let nodes = 2 + next(3) as u8;
+			// Each class at least once, then some unfair steps, or none for one class alone.
+			let unfair = if case % 2 == 0 { 0 } else { 1 + next(4) };
+			let steps: Vec<WalkStep> = (0..classes + unfair)
+				.map(|i| {
+					let class = if i < 256 {
+						Promise::Weak(i as u8)
+					} else {
+						Promise::Strong((i - 256) as u8)
+					};
+					let class = (i < classes).then_some(class);
+					(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, class)
+				})
+				.collect();
+			let props = [Prop::random(&mut next, nodes), Prop::random(&mut next, nodes)];
+			broken += usize::from(matches_oracle_together(&walk(nodes, &steps), &props).is_some());
+		}
+	}
+	assert!((100..350).contains(&broken), "{broken} broken");
+}
+
+/// The states of the fair components left of `within`, by repeatedly closing reachability
+/// over what is left and dropping what cannot be on a fair cycle: each state's component.
+fn components(edges: &[Vec<(u32, Option<usize>)>], strong: &[bool], within: u64) -> Vec<u64> {
+	let n = edges.len();
+	let mut left = within;
+	loop {
+		let inside = |s: usize| left >> s & 1 == 1;
+		let mut reach: Vec<u64> = (0..n).map(|s| if inside(s) { 1 << s } else { 0 }).collect();
+		loop {
+			let before = reach.clone();
+			for s in (0..n).filter(|&s| inside(s)) {
+				for &(to, _) in &edges[s] {
+					reach[s] |= reach[to as usize];
+				}
+			}
+			if reach == before {
+				break;
+			}
+		}
+		let component: Vec<u64> = (0..n)
+			.map(|s| {
+				(0..n)
+					.filter(|&t| reach[s] >> t & 1 == 1 && reach[t] >> s & 1 == 1)
+					.fold(0, |set, t| set | 1 << t)
+			})
+			.collect();
+		let fair = |s: usize| {
+			let members = || (0..n).filter(|&t| component[s] >> t & 1 == 1);
+			let enables = |t: usize, class| edges[t].iter().any(|&(_, c)| c == Some(class));
+			(0..strong.len()).all(|class| {
+				let taken = members().any(|t| {
+					edges[t]
+						.iter()
+						.any(|&(to, c)| c == Some(class) && component[s] >> to & 1 == 1)
+				});
+				taken
+					|| if strong[class] {
+						!enables(s, class)
+					} else {
+						!members().all(|t| enables(t, class))
+					}
+			})
+		};
+		let keep = (0..n).filter(|&s| inside(s) && fair(s)).fold(0, |set, s| set | 1 << s);
+		if keep == left {
+			return component;
+		}
+		left = keep;
+	}
+}
+
+/// Splitting parts of random graphs of up to 40 states, sparse to dense, into fair components
+/// against [`components`].
+#[test]
+fn splits_into_the_fair_components() {
+	let mut next = random(0x3c6e_f372_fe94_f82b);
+	let mut kept = [0; 2];
+	for _ in 0..3_000 {
+		let n = 1 + next(40);
+		let degree = 1 + next(3);
+		let strong: Vec<bool> = (0..next(5)).map(|_| next(2) == 0).collect();
+		// Most steps lead on, so tails, bridges, and small components are common.
+		let back = 1 + next(8);
+		let edges: Vec<Vec<(u32, Option<usize>)>> = (0..n)
+			.map(|s| {
+				(0..next(degree + 1))
+					.filter_map(|_| {
+						let to = if next(back) == 0 { next(n) } else { s + 1 + next(6) };
+						let class = strong.len() as u64;
+						let class = Some(next(3 * class + 1)).filter(|&c| c < class).map(|c| c as usize);
+						(to < n && to != s).then_some((to as u32, class))
+					})
+					.collect()
+			})
+			.collect();
+		let mut graph = Graph::new(0);
+		graph.strong.clone_from(&strong);
+		for out in &edges {
+			graph.state();
+			for &(to, class) in out {
+				graph.edge(to, class);
+			}
+		}
+		graph.end();
+		let within = if next(2) == 0 { u64::MAX } else { next(u64::MAX) } & ((1 << n) - 1);
+		let mut groups: fair::Groups = (0..n)
+			.map(|s| (within >> s & 1 == 1).then(|| Id::new(SEARCHED)))
+			.collect();
+		fair::split(&graph, &mut groups);
+		let got: Vec<u64> = groups
+			.iter()
+			.map(|group| {
+				let same = |t: &u64| group.is_some() && groups[*t as usize] == *group;
+				(0..n).filter(same).fold(0, |set, t| set | 1 << t)
+			})
+			.collect();
+		assert_eq!(
+			got,
+			components(&edges, &strong, within),
+			"{edges:?} {strong:?} {within:#b}"
+		);
+		for set in got {
+			kept[usize::from(set.count_ones() > 1)] += usize::from(set != 0);
+		}
+	}
+	assert!(kept.iter().all(|&n| n > 1_000), "{kept:?}");
+}
+
+/// A line of states into a ring, long enough to split the index into shards and fill chunks.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Line(u32);
+
+impl Line {
+	const RING: u32 = 270_000;
+	const LEN: u32 = Self::RING + 10;
+}
+
+impl Machine for Line {
+	type Event = ();
+	type Output = ();
+
+	fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+		self.0 = if self.0 + 1 == Self::LEN {
+			Self::RING
+		} else {
+			self.0 + 1
+		};
+		Ok(())
+	}
+}
+
+impl Explore for Line {
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+}
+
+impl Fair for Line {
+	type Class = bool;
+
+	fn fairness(&self, (): &()) -> Option<bool> {
+		Some(self.0 >= Self::RING)
+	}
+
+	fn strong(_: &bool) -> bool {
+		true
+	}
+}
+
+#[test]
+fn finds_a_ring_past_a_long_line() {
+	for exact in [false, true] {
+		let mut checker = checker(Line(0));
+		checker.exact = exact;
+		let violation = violation(checker.live(&[
+			Property::eventually("Ring", |l: &Line| l.0 == Line::RING),
+			Property::settles("Last", |l: &Line| l.0 + 1 == Line::LEN),
+		]));
+		assert_eq!(violation.rule, "Last");
+		assert_eq!(violation.trace.events.len(), Line::RING as usize);
+		assert_eq!(violation.cycle.unwrap().len(), 10);
+	}
+}
+
+/// A ring of three whose steps go elsewhere once `calls` of them were taken.
+#[derive(Clone)]
+struct Drifting {
+	at: u8,
+	calls: Rc<Cell<usize>>,
+}
+
+impl fmt::Debug for Drifting {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "{}", self.at)
+	}
+}
+
+impl PartialEq for Drifting {
+	fn eq(&self, other: &Self) -> bool {
+		self.at == other.at
+	}
+}
+
+impl Eq for Drifting {}
+
+impl Hash for Drifting {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		self.at.hash(state);
+	}
+}
+
+impl Machine for Drifting {
+	type Event = ();
+	type Output = ();
+
+	fn step(&mut self, (): (), _: &mut Vec<()>) -> Result<(), Disabled> {
+		let left = self.calls.get().checked_sub(1);
+		self.calls.set(left.unwrap_or(0));
+		self.at = (self.at + 1) % 3 + if left.is_some() { 0 } else { 3 };
+		Ok(())
+	}
+}
+
+impl Explore for Drifting {
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+}
+
+impl Fair for Drifting {
+	type Class = ();
+
+	fn fairness(&self, (): &()) -> Option<()> {
+		Some(())
+	}
+
+	fn strong((): &()) -> bool {
+		false
+	}
+}
+
+#[test]
+fn detects_a_machine_that_drifts_before_the_replay() {
+	// The recording search takes three steps, a second search three more, and the replay the
+	// cycle's three.
+	for (exact, calls, message) in [
+		(false, 3, Some("a second search visited different states")),
+		(false, 6, Some("a recorded step did not replay")),
+		(false, 9, None),
+		(true, 3, Some("a recorded step did not replay")),
+		(true, 6, None),
+	] {
+		let result = std::panic::catch_unwind(|| {
+			let mut checker = checker(Drifting {
+				at: 0,
+				calls: Rc::new(Cell::new(calls)),
+			});
+			// No audit, whose own steps would count.
+			checker.exact = exact;
+			let never = [Property::eventually("Never", |_: &Drifting| false)];
+			violation(checker.live(&never)).cycle.map(|cycle| cycle.len())
+		});
+		match (result, message) {
+			(Ok(cycle), None) => assert_eq!(cycle, Some(3)),
+			(Err(panic), Some(message)) => {
+				let text = panic
+					.downcast_ref::<String>()
+					.cloned()
+					.or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string));
+				let text = text.expect("a message");
+				assert!(text.contains(message), "{text}");
+			}
+			(result, message) => panic!("exact {exact} after {calls}: got {result:?}, not {message:?}"),
+		}
+	}
+}
+
+/// A graph takes indices short of `u32::MAX - 1`, leaving room for an [`Id`] of each and one
+/// more, and refuses any past them.
+#[test]
+fn refuses_states_past_the_limit() {
+	assert_eq!(Id::new(u32::MAX - 1).get(), u32::MAX - 1);
+	assert!(std::panic::catch_unwind(|| Id::new(u32::MAX)).is_err());
+	graph::admit(graph::MOST - 1);
+	assert!(std::panic::catch_unwind(|| graph::admit(graph::MOST)).is_err());
+}
+
+#[test]
+fn an_optional_id_takes_four_bytes() {
+	assert_eq!(size_of::<Option<Id>>(), 4);
+}
+
+#[test]
+fn packs_values_as_they_widen() {
+	let mut next = random(0xa54f_f53a_5f1d_36f1);
+	// Each run draws from more bits than the last, from a constant to a full word.
+	let mut packed = Packed::new();
+	let mut plain = Vec::new();
+	for (bits, width) in [(0, 0), (1, 1), (2, 2), (3, 4), (7, 8), (9, 16), (31, 32), (32, 32)] {
+		let most = u32::try_from((1u64 << bits) - 1).unwrap();
+		for i in 0..1_000 + next(64) {
+			let value = if i == 0 { most } else { next(1 << bits) as u32 };
+			packed.push(value);
+			plain.push(value);
+		}
+		assert_eq!(packed.width(), width);
+		assert!((0..plain.len()).all(|i| packed.get(i) == plain[i]), "{bits} bits");
+	}
+	// A constant other than zero costs nothing, and widens straight to what follows it needs.
+	let mut packed = Packed::new();
+	for _ in 0..100 {
+		packed.push(5);
+	}
+	assert_eq!((packed.width(), packed.get(99)), (0, 5));
+	packed.push(0);
+	assert_eq!((packed.width(), packed.get(99), packed.get(100)), (4, 5, 0));
+}
+
+#[test]
+fn chunks_keep_every_value() {
+	// Past two chunks of each, one of them a value a chunk.
+	fn keeps<T: Clone + PartialEq + fmt::Debug>(n: usize, value: impl Fn(usize) -> T) {
+		let mut chunks = Chunks::new();
+		for i in 0..n {
+			assert_eq!(chunks.len(), i);
+			chunks.push(value(i));
+		}
+		assert!((0..n).all(|i| *chunks.get(i) == value(i)));
+		assert!(chunks.iter().cloned().eq((0..n).map(&value)));
+		assert!(chunks.into_iter().eq((0..n).map(value)));
+	}
+	keeps(600_000, |i| i as u32);
+	keeps(5, |i| vec![i; 3]);
+	keeps(5, |_| ());
+	// Values this large need a larger stack than a test's.
+	std::thread::Builder::new()
+		.stack_size(1 << 26)
+		.spawn(|| keeps(3, |i| [i as u8; (1 << 20) + 1]))
+		.expect("a thread")
+		.join()
+		.expect("large values keep");
+}
+
+/// Edge indices past `u32::MAX` move every offset to eight bytes.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn offsets_outgrow_four_bytes() {
+	let last = u32::MAX as usize;
+	let all = [0, 0, 7, last - 1, last, last + 1, last + 1, last * 5];
+	let mut offsets = Offsets::new();
+	for (i, &offset) in all.iter().enumerate() {
+		offsets.push(offset);
+		assert_eq!(matches!(offsets, Offsets::Long(_)), offset > last);
+		assert_eq!(offsets.len(), i + 1);
+		assert!((0..=i).all(|j| offsets.get(j) == all[j]));
+	}
+}
+
+/// Numbers follow insertion order through the split into shards, for keys that collide too.
+#[test]
+fn numbers_keys_as_a_map_does() {
+	fn numbers<H: Tag>() {
+		let mut next = random(0x510e_527f_ade6_82d1);
+		let mut map = HashMap::new();
+		let mut index = Index::<u64, H>::new();
+		// Four keys to each hash.
+		let hash = |key: &u64| (key / 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+		let shard = |key: &u64| hash(key).rotate_left(32);
+		for _ in 0..80_000 {
+			let key = next(60_000);
+			let known = map.get(&key).copied();
+			assert_eq!(index.find(hash(&key), shard(&key), |k| *k == key), known);
+			let number = map.len() as u32;
+			let got = index.insert(hash(&key), shard(&key), |k| *k == key, hash, shard, || key);
+			assert_eq!(got, known.map_or(Ok(number), Err));
+			map.entry(key).or_insert(number);
+		}
+		assert!(map.len() > 2 << 14, "never split");
+	}
+	numbers::<()>();
+	numbers::<u32>();
 }
 
 #[test]

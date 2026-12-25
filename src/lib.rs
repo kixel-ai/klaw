@@ -1351,33 +1351,38 @@ impl Tree for Vec<Node> {
 /// What a search keeps of the states it visits beyond each one's way in, telling them apart
 /// by `K` matching their keys, `Q`s.
 trait Record<M: Machine, Q, K: Matching<Q>> {
-	/// Mark the state keyed `key`, whose probe is `probe`, visited as state `index`, returning
-	/// whether it is new.
-	fn visit(&mut self, key: &Q, probe: K::Probe, index: u32) -> bool;
+	/// What it knows a visited state by.
+	type Id;
 
-	/// Whether the state keyed `key`, whose probe is `probe`, was visited, marking nothing.
-	fn seen(&self, key: &Q, probe: K::Probe) -> bool;
+	/// Mark the state keyed `key`, whose probe is `probe`, visited as state `index`: `Ok` if
+	/// it is new, or else `Err` of the one already visited.
+	fn visit(&mut self, key: &Q, probe: K::Probe, index: u32) -> Result<Self::Id, Self::Id>;
+
+	/// The state keyed `key`, whose probe is `probe`, if visited, marking nothing.
+	fn seen(&self, key: &Q, probe: K::Probe) -> Option<Self::Id>;
 
 	/// The next state in index order is about to be expanded.
 	fn expand(&mut self, state: &M);
 
-	/// A step of the state being expanded, `state`, by `event` into the visited `next`, whose
-	/// key's probe is `probe`.
-	fn step(&mut self, state: &M, event: &M::Event, next: &M, probe: K::Probe);
+	/// A step of the state being expanded, `state`, by `event` into the visited `next`, known
+	/// by `to`.
+	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: Self::Id);
 }
 
 impl<M: Machine, Q, K: Matching<Q>> Record<M, Q, K> for Visited<Q, K> {
-	fn visit(&mut self, key: &Q, probe: K::Probe, _: u32) -> bool {
-		self.insert(key, probe)
+	type Id = ();
+
+	fn visit(&mut self, key: &Q, probe: K::Probe, _: u32) -> Result<(), ()> {
+		if self.insert(key, probe) { Ok(()) } else { Err(()) }
 	}
 
-	fn seen(&self, key: &Q, probe: K::Probe) -> bool {
-		self.contains(key, probe)
+	fn seen(&self, key: &Q, probe: K::Probe) -> Option<()> {
+		self.contains(key, probe).then_some(())
 	}
 
 	fn expand(&mut self, _: &M) {}
 
-	fn step(&mut self, _: &M, _: &M::Event, _: &M, _: K::Probe) {}
+	fn step(&mut self, _: &M, _: &M::Event, _: &M, (): ()) {}
 }
 
 /// Visit every state reachable from `init` until `goal` holds in one, checking the rules if
@@ -1494,7 +1499,7 @@ fn explore<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 	}
 	mark(What::Canonical);
 	let key = canonical.key(init);
-	record.visit(&key, K::probe(&key), 0);
+	let _ = record.visit(&key, K::probe(&key), 0);
 	tree.add(0, 0);
 	queue.push_back((init.clone(), 0));
 
@@ -1591,16 +1596,19 @@ fn explore<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			};
 			// At a bound or out of indices, only look `next` up, so a state that cannot be
 			// admitted never grows the table.
-			let new = match (bound, child) {
-				(None, Some(child)) => record.visit(&key, probe, child),
-				_ => !record.seen(&key, probe),
+			let visited = match (bound, child) {
+				(None, Some(child)) => record.visit(&key, probe, child).map(Some),
+				_ => record.seen(&key, probe).map_or(Ok(None), Err),
 			};
 			drop(key);
-			if !new {
-				mark(What::Fairness);
-				record.step(&state, &event, next, probe);
-				continue;
-			}
+			let new = match visited {
+				Ok(new) => new,
+				Err(to) => {
+					mark(What::Fairness);
+					record.step(&state, &event, next, to);
+					continue;
+				}
+			};
 			if let Some(bound) = bound {
 				let end = End {
 					index,
@@ -1610,7 +1618,7 @@ fn explore<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 				passed = Some((bound, stats.depth, end));
 				continue;
 			}
-			let Some(child) = child else {
+			let (Some(child), Some(to)) = (child, new) else {
 				panic!("more than 2^32 states");
 			};
 			stale = false;
@@ -1635,7 +1643,7 @@ fn explore<M: Explore, C: Canonical<M>, K: Matching<C::Key>>(
 			// state that breaks it.
 			at.state(index, step);
 			mark(What::Fairness);
-			record.step(&state, &event, &next, probe);
+			record.step(&state, &event, &next, to);
 			queue.push_back((next, child));
 		}
 		stats.queue = stats.queue.max(queue.len());

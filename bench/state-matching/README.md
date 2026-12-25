@@ -10,8 +10,8 @@ same breadth-first search, rules, and liveness analysis.
 | Exact | A 64-bit SipHash probe and an `Eq` comparison | One clone per distinct state |
 
 The exact table clones only on insertion. On growth it recomputes every stored state's hash,
-trading extra work for an entry that omits the cached hash. Liveness looks up each edge's
-destination and each replayed hop using the selected mode.
+trading extra work for an entry that omits the cached hash. Liveness keeps its own index of
+visited states, [described below](#compact-liveness).
 
 ## Workloads
 
@@ -29,7 +29,10 @@ destination and each replayed hop using the selected mode.
 - **Alternating bit**, in [abp.rs](abp.rs), runs two independent links of the alternating bit
   protocol over lossy FIFO channels of four slots each. Unlike the moq workloads its state graph is
   cyclic, and its liveness property needs strong fairness: the receiver keeps advancing only
-  because receiving is strongly fair, since losses can disable it infinitely often.
+  because receiving is strongly fair, since losses can disable it infinitely often. `abp-settles`
+  adds three properties that are true everywhere.
+- **Grid**, in [grid.rs](grid.rs), steps three counters to a limit, with one property of each
+  kind: four-byte states and no cycle, so nearly all its time and memory is klaw's own.
 
 klaw's unit tests cover a model whose states 1 and 2 deliberately feed `Hash` the same input. Exact
 matching finds its safety violation and liveness cycle; fingerprint matching merges the two
@@ -191,6 +194,47 @@ runs on the shared host, where the locking one-thread parallel search ran as fas
 search keeps two whole levels at the switch between them, where the serial one queues about one,
 so it peaks a little higher than one-thread `check`, still below `check` before. Larger thread
 counts were left unmeasured to keep the shared host's load down.
+
+## Compact liveness
+
+`live` used to look each step's target up twice, keep the table of visited states until the end,
+and run Tarjan's algorithm over the whole graph for every property. Now:
+
+- One lookup both marks a state and finds its number. The tables hold only numbers, sharded so
+  each grows alone, beside one dense array of fingerprints or states.
+- The tables are freed before the analysis. A broken property in 128-bit mode searches again to
+  recall the fingerprints its lasso passes, checking a digest of every one visited; exact mode
+  keeps the states instead.
+- An edge takes 4 bytes, plus only the bits its fairness class needs, and none where every edge
+  has the same one. Predicate results are packed alike.
+- States on no cycle are peeled off in linear time before Tarjan's algorithm runs, and properties
+  that hold over the whole graph share one set of fair components.
+
+Medians of three interleaved runs of each build on one shared Linux host with 64 Neoverse-V3
+cores, each workload pinned to a core. Every run passed with the same counts. See the individual
+runs in [liveness.csv](liveness.csv).
+
+| Workload | Matching | Peak bytes/state before | After | Seconds before | After |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Alternating bit | 128-bit | 238.9 | 120.1 | 1.842 | 1.891 |
+| Alternating bit | Exact | 469.4 | 334.5 | 3.259 | 2.629 |
+| Alternating bit, four properties | 128-bit | 262.6 | 127.6 | 2.940 | 2.153 |
+| Alternating bit, four properties | Exact | 495.3 | 352.2 | 4.353 | 2.979 |
+| Grid, four properties | 128-bit | 167.6 | 56.1 | 0.466 | 0.277 |
+| Grid, four properties | Exact | 133.0 | 53.3 | 0.473 | 0.224 |
+| SendCreditStreams | 128-bit | 186.7 | 74.0 | 0.263 | 0.266 |
+| SendCreditStreams | Exact | 251.8 | 118.7 | 0.464 | 0.373 |
+| SendCreditStreams, four groups | 128-bit | 141.5 | 61.2 | 13.300 | 14.576 |
+| SendCreditStreams, four groups | Exact | 196.8 | 108.3 | 21.706 | 19.302 |
+
+With one property, a 128-bit check takes about as long as before, up to 10% longer on the largest
+workload: the lookup it saves was of a slot already in cache, while reading a fingerprint apart
+from its slot can miss. So the change saves time only in exact matching and with several
+properties. Keeping fingerprints in the slots, which was not built, would cost an estimated 8
+bytes a state more.
+Group spans, whose 7 MB is mostly the process itself, does not change beyond noise.
+
+A broken 128-bit property now takes the time of a second search, as a `check` that stops does.
 
 ## Reproduce
 

@@ -6,19 +6,28 @@
 //! into the same state is a stutter too, so it neither takes a class nor enables one.
 //!
 //! [`Checker::live`] records the state graph while it searches, then finds the strongly connected
-//! components (Tarjan) of the states a counterexample may stay in. A component where a weakly
+//! components (Tarjan) of the states a counterexample may stay in, after peeling off those on no
+//! cycle, each a component alone. A component where a weakly
 //! fair class is enabled in every state and never taken inside holds no fair cycle, and the
 //! states of a component that enable a strongly fair class never taken inside cannot be on
 //! one, so they are removed and what remains is split again, until each component left is fair
 //! or empty. A fair component that breaks the property yields a lasso: a shortest stem into
 //! it and a cycle inside it that takes every class it must, the TLC way.
+//!
+//! Everything past the recording is apart from the machine: `store` holds the graph's arrays,
+//! `graph` the graph, `fair` finds its fair components, `lasso` a counterexample among them,
+//! and `recall` the states it passes, to replay it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
-use std::num::{NonZeroU32, NonZeroU64};
 
-use crate::matching::{Exact, Matching, States, Wide};
+use graph::Graph;
+use lasso::{Form, Levels};
+use recall::Recall;
+use store::Index;
+
+use crate::matching::{Exact, Wide};
 use crate::{Bounds, Checker, Error, Explore, Identity, Node, Record, Stats, Trace, Violation, path, search, verdict};
 
 /// A machine whose environment promises some of its events fairness.
@@ -53,6 +62,15 @@ enum Kind<M> {
 }
 
 impl<M> Property<M> {
+	fn form(&self) -> Form {
+		match self.kind {
+			Kind::Eventually(_) => Form::Eventually,
+			Kind::Settles(_) => Form::Settles,
+			Kind::LeadsTo(..) => Form::LeadsTo,
+			Kind::StepsSettle(_) => Form::StepsSettle,
+		}
+	}
+
 	/// `<>P`: every behavior reaches a state `p` holds in.
 	pub fn eventually(name: &'static str, p: impl Fn(&M) -> bool + 'static) -> Self {
 		Self {
@@ -97,15 +115,17 @@ impl<M: Fair> Checker<M> {
 	/// then check each property over every behavior the machine's fairness allows, and stop
 	/// at the first broken one with a lasso: a shortest stem and a cycle it repeats forever.
 	///
-	/// It keeps the state graph, which a safety check does not: a step costs 8 bytes, and a
-	/// state about 100 more than in [`check`](Checker::check).
+	/// It keeps the state graph, which a safety check does not: a step costs 4 bytes and the
+	/// few bits naming its class, and a state about 20 bytes more than in
+	/// [`check`](Checker::check). Like a [`check`](Checker::check) that stops, a broken property
+	/// takes a second search to replay, unless the search is [`exact`](Checker::exact).
 	///
 	/// # Panics
 	///
-	/// If [`step`](crate::Machine::step) changes a machine it refuses an event in, or if a
-	/// replay ends somewhere else because [`events`](Explore::events) or `step` is not
-	/// deterministic. Also if the graph would hold more than 2^32 states, or a shortest stem
-	/// would take 2^32 steps or more.
+	/// If [`step`](crate::Machine::step) changes a machine it refuses an event in, or if the
+	/// second search or the replay ends somewhere else because [`events`](Explore::events) or
+	/// `step` is not deterministic. Also if the graph would hold more than 2^32 - 2 states, or
+	/// a shortest stem would take 2^32 - 1 steps or more.
 	///
 	/// ```
 	/// use klaw::{Disabled, Explore, Fair, Machine, Property};
@@ -204,481 +224,216 @@ impl<M: Fair, G> Checker<M, crate::Full, Identity, G> {
 	}
 }
 
-fn live<M: Fair, K: Matching<M>>(
+fn live<M: Fair, K: Recall<M>>(
 	init: &M,
 	bounds: Bounds,
 	properties: &[Property<M>],
 	observe: impl FnMut(&M, bool, usize, u32) -> bool,
 ) -> Result<(Stats, Vec<Node>), Error<M>> {
-	let mut graph = Graph::<M, K>::new(properties);
+	let mut recorder = Recorder::<M, K>::new(properties);
 	let mut nodes = Vec::new();
-	let done = search(init, bounds, true, observe, &Identity, &mut graph, &mut nodes);
+	let done = search(init, bounds, true, observe, &Identity, &mut recorder, &mut nodes);
 	let stats = verdict(init, &nodes, done)?;
-	graph.offsets.push(graph.edges.len());
-
-	// Nodes are in visiting order, so a parent precedes each child.
-	let mut depth = vec![0u32; nodes.len()];
-	for (i, node) in nodes.iter().enumerate().skip(1) {
-		depth[i] = depth[node.parent as usize] + 1;
+	if properties.is_empty() {
+		return Ok((stats, nodes));
 	}
+
+	let Recorder {
+		index,
+		mut graph,
+		classes,
+		..
+	} = recorder;
+	graph.end();
+	// The analysis reads the graph alone, so free the tables before it allocates.
+	let states = K::keep(index);
+	let levels = Levels::new(nodes.iter().map(|node| node.parent));
+	let shared = properties
+		.iter()
+		.any(|property| property.form().everywhere())
+		.then(|| lasso::everywhere(&graph));
 	for (i, property) in properties.iter().enumerate() {
-		if let Some(lasso) = graph.lasso(i, &property.kind, &depth) {
-			return Err(Error::Violation(graph.replay(init, &nodes, lasso, property.name)));
+		let search = lasso::Search {
+			graph: &graph,
+			property: i,
+			form: property.form(),
+			levels: &levels,
+		};
+		if let Some(lasso) = search.run(shared.as_ref()) {
+			let hops = |edges: Vec<usize>| -> Vec<Hop> {
+				edges
+					.into_iter()
+					.map(|e| Hop {
+						to: graph.to(e),
+						class: graph.class(e),
+					})
+					.collect()
+			};
+			let replay = Replay {
+				start: lasso.start,
+				stem: hops(lasso.stem),
+				cycle: hops(lasso.cycle),
+			};
+			// Free the graph too before recalling the states may search again.
+			drop((graph, shared, levels));
+			let states = K::recall(states, init, bounds, replay.states());
+			return Err(Error::Violation(replay.run::<M, K>(
+				init,
+				&nodes,
+				&states,
+				&classes,
+				property.name,
+			)));
 		}
 	}
 	Ok((stats, nodes))
 }
 
-/// A fairness class's index into `Graph::strong`, stored one up so an edge's
-/// `Option<Class>` packs into 4 bytes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Class(NonZeroU32);
-
-impl Class {
-	fn index(self) -> usize {
-		self.0.get() as usize - 1
-	}
-}
-
-/// The states `0..n` as graph indices. `search` admits at most 2^32 states, indexed up to
-/// `u32::MAX`, so every index fits; a larger `n` is a broken graph.
-fn states(n: usize) -> impl DoubleEndedIterator<Item = u32> + ExactSizeIterator {
-	(0..n).map(|s| u32::try_from(s).expect("a state index fits in u32"))
-}
-
-/// A state's group in `Graph::lasso`: a component, or a set awaiting a split. Each component
-/// found gets a fresh one. Each split drops a state from every later component, so there are
-/// at most as many components as states, plus the first group: one too many for a `u32` at
-/// 2^32 states.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Group(NonZeroU64);
-
-impl Group {
-	const FIRST: Self = Self(NonZeroU64::MIN);
-
-	fn next(self) -> Self {
-		Self(self.0.checked_add(1).expect("fewer than 2^64 groups"))
-	}
-}
-
-/// A step between two different states.
-#[derive(Clone, Copy)]
-struct Edge {
-	to: u32,
-	/// The class it takes, if fair.
-	class: Option<Class>,
-}
-
-/// The state graph of a liveness search, with what each property reads of it.
-struct Graph<'p, M: Fair, K: Matching<M>> {
+/// What a liveness search records of each state visited and step taken.
+struct Recorder<'p, M: Fair, K: Recall<M>> {
 	properties: &'p [Property<M>],
 	/// Each visited state's index.
-	index: States<M, K>,
-	/// Each state's first edge, then the end of the last state's.
-	offsets: Vec<usize>,
-	edges: Vec<Edge>,
-	classes: HashMap<M::Class, Class>,
-	/// Whether each class is strongly fair.
-	strong: Vec<bool>,
-	/// Per property, per state: bit 0 its first predicate, bit 1 its second.
-	marks: Vec<Vec<u8>>,
-	/// Per property, per edge: whether its step predicate holds; empty for state properties.
-	steps: Vec<Vec<bool>>,
+	index: Index<K::Key, K::Tag>,
+	graph: Graph,
+	/// Each class's index into `Graph::strong`.
+	classes: HashMap<M::Class, usize>,
+	/// The first classes by index, which comparing finds sooner than hashing. Most machines
+	/// have no more.
+	few: Vec<M::Class>,
 }
 
-impl<M: Fair, K: Matching<M>> Record<M, M, K> for Graph<'_, M, K> {
-	fn visit(&mut self, state: &M, probe: K::Probe, index: u32) -> bool {
-		self.index.insert(state, probe, index)
+/// How many classes a [`Recorder`] compares before hashing.
+const FEW: usize = 8;
+
+impl<'p, M: Fair, K: Recall<M>> Recorder<'p, M, K> {
+	fn new(properties: &'p [Property<M>]) -> Self {
+		Self {
+			properties,
+			index: Index::new(),
+			graph: Graph::new(properties.len()),
+			classes: HashMap::new(),
+			few: Vec::new(),
+		}
 	}
 
-	fn seen(&self, state: &M, probe: K::Probe) -> bool {
-		self.index.get(state, probe).is_some()
+	/// The index of `class`, added on first sight.
+	fn class(&mut self, class: M::Class) -> usize {
+		if let Some(index) = self.few.iter().position(|few| *few == class) {
+			return index;
+		}
+		if let Some(&index) = self.classes.get(&class) {
+			return index;
+		}
+		let index = self.graph.strong.len();
+		if index < FEW {
+			self.few.push(class.clone());
+		}
+		self.graph.strong.push(M::strong(&class));
+		self.classes.insert(class, index);
+		index
+	}
+}
+
+impl<M: Fair, K: Recall<M>> Record<M, M, K> for Recorder<'_, M, K> {
+	type Id = u32;
+
+	fn visit(&mut self, state: &M, probe: K::Probe, index: u32) -> Result<u32, u32> {
+		let visited = K::number(&mut self.index, state, probe);
+		if let Ok(new) = visited {
+			graph::admit(new as usize);
+			debug_assert_eq!(new, index, "states are numbered as visited");
+		}
+		visited
+	}
+
+	fn seen(&self, state: &M, probe: K::Probe) -> Option<u32> {
+		K::find(&self.index, state, probe)
 	}
 
 	fn expand(&mut self, state: &M) {
-		self.offsets.push(self.edges.len());
-		for (property, marks) in self.properties.iter().zip(&mut self.marks) {
+		self.graph.state();
+		for (property, marks) in self.properties.iter().zip(&mut self.graph.marks) {
 			marks.push(match &property.kind {
-				Kind::Eventually(p) | Kind::Settles(p) => u8::from(p(state)),
-				Kind::LeadsTo(p, q) => u8::from(p(state)) | u8::from(q(state)) << 1,
+				Kind::Eventually(p) | Kind::Settles(p) => u32::from(p(state)),
+				Kind::LeadsTo(p, q) => u32::from(p(state)) | u32::from(q(state)) << 1,
 				Kind::StepsSettle(_) => 0,
 			});
 		}
 	}
 
-	fn step(&mut self, state: &M, event: &M::Event, next: &M, probe: K::Probe) {
-		let from = self.offsets.len() - 1;
-		let to = self.index.get(next, probe).expect("a step's target is visited");
-		if to as usize == from {
+	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: u32) {
+		if to as usize + 1 == self.graph.begun() {
 			return;
 		}
 		let class = state.fairness(event).map(|class| self.class(class));
-		self.edges.push(Edge { to, class });
-		for (property, steps) in self.properties.iter().zip(&mut self.steps) {
+		self.graph.edge(to, class);
+		for (property, steps) in self.properties.iter().zip(&mut self.graph.steps) {
 			if let Kind::StepsSettle(a) = &property.kind {
-				steps.push(a(state, next));
+				steps.push(u32::from(a(state, next)));
 			}
 		}
 	}
 }
 
-/// What a cycle must pass through to break a property, beyond staying in its region.
-enum Need {
-	Nothing,
-	/// A state whose mark this holds of.
-	State(fn(u8) -> bool),
-	/// An edge the property's step predicate fails on.
-	Edge,
+/// A recorded step to replay: the state it reaches, and the class it takes, if fair.
+struct Hop {
+	to: u32,
+	class: Option<usize>,
 }
 
-/// How a lasso's stem reaches its cycle's component. On equal length, through a trigger,
-/// whose cycle needs nothing more.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Stem {
-	/// The search's shortest path to a trigger, then the region.
-	Triggered,
-	/// The search's shortest path, for a cycle that passes a trigger itself.
-	Direct,
-}
-
-/// A requirement a cycle meets by passing through it.
-#[derive(Clone, Copy, PartialEq)]
-enum Visit {
-	/// A step taking this class.
-	Takes(Class),
-	/// A state not enabling this class.
-	Disables(Class),
-	/// What the property needs.
-	Needed,
-}
-
-/// A counterexample as hops along recorded edges: each the state it leaves and the edge's index.
-struct Lasso {
-	/// The state the stem leaves the search's tree at, reached by its shortest path.
+/// A lasso, apart from the graph.
+struct Replay {
+	/// The state the stem leaves the search's tree at.
 	start: u32,
-	stem: Vec<(u32, usize)>,
-	cycle: Vec<(u32, usize)>,
+	stem: Vec<Hop>,
+	cycle: Vec<Hop>,
 }
 
-impl<'p, M: Fair, K: Matching<M>> Graph<'p, M, K> {
-	fn new(properties: &'p [Property<M>]) -> Self {
-		Self {
-			properties,
-			index: States::default(),
-			offsets: Vec::new(),
-			edges: Vec::new(),
-			classes: HashMap::new(),
-			strong: Vec::new(),
-			marks: properties.iter().map(|_| Vec::new()).collect(),
-			steps: properties.iter().map(|_| Vec::new()).collect(),
-		}
+impl Replay {
+	/// The state it leaves the tree at, then each it hops to.
+	fn states(&self) -> impl Iterator<Item = u32> {
+		[self.start]
+			.into_iter()
+			.chain(self.stem.iter().chain(&self.cycle).map(|hop| hop.to))
 	}
 
-	/// The index of `class`, added on first sight.
-	fn class(&mut self, class: M::Class) -> Class {
-		if let Some(&index) = self.classes.get(&class) {
-			return index;
-		}
-		self.strong.push(M::strong(&class));
-		let count = u32::try_from(self.strong.len()).expect("fewer than 2^32 classes");
-		let index = Class(NonZeroU32::new(count).expect("counted one"));
-		self.classes.insert(class, index);
-		index
-	}
-
-	fn out(&self, state: u32) -> std::ops::Range<usize> {
-		self.offsets[state as usize]..self.offsets[state as usize + 1]
-	}
-
-	fn enables(&self, state: u32, class: Class) -> bool {
-		self.out(state).any(|e| self.edges[e].class == Some(class))
-	}
-
-	/// A shortest-stemmed lasso breaking property `i`, if any.
-	fn lasso(&self, i: usize, kind: &Kind<M>, depth: &[u32]) -> Option<Lasso> {
-		let marks = &self.marks[i];
-		let n = marks.len();
-		// The states a counterexample stays in once started, and what its cycle needs.
-		let (region, need): (Box<dyn Fn(u32) -> bool>, Need) = match kind {
-			Kind::Eventually(_) => (Box::new(|s| marks[s as usize] & 1 == 0), Need::Nothing),
-			Kind::Settles(_) => (Box::new(|_| true), Need::State(|mark| mark & 1 == 0)),
-			Kind::LeadsTo(..) => (Box::new(|s| marks[s as usize] & 2 == 0), Need::Nothing),
-			Kind::StepsSettle(_) => (Box::new(|_| true), Need::Edge),
-		};
-		// Where it may start, in index order, which is depth order.
-		let starts: Vec<u32> = match kind {
-			Kind::LeadsTo(..) => states(n).filter(|&s| marks[s as usize] == 1).collect(),
-			_ if region(0) => vec![0],
-			_ => Vec::new(),
-		};
-
-		// Breadth first through the region, joined by each start once the search's shortest
-		// path reaches it, so `dist` is a shortest stem's length and `via` its last hop's state.
-		let mut dist: Vec<Option<u32>> = vec![None; n];
-		let mut via: Vec<Option<u32>> = vec![None; n];
-		let mut queue: VecDeque<u32> = VecDeque::new();
-		let mut seeds = starts.iter().copied().peekable();
-		loop {
-			let seed = match (seeds.peek(), queue.front()) {
-				(Some(&s), Some(&q)) => Some(depth[s as usize]) <= dist[q as usize],
-				(Some(_), None) => true,
-				(None, Some(_)) => false,
-				(None, None) => break,
-			};
-			if seed {
-				let s = seeds.next().expect("peeked");
-				if dist[s as usize].is_none() {
-					dist[s as usize] = Some(depth[s as usize]);
-					queue.push_back(s);
-				}
-				continue;
-			}
-			let u = queue.pop_front().expect("nonempty");
-			let d = dist[u as usize].expect("queued");
-			for e in self.out(u) {
-				let to = self.edges[e].to;
-				if dist[to as usize].is_none() && region(to) {
-					// A stem may pass a state twice, once on the search's path and once in the
-					// region, so it can outgrow the state count.
-					dist[to as usize] = Some(d.checked_add(1).expect("a stem shorter than 2^32 steps"));
-					via[to as usize] = Some(u);
-					queue.push_back(to);
-				}
-			}
-		}
-
-		// Each state's group: the component, or the set awaiting a split, it is in.
-		let mut group: Vec<Option<Group>> = dist.iter().map(|d| d.map(|_| Group::FIRST)).collect();
-		let mut work: Vec<Vec<u32>> = vec![states(n).filter(|&s| group[s as usize].is_some()).collect()];
-		let mut groups = Group::FIRST;
-		let mut tarjan = Tarjan::new(n);
-		let mut tally = Tally::new(self.strong.len());
-		// The fair component breaking the property with the shortest stem: its length, how it
-		// gets there, and the entry.
-		let mut best: Option<(Group, (u32, Stem, u32))> = None;
-		while let Some(set) = work.pop() {
-			let Some(&first) = set.first() else {
-				continue;
-			};
-			let id = group[first as usize].expect("grouped");
-			let (states, ends) = tarjan.run(self, &set, id, &group);
-			let mut begin = 0;
-			for &end in &ends {
-				let scc = &states[begin..end];
-				begin = end;
-				groups = groups.next();
-				let g = groups;
-				for &s in scc {
-					group[s as usize] = Some(g);
-				}
-				tally.count(self, scc, g, &group);
-				let weak_starved = tally.touched.iter().any(|&c| {
-					!self.strong[c.index()] && !tally.taken[c.index()] && tally.enabled[c.index()] == scc.len()
-				});
-				let starved: Vec<Class> = tally
-					.touched
-					.iter()
-					.copied()
-					.filter(|&c| self.strong[c.index()] && !tally.taken[c.index()])
-					.collect();
-				tally.clear();
-				if weak_starved {
-					// Every subcycle starves the class too.
-					for &s in scc {
-						group[s as usize] = None;
-					}
-					continue;
-				}
-				if !starved.is_empty() {
-					// No fair cycle passes a state enabling a starved strong class; split the rest.
-					let (out, rest): (Vec<u32>, Vec<u32>) =
-						scc.iter().partition(|&&s| starved.iter().any(|&c| self.enables(s, c)));
-					for s in out {
-						group[s as usize] = None;
-					}
-					work.push(rest);
-					continue;
-				}
-				let breaks = match need {
-					Need::Nothing => true,
-					Need::State(holds) => scc.iter().any(|&s| holds(marks[s as usize])),
-					Need::Edge => scc.iter().any(|&s| {
-						self.out(s)
-							.any(|e| group[self.edges[e].to as usize] == Some(g) && !self.steps[i][e])
-					}),
-				};
-				if !breaks {
-					continue;
-				}
-				let entry = *scc.iter().min_by_key(|&&s| (dist[s as usize], s)).expect("nonempty");
-				let mut stem = (dist[entry as usize].expect("grouped"), Stem::Triggered, entry);
-				// A cycle may pass the trigger itself, which every later state leaves
-				// unanswered, so a component holding one is reached by any shortest path.
-				// Each such component is here: its trigger is a start, from which the
-				// region reaches all of it.
-				if matches!(kind, Kind::LeadsTo(..)) && scc.iter().any(|&s| marks[s as usize] & 1 == 1) {
-					let entry = *scc.iter().min_by_key(|&&s| (depth[s as usize], s)).expect("nonempty");
-					stem = stem.min((depth[entry as usize], Stem::Direct, entry));
-				}
-				if best.is_none_or(|(_, b)| stem < b) {
-					best = Some((g, stem));
-				}
-			}
-		}
-
-		let (g, (_, how, entry)) = best?;
-		let mut stem = Vec::new();
-		let mut start = entry;
-		let need = match how {
-			Stem::Triggered => {
-				while let Some(from) = via[start as usize] {
-					let e = self.out(from).find(|&e| self.edges[e].to == start).expect("a step in");
-					stem.push((from, e));
-					start = from;
-				}
-				stem.reverse();
-				need
-			}
-			Stem::Direct => Need::State(|mark| mark & 1 == 1),
-		};
-		let cycle = self.cycle(i, g, entry, &need, &group);
-		Some(Lasso { start, stem, cycle })
-	}
-
-	/// A cycle from `entry` through fair component `g` that meets every requirement: a step
-	/// of each fair class taken inside, a state disabling each weakly fair class enabled
-	/// somewhere inside but never taken there, and what the property needs.
-	fn cycle(&self, i: usize, g: Group, entry: u32, need: &Need, group: &[Option<Group>]) -> Vec<(u32, usize)> {
-		let inside = |s: u32| group[s as usize] == Some(g);
-		let members: Vec<u32> = states(group.len()).filter(|&s| inside(s)).collect();
-		let mut taken = vec![false; self.strong.len()];
-		let mut enabled = vec![false; self.strong.len()];
-		for &s in &members {
-			for e in self.out(s) {
-				let Edge { to, class: Some(c) } = self.edges[e] else {
-					continue;
-				};
-				enabled[c.index()] = true;
-				taken[c.index()] |= inside(to);
-			}
-		}
-		// In class order, not the map's, so a run is reproducible.
-		// `class` keeps the count within `u32`.
-		let mut todo: Vec<Visit> = (1..=self.strong.len() as u32)
-			.map(|c| Class(NonZeroU32::new(c).expect("from one")))
-			.filter_map(|c| match (taken[c.index()], enabled[c.index()]) {
-				(true, _) => Some(Visit::Takes(c)),
-				// Only weak classes are left enabled but untaken in a fair component.
-				(false, true) => Some(Visit::Disables(c)),
-				(false, false) => None,
-			})
-			.collect();
-		if !matches!(need, Need::Nothing) {
-			todo.push(Visit::Needed);
-		}
-
-		let at_state = |s: u32, v: Visit| match v {
-			Visit::Disables(c) => !self.enables(s, c),
-			Visit::Needed => matches!(need, Need::State(holds) if holds(self.marks[i][s as usize])),
-			Visit::Takes(_) => false,
-		};
-		let at_edge = |e: usize, v: Visit| match v {
-			Visit::Takes(c) => self.edges[e].class == Some(c),
-			Visit::Needed => matches!(need, Need::Edge) && !self.steps[i][e],
-			Visit::Disables(_) => false,
-		};
-
-		let mut cycle = Vec::new();
-		let mut at = entry;
-		todo.retain(|&v| !at_state(at, v));
-		let mut parent: Vec<Option<(u32, usize)>> = vec![None; group.len()];
-		while !(todo.is_empty() && at == entry) {
-			// Breadth first from `at` to the nearest state or step meeting something left, or
-			// back to `entry` once nothing is.
-			for &s in &members {
-				parent[s as usize] = None;
-			}
-			let mut queue = VecDeque::from([at]);
-			let mut end = None;
-			'search: while let Some(u) = queue.pop_front() {
-				let done = if todo.is_empty() {
-					u == entry
-				} else {
-					todo.iter().any(|&v| at_state(u, v))
-				};
-				if u != at && done {
-					end = Some((u, None));
-					break;
-				}
-				for e in self.out(u) {
-					let to = self.edges[e].to;
-					if !inside(to) {
-						continue;
-					}
-					if todo.iter().any(|&v| at_edge(e, v)) {
-						end = Some((u, Some(e)));
-						break 'search;
-					}
-					if to != at && parent[to as usize].is_none() {
-						parent[to as usize] = Some((u, e));
-						queue.push_back(to);
-					}
-				}
-			}
-			let (u, last) = end.expect("a fair component is strongly connected and meets every requirement");
-			let mut hops = Vec::new();
-			let mut s = u;
-			while s != at {
-				let (from, e) = parent[s as usize].expect("on the search's path");
-				hops.push((from, e));
-				s = from;
-			}
-			hops.reverse();
-			hops.extend(last.map(|e| (u, e)));
-			for &(from, e) in &hops {
-				let to = self.edges[e].to;
-				todo.retain(|&v| !at_state(from, v) && !at_edge(e, v) && !at_state(to, v));
-				at = to;
-			}
-			cycle.extend(hops);
-		}
-		cycle
-	}
-
-	/// Replay a lasso from `init`, finding each hop's event by stepping into its edge's state
-	/// with its edge's class, so the violation holds the events alone and replays without the
-	/// graph.
-	fn replay(&self, init: &M, nodes: &[Node], lasso: Lasso, rule: &'static str) -> Violation<M> {
-		let (mut events, mut state) = path(init, nodes, lasso.start);
+	/// Replay from `init`, finding each hop's event by stepping into its state, whose key
+	/// `states` recalls, with its class, so the violation holds the events alone and replays
+	/// without the graph.
+	fn run<M: Fair, K: Recall<M>>(
+		self,
+		init: &M,
+		nodes: &[Node],
+		states: &HashMap<u32, K::Key>,
+		classes: &HashMap<M::Class, usize>,
+		rule: &'static str,
+	) -> Violation<M> {
+		let is = |state: &M, index: u32| K::matches(&states[&index], state, K::probe(state));
+		let (mut events, mut state) = path(init, nodes, self.start);
 		assert!(
-			self.index.get(&state, K::probe(&state)) == Some(lasso.start),
+			is(&state, self.start),
 			"a replayed path reached a different state: `events` or `step` is not deterministic"
 		);
 		let mut offered = Vec::new();
 		let mut outputs = Vec::new();
-		let mut hop = |state: &mut M, e: usize| {
-			let Edge { to, class } = self.edges[e];
+		let mut hop = |hop: Hop| {
 			offered.clear();
 			state.events(&mut offered);
 			for event in offered.drain(..) {
 				let mut next = state.clone();
 				outputs.clear();
-				if next.step(event.clone(), &mut outputs).is_err() || self.index.get(&next, K::probe(&next)) != Some(to)
-				{
+				if next.step(event.clone(), &mut outputs).is_err() || !is(&next, hop.to) {
 					continue;
 				}
-				let recorded = state.fairness(&event).map(|c| self.classes[&c]);
-				if recorded == class {
-					*state = next;
+				if state.fairness(&event).map(|class| classes.get(&class).copied()) == hop.class.map(Some) {
+					state = next;
 					return event;
 				}
 			}
-			unreachable!("a recorded step replays");
+			panic!("a recorded step did not replay: `events`, `step`, or `fairness` is not deterministic");
 		};
-		for (_, e) in lasso.stem {
-			events.push(hop(&mut state, e));
-		}
-		let cycle = lasso.cycle.into_iter().map(|(_, e)| hop(&mut state, e)).collect();
+		events.extend(self.stem.into_iter().map(&mut hop));
+		let cycle = self.cycle.into_iter().map(hop).collect();
 		Violation {
 			rule,
 			trace: Trace {
@@ -690,153 +445,11 @@ impl<'p, M: Fair, K: Matching<M>> Graph<'p, M, K> {
 	}
 }
 
-/// Per class, what one component's states and internal steps show.
-struct Tally {
-	/// States enabling it.
-	enabled: Vec<usize>,
-	/// Whether a step inside takes it.
-	taken: Vec<bool>,
-	/// The last state counted as enabling it.
-	last: Vec<Option<u32>>,
-	/// The classes seen, to clear.
-	touched: Vec<Class>,
-}
-
-impl Tally {
-	fn new(classes: usize) -> Self {
-		Self {
-			enabled: vec![0; classes],
-			taken: vec![false; classes],
-			last: vec![None; classes],
-			touched: Vec::new(),
-		}
-	}
-
-	fn count<M: Fair>(
-		&mut self,
-		graph: &Graph<'_, M, impl Matching<M>>,
-		scc: &[u32],
-		g: Group,
-		group: &[Option<Group>],
-	) {
-		for &s in scc {
-			for e in graph.out(s) {
-				let Edge { to, class: Some(class) } = graph.edges[e] else {
-					continue;
-				};
-				let c = class.index();
-				if self.last[c].is_none() {
-					self.touched.push(class);
-				}
-				if self.last[c] != Some(s) {
-					self.last[c] = Some(s);
-					self.enabled[c] += 1;
-				}
-				self.taken[c] |= group[to as usize] == Some(g);
-			}
-		}
-	}
-
-	fn clear(&mut self) {
-		for c in self.touched.drain(..) {
-			self.enabled[c.index()] = 0;
-			self.taken[c.index()] = false;
-			self.last[c.index()] = None;
-		}
-	}
-}
-
-/// Tarjan's strongly connected components, iteratively, over one group's states.
-struct Tarjan {
-	index: Vec<Option<u32>>,
-	low: Vec<u32>,
-	on_stack: Vec<bool>,
-	stack: Vec<u32>,
-	/// Each open state and its next edge to follow.
-	calls: Vec<(u32, usize)>,
-	/// States opened this run; one past the last index, so up to 2^32.
-	counter: usize,
-}
-
-impl Tarjan {
-	fn new(n: usize) -> Self {
-		Self {
-			index: vec![None; n],
-			low: vec![0; n],
-			on_stack: vec![false; n],
-			stack: Vec::new(),
-			calls: Vec::new(),
-			counter: 0,
-		}
-	}
-
-	/// The components of `set`, whose states are all in group `id`, along edges inside it:
-	/// their states one after another, and where each ends.
-	fn run<M: Fair>(
-		&mut self,
-		graph: &Graph<'_, M, impl Matching<M>>,
-		set: &[u32],
-		id: Group,
-		group: &[Option<Group>],
-	) -> (Vec<u32>, Vec<usize>) {
-		for &s in set {
-			self.index[s as usize] = None;
-		}
-		self.counter = 0;
-		let mut states = Vec::with_capacity(set.len());
-		let mut ends = Vec::new();
-		for &root in set {
-			if self.index[root as usize].is_some() {
-				continue;
-			}
-			self.open(root, graph);
-			while let Some(&(v, pos)) = self.calls.last() {
-				let v = v as usize;
-				if pos < graph.offsets[v + 1] {
-					self.calls.last_mut().expect("nonempty").1 += 1;
-					let w = graph.edges[pos].to;
-					if group[w as usize] != Some(id) {
-						continue;
-					}
-					match self.index[w as usize] {
-						None => self.open(w, graph),
-						Some(index) if self.on_stack[w as usize] => self.low[v] = self.low[v].min(index),
-						Some(_) => {}
-					}
-					continue;
-				}
-				self.calls.pop();
-				if let Some(&(u, _)) = self.calls.last() {
-					self.low[u as usize] = self.low[u as usize].min(self.low[v]);
-				}
-				if Some(self.low[v]) == self.index[v] {
-					// The component is the stack from `v` up.
-					let at = self
-						.stack
-						.iter()
-						.rposition(|&w| w as usize == v)
-						.expect("v is on the stack");
-					for w in self.stack.drain(at..) {
-						self.on_stack[w as usize] = false;
-						states.push(w);
-					}
-					ends.push(states.len());
-				}
-			}
-		}
-		(states, ends)
-	}
-
-	fn open<M: Fair>(&mut self, v: u32, graph: &Graph<'_, M, impl Matching<M>>) {
-		let index = u32::try_from(self.counter).expect("a run opens each of at most 2^32 states once");
-		self.index[v as usize] = Some(index);
-		self.low[v as usize] = index;
-		self.counter += 1;
-		self.stack.push(v);
-		self.on_stack[v as usize] = true;
-		self.calls.push((v, graph.offsets[v as usize]));
-	}
-}
+mod fair;
+mod graph;
+mod lasso;
+mod recall;
+mod store;
 
 #[cfg(test)]
 mod test;

@@ -95,23 +95,12 @@ pub(crate) trait Matching<M>: Sized {
 	fn contains_locked(shards: &Shards<Self::Key>, state: &M, probe: Self::Probe) -> bool {
 		shards.contains::<M, Self>(state, probe)
 	}
-
-	/// [`States::insert`].
-	fn insert_index(table: &mut Indices<Self::Key>, state: &M, probe: Self::Probe, index: u32) -> bool {
-		insert_index::<M, Self>(table, state, probe, index)
-	}
-
-	/// [`States::get`].
-	fn index(table: &Indices<Self::Key>, state: &M, probe: Self::Probe) -> Option<u32> {
-		index::<M, Self>(table, state, probe)
-	}
 }
 
 /// A 128-bit fingerprint: states with equal fingerprints are taken to be equal.
 pub(crate) struct Wide;
 
 impl<M: Hash> Matching<M> for Wide {
-	// Two words rather than a `u128`, whose 16-byte alignment would pad a liveness entry.
 	type Key = [u64; 2];
 	type Probe = [u64; 2];
 
@@ -166,21 +155,13 @@ impl<M: Hash> Matching<M> for Wide {
 	fn contains_locked(shards: &Shards<[u64; 2]>, _: &M, probe: [u64; 2]) -> bool {
 		wide::contains_locked(shards, probe)
 	}
-
-	fn insert_index(table: &mut Indices<[u64; 2]>, _: &M, probe: [u64; 2], index: u32) -> bool {
-		wide::insert_index(table, probe, index)
-	}
-
-	fn index(table: &Indices<[u64; 2]>, _: &M, probe: [u64; 2]) -> Option<u32> {
-		wide::index(table, probe)
-	}
 }
 
 /// [`Wide`]'s table operations, free of the state type and never inlined, so they are compiled
 /// here and not in the crate checking a model. A fingerprint never reads its state, so `()`
 /// stands in for it.
 mod wide {
-	use super::{Indices, Shards, Tables, Wide};
+	use super::{Shards, Tables, Wide};
 
 	#[inline(never)]
 	pub(super) fn insert(tables: &mut Tables<[u64; 2]>, probe: [u64; 2]) -> bool {
@@ -205,16 +186,6 @@ mod wide {
 	#[inline(never)]
 	pub(super) fn contains_locked(shards: &Shards<[u64; 2]>, probe: [u64; 2]) -> bool {
 		shards.contains::<(), Wide>(&(), probe)
-	}
-
-	#[inline(never)]
-	pub(super) fn insert_index(table: &mut Indices<[u64; 2]>, probe: [u64; 2], index: u32) -> bool {
-		super::insert_index::<(), Wide>(table, &(), probe, index)
-	}
-
-	#[inline(never)]
-	pub(super) fn index(table: &Indices<[u64; 2]>, probe: [u64; 2]) -> Option<u32> {
-		super::index::<(), Wide>(table, &(), probe)
 	}
 }
 
@@ -261,51 +232,6 @@ fn hash<M: Hash>(state: &M) -> u64 {
 	let mut hasher = DefaultHasher::new();
 	state.hash(&mut hasher);
 	hasher.finish()
-}
-
-/// Visited states, each with the index it was given.
-pub(crate) struct States<M, K: Matching<M>>(Indices<K::Key>);
-
-/// The table of a [`States`].
-type Indices<T> = HashTable<(T, u32)>;
-
-impl<M, K: Matching<M>> Default for States<M, K> {
-	fn default() -> Self {
-		Self(HashTable::new())
-	}
-}
-
-impl<M, K: Matching<M>> States<M, K> {
-	/// Mark `state` visited as `index`, returning whether it is new.
-	pub(crate) fn insert(&mut self, state: &M, probe: K::Probe, index: u32) -> bool {
-		K::insert_index(&mut self.0, state, probe, index)
-	}
-
-	/// The index `state` was visited as.
-	pub(crate) fn get(&self, state: &M, probe: K::Probe) -> Option<u32> {
-		K::index(&self.0, state, probe)
-	}
-}
-
-fn insert_index<M, K: Matching<M>>(table: &mut Indices<K::Key>, state: &M, probe: K::Probe, index: u32) -> bool {
-	let entry = table.entry(
-		K::hash(probe),
-		|(key, _)| K::matches(key, state, probe),
-		|(key, _)| K::rehash(key),
-	);
-	match entry {
-		Entry::Occupied(_) => false,
-		Entry::Vacant(entry) => {
-			entry.insert((K::key(state, probe), index));
-			true
-		}
-	}
-}
-
-fn index<M, K: Matching<M>>(table: &Indices<K::Key>, state: &M, probe: K::Probe) -> Option<u32> {
-	table
-		.find(K::hash(probe), |(key, _)| K::matches(key, state, probe))
-		.map(|&(_, index)| index)
 }
 
 /// How many shards a [`Seen`] splits into, a power of two.

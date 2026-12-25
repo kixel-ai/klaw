@@ -16,7 +16,7 @@ Settled design choices:
 
 Implementation:
 
-1. **Decouple the internal state graph from `Fair`**: Refactor `src/liveness.rs` (renaming the private `struct Graph` to `StateGraph`, or splitting a shared graph module, so it does not shadow the public `Graph` scope marker) so graph construction, `nodes`, `depth`, and finite-trace replay work for any `M: Machine` without `Fair`. Parameterize edge storage by fairness strategy (`NoFair` storing `u32` targets at 4 bytes/edge; `WithFair` storing `Edge { to, class }` at 8 bytes/edge).
+1. **Decouple the internal state graph from `Fair`**: Refactor `src/liveness.rs` (renaming the private `struct Graph` in `src/liveness/graph.rs`, already not generic over the machine, to `StateGraph`, so it does not shadow the public `Graph` scope marker) so graph construction, `nodes`, `depth`, and finite-trace replay work for any `M: Machine` without `Fair`. Edges recorded with no class already take 4 bytes, so only the recorder needs a form without `Fair`.
 2. **Add `Checker::properties`**: Implement on `Checker<'a, M, Full, C>` (for `C: LiveCanonical<M>`, returning `Result<Report<'a, M>, Error<...>>`), supporting exact-by-default matching, `.fingerprint()`, `.quotient()`, `.cover*()`, `.audit()`, `.max_states()`, and `.max_depth()`. Keep rule checking (`invariant`, `step` rules / `transition`, `quiet`) before property evaluation, matching `live`, and audit property predicate determinism under `.audit()` (and panic loudly on empty `&[]`, matching `live`).
 3. **Implement recoverability constructors on `Property<'a, M, F>`**:
    - `Property::recoverable(name, target)` (`AG EF target`, shorthand for `can_reach` with `|_| true`)

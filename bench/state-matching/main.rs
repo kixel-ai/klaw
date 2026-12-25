@@ -1,9 +1,11 @@
 mod abp;
+mod grid;
 mod send_credit;
 
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
+use grid::Grid;
 use klaw::{Explore, Fair, Machine, Property};
 use moq_net::matching_spans::Spans;
 use send_credit::world::{Action, World, configs};
@@ -30,17 +32,25 @@ fn credit<const S: usize, const G: usize>(run: Run, world: World<S, G>) {
 			next.step(action, &mut Vec::new()).is_ok()
 		})
 	};
-	measure(run, world, Property::eventually("Quiet", quiet));
+	measure(run, world, &[Property::eventually("Quiet", quiet)]);
 }
 
 fn abp<const N: usize, const C: usize>(run: Run) {
-	measure(run, abp::Abp::<N, C>::new(), abp::progress());
+	measure(run, abp::Abp::<N, C>::new(), &[abp::progress()]);
+}
+
+/// The same check with three more properties, each true everywhere, so any more time it takes
+/// is what klaw spends a property.
+fn abp_settles<const N: usize, const C: usize>(run: Run) {
+	let settles = ["A", "B", "C"].map(|name| Property::settles(name, |_| true));
+	let properties: Vec<_> = [abp::progress()].into_iter().chain(settles).collect();
+	measure(run, abp::Abp::<N, C>::new(), &properties);
 }
 
 fn spans(run: Run) {
 	// A bounded history can take only finitely many accepted calls, then stutters.
 	let property = Property::steps_settle("CallsStop", |_, _| false);
-	measure(run, Spans::new(4, false), property);
+	measure(run, Spans::new(4, false), &[property]);
 }
 
 /// Which checker runs, and whether it matches states exactly.
@@ -58,7 +68,7 @@ enum Search {
 	Threads(NonZeroUsize),
 }
 
-fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, property: Property<M>) {
+fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, properties: &[Property<M>]) {
 	let start = Instant::now();
 	let checker = if run.exact {
 		klaw::checker(model).exact()
@@ -67,7 +77,7 @@ fn measure<M: Fair + std::fmt::Debug + Send + Sync>(run: Run, model: M, property
 	};
 	let stats = match run.search {
 		Search::Check => checker.check().unwrap(),
-		Search::Live => checker.live(&[property]).unwrap(),
+		Search::Live => checker.live(properties).unwrap(),
 		Search::Threads(n) => checker.threads(n).check().unwrap(),
 	};
 	let seconds = start.elapsed().as_secs_f64();
@@ -129,6 +139,8 @@ fn main() {
 	match case.as_str() {
 		"spans" => spans(run),
 		"abp" => abp::<LINKS, CAPACITY>(run),
+		"abp-settles" => abp_settles::<LINKS, CAPACITY>(run),
+		"grid" => measure(run, Grid::new(99), &grid::properties()),
 		"credit-live" => credit(run, configs::live(None)),
 		"credit-streams" => credit(run, configs::streams(None)),
 		"credit-four" => credit::<_, 4>(run, World::new(configs::streams(None).session.shape, [None, None])),

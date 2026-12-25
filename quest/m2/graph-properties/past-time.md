@@ -20,7 +20,7 @@ Implementation:
      - If `earlier(0)`, holds immediately. Otherwise BFS from `0` over edges staying in `!earlier`; the first popped state `u` with `when(u)` yields the shortest counterexample trace.
    - **`historically(name, when, always_so_far)` (`[](when => historically(always_so_far))`)**:
      - Violated iff a path from `init` visits some `!always_so_far` state and then reaches a `when` state (including at that same state).
-     - Depth-ordered multi-source BFS (reusing the sorted-seed merge pattern from `LeadsTo` in `src/liveness.rs`) seeded with every reachable `s` where `!always_so_far(s)` at `dist[s] = depth[s]`, expanding over all edges; the first popped state `u` with `when(u)` yields the exact shortest counterexample trace (`init -> ... -> seed -> ... -> u`).
+     - Depth-ordered multi-source BFS (reusing the sorted-seed merge pattern from `LeadsTo` in `Search::stems` (`src/liveness/lasso.rs`)) seeded with every reachable `s` where `!always_so_far(s)` at `dist[s] = depth[s]`, expanding over all edges; the first popped state `u` with `when(u)` yields the exact shortest counterexample trace (`init -> ... -> seed -> ... -> u`).
    - **`since(name, when, kept, since_when)` (`[](when => since(kept, since_when))`)**:
      - Violated iff a path from `init` reaches `when(s_m)` while either staying in `!since_when` from `init`, or visiting some `!since_when(s_k) && !kept(s_k)` and then staying in `!since_when` through `s_m`.
      - Depth-ordered multi-source BFS restricted to the `!since_when` subgraph, seeded with `0` at `dist[0] = 0` (if `!since_when(0)`) and every reachable `s` with `!since_when(s) && !kept(s)` at `dist[s] = depth[s]`. The first popped state `u` with `when(u)` yields the exact shortest counterexample trace.

@@ -18,7 +18,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 KIO = "83330d603dbf330eee226e95672456e012776d57"
 MOQ = "6287d5a4e501103ea420583381a78dd3e3da0389"
-CASES = {"spans": None, "abp": 810_000, "credit-live": 41_622, "credit-streams": 296_373, "credit-four": None}
+CASES = {
+	"spans": None, "abp": 810_000, "abp-settles": 810_000, "grid": 1_000_000,
+	"credit-live": 41_622, "credit-streams": 296_373, "credit-four": None,
+}
 STRATEGIES = ("128", "exact")
 CHECKERS = ("check", "live")
 
@@ -105,7 +108,7 @@ def prepare(work):
 				raise ValueError("world.rs: expected one transition rule to update")
 			source_text = source_text.replace(old, b"fn transition(&self, _: &Self::Event, next: &Self, _: &[Self::Output])")
 		path.write_bytes(source_text)
-	for name in ("main.rs", "abp.rs"):
+	for name in ("main.rs", "abp.rs", "grid.rs"):
 		shutil.copyfile(HERE / name, runner / "src" / name)
 	(runner / "Cargo.toml").write_text(
 		'[package]\nname = "klaw-state-matching"\nversion = "0.0.0"\n'
