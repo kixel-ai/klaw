@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use super::fair::{self, Groups, SEARCHED};
-use super::graph::Graph;
+use super::graph::StateGraph;
 use super::store::Id;
 
 /// A property's form, whose predicates the graph's marks and steps answer.
@@ -64,11 +64,12 @@ enum Visit {
 }
 
 /// A counterexample as hops along recorded edges, each the edge's index.
-pub(super) struct Lasso {
+pub(super) struct Path {
 	/// The state the stem leaves the search's tree at, reached by its shortest path.
 	pub(super) start: u32,
 	pub(super) stem: Vec<usize>,
-	pub(super) cycle: Vec<usize>,
+	/// The hops it repeats forever, or `None` where the stem alone breaks the property.
+	pub(super) cycle: Option<Vec<usize>>,
 }
 
 /// The first state at each distance from the initial one: a breadth-first search visits
@@ -93,7 +94,7 @@ impl Levels {
 }
 
 /// The fair components of the whole graph, all of which the initial state reaches.
-pub(super) fn everywhere(graph: &Graph) -> Groups {
+pub(super) fn everywhere(graph: &StateGraph) -> Groups {
 	let mut groups = vec![Some(Id::new(SEARCHED)); graph.len()];
 	fair::split(graph, &mut groups);
 	groups
@@ -101,7 +102,7 @@ pub(super) fn everywhere(graph: &Graph) -> Groups {
 
 /// The search for a lasso breaking one property.
 pub(super) struct Search<'g> {
-	pub(super) graph: &'g Graph,
+	pub(super) graph: &'g StateGraph,
 	/// The property's index into the graph's marks and steps, and its form.
 	pub(super) property: usize,
 	pub(super) form: Form,
@@ -138,7 +139,7 @@ impl Search<'_> {
 	/// A shortest-stemmed lasso, if any breaks the property. `shared` is what [`everywhere`]
 	/// returns, which a form that is itself [`everywhere`](Form::everywhere) needs and any
 	/// other is quicker with.
-	pub(super) fn run(&self, shared: Option<&Groups>) -> Option<Lasso> {
+	pub(super) fn run(&self, shared: Option<&Groups>) -> Option<Path> {
 		if self.form.everywhere() {
 			let groups = shared.expect("the whole graph's components");
 			let (need, breaks) = match self.form {
@@ -215,7 +216,7 @@ impl Search<'_> {
 	}
 
 	/// The lasso with the shortest stem into a component in `breaks`, whose cycle meets `need`.
-	fn shortest(&self, groups: &Groups, breaks: &[bool], need: Need) -> Lasso {
+	fn shortest(&self, groups: &Groups, breaks: &[bool], need: Need) -> Path {
 		let graph = self.graph;
 		let breaking = |s: &u32| groups[*s as usize].is_some_and(|g| breaks[g.get() as usize]);
 		let (dist, via) = self.stems();
@@ -262,10 +263,10 @@ impl Search<'_> {
 			Stem::Direct => Need::State(|mark| mark & 1 == 1),
 		};
 		drop((dist, via));
-		Lasso {
+		Path {
 			start,
 			stem,
-			cycle: self.cycle(groups, entry, need),
+			cycle: Some(self.cycle(groups, entry, need)),
 		}
 	}
 

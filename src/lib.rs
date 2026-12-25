@@ -18,6 +18,10 @@
 //! [properties](Property) of whole behaviors, such as "every behavior eventually settles", under
 //! the weak and strong fairness a [`Fair`] machine promises its events, and returns a lasso,
 //! a stem and a cycle repeated forever, for the first one broken.
+//! [`Checker::properties`] needs no fairness: it checks what the state graph alone answers, such
+//! as that some path always leads [back to a good state](Property::recoverable), possibly
+//! [within a number of steps](Property::recoverable_within), and returns a shortest trace to the
+//! first state with none. `live` checks those too, in the same search.
 //!
 //! A model whose state is the events it accepted, such as production code replayed from
 //! scratch that cannot be cloned or hashed, implements [`History`] instead, and
@@ -39,7 +43,8 @@
 //! [`canonical`](Checker::canonical) matches states by a key, visiting one state of each set
 //! sharing it, so a machine with interchangeable parts checks one arrangement of each.
 //! [`quotient`](Checker::quotient) matches by a key that drops what no behavior reads, such as
-//! how far a clock is past its last deadline, and [`live`](Checker::live) takes it too.
+//! how far a clock is past its last deadline, and [`live`](Checker::live) and
+//! [`properties`](Checker::properties) take it too.
 //!
 //! It keeps a clone of every visited state, or its key, and tells them apart by `Eq`, so it never
 //! mistakes a new state for a visited one, even where `Hash` skips a field `Eq` compares.
@@ -152,7 +157,7 @@ mod step;
 pub mod tasks;
 
 pub use history::{Histories, History, ReplayCx, history};
-pub use liveness::{Fair, Fairness, Property};
+pub use liveness::{Fair, Fairness, Graph, Liveness, Property};
 pub use step::Step;
 pub use tasks::{TaskId, TaskState, TaskStep, Tasks};
 
@@ -400,9 +405,12 @@ impl<M: Machine + fmt::Debug> fmt::Display for Trace<M> {
 /// events for a [history search](mod@crate::history).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Counterexample<P> {
-	/// The path to a broken rule; for a step rule its last step is the one that breaks it.
+	/// The path to a broken rule; for a step rule its last step is the one that breaks it. Or the
+	/// path to a state that breaks a [property](Property) of the state graph, such as
+	/// [`recoverable`](Property::recoverable).
 	Trace(P),
-	/// A behavior that breaks a [property](Property), which only [`live`](Checker::live) reports.
+	/// A behavior that breaks a [property](Property) of fair behaviors, which only
+	/// [`live`](Checker::live) reports.
 	Lasso {
 		/// The path to where the cycle starts.
 		stem: P,
@@ -424,7 +432,7 @@ pub struct Violation<P> {
 }
 
 impl<P> Violation<P> {
-	/// The path to the broken rule, or the stem of a lasso.
+	/// The path to the broken rule or state, or the stem of a lasso.
 	pub fn trace(&self) -> &P {
 		match &self.path {
 			Counterexample::Trace(trace) => trace,
@@ -432,14 +440,15 @@ impl<P> Violation<P> {
 		}
 	}
 
-	/// Whether a [property](Property) is broken, by a lasso, rather than a rule.
+	/// Whether a [property](Property) is broken by a lasso, rather than a rule or property by a
+	/// trace.
 	pub fn is_lasso(&self) -> bool {
 		matches!(self.path, Counterexample::Lasso { .. })
 	}
 }
 
 impl<M: Machine> Violation<Trace<M>> {
-	/// The events a lasso repeats forever, empty where it stutters, or `None` for a broken rule.
+	/// The events a lasso repeats forever, empty where it stutters, or `None` for a trace.
 	pub fn cycle(&self) -> Option<&[M::Event]> {
 		match &self.path {
 			Counterexample::Trace(_) => None,
@@ -447,7 +456,7 @@ impl<M: Machine> Violation<Trace<M>> {
 		}
 	}
 
-	/// A cursor replaying the trace, then the cycle once if a property is broken.
+	/// A cursor replaying the trace, then a lasso's cycle once.
 	pub fn replay(&self) -> Replay<'_, M> {
 		let trace = self.trace();
 		Replay::new(&trace.init, &trace.events, self.cycle().unwrap_or_default())
@@ -491,7 +500,8 @@ where
 impl<P> std::error::Error for Violation<P> where Self: fmt::Display {}
 
 /// Why a check gave no pass, `P` being what it reports paths as: a [`Trace`] for
-/// [`check`](Checker::check) and [`live`](Checker::live), and the events for a
+/// [`check`](Checker::check), [`live`](Checker::live) and
+/// [`properties`](Checker::properties), and the events for a
 /// [history check](Histories::check). Each payload is boxed, so a `Result` holding one stays
 /// small however large the machine.
 #[non_exhaustive]
@@ -574,15 +584,16 @@ pub enum Bound {
 /// - [`find`](Checker::find) and [`find_quiet`](Checker::find_quiet) ran their goal on every
 ///   admitted state, and no rules. [`find_step`](Checker::find_step) ran its goal on the steps
 ///   a check runs `transition` on.
-/// - [`check`](Checker::check) and [`live`](Checker::live) ran the invariant on every admitted
-///   state, [`quiet`](Machine::quiet) on every admitted state with no enabled event, and
+/// - [`check`](Checker::check), [`live`](Checker::live) and
+///   [`properties`](Checker::properties) ran the invariant on every admitted state,
+///   [`quiet`](Machine::quiet) on every admitted state with no enabled event, and
 ///   the step rules, [`transition`](Machine::transition) and [`Step::rule`], on every step out of
 ///   the level whose step first reached past the bound, including steps into states left out. They
 ///   ran them on no step out of a deeper level, even between two admitted states: a state
 ///   left out could break a rule with a shorter trace, so they cannot tell whether such a
 ///   violation is a shortest one. A violation the unbounded search reports may therefore not
-///   appear here. `live` reached no temporal verdict, though it may have evaluated property
-///   predicates.
+///   appear here. `live` and `properties` reached no verdict on any property, though they may
+///   have evaluated property predicates.
 /// - A [history search](mod@crate::history) under [`max_depth`](Histories::max_depth) checked every
 ///   history up to the depth, and none longer.
 #[non_exhaustive]
@@ -671,9 +682,9 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 }
 
 /// A search from an initial state, configured and then run by
-/// [`check`](Checker::check), [`find`](Checker::find), or [`live`](Checker::live), where
-/// `S` says on how many threads, and `C` what it matches visited states by: [`Identity`],
-/// [`Symmetry`], or [`Quotient`]. Only one thread runs [`live`](Checker::live), and not by
+/// [`check`](Checker::check), [`find`](Checker::find), [`live`](Checker::live), or
+/// [`properties`](Checker::properties), where `S` says on how many threads, and `C` what it matches visited states by: [`Identity`],
+/// [`Symmetry`], or [`Quotient`]. Only one thread runs `live` or `properties`, and not by
 /// symmetry. `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
 #[must_use = "a checker searches only when run"]
 pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
@@ -691,8 +702,8 @@ pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
 	canonical: C,
 }
 
-/// A [`Checker`] that searches on one thread, and so may run [`live`](Checker::live) unless
-/// [`canonical`](Checker::canonical).
+/// A [`Checker`] that searches on one thread, and so may run [`live`](Checker::live) and
+/// [`properties`](Checker::properties) unless [`canonical`](Checker::canonical).
 #[derive(Clone, Copy, Debug)]
 pub struct Full;
 
@@ -782,8 +793,8 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	///
 	/// On inconsistent events, steps, rules or goals, differing behavior among states sharing a
 	/// key, or, under [`fingerprint`](Checker::fingerprint), unequal states sharing one. Under
-	/// [`live`](Checker::live), also on inconsistent fairness or property predicates, or a
-	/// class promised both weak and strong fairness. Events and [emitted](Step::emit) outputs
+	/// [`live`](Checker::live) or [`properties`](Checker::properties), also on inconsistent property
+	/// predicates, and under `live` on inconsistent fairness or a class promised both weak and strong fairness. Events and [emitted](Step::emit) outputs
 	/// need stable Debug output for comparison. Repeating calls can expose nondeterminism
 	/// but cannot prove purity.
 	pub fn audit(self) -> Self {
@@ -946,7 +957,8 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 
 	/// Match visited states by the key `f` maps each to, dropping what no behavior reads, such as
 	/// how far a clock is past its last deadline, so a search visits one state of each set sharing
-	/// a key. Unlike [`canonical`](Checker::canonical), [`live`](Checker::live) takes it too. The
+	/// a key. Unlike [`canonical`](Checker::canonical), [`live`](Checker::live) and
+	/// [`properties`](Checker::properties) take it too. The
 	/// key stands in for the state as it does there, and every trace is one the machine takes.
 	///
 	/// The keys must be a bisimulation, which [audit](Checker::audit) can test: states sharing

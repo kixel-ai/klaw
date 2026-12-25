@@ -28,7 +28,3 @@ Implementation:
 3. **Docs**: Document `eventually_within` and `leads_to_within` (including non-stuttering semantics and pairing with `leads_to` under `Fair`) in `src/lib.rs` and `skills/klaw/SKILL.md`.
 
 Public API: additive (`Property::eventually_within`, `Property::leads_to_within`). Wire: none.
-
-## Required
-
-- [Add Fair-free graph properties and branching-time recoverability](/quest/m2/graph-properties/recoverability.md) - introduces `Property<'a, M, Graph>` and `Checker::properties`

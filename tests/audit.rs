@@ -231,6 +231,42 @@ fn liveness_contracts() {
 }
 
 #[test]
+fn graph_property_contracts() {
+	let good = || Property::recoverable("good", |_: &Model| true);
+	for property in [
+		Property::recoverable("shaky", |_| flip()),
+		Property::can_reach("shaky", |_| flip(), |_| true),
+		Property::recoverable_within("shaky", 1, |_| flip()),
+		Property::can_reach_within("shaky", 1, |_| true, |_| flip()),
+	] {
+		rejects("property \"shaky\" after []", || {
+			drop(checker(Model(0, Fault::None)).audit().properties(&[good(), property]));
+		});
+	}
+	// Fairness is never asked, so one that would be refused is no matter.
+	checker(Model(0, Fault::Strength))
+		.audit()
+		.properties(&[good()])
+		.unwrap();
+	// 1 and 2 share a key, and only one is the target.
+	rejects("quotient key 1", || {
+		let one = Property::recoverable("one", |s: &Model| s.0 == 1);
+		drop(
+			checker(Model(0, Fault::None))
+				.quotient(group)
+				.audit()
+				.properties(&[one]),
+		);
+	});
+	for run in [
+		|| checker(Model(0, Fault::None)),
+		|| checker(Model(0, Fault::None)).max_states(0),
+	] {
+		rejects("`properties` was given no properties", || drop(run().properties(&[])));
+	}
+}
+
+#[test]
 fn live_needs_a_property() {
 	rejects("no properties", || drop(checker(Model(0, Fault::None)).live(&[])));
 	// Even where the search would visit nothing.

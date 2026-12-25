@@ -26,7 +26,7 @@ pub trait Canonical<M> {
 	fn key<'a>(&self, state: &'a M) -> Cow<'a, Self::Key>;
 }
 
-/// What a liveness search may match a state by: a key that renames no fairness class.
+/// What a search for properties may match a state by: a key that renames no fairness class.
 pub trait LiveCanonical<M>: Canonical<M> {}
 
 impl<M: Clone + Eq + Hash> LiveCanonical<M> for Identity {}

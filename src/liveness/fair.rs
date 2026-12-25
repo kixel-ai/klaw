@@ -1,7 +1,7 @@
 //! The fair components of a state graph: the sets of states a fair behavior can stay in
 //! forever, visiting each infinitely often.
 
-use super::graph::Graph;
+use super::graph::StateGraph;
 use super::store::Id;
 
 /// Each state's group: the component, or the set awaiting a split, it is in, or none once no
@@ -13,7 +13,7 @@ pub(super) const SEARCHED: u32 = 0;
 
 /// Split the states grouped as [`SEARCHED`] into their fair components, each its own group,
 /// ungrouping the rest.
-pub(super) fn split(graph: &Graph, groups: &mut Groups) {
+pub(super) fn split(graph: &StateGraph, groups: &mut Groups) {
 	let mut split = Split {
 		graph,
 		groups,
@@ -83,7 +83,7 @@ pub(super) fn split(graph: &Graph, groups: &mut Groups) {
 }
 
 struct Split<'g> {
-	graph: &'g Graph,
+	graph: &'g StateGraph,
 	groups: &'g mut Groups,
 	/// The last group made. A split drops a state from every later component, so there are at
 	/// most as many components as states, and each takes a group.
@@ -182,7 +182,7 @@ impl Tally {
 		}
 	}
 
-	fn count(&mut self, graph: &Graph, component: &[u32], group: Id, groups: &Groups) {
+	fn count(&mut self, graph: &StateGraph, component: &[u32], group: Id, groups: &Groups) {
 		for &s in component {
 			let state = Some(Id::new(s));
 			for e in graph.out(s) {
@@ -252,7 +252,7 @@ struct Call {
 impl Tarjan {
 	/// Settle each component of `set`, whose states are all the ones in their group, along
 	/// edges inside it, adding what to split again to `work`.
-	fn run(&mut self, graph: &Graph, set: Vec<u32>, split: &mut Split<'_>, work: &mut Vec<Vec<u32>>) {
+	fn run(&mut self, graph: &StateGraph, set: Vec<u32>, split: &mut Split<'_>, work: &mut Vec<Vec<u32>>) {
 		let id = split.groups[set[0] as usize];
 		for &s in &set {
 			self.index[s as usize] = 0;
@@ -313,7 +313,7 @@ impl Tarjan {
 }
 
 impl Call {
-	fn new(graph: &Graph, state: u32) -> Self {
+	fn new(graph: &StateGraph, state: u32) -> Self {
 		Self {
 			state,
 			root: true,

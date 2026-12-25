@@ -16,17 +16,26 @@
 //! or empty. A fair component that breaks the property yields a lasso: a shortest stem into
 //! it and a cycle inside it that takes every class it must, the TLC way.
 //!
+//! Recoverability asks what some path can reach rather than what every fair one does, so it reads
+//! no fairness: [`Checker::properties`] records the same graph for any [`Machine`], and a search
+//! backward from the target's states finds the nearest state that cannot reach one.
+//!
 //! Everything past the recording is apart from the machine: `store` holds the graph's arrays,
 //! `graph` the graph, `fair` finds its fair components, `lasso` a counterexample among them,
-//! and `recall` the states it passes, to replay it.
+//! `recover` a state that cannot recover, and `recall` the states a counterexample passes, to
+//! replay it.
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fmt;
 use std::hash::Hash;
+use std::marker::PhantomData;
 
-use graph::Graph;
+use graph::StateGraph;
 use lasso::{Form, Levels};
 use recall::Recall;
+use recover::Reverse;
 use store::Index;
 
 use crate::audit::Promises;
@@ -72,11 +81,57 @@ impl<C> Fairness<C> {
 	}
 }
 
+/// The scope of a [`Property`] of every fair behavior, which [`Checker::live`] checks.
+#[derive(Clone, Copy, Debug)]
+pub struct Liveness;
+
+/// The scope of a [`Property`] of the state graph alone, which [`Checker::properties`] checks
+/// without a [`Fair`] machine.
+#[derive(Clone, Copy, Debug)]
+pub struct Graph;
+
+/// What a search for properties of one scope reads of the machine's fairness.
+pub(crate) trait Scope<M: Machine> {
+	type Class: Clone + fmt::Debug + Eq + Hash;
+
+	/// The class `event` offered in `state` is promised under, if any, and whether strongly.
+	fn promise(state: &M, event: &M::Event) -> Option<(Self::Class, bool)>;
+}
+
+impl<M: Fair> Scope<M> for Liveness {
+	type Class = M::Class;
+
+	#[inline]
+	fn promise(state: &M, event: &M::Event) -> Option<(M::Class, bool)> {
+		state.fairness(event).promise()
+	}
+}
+
+impl<M: Machine> Scope<M> for Graph {
+	type Class = Infallible;
+
+	#[inline]
+	fn promise(_: &M, _: &M::Event) -> Option<(Infallible, bool)> {
+		None
+	}
+}
+
 type Predicate<'a, M> = Box<dyn Fn(&M) -> bool + 'a>;
 type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + 'a>;
 
-/// A temporal property of every fair behavior, named in a [`Violation`] as a rule is. Its
-/// predicates may borrow for `'a`:
+/// A property of the machine's behaviors, named in a [`Violation`] as a rule is. Its scope `F`
+/// says what checks it.
+///
+/// [`eventually`](Property::eventually), [`settles`](Property::settles),
+/// [`leads_to`](Property::leads_to) and [`steps_settle`](Property::steps_settle) hold of every
+/// fair behavior, so they are [`Liveness`], for [`Checker::live`] on a [`Fair`] machine.
+///
+/// [`recoverable`](Property::recoverable), [`can_reach`](Property::can_reach) and their `within`
+/// forms ask only what some path can reach, so they need no fairness. Each is [`Graph`] or
+/// `Liveness`, as inferred from its use, for [`Checker::properties`] on any [`Machine`] or for
+/// `live` beside the others.
+///
+/// Its predicates may borrow for `'a`:
 ///
 /// ```
 /// # use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
@@ -108,9 +163,10 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + 'a>;
 /// let done = Property::settles("Done", |c: &Counter| last.contains(&c.0));
 /// klaw::checker(Counter(0)).live(&[done]).unwrap();
 /// ```
-pub struct Property<'a, M> {
+pub struct Property<'a, M, F = Liveness> {
 	pub(crate) name: &'static str,
 	kind: Kind<'a, M>,
+	scope: PhantomData<F>,
 }
 
 enum Kind<'a, M> {
@@ -118,41 +174,51 @@ enum Kind<'a, M> {
 	Settles(Predicate<'a, M>),
 	LeadsTo(Predicate<'a, M>, Predicate<'a, M>),
 	StepsSettle(StepPredicate<'a, M>),
+	/// From each state the first holds in, some path of at most `steps`, if bounded, reaches one
+	/// the second holds in.
+	Reaches {
+		from: Predicate<'a, M>,
+		target: Predicate<'a, M>,
+		steps: Option<usize>,
+	},
+}
+
+/// How to search a state graph for what breaks a property.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Query {
+	Lasso(Form),
+	/// A state that cannot reach the target, within this many steps if bounded.
+	Wedged(Option<usize>),
+}
+
+impl Query {
+	fn everywhere(self) -> bool {
+		matches!(self, Self::Lasso(form) if form.everywhere())
+	}
+}
+
+/// A shared [`Graph`] property, for [`Checker::live`].
+impl<'a, M> From<Property<'a, M, Graph>> for Property<'a, M> {
+	fn from(property: Property<'a, M, Graph>) -> Self {
+		Self::new(property.name, property.kind)
+	}
 }
 
 impl<'a, M> Property<'a, M> {
-	fn form(&self) -> Form {
-		match self.kind {
-			Kind::Eventually(_) => Form::Eventually,
-			Kind::Settles(_) => Form::Settles,
-			Kind::LeadsTo(..) => Form::LeadsTo,
-			Kind::StepsSettle(_) => Form::StepsSettle,
-		}
-	}
-
 	/// `<>P`: every behavior reaches a state `p` holds in.
 	pub fn eventually(name: &'static str, p: impl Fn(&M) -> bool + 'a) -> Self {
-		Self {
-			name,
-			kind: Kind::Eventually(Box::new(p)),
-		}
+		Self::new(name, Kind::Eventually(Box::new(p)))
 	}
 
 	/// `<>[]P`: every behavior reaches a point from which `p` holds in every state.
 	pub fn settles(name: &'static str, p: impl Fn(&M) -> bool + 'a) -> Self {
-		Self {
-			name,
-			kind: Kind::Settles(Box::new(p)),
-		}
+		Self::new(name, Kind::Settles(Box::new(p)))
 	}
 
 	/// `[](P => <>Q)`: every behavior through a state `p` holds in reaches one `q` holds in.
 	/// With `p` always true it says `q` keeps coming back (`[]<>Q`): no livelock away from it.
 	pub fn leads_to(name: &'static str, p: impl Fn(&M) -> bool + 'a, q: impl Fn(&M) -> bool + 'a) -> Self {
-		Self {
-			name,
-			kind: Kind::LeadsTo(Box::new(p), Box::new(q)),
-		}
+		Self::new(name, Kind::LeadsTo(Box::new(p), Box::new(q)))
 	}
 
 	/// `<>[][A]_vars`: every behavior reaches a point after which `a` holds on every step from
@@ -162,9 +228,77 @@ impl<'a, M> Property<'a, M> {
 	/// emits, as in TLA+, where outputs are part of the state. A machine whose outputs must
 	/// settle too records what it emits in its state.
 	pub fn steps_settle(name: &'static str, a: impl Fn(&M, &M) -> bool + 'a) -> Self {
+		Self::new(name, Kind::StepsSettle(Box::new(a)))
+	}
+}
+
+impl<'a, M, F> Property<'a, M, F> {
+	fn new(name: &'static str, kind: Kind<'a, M>) -> Self {
 		Self {
 			name,
-			kind: Kind::StepsSettle(Box::new(a)),
+			kind,
+			scope: PhantomData,
+		}
+	}
+
+	/// `AG EF P`: from every reachable state, some path reaches a state `target` holds in, so
+	/// nothing the machine does leaves it wedged.
+	///
+	/// It promises that a way back remains, not that any behavior takes it, as
+	/// [`leads_to`](Property::leads_to) does under fairness. The counterexample is a shortest
+	/// trace to a state with no way to the target.
+	pub fn recoverable(name: &'static str, target: impl Fn(&M) -> bool + 'a) -> Self {
+		Self::can_reach(name, |_| true, target)
+	}
+
+	/// `AG(P => EF Q)`: from every reachable state `from` holds in, some path reaches a state
+	/// `target` holds in, as [`recoverable`](Property::recoverable) says of every state.
+	pub fn can_reach(name: &'static str, from: impl Fn(&M) -> bool + 'a, target: impl Fn(&M) -> bool + 'a) -> Self {
+		Self::reaches(name, None, from, target)
+	}
+
+	/// [`recoverable`](Property::recoverable) in at most `steps` steps from every state. With
+	/// zero, `target` holds in every state.
+	///
+	/// A step back into the same state is a stutter, which no shortest path takes.
+	pub fn recoverable_within(name: &'static str, steps: usize, target: impl Fn(&M) -> bool + 'a) -> Self {
+		Self::can_reach_within(name, steps, |_| true, target)
+	}
+
+	/// [`can_reach`](Property::can_reach) in at most `steps` steps from every state `from` holds
+	/// in, counted as [`recoverable_within`](Property::recoverable_within) does.
+	pub fn can_reach_within(
+		name: &'static str,
+		steps: usize,
+		from: impl Fn(&M) -> bool + 'a,
+		target: impl Fn(&M) -> bool + 'a,
+	) -> Self {
+		Self::reaches(name, Some(steps), from, target)
+	}
+
+	fn reaches(
+		name: &'static str,
+		steps: Option<usize>,
+		from: impl Fn(&M) -> bool + 'a,
+		target: impl Fn(&M) -> bool + 'a,
+	) -> Self {
+		Self::new(
+			name,
+			Kind::Reaches {
+				from: Box::new(from),
+				target: Box::new(target),
+				steps,
+			},
+		)
+	}
+
+	fn query(&self) -> Query {
+		match self.kind {
+			Kind::Eventually(_) => Query::Lasso(Form::Eventually),
+			Kind::Settles(_) => Query::Lasso(Form::Settles),
+			Kind::LeadsTo(..) => Query::Lasso(Form::LeadsTo),
+			Kind::StepsSettle(_) => Query::Lasso(Form::StepsSettle),
+			Kind::Reaches { steps, .. } => Query::Wedged(steps),
 		}
 	}
 
@@ -172,7 +306,9 @@ impl<'a, M> Property<'a, M> {
 	pub(crate) fn mark(&self, state: &M) -> u32 {
 		match &self.kind {
 			Kind::Eventually(p) | Kind::Settles(p) => u32::from(p(state)),
-			Kind::LeadsTo(p, q) => u32::from(p(state)) | u32::from(q(state)) << 1,
+			Kind::LeadsTo(p, q) | Kind::Reaches { from: p, target: q, .. } => {
+				u32::from(p(state)) | u32::from(q(state)) << 1
+			}
 			Kind::StepsSettle(_) => 0,
 		}
 	}
@@ -181,7 +317,7 @@ impl<'a, M> Property<'a, M> {
 	pub(crate) fn holds(&self, state: &M, next: &M) -> Option<bool> {
 		match &self.kind {
 			Kind::StepsSettle(a) => Some(a(state, next)),
-			Kind::Eventually(_) | Kind::Settles(_) | Kind::LeadsTo(..) => None,
+			Kind::Eventually(_) | Kind::Settles(_) | Kind::LeadsTo(..) | Kind::Reaches { .. } => None,
 		}
 	}
 }
@@ -190,6 +326,10 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property over every behavior the machine's fairness allows, and stop
 	/// at the first broken one with a lasso: a shortest stem and a cycle it repeats forever.
+	///
+	/// [`recoverable`](Property::recoverable) and the other properties that need no fairness mix
+	/// in, checked over the same graph, and break with a trace, as in
+	/// [`properties`](Checker::properties).
 	///
 	/// A pass also requires every [`cover`](Checker::cover) goal. Its [`Report`] keeps each
 	/// state's way in, so replaying a witness searches nothing.
@@ -282,6 +422,133 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 			!properties.is_empty(),
 			"`live` was given no properties: use `check` to check the rules alone"
 		);
+		self.temporal(properties)
+	}
+}
+
+impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
+	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
+	/// then check each property of the state graph, such as that every state
+	/// [can recover](Property::recoverable), and stop at the first broken one with a shortest
+	/// trace to a state that breaks it.
+	///
+	/// The machine need not be [`Fair`]; one that is checks these in [`live`](Checker::live)
+	/// beside its other properties, in one search. As there, a pass requires every
+	/// [`cover`](Checker::cover) goal, a step costs 4 bytes, and a broken property under
+	/// [`fingerprint`](Checker::fingerprint) takes a second search to replay. Searching backward
+	/// for a target takes 4 bytes a step and about 13 a state more once the search is done.
+	///
+	/// ```
+	/// use klaw::{Disabled, Machine, Property, Step};
+	///
+	/// /// A client that may retry a failed connection, but only so many times.
+	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// struct Client {
+	///     connected: bool,
+	///     retries: u8,
+	/// }
+	///
+	/// #[derive(Clone, Debug)]
+	/// enum Event {
+	///     Connect,
+	///     Fail,
+	/// }
+	///
+	/// impl Machine for Client {
+	///     type Event = Event;
+	///
+	///     fn events(&self, out: &mut Vec<Event>) {
+	///         out.extend([Event::Connect, Event::Fail]);
+	///     }
+	///
+	///     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	///         match event {
+	///             Event::Connect if !self.connected && self.retries > 0 => {
+	///                 let next = cx.mutate();
+	///                 next.connected = true;
+	///                 next.retries -= 1;
+	///             }
+	///             Event::Fail if self.connected => cx.mutate().connected = false,
+	///             _ => return Err(Disabled),
+	///         }
+	///         Ok(())
+	///     }
+	///
+	///     fn quiet(&self) -> Result<(), &'static str> {
+	///         Ok(())
+	///     }
+	/// }
+	///
+	/// let client = || klaw::checker(Client { connected: false, retries: 2 });
+	/// let retries = Property::can_reach("Retries", |c: &Client| c.retries > 0, |c| c.connected);
+	/// client().properties(&[retries]).unwrap();
+	///
+	/// // Out of retries, a second failure is for good.
+	/// let recovers = Property::recoverable("Recovers", |c: &Client| c.connected);
+	/// let violation = client().properties(&[recovers]).unwrap_err().into_violation().unwrap();
+	/// assert_eq!(violation.rule, "Recovers");
+	/// assert!(!violation.is_lasso());
+	/// assert_eq!(violation.trace().events.len(), 4);
+	/// ```
+	///
+	/// A property of fair behaviors needs [`live`](Checker::live):
+	///
+	/// ```compile_fail,E0308
+	/// # use klaw::{Disabled, Machine, Property, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct Idle;
+	/// # impl Machine for Idle {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	/// #         Err(Disabled)
+	/// #     }
+	/// # }
+	/// let _ = klaw::checker(Idle).properties(&[Property::eventually("Idle", |_: &Idle| true)]);
+	/// ```
+	///
+	/// and like `live` it runs on one thread, matching by no [`canonical`](Checker::canonical) key:
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Disabled, Machine, Property, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct Idle;
+	/// # impl Machine for Idle {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	/// #         Err(Disabled)
+	/// #     }
+	/// # }
+	/// let _ = klaw::checker(Idle).parallel().properties(&[Property::recoverable("Idle", |_: &Idle| true)]);
+	/// ```
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Disabled, Machine, Property, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct Idle;
+	/// # impl Machine for Idle {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	/// #         Err(Disabled)
+	/// #     }
+	/// # }
+	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).properties(&[Property::recoverable("Idle", |_: &Idle| true)]);
+	/// ```
+	///
+	/// # Panics
+	///
+	/// If `properties` is empty, and otherwise as [`live`](Checker::live) does, fairness aside.
+	pub fn properties(self, properties: &[Property<'_, M, Graph>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
+		assert!(
+			!properties.is_empty(),
+			"`properties` was given no properties: use `check` to check the rules alone"
+		);
+		self.temporal(properties)
+	}
+
+	fn temporal<F: Scope<M>>(self, properties: &[Property<'_, M, F>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
 		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
 		let goals = &self.goals.0;
 		// Each goal's first hit, and the events to it.
@@ -294,7 +561,8 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 			}
 			false
 		};
-		let (stats, nodes) = matching!(self.fingerprint, K => live::<M, C, K>(self.run(Check), properties, observe))?;
+		let (stats, nodes) =
+			matching!(self.fingerprint, K => search::<M, F, C, K>(self.run(Check), properties, observe))?;
 		let names = self.goals.names();
 		let depths = hits.iter().map(|hit| hit.as_ref().map(|(depth, _)| *depth));
 		require(stats, names.iter().copied().zip(depths)).map_err(Error::Uncovered)?;
@@ -306,12 +574,12 @@ impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	}
 }
 
-fn live<M: Fair, C: LiveCanonical<M>, K: Recall<C::Key>>(
+fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
-	properties: &[Property<'_, M>],
+	properties: &[Property<'_, M, F>],
 	observe: impl FnMut(&Offer<'_, M>, usize, u32) -> bool,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
-	let mut recorder = Recorder::<M, C::Key, K>::new(properties);
+	let mut recorder = Recorder::<M, F, C::Key, K>::new(properties);
 	let mut nodes = Vec::new();
 	let done = run.search(observe, &mut recorder, &mut nodes);
 	let stats = run.verdict(&nodes, done)?;
@@ -325,37 +593,48 @@ fn live<M: Fair, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	graph.end();
 	// The analysis reads the graph alone, so free the tables before it allocates.
 	let states = K::keep(index);
-	let levels = Levels::new(nodes.iter().map(|node| node.parent));
+	let levels = LazyCell::new(|| Levels::new(nodes.iter().map(|node| node.parent)));
+	let reverse = LazyCell::new(|| Reverse::new(&graph));
 	let shared = properties
 		.iter()
-		.any(|property| property.form().everywhere())
+		.any(|property| property.query().everywhere())
 		.then(|| lasso::everywhere(&graph));
 	for (i, property) in properties.iter().enumerate() {
-		let search = lasso::Search {
-			graph: &graph,
-			property: i,
-			form: property.form(),
-			levels: &levels,
+		let query = property.query();
+		let broken = match query {
+			Query::Lasso(form) => lasso::Search {
+				graph: &graph,
+				property: i,
+				form,
+				levels: &levels,
+			}
+			.run(shared.as_ref()),
+			Query::Wedged(steps) => recover::wedged(&graph, i, steps, || &reverse).map(|start| lasso::Path {
+				start,
+				stem: Vec::new(),
+				cycle: None,
+			}),
 		};
-		if let Some(lasso) = search.run(shared.as_ref()) {
+		if let Some(path) = broken {
 			let hops = |edges: Vec<usize>| -> Vec<Hop> {
 				edges
 					.into_iter()
 					.map(|e| Hop {
 						to: graph.to(e),
 						class: graph.class(e),
-						holds: (property.form() == Form::StepsSettle).then(|| graph.holds(i, e)),
+						holds: (query == Query::Lasso(Form::StepsSettle)).then(|| graph.holds(i, e)),
 					})
 					.collect()
 			};
 			let replay = Replay {
-				start: lasso.start,
-				stem: hops(lasso.stem),
-				cycle: hops(lasso.cycle),
+				start: path.start,
+				stem: hops(path.stem),
+				cycle: path.cycle.map(hops),
 			};
 			// Free the graph too before recalling the states may search again.
+			drop((reverse, shared, levels));
 			let strong = std::mem::take(&mut graph.strong);
-			drop((graph, shared, levels));
+			drop(graph);
 			let states = K::recall(states, run.init, run.bounds, run.canonical, replay.states());
 			let engine = Engine::detect();
 			let violation = replay.run(
@@ -375,15 +654,15 @@ fn live<M: Fair, C: LiveCanonical<M>, K: Recall<C::Key>>(
 }
 
 /// What a liveness search records of each state visited and step taken.
-struct Recorder<'p, M: Fair, Q, K: Recall<Q>> {
-	properties: &'p [Property<'p, M>],
+struct Recorder<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> {
+	properties: &'p [Property<'p, M, F>],
 	/// Each visited state's index, by its key.
 	index: Index<K::Key, K::Tag>,
-	graph: Graph,
-	classes: Classes<M::Class>,
+	graph: StateGraph,
+	classes: Classes<F::Class>,
 }
 
-/// Each class's index into `Graph::strong`.
+/// Each class's index into `StateGraph::strong`.
 struct Classes<C> {
 	index: HashMap<C, usize>,
 	/// The first classes by index, which comparing finds sooner than hashing. Most machines
@@ -409,12 +688,12 @@ impl<C: fmt::Debug + Eq + Hash> Classes<C> {
 	}
 }
 
-impl<'p, M: Fair, Q, K: Recall<Q>> Recorder<'p, M, Q, K> {
-	fn new(properties: &'p [Property<'p, M>]) -> Self {
+impl<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> Recorder<'p, M, F, Q, K> {
+	fn new(properties: &'p [Property<'p, M, F>]) -> Self {
 		Self {
 			properties,
 			index: Index::new(),
-			graph: Graph::new(properties.len()),
+			graph: StateGraph::new(properties.len()),
 			classes: Classes {
 				index: HashMap::new(),
 				few: Vec::new(),
@@ -423,7 +702,7 @@ impl<'p, M: Fair, Q, K: Recall<Q>> Recorder<'p, M, Q, K> {
 	}
 
 	/// The index of `class`, added on first sight, which must keep its strength.
-	fn class(&mut self, class: M::Class, strong: bool) -> usize {
+	fn class(&mut self, class: F::Class, strong: bool) -> usize {
 		if let Some(index) = self.classes.known(&class, strong, &self.graph.strong) {
 			return index;
 		}
@@ -437,7 +716,7 @@ impl<'p, M: Fair, Q, K: Recall<Q>> Recorder<'p, M, Q, K> {
 	}
 }
 
-impl<M: Fair, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, M, Q, K> {
+impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, M, F, Q, K> {
 	type Id = u32;
 
 	fn visit(&mut self, key: &Q, probe: K::Probe, index: u32) -> Result<u32, u32> {
@@ -466,10 +745,7 @@ impl<M: Fair, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, M, Q, K> {
 		if to as usize + 1 == self.graph.begun() && next == state {
 			return;
 		}
-		let class = state
-			.fairness(event)
-			.promise()
-			.map(|(class, strong)| self.class(class, strong));
+		let class = F::promise(state, event).map(|(class, strong)| self.class(class, strong));
 		self.graph.edge(to, class);
 		for (property, steps) in self.properties.iter().zip(&mut self.graph.steps) {
 			if let Some(holds) = property.holds(state, next) {
@@ -487,12 +763,13 @@ struct Hop {
 	holds: Option<bool>,
 }
 
-/// A lasso, apart from the graph.
+/// A counterexample, apart from the graph.
 struct Replay {
 	/// The state the stem leaves the search's tree at.
 	start: u32,
 	stem: Vec<Hop>,
-	cycle: Vec<Hop>,
+	/// `None` for a trace, which the stem ends.
+	cycle: Option<Vec<Hop>>,
 }
 
 impl Replay {
@@ -500,20 +777,20 @@ impl Replay {
 	fn states(&self) -> impl Iterator<Item = u32> {
 		[self.start]
 			.into_iter()
-			.chain(self.stem.iter().chain(&self.cycle).map(|hop| hop.to))
+			.chain(self.stem.iter().chain(self.cycle.iter().flatten()).map(|hop| hop.to))
 	}
 
 	/// Replay from `init`, finding each hop's event by stepping into another state that `is` its
 	/// own, with its class and step predicate, so the violation holds the events alone and
 	/// replays without the graph. `known` numbers a class the search saw, given whether it is
 	/// strong.
-	fn run<M: Fair>(
+	fn run<M: Machine, F: Scope<M>>(
 		self,
 		init: &M,
 		nodes: &[Node],
 		is: impl Fn(&M, u32) -> bool,
-		known: impl Fn(&M::Class, bool) -> Option<usize>,
-		property: &Property<'_, M>,
+		known: impl Fn(&F::Class, bool) -> Option<usize>,
+		property: &Property<'_, M, F>,
 	) -> Violation<Trace<M>> {
 		let (mut events, mut state) = path(init, nodes, self.start);
 		assert!(
@@ -533,7 +810,7 @@ impl Replay {
 				if *next == *state || !is(next, hop.to) {
 					continue;
 				}
-				let class = state.fairness(&event).promise().map(|(class, strong)| {
+				let class = F::promise(state, &event).map(|(class, strong)| {
 					known(&class, strong).unwrap_or_else(|| {
 						panic!(
 							"a replayed step by {event:?} takes class {class:?}, which the search never saw: `fairness` is not deterministic"
@@ -550,20 +827,23 @@ impl Replay {
 			);
 		};
 		events.extend(self.stem.into_iter().map(|to| hop(&mut state, to)));
-		let entry = state.clone();
-		let cycle = self.cycle.into_iter().map(|to| hop(&mut state, to)).collect();
-		Violation {
-			rule: property.name,
-			path: Counterexample::Lasso {
-				stem: Trace {
-					init: init.clone(),
-					events,
-				},
+		let stem = Trace {
+			init: init.clone(),
+			events,
+		};
+		let path = match self.cycle {
+			None => Counterexample::Trace(stem),
+			Some(cycle) => Counterexample::Lasso {
+				stem,
 				cycle: Trace {
-					init: entry,
-					events: cycle,
+					init: state.clone(),
+					events: cycle.into_iter().map(|to| hop(&mut state, to)).collect(),
 				},
 			},
+		};
+		Violation {
+			rule: property.name,
+			path,
 		}
 	}
 }
@@ -572,6 +852,7 @@ mod fair;
 mod graph;
 mod lasso;
 mod recall;
+mod recover;
 mod store;
 
 #[cfg(test)]

@@ -31,7 +31,3 @@ Implementation:
 3. **Docs**: Document `once`, `historically`, and `since` in `src/lib.rs` and update `skills/klaw/SKILL.md` (pointing the "avoid ghost witness booleans" note to these operators).
 
 Public API: additive (`Property::once`, `Property::historically`, `Property::since`). Wire: none.
-
-## Required
-
-- [Add Fair-free graph properties and branching-time recoverability](/quest/m2/graph-properties/recoverability.md) - introduces `Property<'a, M, Graph>` and `Checker::properties`

@@ -1,4 +1,5 @@
 mod quotient;
+mod recover;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -739,7 +740,7 @@ fn splits_into_the_fair_components() {
 					.collect()
 			})
 			.collect();
-		let mut graph = Graph::new(0);
+		let mut graph = StateGraph::new(0);
 		graph.strong.clone_from(&strong);
 		for out in &edges {
 			graph.state();

@@ -18,7 +18,7 @@ pub(super) fn admit(index: usize) {
 
 /// States by index, in visiting order, and their steps to other states, in event order. A
 /// step leads back to its own state where a quotient merges the two it is between.
-pub(super) struct Graph {
+pub(super) struct StateGraph {
 	/// Each state's first edge, then the end of the last state's.
 	offsets: Offsets,
 	/// The state each edge leads to.
@@ -33,7 +33,7 @@ pub(super) struct Graph {
 	pub(super) steps: Vec<Packed>,
 }
 
-impl Graph {
+impl StateGraph {
 	pub(super) fn new(properties: usize) -> Self {
 		Self {
 			offsets: Offsets::new(),

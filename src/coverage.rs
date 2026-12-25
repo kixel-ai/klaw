@@ -139,7 +139,8 @@ impl<M: Machine> Report<'_, M> {
 	/// One shortest witness per goal, in registration order.
 	///
 	/// After [`check`](Checker::check), the first call searches again on one thread, up to the
-	/// deepest witness. After [`live`](Checker::live), it only replays each witness's events.
+	/// deepest witness. After [`live`](Checker::live) or
+	/// [`properties`](Checker::properties), it only replays each witness's events.
 	///
 	/// # Panics
 	///
@@ -295,8 +296,8 @@ pub(crate) fn require(
 }
 
 impl<'a, M: Machine + 'a, C> Checker<'a, M, Full, C> {
-	/// Require a state `pred` holds in, on a [`check`](Checker::check) or
-	/// [`live`](Checker::live) run. A broken rule or exceeded bound takes precedence over a
+	/// Require a state `pred` holds in, on a [`check`](Checker::check),
+	/// [`live`](Checker::live), or [`properties`](Checker::properties) run. A broken rule or exceeded bound takes precedence over a
 	/// missing goal.
 	///
 	/// Goals must be deterministic and answer alike for states sharing a

@@ -32,8 +32,8 @@ Work in order of production impact:
 - Treat `Error::Exceeded` as inconclusive (`levels` and `stats.refused` show what grows the graph). `Machine::events` may skip only events `step` always refuses.
 - Avoid storing ghost witness booleans in `Machine` state — they multiply reachable states. `.cover_step(name, |before, event, after| ...)` asks whether a step happened, and `.cover_quiet(name, pred)` whether a terminal state is reached.
 - States are matched exactly, by `Eq`. Where a large model runs out of memory, `.fingerprint()` keeps 128-bit hashes instead: it needs `Hash` to cover every field `Eq` compares, and assumes no collisions (`~n² / 2¹²⁹`).
-- `.canonical(|s| key)` collapses interchangeable parts (workers, peers, streams): every state sharing `key` must agree on invariants, `quiet`, goals, and renamed enabled transitions (`.audit()` checks concrete states; `max_states` counts keys, so a key covering infinitely many needs `max_depth` or `.audit_limit(n)`). Not offered under `.live()`, since symmetry may rename fairness classes.
-- `.quotient(|s| key)` drops what no behavior reads (time past the last deadline, finished tasks) without a manual `Eq`/`Hash`, which would hide it from `.audit()`. It works under `.live()` too: states sharing `key` must agree on rules, goals, properties, and each non-stuttering step's target key, fairness class, and `cover_step` and `steps_settle` answers.
+- `.canonical(|s| key)` collapses interchangeable parts (workers, peers, streams): every state sharing `key` must agree on invariants, `quiet`, goals, and renamed enabled transitions (`.audit()` checks concrete states; `max_states` counts keys, so a key covering infinitely many needs `max_depth` or `.audit_limit(n)`). Not offered under `.live()`, since symmetry may rename fairness classes, nor under `.properties()`.
+- `.quotient(|s| key)` drops what no behavior reads (time past the last deadline, finished tasks) without a manual `Eq`/`Hash`, which would hide it from `.audit()`. It works under `.live()` and `.properties()` too: states sharing `key` must agree on rules, goals, properties, and each non-stuttering step's target key, fairness class, and `cover_step` and `steps_settle` answers.
 
 ## Bounded histories (`history`)
 
@@ -51,10 +51,11 @@ Work in order of production impact:
 
 ## Soundness, differential checks & liveness
 
-- **Pure & deterministic**: no clocks, sleeps, OS RNG, threads, or I/O in `step`/`events`/`replay`; inject time/randomness as events; iterate `BTreeMap`/`Vec`, never `HashMap`/`HashSet`. `.audit()` checks repeated calls (fairness and property predicates too under `.live()`), refusal purity, fingerprints, and canonical keys (comparing `Debug` output for events and emitted outputs, which must be stable), but cannot prove purity.
+- **Pure & deterministic**: no clocks, sleeps, OS RNG, threads, or I/O in `step`/`events`/`replay`; inject time/randomness as events; iterate `BTreeMap`/`Vec`, never `HashMap`/`HashSet`. `.audit()` checks repeated calls (property predicates too under `.live()` and `.properties()`, and fairness under `.live()`), refusal purity, fingerprints, and canonical keys (comparing `Debug` output for events and emitted outputs, which must be stable), but cannot prove purity.
 - **`Eq`/`Hash` completeness**: `Eq` must cover every field read by steps or rules, and under `.fingerprint()` `Hash` too; prefer derives (nothing catches a field both skip).
 - **Small finite domains**: 2–3 peers/ids/messages, capped arrivals/retries, saturating counters; use `max_states`/`max_depth` only as a backstop.
 - **Differential checking**: wrap both implementations in one `Machine`/`History` and record divergences (including accept/refuse mismatches) in state rather than returning `Disabled`.
+- **Recoverability**: run `.properties(&[Property::recoverable("name", |s| ...)])` on any `Machine`, no `Fair` needed, to prove some path back to a good state remains from every reachable state (`can_reach` from the states a predicate picks, `recoverable_within` and `can_reach_within` in at most `k` steps), returning a shortest trace to the first wedged state. It says recovery stays possible, not that it happens; use `leads_to` for that. `.live(&[...])` takes these too, in one search.
 - **Liveness**: implement `Fair::fairness` returning `Fairness::{Unfair, Weak(class), Strong(class)}` (weak = taken if enabled continuously, strong = if enabled infinitely often; a class keeps one strength) and run `.live(&[Property::eventually("name", |s| ...)])` (also `settles`, `leads_to`, `steps_settle`), returning a stem+cycle lasso on violation. Justify every fairness class from the real environment and verify dropping a needed class breaks the property.
 
 ## Report

@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 use crate::coverage::Offer;
+use crate::liveness::Scope;
 use crate::panic::{blame, context};
 
 /// Run `f`, the model's `what`, naming the events to here, and `event` if stepping, if it panics.
@@ -33,7 +34,7 @@ pub(crate) struct Observed {
 	holds: Vec<Option<bool>>,
 }
 
-/// What [`Checker::live`] asks of a model beyond what every search does.
+/// What [`Checker::live`] or [`Checker::properties`] asks of a model beyond what every search does.
 pub(crate) trait Temporal<M: Machine> {
 	/// Audit `state`, which keeps the invariant, reached by the events `here` names, returning
 	/// what each property marks it.
@@ -53,14 +54,14 @@ pub(crate) trait Temporal<M: Machine> {
 }
 
 /// The fairness and properties a liveness search reads.
-pub(crate) struct Promises<'p, M: Fair> {
-	properties: &'p [Property<'p, M>],
+pub(crate) struct Promises<'p, M: Machine, F: Scope<M>> {
+	properties: &'p [Property<'p, M, F>],
 	/// Each class's number, whether it is strongly fair, and the step that first said so.
-	classes: HashMap<M::Class, (usize, bool, String)>,
+	classes: HashMap<F::Class, (usize, bool, String)>,
 }
 
-impl<'p, M: Fair> Promises<'p, M> {
-	pub(crate) fn new(properties: &'p [Property<'p, M>]) -> Self {
+impl<'p, M: Machine, F: Scope<M>> Promises<'p, M, F> {
+	pub(crate) fn new(properties: &'p [Property<'p, M, F>]) -> Self {
 		Self {
 			properties,
 			classes: HashMap::new(),
@@ -68,9 +69,9 @@ impl<'p, M: Fair> Promises<'p, M> {
 	}
 }
 
-impl<M: Fair> Temporal<M> for Promises<'_, M> {
+impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
 	fn state(&self, state: &M, here: &dyn Fn() -> String) -> Vec<u32> {
-		let mark = |property: &Property<'_, M>| {
+		let mark = |property: &Property<'_, M, F>| {
 			let what = format!("property {:?}", property.name);
 			let mark = || guard(&what, here, None, || property.mark(state));
 			let first = mark();
@@ -92,10 +93,10 @@ impl<M: Fair> Temporal<M> for Promises<'_, M> {
 		if guard("`invariant`", there, None, || next.invariant()).is_err() {
 			return None;
 		}
-		let fairness = || guard("`fairness`", here, Some(event), || state.fairness(event));
+		let fairness = || guard("`fairness`", here, Some(event), || F::promise(state, event));
 		let first = fairness();
 		assert_eq!(first, fairness(), "fairness for {event:?} after {}", here());
-		let class = first.promise().map(|(class, strong)| {
+		let class = first.map(|(class, strong)| {
 			let name = format!("{class:?}");
 			let number = self.classes.len();
 			let (number, prior, at) = self.classes.entry(class).or_insert_with(|| (number, strong, there()));
@@ -106,7 +107,7 @@ impl<M: Fair> Temporal<M> for Promises<'_, M> {
 			);
 			(*number, name)
 		});
-		let holds = |property: &Property<'_, M>| {
+		let holds = |property: &Property<'_, M, F>| {
 			let what = format!("property {:?}", property.name);
 			let holds = || guard(&what, here, Some(event), || property.holds(state, next));
 			let first = holds();
