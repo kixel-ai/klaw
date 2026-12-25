@@ -32,7 +32,8 @@
 //! [`max_depth`](Checker::max_depth) stop a search that outgrows what it was meant to cover
 //! with a trace into the excess and the states admitted at each depth, rather than letting it exhaust memory.
 //! [`parallel`](Checker::parallel) and [`threads`](Checker::threads) run `check` and `find` on
-//! several threads for the same verdict and trace, given a `Send + Sync` machine.
+//! several threads for the same verdict and trace, given a `Send + Sync` machine, and
+//! [`Histories::threads`] runs a history `check` on several where each replay takes milliseconds.
 //! [`canonical`](Checker::canonical) matches states by a key, visiting one state of each set
 //! sharing it, so a machine with interchangeable parts checks one arrangement of each.
 //!

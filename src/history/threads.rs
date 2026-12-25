@@ -1,0 +1,259 @@
+//! Extending a level's histories on several threads ahead of the [search](super::search), which
+//! alone decides what they mean.
+
+use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+
+use super::{Broken, search, write_path};
+use super::{Error, Evaluator, Extended, Histories, History, Level, Outcome, Scratch, Verdict, distinct, offered};
+use crate::Stats;
+
+/// The histories a level needs for each further thread.
+const SPREAD: usize = 4;
+
+/// A bounded history check on several threads, configured by [`Histories::threads`] or
+/// [`Histories::parallel`].
+#[must_use = "a history search runs only when checked"]
+pub struct Threaded<H> {
+	pub(super) search: Histories<H>,
+	pub(super) threads: NonZeroUsize,
+	/// The histories a level needs for each further thread.
+	pub(super) spread: usize,
+}
+
+impl<H: History> Histories<H> {
+	/// [Check](Threaded::check) on as many threads as the host runs at once
+	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
+	/// unknown), as [`threads`](Histories::threads) does.
+	///
+	/// Inside `cargo test`, those threads compete with the other tests it runs at once, so they
+	/// may slow those by as much as they speed up this check.
+	pub fn parallel(self) -> Threaded<H> {
+		self.threads(thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
+	}
+
+	/// [Check](Threaded::check) on up to `n` threads, for the result one thread returns.
+	///
+	/// This pays off where a replay takes milliseconds: a MoQ check replaying for 6 ms at a time
+	/// ran six times as fast on eight threads for the same CPU. Replays of a few microseconds
+	/// can lose, as threads contend for the allocator: some took twice the CPU to finish no
+	/// sooner on two threads. See
+	/// [the measurements](https://github.com/kixel-ai/klaw/blob/main/bench/history-baseline/README.md#on-several-threads).
+	///
+	/// Each level's histories are extended on up to `n` threads, one for every few histories,
+	/// before the next level's. So the check needs a `Sync` model and `Send + Sync` events, while
+	/// an observation stays on the thread that replayed it. Replays must not rely on the
+	/// caller's thread-local state, such as an entered async runtime. The threads get Rust's
+	/// default stack size, which `RUST_MIN_STACK` raises.
+	///
+	/// ```
+	/// use klaw::{Disabled, History, ReplayCx};
+	///
+	/// /// A counter of at most two.
+	/// struct Counter;
+	///
+	/// impl History for Counter {
+	///     type Event = i32;
+	///     type Observation = i32;
+	///
+	///     fn events(&self, _: &[i32], _: &i32, out: &mut Vec<i32>) {
+	///         out.extend([1, -1]);
+	///     }
+	///
+	///     fn replay(&self, history: &[i32], _: &mut ReplayCx) -> Result<i32, Disabled> {
+	///         Ok(history.iter().sum())
+	///     }
+	///
+	///     fn invariant(&self, count: &i32) -> Result<(), &'static str> {
+	///         if *count > 2 { Err("AtMostTwo") } else { Ok(()) }
+	///     }
+	/// }
+	///
+	/// let threads = std::num::NonZeroUsize::new(4).unwrap();
+	/// let passed = klaw::history(Counter).up_to(2).threads(threads).check();
+	/// assert_eq!(passed, klaw::history(Counter).up_to(2).check());
+	/// let broken = klaw::history(Counter).up_to(5).audit().parallel().check();
+	/// assert_eq!(broken.unwrap_err().into_broken().unwrap().events, [1, 1, 1]);
+	/// ```
+	///
+	/// [`find`](Histories::find) and [`cover`](Histories::cover) run on one thread only, so they
+	/// are not offered here:
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Disabled, History, ReplayCx};
+	/// # struct Idle;
+	/// # impl History for Idle {
+	/// #     type Event = ();
+	/// #     type Observation = ();
+	/// #     fn events(&self, _: &[()], _: &(), _: &mut Vec<()>) {}
+	/// #     fn replay(&self, _: &[()], _: &mut ReplayCx) -> Result<(), Disabled> {
+	/// #         Ok(())
+	/// #     }
+	/// # }
+	/// let _ = klaw::history(Idle).up_to(1).parallel().find(|_, _, _| true);
+	/// ```
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Disabled, History, ReplayCx};
+	/// # struct Idle;
+	/// # impl History for Idle {
+	/// #     type Event = ();
+	/// #     type Observation = ();
+	/// #     fn events(&self, _: &[()], _: &(), _: &mut Vec<()>) {}
+	/// #     fn replay(&self, _: &[()], _: &mut ReplayCx) -> Result<(), Disabled> {
+	/// #         Ok(())
+	/// #     }
+	/// # }
+	/// let _ = klaw::history(Idle).up_to(1).parallel().cover("idle", |_, _, _| true);
+	/// ```
+	pub fn threads(self, n: NonZeroUsize) -> Threaded<H> {
+		Threaded {
+			search: self,
+			threads: n,
+			spread: SPREAD,
+		}
+	}
+}
+
+impl<H> Threaded<H>
+where
+	H: History + Sync,
+	H::Event: Send + Sync,
+{
+	/// As [`Histories::check`] on one thread: the same [`Stats`] where every rule holds, and
+	/// otherwise the same [`Error`], whichever thread finishes first.
+	///
+	/// A pass replays exactly what one thread does. A failing check may also replay histories
+	/// past the broken rule, up to the rest of its level.
+	///
+	/// # Panics
+	///
+	/// As [`Histories::check`], for the history one thread would panic at. A panic from a history
+	/// one thread would not evaluate changes nothing, though its message is still printed.
+	pub fn check(self) -> Result<Stats, Error<H::Event>> {
+		// Only `cover` and `find` ask goals, so there is none, but the type must be `Sync`.
+		type Goal<H> = fn(&H, &<H as History>::Observation, bool) -> bool;
+		let evaluator: Evaluator<'_, H, Goal<H>> = Evaluator {
+			model: &self.search.model,
+			audit: self.search.audit,
+			rules: true,
+			goals: &[],
+		};
+		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.threads, self.spread);
+		match search(&evaluator, self.search.depth.0, ahead) {
+			Outcome::Complete(stats, _) => Ok(stats),
+			Outcome::Broken(rule, events) => Err(Error::Broken(Broken { rule, events })),
+			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
+			Outcome::Found(_) => unreachable!("rules are checked"),
+		}
+	}
+}
+
+/// Extend `level`'s first parents, in order, on up to `threads` threads, one for each `spread` of
+/// them: all of them unless one breaks a rule or panics, and none where one thread is enough.
+fn spread<H, G>(
+	evaluator: &Evaluator<'_, H, G>,
+	level: &Level<'_, H::Event>,
+	threads: NonZeroUsize,
+	spread: usize,
+) -> Vec<Extended<H::Event>>
+where
+	H: History + Sync,
+	H::Event: Send + Sync,
+	G: Fn(&H, &H::Observation, bool) -> bool + Sync,
+{
+	let parents = level.parents.len();
+	let workers = (parents / spread).clamp(1, threads.get());
+	if workers == 1 {
+		return Vec::new();
+	}
+	// Small claims balance the threads at the level's end.
+	let grain = (parents / (workers * 16)).clamp(1, 64);
+	let cursor = AtomicUsize::new(0);
+	// Once a rule breaks or a history panics, every parent still unclaimed comes later, where the
+	// search needs little or nothing, so it is left to the search.
+	let stop = AtomicBool::new(false);
+	let work = || {
+		let mut runs = Vec::new();
+		let mut path = Vec::new();
+		let mut scratch = Scratch::default();
+		while !stop.load(Ordering::Relaxed) {
+			let first = cursor.fetch_add(grain, Ordering::Relaxed);
+			if first >= parents {
+				break;
+			}
+			let run: Vec<_> = (first..(first + grain).min(parents))
+				.map(|slot| {
+					let extended = extend(evaluator, level, slot, &mut path, &mut scratch);
+					if extended.stops() {
+						stop.store(true, Ordering::Relaxed);
+					}
+					extended
+				})
+				.collect();
+			runs.push((first, run));
+		}
+		runs
+	};
+	let mut runs = thread::scope(|scope| {
+		let others: Vec<_> = (1..workers).map(|_| scope.spawn(work)).collect();
+		let mut runs = work();
+		for other in others {
+			runs.extend(other.join().unwrap_or_else(|payload| resume_unwind(payload)));
+		}
+		runs
+	});
+	// Every claim is finished, so in order the runs are the level's first parents without a gap.
+	runs.sort_unstable_by_key(|&(first, _)| first);
+	runs.into_iter().flat_map(|(_, run)| run).collect()
+}
+
+/// Extend `level`'s `slot`th parent, stopping where one thread would.
+fn extend<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
+	evaluator: &Evaluator<'_, H, G>,
+	level: &Level<'_, H::Event>,
+	slot: usize,
+	path: &mut Vec<H::Event>,
+	scratch: &mut Scratch<H::Event>,
+) -> Extended<H::Event> {
+	let mut extended = Extended::default();
+	// Only `extended` is read after a panic, and a verdict enters it whole.
+	let caught = catch_unwind(AssertUnwindSafe(|| {
+		write_path(level.nodes, level.parents.start + slot, path);
+		let mut enabled = false;
+		for event in distinct(offered(level.offers, level.ends, slot)) {
+			path.push(event.clone());
+			let mut offers = Vec::new();
+			let verdict = if !level.past {
+				evaluator.evaluate(path, level.keep, &[], scratch, &mut offers)
+			} else if evaluator.accepts(path) {
+				Verdict::Accepted(Vec::new())
+			} else {
+				Verdict::Disabled
+			};
+			let enough = level.past || matches!(verdict, Verdict::Broken(_));
+			let refused = verdict == Verdict::Disabled;
+			enabled |= !refused;
+			extended.children.push((verdict, offers));
+			if enough && !refused {
+				return;
+			}
+			path.pop();
+		}
+		if !enabled {
+			extended.quiet = Some(evaluator.settle_quiet(path, &[]).0);
+		}
+	}));
+	extended.panic = caught.err();
+	extended
+}
+
+impl<E> Extended<E> {
+	/// Whether the search ends by this level, if it reaches this parent.
+	fn stops(&self) -> bool {
+		let broken = matches!(self.children.last(), Some((Verdict::Broken(_), _)));
+		broken || self.panic.is_some() || matches!(self.quiet, Some(Err(_)))
+	}
+}

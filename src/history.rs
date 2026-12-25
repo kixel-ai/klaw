@@ -3,8 +3,10 @@
 //! state matching.
 
 use std::fmt;
+use std::ops::Range;
+use std::panic::resume_unwind;
 
-use crate::panic::{blame, context};
+use crate::panic::{Payload, blame, context};
 use crate::{Bound, Coverage, Disabled, Goals, Stats, Uncovered};
 
 /// A model whose state is the events it accepted, checked by replaying each candidate history
@@ -370,7 +372,13 @@ impl<H: History, D, G> Histories<H, D, G> {
 impl<H: History, G> Histories<H, DepthPolicy, G> {
 	fn run(&self, goals: &HistoryGoals<'_, H>) -> Result<Coverage<Vec<H::Event>>, Error<H::Event>> {
 		let named: Vec<_> = goals.named().collect();
-		match search(&self.model, self.depth.0, self.audit, true, &named) {
+		let evaluator = Evaluator {
+			model: &self.model,
+			audit: self.audit,
+			rules: true,
+			goals: &named,
+		};
+		match search(&evaluator, self.depth.0, |_| Vec::new()) {
 			Outcome::Complete(stats, hits) => goals.finish(stats, hits).map_err(Error::Uncovered),
 			Outcome::Broken(rule, events) => Err(Error::Broken(Broken { rule, events })),
 			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
@@ -487,7 +495,13 @@ impl<H: History> Histories<H> {
 		self,
 		goal: impl Fn(&H, &H::Observation, bool) -> bool,
 	) -> Result<Option<Vec<H::Event>>, Exceeded<H::Event>> {
-		match search(&self.model, self.depth.0, self.audit, false, &[("find", goal)]) {
+		let evaluator = Evaluator {
+			model: &self.model,
+			audit: self.audit,
+			rules: false,
+			goals: &[("find", goal)],
+		};
+		match search(&evaluator, self.depth.0, |_| Vec::new()) {
 			Outcome::Complete(..) => Ok(None),
 			Outcome::Found(events) => Ok(Some(events)),
 			Outcome::Exceeded(exceeded) => Err(exceeded),
@@ -637,28 +651,288 @@ impl<E: Clone> Witnesses<E> {
 	}
 }
 
-/// Outcome of evaluating one history.
-enum Step<E> {
-	/// History was refused by `replay`.
-	Disabled,
-	/// History was accepted and passed the rules; its offered extensions (when requested) were
-	/// appended to the caller's buffer, and these goals hold of it if it is not quiet.
-	Accepted(Vec<usize>),
-	/// History broke a replay rule or an invariant.
-	Broken(Outcome<E>),
-}
-
-/// Result of evaluating one history once, after its observation is dropped.
+/// Result of evaluating one history, after its observation is dropped.
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
+	/// `replay` refused it.
 	Disabled,
+	/// It broke a replay rule or an invariant.
 	Broken(&'static str),
+	/// It was accepted and passed the rules, and these goals hold of it if it is not quiet.
 	Accepted(Vec<usize>),
 }
 
-/// Search every history of `model` up to `limit`'s depth breadth first, checking the rules if
-/// `rules` and recording each goal's first shortest witness, or else stopping at the first
-/// witness of a goal.
+/// The events two evaluations of one history offered, the second only when auditing, kept to
+/// reuse their buffers.
+struct Scratch<E>([Vec<E>; 2]);
+
+impl<E> Default for Scratch<E> {
+	fn default() -> Self {
+		Self([Vec::new(), Vec::new()])
+	}
+}
+
+/// Evaluates one history at a time, on whichever thread calls it.
+struct Evaluator<'a, H, G> {
+	model: &'a H,
+	/// Whether to evaluate everything twice, panicking where the two differ.
+	audit: bool,
+	/// Whether to check the invariant and quiet rule.
+	rules: bool,
+	goals: &'a [(&'static str, G)],
+}
+
+impl<H: History, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_, H, G> {
+	/// The goals holding of `observation`, told whether it is quiet. Witnessed goals are skipped
+	/// unless auditing, so an audit compares every goal on every replay.
+	fn holding(
+		&self,
+		path: &[H::Event],
+		observation: &H::Observation,
+		quiet: bool,
+		hits: &[Option<Vec<H::Event>>],
+	) -> Vec<usize> {
+		(self.goals.iter().zip(hits).enumerate())
+			.filter(|(_, ((name, goal), hit))| {
+				(self.audit || hit.is_none())
+					&& blame(
+						|| goal(self.model, observation, quiet),
+						|| context(&format!("goal {name:?}"), &path, None),
+					)
+			})
+			.map(|(index, _)| index)
+			.collect()
+	}
+
+	/// The names of goals two evaluations disagree on.
+	fn differ(&self, a: &[usize], b: &[usize]) -> Vec<&'static str> {
+		(self.goals.iter().enumerate())
+			.filter(|(index, _)| a.contains(index) != b.contains(index))
+			.map(|(_, (name, _))| *name)
+			.collect()
+	}
+
+	/// Every replay and the rule it broke, naming its history if it panics.
+	fn replay(&self, path: &[H::Event]) -> (Result<H::Observation, Disabled>, Option<&'static str>) {
+		let mut cx = ReplayCx {
+			ignore_rules: !self.rules,
+			broken: None,
+		};
+		let result = blame(|| self.model.replay(path, &mut cx), || context("`replay`", &path, None));
+		if result.is_err()
+			&& let Some(rule) = cx.broken
+		{
+			panic!("`replay` refused {path:?} but broke rule {rule:?}");
+		}
+		(result, cx.broken)
+	}
+
+	/// Replay `path` and check it, leaving the events it offers, if wanted, in `offered`. The
+	/// observation is dropped before another replay, as it can own the production object itself
+	/// and need not support equality or formatting.
+	fn evaluate_once(
+		&self,
+		path: &[H::Event],
+		want_events: bool,
+		hits: &[Option<Vec<H::Event>>],
+		offered: &mut Vec<H::Event>,
+	) -> Verdict {
+		offered.clear();
+		let (Ok(observation), broken) = self.replay(path) else {
+			return Verdict::Disabled;
+		};
+		if let Some(rule) = broken {
+			return Verdict::Broken(rule);
+		}
+		if self.rules
+			&& let Err(rule) = blame(
+				|| self.model.invariant(&observation),
+				|| context("`invariant`", &path, None),
+			) {
+			return Verdict::Broken(rule);
+		}
+		if want_events {
+			blame(
+				|| self.model.events(path, &observation, offered),
+				|| context("`events`", &path, None),
+			);
+		}
+		Verdict::Accepted(self.holding(path, &observation, false, hits))
+	}
+
+	/// Evaluate `path`, appending the events it offers, if wanted and accepted, to `offers`.
+	fn evaluate(
+		&self,
+		path: &[H::Event],
+		want_events: bool,
+		hits: &[Option<Vec<H::Event>>],
+		scratch: &mut Scratch<H::Event>,
+		offers: &mut Vec<H::Event>,
+	) -> Verdict {
+		let Scratch([offered, repeated]) = scratch;
+		let verdict = self.evaluate_once(path, want_events, hits, offered);
+		if self.audit {
+			// The first observation is dropped before the second replay runs. Require identical
+			// acceptance, verdicts, goal answers, and offered events.
+			let second = self.evaluate_once(path, want_events, hits, repeated);
+			match (&verdict, &second) {
+				(Verdict::Disabled, Verdict::Disabled) => {}
+				(Verdict::Disabled, _) | (_, Verdict::Disabled) => {
+					assert_eq!(verdict, second, "replay after {path:?}");
+				}
+				(Verdict::Broken(_), _) | (_, Verdict::Broken(_)) => {
+					assert_eq!(verdict, second, "replay/invariant after {path:?}");
+				}
+				(Verdict::Accepted(a), Verdict::Accepted(b)) => {
+					let differs = self.differ(a, b);
+					assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
+					assert_eq!(offered, repeated, "events after {path:?}");
+				}
+			}
+		}
+		if matches!(verdict, Verdict::Accepted(_)) {
+			offers.append(offered);
+		}
+		verdict
+	}
+
+	/// Replay a terminal history again for its quiet rule, where checked, and the goals holding
+	/// of it as quiet.
+	fn settle_quiet(
+		&self,
+		path: &[H::Event],
+		hits: &[Option<Vec<H::Event>>],
+	) -> (Result<(), &'static str>, Vec<usize>) {
+		let once = || {
+			let (result, broken) = self.replay(path);
+			let observation = result.ok()?;
+			if let Some(rule) = broken {
+				panic!(
+					"an accepted history broke rule {rule:?} on another replay after {path:?}: replay must be deterministic"
+				);
+			}
+			let verdict = if self.rules {
+				blame(|| self.model.quiet(&observation), || context("`quiet`", &path, None))
+			} else {
+				Ok(())
+			};
+			Some((verdict, self.holding(path, &observation, true, hits)))
+		};
+		let settled = once();
+		if self.audit {
+			let second = once();
+			assert_eq!(settled.is_some(), second.is_some(), "replay/quiet after {path:?}");
+			if let (Some((a, x)), Some((b, y))) = (&settled, &second) {
+				assert_eq!(a, b, "replay/quiet after {path:?}");
+				let differs = self.differ(x, y);
+				assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
+			}
+		}
+		settled.unwrap_or_else(|| {
+			panic!("an accepted history no longer replays after {path:?}: replay must be deterministic")
+		})
+	}
+
+	/// Whether `path` replays, checking nothing else of it.
+	fn accepts(&self, path: &[H::Event]) -> bool {
+		// Only acceptance matters here: a rule this history breaks is not a shortest one.
+		let once = || {
+			let (result, broken) = self.replay(path);
+			(result.is_ok(), broken)
+		};
+		let first = once();
+		if self.audit {
+			assert_eq!(first, once(), "replay after {path:?}");
+		}
+		first.0
+	}
+
+	/// For `find`, settle whether `path`, kept to extend with `offers` and meeting the goal unless
+	/// it is quiet, is a witness once every history before it is settled: it is unless it is
+	/// terminal and the goal fails as quiet, where this is the count of its refused children.
+	/// Settled now, it lets the search probe rather than fully evaluate the histories still to
+	/// settle before it.
+	fn confirm(&self, path: &[H::Event], offers: &[H::Event], hits: &[Option<Vec<H::Event>>]) -> Result<(), usize> {
+		let mut child = path.to_vec();
+		let mut refused = 0;
+		for event in distinct(offers) {
+			child.push(event.clone());
+			if self.accepts(&child) {
+				return Ok(());
+			}
+			refused += 1;
+			child.pop();
+		}
+		if self.settle_quiet(path, hits).1.is_empty() {
+			Err(refused)
+		} else {
+			Ok(())
+		}
+	}
+}
+
+/// Each event of `offers` at its first position.
+fn distinct<E: Eq>(offers: &[E]) -> impl Iterator<Item = &E> {
+	(offers.iter().enumerate())
+		.filter(|&(position, event)| !offers[..position].contains(event))
+		.map(|(_, event)| event)
+}
+
+/// Write the events of `history`, an index as in [`Node`], over `path`.
+fn write_path<E: Clone>(nodes: &[Node<E>], history: usize, path: &mut Vec<E>) {
+	path.clear();
+	let mut at = history;
+	while at != 0 {
+		let node = &nodes[at - 1];
+		path.push(node.event.clone());
+		at = node.parent as usize;
+	}
+	path.reverse();
+}
+
+/// What a level's `slot`th parent offers, of every parent's `offers` ending at `ends`.
+fn offered<'a, E>(offers: &'a [E], ends: &[usize], slot: usize) -> &'a [E] {
+	let start = if slot == 0 { 0 } else { ends[slot - 1] };
+	&offers[start..ends[slot]]
+}
+
+/// The parents a search is about to extend.
+struct Level<'a, E> {
+	nodes: &'a [Node<E>],
+	/// Their indices, as in [`Node`].
+	parents: Range<usize>,
+	offers: &'a [E],
+	/// Where each parent's offers end.
+	ends: &'a [usize],
+	/// Whether their children are extended in turn, so what those offer is wanted.
+	keep: bool,
+	/// Whether their children are past `max_depth`, so one accepted is all each parent needs.
+	past: bool,
+}
+
+/// What extending one parent ahead of the search found, as far as one thread would extend it.
+struct Extended<E> {
+	/// Each distinct offer's verdict in order, with the events an accepted one offers in turn.
+	children: Vec<(Verdict, Vec<E>)>,
+	/// The parent's quiet rule, where every offer was refused.
+	quiet: Option<Result<(), &'static str>>,
+	/// What panicked: the child after `children`, or the quiet rule where every offer was refused.
+	panic: Option<Payload>,
+}
+
+impl<E> Default for Extended<E> {
+	fn default() -> Self {
+		Self {
+			children: Vec::new(),
+			quiet: None,
+			panic: None,
+		}
+	}
+}
+
+/// Search every history of the model up to `limit`'s depth breadth first, checking the rules if
+/// the evaluator does and recording each goal's first shortest witness, or else stopping at the
+/// first witness of a goal.
 ///
 /// Whether a history is quiet is settled only once its children are replayed, so a goal is
 /// asked of each history as not quiet while it is observed, and as quiet only on a terminal
@@ -668,12 +942,14 @@ enum Verdict {
 /// `find` settles a history meeting its goal unless quiet as soon as it is observed, by probing
 /// for one accepted child or else asking the goal as quiet. Once it has a witness, it settles the
 /// histories still before it by probing each for one accepted child, and returns.
+///
+/// `ahead` may extend a level's first parents before the search reaches them, such as on several
+/// threads. The search takes what it found in the order one thread would find it, and evaluates
+/// each history it left out only once reached, so it decides nothing but who replays.
 fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
-	model: &H,
+	evaluator: &Evaluator<'_, H, G>,
 	limit: Limit,
-	audit: bool,
-	rules: bool,
-	goals: &[(&'static str, G)],
+	ahead: impl Fn(&Level<'_, H::Event>) -> Vec<Extended<H::Event>>,
 ) -> Outcome<H::Event> {
 	// The longest histories checked, and the longest replayed: under `max_depth`, one event more,
 	// each only to settle whether the history it extends is terminal.
@@ -681,182 +957,9 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 		Limit::MaxDepth(depth) => (depth, depth.saturating_add(1)),
 		Limit::UpTo(depth) => (depth, depth),
 	};
-	// The goals holding of `observation`, told whether it is quiet. Witnessed goals are skipped
-	// unless auditing, so an audit compares every goal on every replay.
-	let holding =
-		|path: &[H::Event], observation: &H::Observation, quiet: bool, hits: &[Option<Vec<H::Event>>]| -> Vec<usize> {
-			(goals.iter().zip(hits).enumerate())
-				.filter(|(_, ((name, goal), hit))| {
-					(audit || hit.is_none())
-						&& blame(
-							|| goal(model, observation, quiet),
-							|| context(&format!("goal {name:?}"), &path, None),
-						)
-				})
-				.map(|(index, _)| index)
-				.collect()
-		};
-	// The names of goals two evaluations disagree on.
-	let differ = |a: &[usize], b: &[usize]| -> Vec<&'static str> {
-		(goals.iter().enumerate())
-			.filter(|(index, _)| a.contains(index) != b.contains(index))
-			.map(|(_, (name, _))| *name)
-			.collect()
-	};
-	// Every replay and the rule it broke, naming its history if it panics.
-	let replay = |path: &[H::Event]| -> (Result<H::Observation, Disabled>, Option<&'static str>) {
-		let mut cx = ReplayCx {
-			ignore_rules: !rules,
-			broken: None,
-		};
-		let result = blame(|| model.replay(path, &mut cx), || context("`replay`", &path, None));
-		if result.is_err()
-			&& let Some(rule) = cx.broken
-		{
-			panic!("`replay` refused {path:?} but broke rule {rule:?}");
-		}
-		(result, cx.broken)
-	};
-	// Drop each observation before replaying again. An observation can own the
-	// production object itself and need not support equality or formatting.
-	let evaluate_once = |path: &[H::Event],
-	                     want_events: bool,
-	                     hits: &[Option<Vec<H::Event>>],
-	                     offered: &mut Vec<H::Event>|
-	 -> Verdict {
-		offered.clear();
-		let (Ok(observation), broken) = replay(path) else {
-			return Verdict::Disabled;
-		};
-		if let Some(rule) = broken {
-			return Verdict::Broken(rule);
-		}
-		if rules && let Err(rule) = blame(|| model.invariant(&observation), || context("`invariant`", &path, None)) {
-			return Verdict::Broken(rule);
-		}
-		if want_events {
-			blame(
-				|| model.events(path, &observation, offered),
-				|| context("`events`", &path, None),
-			);
-		}
-		Verdict::Accepted(holding(path, &observation, false, hits))
-	};
-
-	let mut scratch = Vec::new();
-	let mut audit_scratch = Vec::new();
-	let mut eval = |path: &[H::Event],
-	                want_events: bool,
-	                hits: &[Option<Vec<H::Event>>],
-	                offers: &mut Vec<H::Event>|
-	 -> Step<H::Event> {
-		let verdict = if !audit {
-			evaluate_once(path, want_events, hits, &mut scratch)
-		} else {
-			// Audit: drop the first observation before the second replay runs, and require
-			// identical acceptance, verdicts, goal answers, and offered events.
-			let first = evaluate_once(path, want_events, hits, &mut audit_scratch);
-			let second = evaluate_once(path, want_events, hits, &mut scratch);
-			match (&first, &second) {
-				(Verdict::Disabled, Verdict::Disabled) => {}
-				(Verdict::Disabled, _) | (_, Verdict::Disabled) => {
-					assert_eq!(first, second, "replay after {path:?}");
-				}
-				(Verdict::Broken(_), _) | (_, Verdict::Broken(_)) => {
-					assert_eq!(first, second, "replay/invariant after {path:?}");
-				}
-				(Verdict::Accepted(a), Verdict::Accepted(b)) => {
-					let differs = differ(a, b);
-					assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
-					assert_eq!(audit_scratch, scratch, "events after {path:?}");
-				}
-			}
-			second
-		};
-		match verdict {
-			Verdict::Disabled => Step::Disabled,
-			Verdict::Broken(rule) => Step::Broken(Outcome::Broken(rule, path.to_vec())),
-			Verdict::Accepted(busy) => {
-				offers.append(&mut scratch);
-				Step::Accepted(busy)
-			}
-		}
-	};
-
-	// Replay a terminal history again for its quiet rule, where checked, and the goals holding
-	// of it as quiet.
-	let settle_quiet = |path: &[H::Event], hits: &[Option<Vec<H::Event>>]| -> (Result<(), &'static str>, Vec<usize>) {
-		let once = || {
-			let (result, broken) = replay(path);
-			let observation = result.ok()?;
-			if let Some(rule) = broken {
-				panic!(
-					"an accepted history broke rule {rule:?} on another replay after {path:?}: replay must be deterministic"
-				);
-			}
-			let verdict = if rules {
-				blame(|| model.quiet(&observation), || context("`quiet`", &path, None))
-			} else {
-				Ok(())
-			};
-			Some((verdict, holding(path, &observation, true, hits)))
-		};
-		let settled = once();
-		if audit {
-			let first = settled.as_ref().map(|(verdict, quiet)| (*verdict, quiet.clone()));
-			let second = once();
-			assert_eq!(first.is_some(), second.is_some(), "replay/quiet after {path:?}");
-			if let (Some((a, x)), Some((b, y))) = (&first, &second) {
-				assert_eq!(a, b, "replay/quiet after {path:?}");
-				let differs = differ(x, y);
-				assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
-			}
-		}
-		settled.unwrap_or_else(|| {
-			panic!("an accepted history no longer replays after {path:?}: replay must be deterministic")
-		})
-	};
-
-	let replay_accepted = |path: &[H::Event]| -> bool {
-		// Only acceptance matters here: a rule this history breaks is not a shortest one.
-		let once = || {
-			let (result, broken) = replay(path);
-			(result.is_ok(), broken)
-		};
-		let first = once();
-		if audit {
-			assert_eq!(first, once(), "replay after {path:?}");
-		}
-		first.0
-	};
-
-	// For `find`, settle whether `path`, kept to extend with `offers` and meeting the goal unless
-	// it is quiet, is a witness once every history before it is settled: it is unless it is
-	// terminal and the goal fails as quiet, where this is the count of its refused children.
-	// Settled now, it lets the search probe rather than fully evaluate the histories still to
-	// settle before it.
-	let confirm = |path: &[H::Event], offers: &[H::Event], hits: &[Option<Vec<H::Event>>]| -> Result<(), usize> {
-		let mut child = path.to_vec();
-		let mut refused = 0;
-		for (position, event) in offers.iter().enumerate() {
-			if offers[..position].contains(event) {
-				continue;
-			}
-			child.push(event.clone());
-			if replay_accepted(&child) {
-				return Ok(());
-			}
-			refused += 1;
-			child.pop();
-		}
-		if settle_quiet(path, hits).1.is_empty() {
-			Err(refused)
-		} else {
-			Ok(())
-		}
-	};
-
-	let mut witnesses = Witnesses::new(goals.len());
+	let rules = evaluator.rules;
+	let mut scratch = Scratch::default();
+	let mut witnesses = Witnesses::new(evaluator.goals.len());
 	let mut path = Vec::new();
 	let mut current_offers: Vec<H::Event> = Vec::new();
 	let mut current_ends: Vec<usize> = Vec::new();
@@ -871,15 +974,15 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 	// For `find`, its confirmed witness's index (as in [`Node`]), returned once the histories
 	// before it are settled.
 	let mut found = None;
-	match eval(&path, last > 0, &witnesses.hits, &mut current_offers) {
-		Step::Disabled => panic!("the empty history is disabled: a history model must accept it"),
-		Step::Broken(outcome) => return outcome,
-		Step::Accepted(busy) => {
+	match evaluator.evaluate(&path, last > 0, &witnesses.hits, &mut scratch, &mut current_offers) {
+		Verdict::Disabled => panic!("the empty history is disabled: a history model must accept it"),
+		Verdict::Broken(rule) => return Outcome::Broken(rule, path),
+		Verdict::Accepted(busy) => {
 			if last > 0 {
 				current_ends.push(current_offers.len());
 			}
 			if !rules && last > 0 && !busy.is_empty() {
-				match confirm(&path, &current_offers, &witnesses.hits) {
+				match evaluator.confirm(&path, &current_offers, &witnesses.hits) {
 					Ok(()) => found = Some(0),
 					// The empty history is terminal and was the only one left to check.
 					Err(refused) => {
@@ -914,54 +1017,75 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 		witnesses.next_level();
 		next_offers.clear();
 		next_ends.clear();
+		let mut extended = ahead(&Level {
+			nodes: &nodes,
+			parents: level.clone(),
+			offers: &current_offers,
+			ends: &current_ends,
+			keep,
+			past,
+		})
+		.into_iter();
 		for parent in level.clone() {
-			path.clear();
-			let mut at = parent;
-			while at != 0 {
-				let node = &nodes[at - 1];
-				path.push(node.event.clone());
-				at = node.parent as usize;
-			}
-			path.reverse();
-			let slot = parent - level.start;
-			let offer_start = if slot == 0 { 0 } else { current_ends[slot - 1] };
-			let offer_end = current_ends[slot];
+			write_path(&nodes, parent, &mut path);
 			if found == Some(parent) {
 				return Outcome::Found(path);
 			}
-			let parent_events = &current_offers[offer_start..offer_end];
+			let parent_events = offered(&current_offers, &current_ends, parent - level.start);
+			let Extended {
+				children,
+				quiet: settled,
+				mut panic,
+			} = extended.next().unwrap_or_default();
+			let mut children = children.into_iter();
 			// Once a child's outcome is pending or `find` has its witness, the remaining parents'
 			// children only matter to settle whether each is terminal, which one accepted child does.
 			let probe = past || pending.is_some() || found.is_some();
 			let mut enabled = false;
-			for (position, event) in parent_events.iter().enumerate() {
-				if parent_events[..position].contains(event) {
-					continue;
-				}
+			for event in distinct(parent_events) {
 				path.push(event.clone());
 				let want_events = keep && !probe;
-				let step = if !probe {
-					eval(&path, want_events, &witnesses.hits, &mut next_offers)
-				} else if replay_accepted(&path) {
-					Step::Accepted(Vec::new())
-				} else {
-					Step::Disabled
+				let verdict = match children.next() {
+					Some((verdict, mut offers)) => {
+						if want_events {
+							next_offers.append(&mut offers);
+						}
+						verdict
+					}
+					None => {
+						// Probing for a shorter failure, one thread would only replay this child, not
+						// reach a panic in its rules or offers, so a panic ahead is not its own. Past
+						// `max_depth`, a thread only replayed it too.
+						if (past || !probe)
+							&& let Some(payload) = panic.take()
+						{
+							resume_unwind(payload);
+						}
+						if !probe {
+							evaluator.evaluate(&path, want_events, &witnesses.hits, &mut scratch, &mut next_offers)
+						} else if evaluator.accepts(&path) {
+							Verdict::Accepted(Vec::new())
+						} else {
+							Verdict::Disabled
+						}
+					}
 				};
-				match step {
-					Step::Disabled => stats.refused += 1,
-					Step::Broken(broken) => {
+				match verdict {
+					Verdict::Disabled => stats.refused += 1,
+					Verdict::Broken(rule) => {
 						enabled = true;
 						stats.distinct += 1;
 						stats.generated += 1;
 						stats.depth = length;
-						pending = Some(broken);
+						// Probing, a child extended ahead may break a rule after the first that did.
+						pending.get_or_insert_with(|| Outcome::Broken(rule, path.clone()));
 					}
-					Step::Accepted(_) if past => {
+					Verdict::Accepted(_) if past => {
 						enabled = true;
 						stats.generated += 1;
 						exceeded.get_or_insert_with(|| path.clone());
 					}
-					Step::Accepted(busy) => {
+					Verdict::Accepted(busy) => {
 						enabled = true;
 						stats.distinct += 1;
 						stats.generated += 1;
@@ -985,7 +1109,7 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 							None => pending = Some(Outcome::Found(path.clone())),
 							Some(kept) => {
 								let start = next_ends.len().checked_sub(2).map_or(0, |at| next_ends[at]);
-								match confirm(&path, &next_offers[start..], &witnesses.hits) {
+								match evaluator.confirm(&path, &next_offers[start..], &witnesses.hits) {
 									Ok(()) => found = Some(kept),
 									// Settled as terminal and not a witness, so it is not kept.
 									Err(refused) => {
@@ -1010,7 +1134,11 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 			let mut quiet = None;
 			if !enabled {
 				stats.quiet += 1;
-				let (verdict, holding) = settle_quiet(&path, &witnesses.hits);
+				let (verdict, holding) = match (settled, panic) {
+					(Some(verdict), _) => (verdict, Vec::new()),
+					(None, Some(payload)) => resume_unwind(payload),
+					(None, None) => evaluator.settle_quiet(&path, &witnesses.hits),
+				};
 				if let Err(rule) = verdict {
 					return Outcome::Broken(rule, path);
 				}
@@ -1046,6 +1174,10 @@ fn search<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 	}
 	Outcome::Complete(stats, hits)
 }
+
+mod threads;
+
+pub use threads::Threaded;
 
 #[cfg(test)]
 mod test;

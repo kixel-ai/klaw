@@ -3,10 +3,13 @@
 //! whose state is the full history. Graph machines that merge equal observations or check a
 //! history twice show the comparisons catch both.
 
-use std::cell::RefCell;
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::*;
 use crate::{Explore, Machine, checker};
@@ -134,7 +137,7 @@ impl Probe for Tiny {
 }
 
 /// What a search asked of a [`Recorded`] model.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Log {
 	/// Each history replayed, how many times, and whether it was accepted.
 	replays: BTreeMap<Vec<u8>, (usize, bool)>,
@@ -147,16 +150,16 @@ struct Log {
 /// `model`, logging every replay and invariant check into a log the test keeps.
 struct Recorded<P> {
 	model: P,
-	log: Rc<RefCell<Log>>,
+	log: Arc<Mutex<Log>>,
 }
 
 impl<P: Probe> Recorded<P> {
-	fn new(model: P) -> (Self, Rc<RefCell<Log>>) {
-		let log = Rc::default();
+	fn new(model: P) -> (Self, Arc<Mutex<Log>>) {
+		let log = Arc::default();
 		(
 			Self {
 				model,
-				log: Rc::clone(&log),
+				log: Arc::clone(&log),
 			},
 			log,
 		)
@@ -173,18 +176,18 @@ impl<P: Probe> History for Recorded<P> {
 
 	fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<P::Observation, Disabled> {
 		let result = self.model.replay(history, cx);
-		let mut log = self.log.borrow_mut();
+		let mut log = self.log.lock().unwrap();
 		log.replays.entry(history.to_vec()).or_insert((0, result.is_ok())).0 += 1;
 		result
 	}
 
 	fn invariant(&self, observation: &P::Observation) -> Result<(), &'static str> {
-		self.log.borrow_mut().invariants += 1;
+		self.log.lock().unwrap().invariants += 1;
 		self.model.invariant(observation)
 	}
 
 	fn quiet(&self, observation: &P::Observation) -> Result<(), &'static str> {
-		self.log.borrow_mut().quiets += 1;
+		self.log.lock().unwrap().quiets += 1;
 		self.model.quiet(observation)
 	}
 }
@@ -606,7 +609,7 @@ impl<P: Probe> Explore for Graphed<P> {
 }
 
 /// A graph check of `model` as a [`Graphed`] machine, as `check` returns it.
-fn graph_check<P: Probe>(model: P, depth: usize, variant: Variant) -> (Result<Stats, Broken<u8>>, Rc<RefCell<Log>>) {
+fn graph_check<P: Probe>(model: P, depth: usize, variant: Variant) -> (Result<Stats, Broken<u8>>, Arc<Mutex<Log>>) {
 	let (model, log) = Recorded::new(model);
 	let result = match checker(Graphed::new(Rc::new(model), depth, variant)).exact().check() {
 		Ok(stats) => Ok(stats),
@@ -629,25 +632,24 @@ fn graph_find<P: Probe>(model: P, depth: usize) -> Option<Vec<u8>> {
 	}
 }
 
+fn unwrap_log(log: Arc<Mutex<Log>>) -> Log {
+	let log = Arc::into_inner(log).expect("the search dropped the model");
+	log.into_inner().unwrap()
+}
+
 fn check<P: Probe>(model: P, depth: usize) -> (Result<Stats, Broken<u8>>, Log) {
 	let (model, log) = Recorded::new(model);
 	let result = history(model).up_to(depth).check().map_err(|error| match error {
 		Error::Broken(e) => e,
 		Error::Exceeded(_) | Error::Uncovered(_) => unreachable!("cut off at the depth without goals"),
 	});
-	(
-		result,
-		Rc::try_unwrap(log).expect("the search dropped the model").into_inner(),
-	)
+	(result, unwrap_log(log))
 }
 
 fn find<P: Probe>(model: P, depth: usize) -> (Option<Vec<u8>>, Log) {
 	let (model, log) = Recorded::new(model);
 	let result = history(model).up_to(depth).find(Probe::goal);
-	(
-		result.expect("cut off at the depth"),
-		Rc::try_unwrap(log).expect("the search dropped the model").into_inner(),
-	)
+	(result.expect("cut off at the depth"), unwrap_log(log))
 }
 
 const SEEDS: u64 = 1500;
@@ -732,7 +734,7 @@ fn verdicts_match_every_small_history() {
 			match (&checked, covered) {
 				(Err(want), Err(Error::Broken(got))) => assert_eq!(want, &got),
 				(Ok(stats), result) => {
-					oracle.expect_coverage(&calls.borrow(), true).unwrap();
+					oracle.expect_coverage(&calls.lock().unwrap(), true).unwrap();
 					let goal = oracle.witness(|history| oracle.goal(history));
 					let quiet = oracle.witness(|history| oracle.terminals.contains(history));
 					if quiet.is_some_and(|history| !history.is_empty()) {
@@ -809,6 +811,486 @@ fn verdicts_match_every_small_history() {
 	}
 }
 
+/// `search` on `threads` threads, which share every level of two histories or more.
+fn on<H: History>(search: Histories<H>, threads: usize) -> Threaded<H> {
+	Threaded {
+		search,
+		threads: NonZeroUsize::new(threads).unwrap(),
+		spread: 1,
+	}
+}
+
+/// Every small drawn model at every depth up to four: on any count of threads, `check` returns
+/// exactly what one thread does and, where that is a pass, evaluates exactly the same.
+#[test]
+fn threads_match_the_serial_search() {
+	let mut seen = BTreeMap::<String, usize>::new();
+	for seed in 0..SEEDS {
+		for depth in 0..=4 {
+			let (one, one_log) = check(Tiny { seed }, depth);
+			*seen.entry(kind(&one)).or_default() += 1;
+			for threads in [1, 2, 5] {
+				let context = || format!("seed {seed} depth {depth} threads {threads}");
+				let (model, log) = Recorded::new(Tiny { seed });
+				let many = on(history(model).up_to(depth), threads).check();
+				assert_eq!(many, one.clone().map_err(Error::Broken), "{}", context());
+				if many.is_ok() || threads == 1 {
+					assert_eq!(unwrap_log(log), one_log, "{}", context());
+				}
+			}
+
+			let (model, log) = Recorded::new(Tiny { seed });
+			let one = history(model).max_depth(depth).check();
+			let one_log = unwrap_log(log);
+			let kind = match &one {
+				Ok(_) => "bounded",
+				Err(Error::Exceeded(_)) => "exceeded",
+				Err(_) => "broken",
+			};
+			*seen.entry(kind.to_string()).or_default() += 1;
+			for threads in [2, 5] {
+				let (model, log) = Recorded::new(Tiny { seed });
+				let many = on(history(model).max_depth(depth), threads).check();
+				assert_eq!(many, one, "seed {seed} max depth {depth} threads {threads}");
+				// Past the bound, each thread also stops at a history's first accepted extension.
+				if !matches!(many, Err(Error::Broken(_))) {
+					assert_eq!(
+						unwrap_log(log),
+						one_log,
+						"seed {seed} max depth {depth} threads {threads}"
+					);
+				}
+			}
+		}
+	}
+	for kind in [
+		"pass", "Bad", "Odd", "Deadlock", "Stuck", "bounded", "exceeded", "broken",
+	] {
+		assert!(seen.get(kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
+	}
+}
+
+/// Eight events, few of them refused and fewer still breaking a rule, so a level holds hundreds
+/// of histories and each thread claims several at once.
+struct Wide {
+	seed: u64,
+}
+
+impl History for Wide {
+	type Event = u8;
+	type Observation = Vec<u8>;
+
+	fn events(&self, _: &[u8], _: &Vec<u8>, out: &mut Vec<u8>) {
+		out.extend(0..8);
+	}
+
+	fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<Vec<u8>, Disabled> {
+		if !history.is_empty() && draw(self.seed, history, 0).is_multiple_of(5) {
+			return Err(Disabled);
+		}
+		Ok(history.to_vec())
+	}
+
+	fn invariant(&self, history: &Vec<u8>) -> Result<(), &'static str> {
+		if draw(self.seed, history, 1).is_multiple_of(1500) {
+			return Err("Bad");
+		}
+		Ok(())
+	}
+}
+
+impl Probe for Wide {
+	fn goal(&self, _: &Vec<u8>, _: bool) -> bool {
+		false
+	}
+
+	fn key(&self, _: &Vec<u8>) -> u64 {
+		0
+	}
+}
+
+#[test]
+fn threads_claiming_several_histories_match_the_serial_search() {
+	let (mut passed, mut broke) = (0, 0);
+	for seed in 0..40 {
+		let (one, one_log) = check(Wide { seed }, 4);
+		*(if one.is_ok() { &mut passed } else { &mut broke }) += 1;
+		for threads in [2, 5] {
+			let (model, log) = Recorded::new(Wide { seed });
+			let many = history(model)
+				.up_to(4)
+				.threads(NonZeroUsize::new(threads).unwrap())
+				.check();
+			assert_eq!(many, one.clone().map_err(Error::Broken), "seed {seed}");
+			if many.is_ok() {
+				assert_eq!(unwrap_log(log), one_log, "seed {seed} threads {threads}");
+			}
+		}
+	}
+	assert!(passed >= 5 && broke >= 5, "{passed} passed, {broke} broke");
+}
+
+/// What goes wrong at one history of a [`Script`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+	/// It breaks the invariant.
+	Broken,
+	/// Its replay breaks a rule.
+	Midway,
+	/// It is terminal, and its quiet rule holds.
+	Ends,
+	/// It is terminal, and breaks its quiet rule.
+	Stuck,
+	PanicReplay,
+	PanicInvariant,
+	/// As `PanicInvariant`, with a payload that is not a string.
+	PanicAny,
+	PanicEvents,
+	/// It is terminal, and its quiet rule panics.
+	PanicQuiet,
+	/// Every second replay is refused, which only an audit notices.
+	FlickerReplay,
+	/// Every second replay breaks the invariant.
+	FlickerInvariant,
+	/// Every second replay offers nothing.
+	FlickerEvents,
+	/// It is terminal, and every second quiet rule breaks.
+	FlickerQuiet,
+}
+
+const FAULTS: [Fault; 13] = [
+	Fault::Broken,
+	Fault::Midway,
+	Fault::Ends,
+	Fault::Stuck,
+	Fault::PanicReplay,
+	Fault::PanicInvariant,
+	Fault::PanicAny,
+	Fault::PanicEvents,
+	Fault::PanicQuiet,
+	Fault::FlickerReplay,
+	Fault::FlickerInvariant,
+	Fault::FlickerEvents,
+	Fault::FlickerQuiet,
+];
+
+/// The history `at` waits for a replay of `until` to begin.
+struct Hold {
+	at: &'static [u8],
+	until: &'static [u8],
+}
+
+/// Four events, then two at a time, ending after three, with the `faults` at the histories they
+/// name.
+#[derive(Default)]
+struct Script<'a> {
+	faults: &'a [(&'static [u8], Fault)],
+	/// Whether a fault happens only the first time its callback asks about its history.
+	once: bool,
+	holds: &'a [Hold],
+	/// How many times each history was replayed.
+	replays: Mutex<BTreeMap<Vec<u8>, usize>>,
+	replayed: Condvar,
+	/// The faults that have happened.
+	spent: Mutex<BTreeSet<Vec<u8>>>,
+}
+
+/// A replayed history, and how many times it was replayed before.
+struct Played {
+	history: Vec<u8>,
+	before: usize,
+}
+
+impl Script<'_> {
+	fn fault(&self, history: &[u8]) -> Option<Fault> {
+		(self.faults.iter())
+			.find(|(at, _)| *at == history)
+			.map(|&(_, fault)| fault)
+	}
+
+	/// Whether the fault at `history` happens now, given that it is one of the caller's.
+	fn happens(&self, history: &[u8]) -> bool {
+		!self.once || self.spent.lock().unwrap().insert(history.to_vec())
+	}
+}
+
+impl History for Script<'_> {
+	type Event = u8;
+	type Observation = Played;
+
+	fn events(&self, history: &[u8], played: &Played, out: &mut Vec<u8>) {
+		match self.fault(history) {
+			Some(Fault::PanicEvents) if self.happens(history) => panic!("events"),
+			Some(Fault::FlickerEvents) if played.before % 2 == 1 => return,
+			_ => {}
+		}
+		out.extend(0..if history.is_empty() { 4 } else { 2 });
+	}
+
+	fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<Played, Disabled> {
+		let mut replays = self.replays.lock().unwrap();
+		let count = replays.entry(history.to_vec()).or_default();
+		let before = *count;
+		*count += 1;
+		self.replayed.notify_all();
+		for hold in self.holds.iter().filter(|hold| hold.at == history) {
+			replays = (self.replayed)
+				.wait_while(replays, |replays| !replays.contains_key(hold.until))
+				.unwrap();
+		}
+		drop(replays);
+		let ends = history.split_last().and_then(|(_, parent)| self.fault(parent));
+		if let Some(Fault::Ends | Fault::Stuck | Fault::PanicQuiet | Fault::FlickerQuiet) = ends {
+			return Err(Disabled);
+		}
+		match self.fault(history) {
+			Some(Fault::PanicReplay) if self.happens(history) => panic!("replay"),
+			Some(Fault::Midway) if self.happens(history) => cx.require(false, "Midway"),
+			_ => {}
+		}
+		match self.fault(history) {
+			_ if history.len() > 3 => Err(Disabled),
+			Some(Fault::FlickerReplay) if before % 2 == 1 => Err(Disabled),
+			_ => Ok(Played {
+				history: history.to_vec(),
+				before,
+			}),
+		}
+	}
+
+	fn invariant(&self, played: &Played) -> Result<(), &'static str> {
+		match self.fault(&played.history) {
+			Some(Fault::Broken) if self.happens(&played.history) => Err("Bad"),
+			Some(Fault::PanicInvariant) if self.happens(&played.history) => panic!("invariant"),
+			Some(Fault::PanicAny) if self.happens(&played.history) => panic_any(played.history.clone()),
+			Some(Fault::FlickerInvariant) if played.before % 2 == 1 => Err("Flicker"),
+			_ => Ok(()),
+		}
+	}
+
+	fn quiet(&self, played: &Played) -> Result<(), &'static str> {
+		match self.fault(&played.history) {
+			Some(Fault::Ends) => Ok(()),
+			Some(Fault::Stuck) if self.happens(&played.history) => Err("Stuck"),
+			Some(Fault::PanicQuiet) if self.happens(&played.history) => panic!("quiet"),
+			Some(Fault::FlickerQuiet) if played.before % 2 == 1 => Err("Flicker"),
+			_ => Ok(()),
+		}
+	}
+}
+
+/// How a check ended: what it returned, or the message or history it panicked with.
+type Ended = Result<Result<Stats, Error<u8>>, String>;
+
+fn ended(check: impl FnOnce() -> Result<Stats, Error<u8>>) -> Ended {
+	catch_unwind(AssertUnwindSafe(check)).map_err(|payload: Box<dyn Any + Send>| {
+		(payload.downcast_ref::<String>().cloned())
+			.or_else(|| payload.downcast_ref::<Vec<u8>>().map(|history| format!("{history:?}")))
+			.expect("a labelled message or a history")
+	})
+}
+
+/// How a check of `script`, whose histories `max_depth` bounds, ends on `threads` threads, or without any where `None`, and how many
+/// times it replayed each history.
+fn play(
+	script: Script<'_>,
+	max_depth: usize,
+	audit: bool,
+	threads: Option<usize>,
+) -> (Ended, BTreeMap<Vec<u8>, usize>) {
+	/// Lends the script to the search, so its counts outlive it.
+	struct Lent<'a>(&'a Script<'a>);
+	impl History for Lent<'_> {
+		type Event = u8;
+		type Observation = Played;
+
+		fn events(&self, history: &[u8], played: &Played, out: &mut Vec<u8>) {
+			self.0.events(history, played, out);
+		}
+
+		fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<Played, Disabled> {
+			self.0.replay(history, cx)
+		}
+
+		fn invariant(&self, played: &Played) -> Result<(), &'static str> {
+			self.0.invariant(played)
+		}
+
+		fn quiet(&self, played: &Played) -> Result<(), &'static str> {
+			self.0.quiet(played)
+		}
+	}
+	let mut search = history(Lent(&script)).max_depth(max_depth);
+	if audit {
+		search = search.audit();
+	}
+	let ended = match threads {
+		None => ended(|| search.check()),
+		Some(threads) => ended(|| on(search, threads).check()),
+	};
+	(ended, script.replays.into_inner().unwrap())
+}
+
+/// Two faults of every kind at histories of one or two events, in either order: whichever one
+/// thread reports, or panics at, so do several, whether auditing or not. A broken child yields to
+/// a shorter history's quiet rule before or after it, but not to a panic one thread never reaches.
+#[test]
+fn threads_match_the_serial_search_past_faults() {
+	const AT: [&[u8]; 5] = [&[0], &[1], &[0, 1], &[1, 0], &[2, 1]];
+	let mut seen = BTreeMap::<String, usize>::new();
+	for (i, first) in AT.iter().enumerate() {
+		for second in &AT[i + 1..] {
+			for (a, b) in FAULTS.iter().flat_map(|a| FAULTS.iter().map(move |b| (*a, *b))) {
+				let faults = [(*first, a), (*second, b)];
+				for (max_depth, audit) in [(3, false), (3, true), (2, false)] {
+					let flickers = |fault| FAULTS[9..].contains(&fault);
+					// Without an audit, one thread cannot tell either.
+					if !audit && (flickers(a) || flickers(b)) {
+						continue;
+					}
+					let script = || Script {
+						faults: &faults,
+						..Script::default()
+					};
+					let (one, replays) = play(script(), max_depth, audit, None);
+					let kind = match &one {
+						Ok(Ok(_)) => "pass".to_string(),
+						Ok(Err(error)) => error.rule().unwrap_or("exceeded").to_string(),
+						Err(message) if message.starts_with("klaw: ") => message.split('`').nth(1).unwrap().to_string(),
+						Err(message) => message.split(" after").next().unwrap().to_string(),
+					};
+					*seen.entry(kind).or_default() += 1;
+					for threads in [2, 5] {
+						let (many, again) = play(script(), max_depth, audit, Some(threads));
+						assert_eq!(
+							many, one,
+							"{faults:?} max depth {max_depth} audit {audit} threads {threads}"
+						);
+						if matches!(many, Ok(Ok(_))) {
+							assert_eq!(
+								again, replays,
+								"{faults:?} max depth {max_depth} audit {audit} threads {threads}"
+							);
+						}
+					}
+				}
+			}
+		}
+	}
+	for kind in [
+		"pass",
+		"exceeded",
+		"Bad",
+		"Midway",
+		"Stuck",
+		"replay",
+		"invariant",
+		"events",
+		"quiet",
+		"[0]",
+		"[0, 1]",
+	] {
+		assert!(seen.contains_key(kind), "{kind}: {seen:?}");
+	}
+	for audit in ["replay", "replay/invariant", "events", "replay/quiet"] {
+		let mismatch = |kind: &String| kind.contains(&format!("`: {audit}")) || kind.ends_with(audit);
+		assert!(seen.keys().any(mismatch), "{audit}: {seen:?}");
+	}
+}
+
+/// One thread extends `[0]` and `[2]` and the other `[1]`, finishing after both, so in whatever
+/// order their work is joined it is out of order: the first history still wins.
+#[test]
+fn threads_finishing_out_of_order_match_the_serial_search() {
+	let holds = [
+		Hold {
+			at: &[0, 0],
+			until: &[1, 0],
+		},
+		Hold {
+			at: &[1, 1],
+			until: &[2, 0],
+		},
+	];
+	for (first, second) in [
+		(Fault::Broken, Fault::Broken),
+		(Fault::Broken, Fault::PanicInvariant),
+		(Fault::PanicInvariant, Fault::Broken),
+		(Fault::PanicReplay, Fault::PanicReplay),
+	] {
+		// A stuck `[2]` is shorter than a broken `[1, 1]`, though not than a panic there.
+		for faults in [
+			[(&[1u8, 1][..], first), (&[2, 0], second)],
+			[(&[1, 1], first), (&[2], Fault::Stuck)],
+		] {
+			let (one, _) = play(
+				Script {
+					faults: &faults,
+					..Script::default()
+				},
+				3,
+				false,
+				None,
+			);
+			let (many, _) = play(
+				Script {
+					faults: &faults,
+					holds: &holds,
+					..Script::default()
+				},
+				3,
+				false,
+				Some(2),
+			);
+			assert_eq!(many, one, "{faults:?}");
+		}
+	}
+}
+
+/// A model breaking the determinism it promises, failing only the first time it is asked: a
+/// failure any thread saw is reported, never replayed into a pass.
+#[test]
+fn a_failure_seen_once_never_passes() {
+	// The last is past the depth, replayed only to show that the history it extends ends.
+	for at in [&[1][..], &[3], &[0, 1], &[1, 0], &[3, 1], &[2, 1, 0, 1]] {
+		for fault in [
+			Fault::Broken,
+			Fault::Midway,
+			Fault::Stuck,
+			Fault::PanicReplay,
+			Fault::PanicInvariant,
+			Fault::PanicEvents,
+			Fault::PanicQuiet,
+		] {
+			// A refused replay reaches no other callback.
+			if at.len() > 3 && !matches!(fault, Fault::PanicReplay | Fault::Midway) {
+				continue;
+			}
+			let faults = [(at, fault)];
+			for threads in [1, 2, 5] {
+				let script = Script {
+					faults: &faults,
+					once: true,
+					..Script::default()
+				};
+				let (ended, _) = play(script, 3, false, Some(threads));
+				assert!(
+					!matches!(ended, Ok(Ok(_))),
+					"{faults:?} on {threads} threads: {ended:?}"
+				);
+			}
+		}
+	}
+	// Past the depth, nor is a panic replayed into an exceeded search.
+	let script = Script {
+		faults: &[(&[2, 1, 0], Fault::PanicReplay)],
+		once: true,
+		..Script::default()
+	};
+	let (ended, _) = play(script, 2, false, Some(2));
+	assert!(ended.is_err(), "{ended:?}");
+}
+
 /// The same comparisons fail a graph search that merges histories observing the same, and
 /// one that replays a history again to check it, or replays a repeated offer.
 #[test]
@@ -821,7 +1303,7 @@ fn comparisons_catch_merged_and_rechecked_histories() {
 			let caught = oracle
 				.expect_check(&Tiny { seed }, &result)
 				.and_then(|()| match result {
-					Ok(_) => oracle.expect_coverage(&log.borrow(), false),
+					Ok(_) => oracle.expect_coverage(&log.lock().unwrap(), false),
 					Err(_) => Ok(()),
 				});
 			merged += usize::from(caught.is_err());
@@ -830,7 +1312,7 @@ fn comparisons_catch_merged_and_rechecked_histories() {
 			if result.is_ok() {
 				passes += 1;
 				let caught = oracle
-					.expect_coverage(&log.borrow(), false)
+					.expect_coverage(&log.lock().unwrap(), false)
 					.expect_err("a second replay is caught");
 				assert!(caught.contains("replayed twice"), "{caught}");
 			}
@@ -843,7 +1325,7 @@ fn comparisons_catch_merged_and_rechecked_histories() {
 	let (result, log) = graph_check(Offers, 1, Variant::Exact);
 	assert!(result.is_ok());
 	let caught = Oracle::new(&Offers, 1)
-		.expect_coverage(&log.borrow(), false)
+		.expect_coverage(&log.lock().unwrap(), false)
 		.expect_err("caught");
 	assert_eq!(caught, "replayed twice: [[0], [2]]");
 }
@@ -1573,7 +2055,7 @@ fn max_depth_matches_a_deeper_enumeration() {
 				.map(unqueued)
 				.map_err(normalize_error);
 			assert_eq!(checked, want_check, "{}", context());
-			let log = log.borrow();
+			let log = log.lock().unwrap();
 			assert!(
 				log.replays.iter().all(|(h, &(n, _))| n <= oracle.replays(h, true)),
 				"replayed twice: {}",

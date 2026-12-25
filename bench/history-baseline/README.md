@@ -202,14 +202,13 @@ the retained variant's 930.
 
 ## On several threads
 
-klaw's history search runs on one thread. [kixel-ai/klaw#17](https://github.com/kixel-ai/klaw/pull/17)
+[`Histories::threads`](/src/history/threads.rs) runs a history `check` on several threads. It
+landed for [seconds-long checks](#a-seconds-long-check), not the ones here. An earlier attempt, [kixel-ai/klaw#17](https://github.com/kixel-ai/klaw/pull/17)
 built a threaded search, `Histories::threads`, and measured it here. It extended each level's
 histories on several threads, each replaying on its own, and combined their verdicts in the
 order one thread reaches them, so it returned the same verdict and history. It did not land:
 MoQ runs these checks inside `cargo test`, which already keeps the cores busy, so trading
 about 3.7 times the CPU for half the wall time of a 100 ms check is likely a net loss there.
-Serial wins for now; [a follow-up](/quest/m1/history-parallel.md) revisits it once a check runs
-long.
 
 The implementation, its differential tests, and this harness's threaded cases are preserved at
 `b71d0c0`, an ancestor of that PR's final head (`refs/pull/17/head`), which reruns everything below (see [Reproduce](#reproduce)). Each
@@ -303,6 +302,54 @@ replays alone rise to 288 and 314 KiB: each thread holds one replay's producers 
 load, the span check's peak on eight threads reached 17.4 MiB, and the replays alone 5.4 MiB,
 while one thread's peak never moved.
 
+## A seconds-long check
+
+MoQ's [expiry sweeps](https://github.com/moq-dev/moq/blob/8844d4db4a/rs/moq-net/tests/integration/publisher_accounting.rs)
+replay each history through whole simulated sessions and relays: 420 histories and 526 refusals
+to depth 5, at about 6 ms a replay rather than the microseconds above. [expiry.py](expiry.py)
+timed the cold and warm sweep at MoQ `8844d4db4a`, in its own test profile with the system
+allocator, with `check` on one thread and [`Histories::threads`](/src/history/threads.rs) on
+several. The late check is the cold sweep made to break a rule at the last history it accepts.
+Every run of each check returned the same result, `Stats` or broken history included, on any
+count of threads.
+
+Medians and ranges of five alternating runs with klaw at `cd6859d`, before
+[#80](https://github.com/kixel-ai/klaw/pull/80) changed the API, on a 64-core Azure Cobalt 200 under Linux, with
+other agents' builds keeping it busy (load average 80 to 94). [expiry.csv](expiry.csv) holds
+every run. Each check alone:
+
+| Threads | Cold, s | Cold CPU, s | Warm, s | Warm CPU, s | Late, s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `check` | 6.40 (5.74–6.55) | 6.37 | 4.33 (3.68–4.72) | 4.27 | 6.47 (5.47–7.30) |
+| 2 | 3.11 (2.78–3.27) | 5.94 | 2.19 (1.88–2.31) | 4.14 | |
+| 4 | 1.58 (1.48–1.69) | 5.59 | 1.10 (0.96–1.31) | 3.95 | |
+| 8 | 1.03 (0.91–1.07) | 5.57 | 0.67 (0.61–0.81) | 3.79 | 0.97 (0.92–1.42) |
+| 16 | 0.79 (0.67–1.07) | 5.62 | 0.68 (0.42–0.79) | 3.82 | |
+
+Inside the whole 1,113-test integration binary, on every core and confined to 16 with as many test
+threads:
+
+| Cores | Threads | Cold, s | Warm, s | Binary, s | Binary CPU, s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 64 | `check` | 6.25 (5.57–7.06) | 4.56 (4.14–5.47) | 17.49 (16.44–19.24) | 213.2 |
+| 64 | 8 | 3.25 (2.23–6.23) | 2.45 (1.62–3.53) | 18.37 (17.74–33.92) | 214.0 |
+| 16 | `check` | 5.78 (5.63–10.58) | 4.02 (3.80–6.65) | 25.03 (21.73–33.35) | 214.2 |
+| 16 | 8 | 2.73 (2.61–3.62) | 2.45 (1.82–4.22) | 23.46 (22.09–37.98) | 208.6 |
+
+**Long replays thread well.** Alone, eight threads run the sweeps 6.2 and 6.5 times as fast
+without more CPU, unlike the microsecond replays above. A `perf` profile of the cold sweep puts
+99.7% of it inside `replay`, spread over MoQ's unoptimized sessions, drivers and simulated clock
+with no function above 2.1%, so neither klaw nor the allocator limits it.
+
+**A failing check gains as much.** Threads replay a level ahead and the search takes their verdicts
+in one thread's order, so it never searches again: the late check fails 6.7 times as fast.
+
+**Threads still win under the binary's load, but the binary ends no sooner.** The sweeps run 1.6
+to 2.1 times as fast beside the other tests, for about the same CPU. The binary's own time moves
+less than its runs vary: under nextest one test, `lite06_publishers_each_serve_their_nearest`,
+took 16.4 of the run's 17.9 seconds, and the cold sweep 6.1. Threads shorten a run of the sweeps
+alone, or allow a deeper one in the same time.
+
 ## Reproduce
 
 From the repository root on Linux or macOS, with Nix for swole's runner:
@@ -329,4 +376,10 @@ git worktree add --detach .tmp/klaw-threads b71d0c017a65a26d5ba6aa552b55cdf1b3c3
 cd .tmp/klaw-threads
 quest gate nix develop --command python3 bench/history-baseline/run.py --benchmarks '::(replay_|spawn|search\[.*-history)' > bench/history-baseline/threads.csv
 quest gate nix develop --command python3 bench/history-baseline/run.py --mimalloc --benchmarks '::(replay_|search\[.*-history)' > bench/history-baseline/mimalloc.csv
+```
+
+The seconds-long check takes about ten minutes, on Linux:
+
+```sh
+quest gate nix develop --command python3 bench/history-baseline/expiry.py > bench/history-baseline/expiry.csv
 ```
