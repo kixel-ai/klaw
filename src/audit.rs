@@ -148,8 +148,8 @@ fn step<M: Explore>(state: &M, event: &M::Event, here: impl Fn() -> String) -> O
 		next == other,
 		"step for {event:?} after {} produced unequal states {:?} and {:?}",
 		here(),
-		Wide::probe(&next),
-		Wide::probe(&other)
+		Wide::probe(Engine::detect(), &next),
+		Wide::probe(Engine::detect(), &other)
 	);
 	assert_eq!(
 		debug_items(&out),
@@ -196,6 +196,7 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 		if limit == Some(0) || self.bounds.states == Some(0) {
 			return;
 		}
+		let engine = Engine::detect();
 		let kind = if C::REDUCED && C::BISIMILAR {
 			"quotient"
 		} else {
@@ -208,8 +209,8 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 			assert!(
 				first == *second,
 				"{kind} returned unequal keys {:?} and {:?}",
-				Wide::probe(&first),
-				Wide::probe(&*second)
+				Wide::probe(engine, &first),
+				Wide::probe(engine, &*second)
 			);
 			first
 		};
@@ -217,7 +218,7 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 		let mut admitted = HashSet::from([0]);
 		let mut fingerprints = HashMap::new();
 		if self.fingerprint {
-			fingerprints.insert(Wide::probe(&initial), (initial.clone(), 0));
+			fingerprints.insert(Wide::probe(engine, &initial), (initial.clone(), 0));
 		}
 		let mut keys = HashMap::new();
 		if C::REDUCED {
@@ -251,7 +252,7 @@ impl<M: Explore, S, C: Canonical<M>, G> Checker<M, S, C, G> {
 					continue;
 				}
 				let target = guard(&keying, || path(&links, index, None), Some(&event), || key(&next));
-				let fingerprint = self.fingerprint.then(|| Wide::probe(&target));
+				let fingerprint = self.fingerprint.then(|| Wide::probe(engine, &target));
 				if let Some(fingerprint) = fingerprint
 					&& let Some((prior, at)) = fingerprints.get(&fingerprint)
 				{

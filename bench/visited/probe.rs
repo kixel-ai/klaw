@@ -1,15 +1,16 @@
-//! One-thread safety searches: many tiny ones, where setting up the visited set dominates, or
-//! one large grid, where its growth does.
+//! One-thread safety searches: many tiny ones, where setting up the visited set dominates, one
+//! large grid, where its growth does, or one of 512-byte states, where hashing them does.
 
 use std::time::{Duration, Instant};
 
 use klaw::{Disabled, Explore, Machine, checker};
 
-/// Three counters, each stepping up to `side - 1`, so `side^3` distinct states.
+/// Three counters, each stepping up to `side - 1`, so `side^3` distinct states, and `PAD` bytes
+/// that never change.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-struct Grid([u16; 3], u16);
+struct Grid<const PAD: usize>([u16; 3], u16, [u8; PAD]);
 
-impl Machine for Grid {
+impl<const PAD: usize> Machine for Grid<PAD> {
 	type Event = usize;
 	type Output = ();
 
@@ -22,7 +23,7 @@ impl Machine for Grid {
 	}
 }
 
-impl Explore for Grid {
+impl<const PAD: usize> Explore for Grid<PAD> {
 	fn events(&self, out: &mut Vec<usize>) {
 		out.extend(0..3);
 	}
@@ -48,7 +49,7 @@ fn main() {
 	let args: Vec<String> = std::env::args().collect();
 	let side: u16 = args[2].parse().expect("a grid side");
 	let states = usize::from(side).pow(3);
-	let grid = || checker(Grid([0; 3], side));
+	let grid = || checker(Grid([0; 3], side, []));
 	let time = match args[1].as_str() {
 		// 20,000 searches per run.
 		"tiny" => best(20_000 * states, || {
@@ -58,6 +59,10 @@ fn main() {
 		}),
 		"wide" => best(states, || grid().fingerprint().check().expect("passes").distinct),
 		"exact" => best(states, || grid().check().expect("passes").distinct),
+		"large" => best(states, || {
+			let large = checker(Grid([0; 3], side, [0; 504]));
+			large.fingerprint().check().expect("passes").distinct
+		}),
 		mode => panic!("unknown mode {mode}"),
 	};
 	println!("{}", time.as_secs_f64());

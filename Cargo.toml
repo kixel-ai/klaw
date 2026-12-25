@@ -20,7 +20,6 @@ allow_attributes_without_reason = "warn"
 
 [dependencies]
 hashbrown = { version = "0.17.2", default-features = false }
-siphasher = { version = "1.0.4", default-features = false }
 
 [lints]
 workspace = true

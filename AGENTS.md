@@ -4,7 +4,7 @@ klaw is an exhaustive, breadth-first model checker for pure Rust state machines,
 
 - Soundness and exact semantics come first, performance second, ergonomics third. Never silently skip states, drop fairness obligations, or accept a broken model.
 - Prove checker semantics with differential tests (such as brute-force graph checks and trace/lasso replay against the machine), not by inspection alone.
-- Keep the crate small, zero-config, and minimal-dependency (`hashbrown` and `siphasher` only unless a new dependency clearly earns its cost).
+- Keep the crate small, zero-config, and minimal-dependency (`hashbrown` only unless a new dependency clearly earns its cost).
 - `moq-dev/moq` is the first consumer, checking real production Rust state machines to replace TLA+ specs.
 
 # Development

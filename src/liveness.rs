@@ -30,6 +30,7 @@ use recall::Recall;
 use store::Index;
 
 use crate::audit::{Answers, Promises};
+use crate::hash::Engine;
 use crate::matching::{LiveCanonical, matching};
 use crate::{Check, Checker, Counterexample, Error, Explore, Node, Record, Run, Stats, Trace, Violation, path};
 
@@ -350,12 +351,13 @@ fn live<M: Fair, C: LiveCanonical<M>, K: Recall<C::Key>>(
 			let strong = std::mem::take(&mut graph.strong);
 			drop((graph, shared, levels));
 			let states = K::recall(states, run.init, run.bounds, run.canonical, replay.states());
+			let engine = Engine::detect();
 			let violation = replay.run(
 				run.init,
 				&nodes,
 				|state, index| {
 					let key = run.canonical.key(state);
-					K::matches(&states[&index], &key, K::probe(&key))
+					K::matches(&states[&index], &key, K::probe(engine, &key))
 				},
 				|class, promised| classes.known(class, promised, &strong),
 				property,

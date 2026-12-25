@@ -9,6 +9,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
+use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Seen};
 use crate::{Explore, Mode, Run, Safety, Stats, Stepper};
 
@@ -49,6 +50,7 @@ where
 		if self.bounds.full(0).is_some() {
 			return Pass::Stopped(Stop { level: 0, panic: None });
 		}
+		let engine = Engine::detect();
 		let seen = Seen::<C::Key, K>::default();
 		// A panic here stops the pass, as a thread's does, for the search on one thread to name.
 		let admit = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -56,7 +58,7 @@ where
 				return false;
 			}
 			let key = self.canonical.key(self.init);
-			seen.insert(&key, K::probe(&key));
+			seen.insert(&key, K::probe(engine, &key));
 			true
 		}));
 		match admit {
@@ -72,6 +74,7 @@ where
 		let mut shared = Shared {
 			run: self,
 			depth: 0,
+			engine,
 			seen: &seen,
 			admitted: AtomicUsize::new(1),
 			stop: AtomicBool::new(false),
@@ -114,6 +117,7 @@ where
 struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, D, G> {
 	run: Run<'a, M, C, D>,
 	depth: usize,
+	engine: Engine,
 	seen: &'a Seen<C::Key, K>,
 	/// The states marked visited, counting any past the state bound.
 	admitted: AtomicUsize,
@@ -272,7 +276,7 @@ where
 				return false;
 			}
 			let key = canonical.key(stepped.next());
-			let probe = K::probe(&key);
+			let probe = K::probe(self.engine, &key);
 			if last {
 				if !self.seen.contains(&key, probe) {
 					return false;

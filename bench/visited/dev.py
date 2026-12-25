@@ -19,7 +19,7 @@ def build(side, tree, models):
 	"""Build the probe's own crate, returning its binary and the seconds that took."""
 	crate = TMP / f"dev-{side}-{models}"
 	(crate / "src").mkdir(parents=True, exist_ok=True)
-	optimized = "".join(f"[profile.dev.package.{name}]\nopt-level = 3\n" for name in ("klaw", "hashbrown", "siphasher"))
+	optimized = "".join(f"[profile.dev.package.{name}]\nopt-level = 3\n" for name in ("klaw", "hashbrown"))
 	(crate / "Cargo.toml").write_text(
 		f'[package]\nname = "dev"\nedition = "2024"\n\n[dependencies]\nklaw = {{ path = {json.dumps(str(tree))} }}\n\n'
 		f"[profile.dev]\nincremental = false\n\n{optimized}\n[workspace]\n"

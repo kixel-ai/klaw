@@ -52,7 +52,7 @@
 //! "Every reachable state" then holds up to collisions, because the checker expands
 //! only the first state with a given fingerprint. For `n` states the chance of any collision
 //! is about `n² / 2¹²⁹`, about 10⁻²³ at 100 M states, where TLC's 64 bits give about 1 in
-//! 3,700. Fingerprints use fixed-key SipHash, so a run is reproducible.
+//! 3,700. Fingerprints use a fixed-key 128-bit hash, so a run is reproducible.
 //!
 //! **Under `fingerprint`, `Hash` must feed the hasher every field that `Eq` compares**, as the
 //! estimate assumes. States that differ only in a field it skips share a fingerprint however
@@ -138,6 +138,7 @@
 
 mod audit;
 mod coverage;
+mod hash;
 pub mod history;
 pub use coverage::{Coverage, Goals, StateGoals, Uncovered, Witness};
 mod liveness;
@@ -159,6 +160,7 @@ use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 
+use hash::Engine;
 use matching::{Canonical, LiveCanonical, Matching, Visited, Wide, matching};
 use parallel::{Pass, Stop};
 
@@ -1796,7 +1798,8 @@ impl<M: Explore, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		}
 		mark(keying);
 		let key = canonical.key(init);
-		let _ = record.visit(&key, K::probe(&key), 0);
+		let engine = Engine::detect();
+		let _ = record.visit(&key, K::probe(engine, &key), 0);
 		tree.add(0, 0);
 		queue.push_back((init.clone(), 0));
 
@@ -1866,7 +1869,7 @@ impl<M: Explore, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				let child = u32::try_from(stats.distinct).ok();
 				mark(keying);
 				let key = canonical.key(stepped.next());
-				let probe = K::probe(&key);
+				let probe = K::probe(engine, &key);
 				let bound = bounds.passed(stats.distinct, stats.depth);
 				// At a bound or out of indices, only look `next` up, so a state that cannot be
 				// admitted never grows the table.

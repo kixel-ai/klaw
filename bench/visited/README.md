@@ -27,9 +27,9 @@ The rest of the oracle test's time goes mostly to the parallel passes. Their thr
 
 A crate checking models compiles klaw's generic code itself, at its own `opt-level`, so `[profile.dev.package.klaw] opt-level = 3` alone leaves that code slow. Fingerprint matching never reads the state, so its table operations are concrete functions compiled once inside klaw, at klaw's `opt-level`. Exact matching compares states, so it stays generic.
 
-`quest gate python3 bench/visited/dev.py [--base REF]` (POSIX only) builds [dev.rs](dev.rs), with 1 and then 8 models, at `opt-level = 0` against klaw, hashbrown and siphasher at 3. It times rebuilding that crate alone, then one model's 64,000-state searches, each run reporting its fastest of 3.
+`quest gate python3 bench/visited/dev.py [--base REF]` (POSIX only) builds [dev.rs](dev.rs), with 1 and then 8 models, at `opt-level = 0` against klaw and hashbrown at 3. It times rebuilding that crate alone, then one model's 64,000-state searches, each run reporting its fastest of 3.
 
-These results compare base 0aab911 with the concrete operations, using 5 alternating trials on Linux arm64 (a shared host) with Rust 1.100. Each row gives the median and range. `live` then ran without a property, which it now requires.
+These results compare base 0aab911 with the concrete operations, with siphasher, since dropped, at 3 too, using 5 alternating trials on Linux arm64 (a shared host) with Rust 1.100. Each row gives the median and range. `live` then ran without a property, which it now requires.
 
 | Case | Base | Head |
 | --- | ---: | ---: |
@@ -42,3 +42,12 @@ These results compare base 0aab911 with the concrete operations, using 5 alterna
 | Binary, 8 models | 7,259 KiB | 7,071 KiB |
 
 Build times overlap, so they show no change. Release searches, which `run.py` times, also overlap with the base.
+
+Hashing a state runs in the models' crate too, as its `Hash` does. So where klaw is built with debug assertions, as an `opt-level` override leaves them, [hash.rs](../../src/hash.rs) keeps packing words and the AES rounds out of line, compiled at klaw's `opt-level`. A release build inlines both. Medians and ranges of 5 alternating trials on Linux x86_64 (Core Ultra 7 270K Plus, shared), one model:
+
+| Case | SipHash (dc86df1) | AES, all inlined | AES, out of line in dev |
+| --- | ---: | ---: | ---: |
+| `check` | 22.3 ms (22.1-22.4) | 37.6 ms (37.4-38.1) | 26.1 ms (26.0-44.7) |
+| `threads(2)` | 26.7 ms (26.2-27.8) | 45.8 ms (44.8-47.2) | 32.0 ms (31.1-32.9) |
+| `live` | 33.7 ms (33.4-34.1) | 50.1 ms (49.9-50.2) | 36.5 ms (36.2-36.6) |
+| `check`, 27,000 states of 37 small fields | 36.5 ms (36.3-36.7) | 65.6 ms (65.3-65.6) | 24.8 ms (24.8-24.9) |

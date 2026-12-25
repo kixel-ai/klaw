@@ -1,13 +1,13 @@
 //! How a search tells visited states apart: exactly by `Eq`, or by a 128-bit fingerprint.
 
 use std::borrow::Cow;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::Hash;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
-use siphasher::sip128::{Hasher128, SipHasher13};
 
+use crate::hash::Engine;
 use crate::{Identity, Quotient, Symmetry};
 
 /// What a search matches a state by: the state itself, or the key a
@@ -88,7 +88,7 @@ pub(crate) trait Matching<M>: Sized {
 	/// What a lookup computes of a state, once for every table it consults.
 	type Probe: Copy;
 
-	fn probe(state: &M) -> Self::Probe;
+	fn probe(engine: Engine, state: &M) -> Self::Probe;
 
 	/// Where a probe looks in a table.
 	fn hash(probe: Self::Probe) -> u64;
@@ -141,12 +141,8 @@ impl<M: Hash> Matching<M> for Wide {
 	type Key = [u64; 2];
 	type Probe = [u64; 2];
 
-	fn probe(state: &M) -> [u64; 2] {
-		// Fixed keys, so a run is reproducible.
-		let mut hasher = SipHasher13::new();
-		state.hash(&mut hasher);
-		let hash = hasher.finish128();
-		[hash.h1, hash.h2]
+	fn probe(engine: Engine, state: &M) -> [u64; 2] {
+		engine.digest(state)
 	}
 
 	fn hash(probe: [u64; 2]) -> u64 {
@@ -233,8 +229,8 @@ impl<M: Clone + Eq + Hash> Matching<M> for Exact {
 	type Key = M;
 	type Probe = u64;
 
-	fn probe(state: &M) -> u64 {
-		hash(state)
+	fn probe(engine: Engine, state: &M) -> u64 {
+		engine.digest(state)[0]
 	}
 
 	fn hash(probe: u64) -> u64 {
@@ -257,18 +253,12 @@ impl<M: Clone + Eq + Hash> Matching<M> for Exact {
 
 	fn rehash(key: &M) -> u64 {
 		// Recomputed rather than kept, so a state costs only its own size.
-		hash(key)
+		Self::probe(Engine::detect(), key)
 	}
 
 	fn reprobe(key: &M) -> u64 {
-		hash(key)
+		Self::rehash(key)
 	}
-}
-
-fn hash<M: Hash>(state: &M) -> u64 {
-	let mut hasher = DefaultHasher::new();
-	state.hash(&mut hasher);
-	hasher.finish()
 }
 
 /// How many shards a [`Seen`] splits into, a power of two.

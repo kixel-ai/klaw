@@ -6,8 +6,8 @@ same breadth-first search, rules, and liveness analysis.
 
 | Mode | Search key | States kept after expansion |
 | --- | --- | --- |
-| 128-bit | One fixed-key SipHash-1-3 128-bit digest, with both words compared | None |
-| Exact (default) | A 64-bit SipHash probe and an `Eq` comparison | One clone per distinct state |
+| 128-bit | One fixed-key 128-bit digest ([AES or SipHash](#aes-fingerprints)), with both words compared | None |
+| Exact (default) | The digest's first 64 bits and an `Eq` comparison | One clone per distinct state |
 
 The exact table clones only on insertion. On growth it recomputes every stored state's hash,
 trading extra work for an entry that omits the cached hash. Liveness keeps its own index of
@@ -239,6 +239,36 @@ bytes a state more.
 Group spans, whose 7 MB is mostly the process itself, does not change beyond noise.
 
 A broken 128-bit property now takes the time of a second search, as a `check` that stops does.
+
+## AES fingerprints
+
+Fingerprints come from the hash in [hash.rs](../../src/hash.rs): four AES rounds per 16-byte block
+on a CPU with AES instructions, and SipHash-1-3-128 on any other. klaw used SipHash for both modes
+before, with the 128-bit variant from the `siphasher` crate and exact matching's 64 bits from the
+standard library.
+
+Medians and ranges in milliseconds of five alternating one-thread `check` runs, before and after, on Linux
+arm64 (Neoverse-V3, shared with other work). Every run agreed on the counts. The grids come from
+[the visited-set probe](../visited/probe.rs).
+
+| Workload | Matching | SipHash | AES | Change |
+| --- | --- | ---: | ---: | ---: |
+| SendCreditStreams | 128-bit | 209 (195-217) | 194 (179-255) | -7% |
+| SendCreditStreams | Exact | 431 (408-480) | 241 (232-265) | -44% |
+| SendCreditStreams, four groups | 128-bit | 11,347 (10,900-15,033) | 10,492 (9,936-12,443) | -8% |
+| Alternating bit | 128-bit | 1,693 (1,587-2,160) | 1,606 (1,507-2,123) | -5% |
+| Alternating bit | Exact | 2,995 (2,788-3,322) | 2,354 (2,248-2,464) | -21% |
+| Grid, 1,000,000 states of 8 bytes | 128-bit | 185 (176-187) | 171 (164-175) | -8% |
+| Grid, 1,000,000 states of 8 bytes | Exact | 194 (186-199) | 166 (157-167) | -14% |
+| Grid, 262,144 states of 512 bytes | 128-bit | 157 (154-159) | 96 (92-100) | -39% |
+
+Host load spreads the longer runs' ranges into each other. Counted in user-space cycles, which
+load moves less, five runs each of SendCreditStreams (612-644 million before, 553-562 after) and
+the alternating bit (5,013-5,166 before, 4,800-4,846 after) do not overlap.
+
+The AES rounds themselves are now a few percent of a search. The rest of hashing is walking a
+state's fields, so states of many small fields gain least, and the table and the model's own
+steps bound what a faster hash can save.
 
 ## Reproduce
 

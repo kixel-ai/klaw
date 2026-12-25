@@ -16,8 +16,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 TMP = ROOT / ".tmp" / "visited"
 ORACLE = "oracle::safety_verdicts_match_tiny_graphs"
-# Mode and grid side: 20,000 searches of 8 states, then 1,000,000 and 512,000 states.
-PROBES = [("tiny", 2), ("wide", 100), ("exact", 100), ("wide", 80), ("exact", 80)]
+# Mode and grid side: 20,000 searches of 8 states, then 1,000,000 and 512,000 states, then
+# 262,144 states of 512 bytes.
+PROBES = [("tiny", 2), ("wide", 100), ("exact", 100), ("wide", 80), ("exact", 80), ("large", 64)]
 
 
 def run(*args, cwd):
