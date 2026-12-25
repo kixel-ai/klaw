@@ -16,7 +16,7 @@ Implementation:
 
 1. **Opaque `TaskId` and fail-loud bounds checks (`src/tasks.rs`)**:
    - Change `pub struct TaskId(pub usize)` to `pub struct TaskId(usize)` and add `pub fn index(self) -> usize { self.0 }` (keep `Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Display`).
-   - In `Tasks::poll(&mut self, id: TaskId)` and `Tasks::cancel(&mut self, id: TaskId)`: replace `let Some(slot) = self.slot_mut(id) else { return Err(Disabled); };` with an explicit panic (`assert!(id.0 < self.tasks.len(), "task {id} was not spawned in this pool")`) so invalid/cross-pool IDs never hide as refused steps. Keep `Tasks::state(id)` / `output(id)` returning `Option` (or document clearly).
+   - In `Tasks::poll(&mut self, id: TaskId)` and `Tasks::cancel(&mut self, id: TaskId)`: replace `let Some(slot) = self.slot_mut(id) else { return Err(Disabled); };` with an explicit panic (`assert!(id.0 < self.tasks.len(), "task {id} was not spawned in this pool")`) so out-of-bounds unspawned IDs never hide as refused steps. Keep `TaskId` spawn-order-indexed (no per-pool generation tag) so `History::events` can pass `TaskId`s recorded in one replay into a fresh `Tasks::new()` on the next replay, as `examples/async_tasks.rs` requires; document this explicitly. Keep `Tasks::state(id)` / `output(id)` returning `Option`.
 2. **Immediate orphaned-waker detection (`src/tasks.rs`)**:
    - In `Slot::Active { future, signal, waker }`, `Tasks` holds exactly two strong references to `signal` (`signal` + `waker`). Whenever `Role::Foreground` has `Slot::Active { signal, .. }` with `!signal.is_ready() && Arc::strong_count(signal) == 2`, zero external clones of that task's `Waker` exist, so it can never be woken again (even if other tasks are ready, external events exist, or `Cancel` is offered).
    - Add `pub fn orphaned(&self) -> Option<TaskId>` returning the first such foreground task in spawn order (1 atomic load per parked foreground task, zero allocations).
@@ -42,4 +42,4 @@ Public API: minor breaking (`TaskId(usize)` inner field private, invalid ID pani
 
 ## Related
 
-- [Require History depth policy and pass &mut Replay for mid-replay rules](/quest/m1/v0.7/history-depth-and-replay.md) - `examples/async_tasks.rs` uses both
+- [Require History depth policy and pass &mut ReplayCx for mid-replay rules](/quest/m1/v0.7/history-depth-and-replay.md) - `examples/async_tasks.rs` uses both

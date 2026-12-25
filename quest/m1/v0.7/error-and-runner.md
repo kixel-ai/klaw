@@ -31,5 +31,5 @@ Public API: breaking (boxes `Error` payloads; removes `history::Error` and `hist
 ## Related
 
 - [Unify Machine + Explore and replace &mut self + Output with lazy Step context](/quest/m1/v0.7/unified-machine-step.md) - both refactor the serial/parallel step loop
-- [Require History depth policy and pass &mut Replay for mid-replay rules](/quest/m1/v0.7/history-depth-and-replay.md) - `Histories::max_depth` produces `Error::Exceeded`
+- [Require History depth policy and pass &mut ReplayCx for mid-replay rules](/quest/m1/v0.7/history-depth-and-replay.md) - `Histories::max_depth` produces `Error::Exceeded`
 - [Make coverage 1-pass with lazy witnesses and add cover_step](/quest/m1/v0.7/lazy-coverage.md) - shares `Uncovered` and `Report`

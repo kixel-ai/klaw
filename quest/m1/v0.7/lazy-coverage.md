@@ -20,7 +20,9 @@ Implementation:
    - Remove the `G` type parameter from `Checker<'a, M, S = Full, C = Identity>` and `Histories<'a, H>` so helper signatures collapse to `Checker<'_, Counter>` and `Histories<'_, Stack>` with zero goal-alias imports.
    - Store registered goals inside `Checker` (non-`Sync` closures for `Full`; `Sync` closures for `Safety`, registered after `.parallel()`/`.threads()`).
    - Delete duplicate `impl Checker<..., StateGoals>` blocks in `src/coverage.rs`.
-   - Keep `.find()`/`.find_quiet()`/`.find_step()` mutually exclusive with registered `.cover*()` goals (either panic loudly if goals were already registered, or only expose `find*` cleanly without silently ignoring registered `.cover*()` goals).
+   - Enforce ordering and exclusivity loudly at runtime (since removing `G` means `Checker<'a, M, Full, C>` has the same type with or without registered goals):
+     - `threads()` / `parallel()` panic loudly if `!self.goals.is_empty()` (`"call `.parallel()` or `.threads()` before registering `.cover*()` goals"`), preventing non-`Sync` goals from entering a threaded search.
+     - `find()` / `find_quiet()` / `find_step()` panic loudly if `!self.goals.is_empty()`, preventing registered coverage goals from being silently ignored.
 2. **1-pass `Report<'a, M>` with lazy cached witness replay (`src/coverage.rs`, `src/lib.rs`, `src/liveness.rs`)**:
    - During `check()`: pass 1 evaluates each goal once per visited state (and each `cover_step` once per enabled step, including steps into already-visited states!) and records only `hit_depth: Option<usize>` (for `cover_step`, depth of the `before` state + 1).
    - If any goal has `hit_depth == None`, return `Err(Error::Uncovered(...))` listing `missing` names (if `Uncovered` retains reached witnesses, compute them lazily or store reached names/depths; keep `Uncovered` concise and fast).
@@ -37,12 +39,12 @@ Implementation:
    - Test with an invocation counter proving `.cover(...).check()` runs `events`/`step` ONLY ONCE when `report.witness(...)` is never called, and runs the replay pass at most once even if `report.witness(...)` is called for multiple goals.
    - Differential tests (serial vs parallel, exact vs fingerprint, canonical/quotient, and brute-force oracle) for `cover`, `cover_quiet`, `cover_step`, `find`, `find_quiet`, `find_step` (including steps into already-visited states and steps from initial state).
    - `History` differential tests (against brute-force prefix enumerator in `src/history/test.rs`) confirming `cover`, `cover_quiet`, `find`, `find_quiet` match exact shortest offer-order witnesses without double-calling closures on terminal histories.
-   - Test proving single-threaded `.cover()` accepts `!Sync` closures (`Rc`/`Cell`) and `compile_fail` doctest proving `.cover(...).parallel()` fails to compile when called in the wrong order (guiding callers to `.parallel().cover(...)`).
+   - Test proving single-threaded `.cover()` accepts `!Sync` closures (`Rc`/`Cell`), and `#[should_panic]` tests proving `.cover(...).parallel()`, `.cover(...).threads(...)`, and `.cover(...).find(...)` panic loudly with actionable messages guiding callers to `.parallel().cover(...)`.
 
 Public API: breaking (removes `G`, `Goals`, `StateGoals`, `HistoryGoals`; `check`/`live` return `Report`; splits `cover`/`cover_quiet`/`cover_step` and `find`/`find_quiet`/`find_step`; `.parallel()` precedes `.cover()`). Wire: none.
 
 ## Related
 
 - [Unify Machine + Explore and replace &mut self + Output with lazy Step context](/quest/m1/v0.7/unified-machine-step.md) - coordinates `Machine` step signatures and `Step`
-- [Require History depth policy and pass &mut Replay for mid-replay rules](/quest/m1/v0.7/history-depth-and-replay.md) - touches `src/history.rs`
+- [Require History depth policy and pass &mut ReplayCx for mid-replay rules](/quest/m1/v0.7/history-depth-and-replay.md) - touches `src/history.rs`
 - [Graph properties without fairness](/quest/m2/graph-properties/README.md) - `Checker::properties` returns `Report` cleanly without `StateGoals`

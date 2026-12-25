@@ -2,7 +2,7 @@
 
 ## Goal
 
-With `klaw` at `opt-level = 3` in a dev profile, default fingerprint table operations run optimized, with unchanged verdicts, counts and release performance.
+With `klaw` at `opt-level = 3` in a dev profile, `Wide` 128-bit fingerprint table operations run optimized (covering both today's default and `0.7.0`'s opt-in `.fingerprint()` callers), with unchanged verdicts, counts and release performance.
 
 ## Plan
 
@@ -36,3 +36,7 @@ With `klaw` at `opt-level = 3` in a dev profile, default fingerprint table opera
 ## Closes
 
 - [#61](https://github.com/kixel-ai/klaw/issues/61)
+
+## Related
+
+- [Default to exact matching and add fair bisimulation .quotient()](/quest/m1/v0.7/exact-default-and-quotient.md) - flips the default to exact matching in `0.7.0`, leaving `Wide` tables for opt-in `.fingerprint()` callers

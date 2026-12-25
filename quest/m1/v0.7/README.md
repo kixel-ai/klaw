@@ -2,7 +2,7 @@
 
 ## Goal
 
-Ship `klaw 0.7.0` as one cohesive breaking release uniting the simplified, sound-by-default API (`Machine` + `Step`, exact-by-default + `.quotient()`, 1-pass lazy `Report` + `cover_step`, `Fairness<C>` + liveness auditing, compile-time `History` depth policies + `&mut Replay`, hardened `Tasks`, and boxed unified `Error`/`Violation`), update all crate docs, examples, `README.md`, `skills/klaw/SKILL.md`, and `site/`, publish to crates.io, and file downstream migration issues.
+Ship `klaw 0.7.0` as one cohesive breaking release uniting the simplified, sound-by-default API (`Machine` + `Step`, exact-by-default + `.quotient()`, 1-pass lazy `Report` + `cover_step`, `Fairness<C>` + liveness auditing, compile-time `History` depth policies + `&mut ReplayCx`, hardened `Tasks`, and boxed unified `Error`/`Violation`), update all crate docs, examples, `README.md`, `skills/klaw/SKILL.md`, and `site/`, publish to crates.io, and file downstream migration issues.
 
 Non-goals: migrating downstream repositories inside this PR; adding new graph property operators (tracked in `m2/graph-properties`).
 
@@ -23,4 +23,4 @@ Public API: finalizes `0.7.0` release. Wire: none.
 
 ## Related
 
-- [Show how klaw works with real code and an animated search](/quest/m1/site-how-it-works.md) - align site code snippets with the `0.7.0` API if landed first
+- [Add animated "How it works" section to klaw.kixel.me](/quest/m1/site-how-it-works.md) - align site code snippets (including removing `.exact()` once exact is default) with the `0.7.0` API if landed first
