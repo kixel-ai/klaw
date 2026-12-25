@@ -46,10 +46,6 @@ Settled design choices:
 
 Public API: additive (adds read-only `Tasks` task-role/orphan accessors in `klaw`, plus new workspace library crate `crates/klaw-trace`). Wire: introduces versioned `klaw.trace.v1` JSON schema.
 
-## Required
-
-- [Engine progress telemetry, cooperative budgets, and violation metadata](/quest/m2/progress-budgets-and-violation-metadata.md) - `klaw.trace.v1` exports `ViolationKind`, violation `Stats`, and `Bound::Stopped`
-
 ## Related
 
 - [Ship klaw trace CLI for terminal diffs and offline HTML reports](/quest/m2/klaw-trace-cli.md) - wraps `klaw-trace` into the `klaw trace` command-line tool

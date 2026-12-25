@@ -25,6 +25,7 @@ use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::LiveCanonical;
 use crate::parallel::record::{Ledger, Scribe, Watch, order};
+use crate::progress::Hook;
 use crate::step::Taken;
 use crate::{Check, Error, Machine, Node, Parallel, Run, Stats, Trace};
 
@@ -47,7 +48,7 @@ where
 	K: Share<C::Key>,
 {
 	let Some(recorded) = record::<M, F, C, K>(run, workers, properties, goal, steps)? else {
-		return super::search::<M, F, C, K>(run, properties, Some(goal));
+		return super::search::<M, F, C, K>(run, properties, Some(goal), Hook::default());
 	};
 	let Recorded {
 		stats,
@@ -60,6 +61,7 @@ where
 		run,
 		properties,
 		&nodes,
+		stats,
 		graph,
 		&classes,
 		workers.threads.get(),

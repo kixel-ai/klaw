@@ -58,6 +58,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Engine progress telemetry, cooperative budgets, and violation metadata](/quest/m2/progress-budgets-and-violation-metadata.md) - supplies `on_progress`, `Bound::Stopped`, and `Histories::max_histories` used by the Web Worker runtime
 - [Ship klaw trace CLI for terminal diffs and offline HTML reports](/quest/m2/klaw-trace-cli.md) - parallel CLI consumer of `klaw-trace`
 - [Try and share klaw.kixel.me](/quest/m1/try-site.md) - deploys and exercises `klaw.kixel.me`

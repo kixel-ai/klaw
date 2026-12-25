@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+use crate::progress::Hook;
 use crate::step::Taken;
 
 /// A shortest path to a named goal.
@@ -391,11 +392,12 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 	/// the events reaching the panic, breadth first, before the original message. A payload that
 	/// is not a string is resumed after printing them. The model must be deterministic for the
 	/// events to be named, since only a second search keeps them.
-	pub fn check(self) -> Result<Report<'a, M>, Error<Trace<M>>> {
+	pub fn check(mut self) -> Result<Report<'a, M>, Error<Trace<M>>> {
 		self.validate(true, &self.goals.0, None);
+		let mut progress = std::mem::take(&mut self.progress);
 		let depths = self.goals.unreached();
 		let observe = |offer: &Offer<'_, M>, depth: usize| self.goals.observe(&depths, offer, depth);
-		let stats = self.safety((!self.goals.is_empty()).then_some(observe))?;
+		let stats = self.safety((!self.goals.is_empty()).then_some(observe), &mut progress)?;
 		report(stats, self.goals.names(), depths, move |depths| self.witnesses(depths))
 	}
 }
@@ -411,6 +413,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 				Some(|offer: &Offer<'_, M>, depth, index| first.observe(offer, depth, index)),
 				&mut Visited::<C::Key, K>::default(),
 				&mut nodes,
+				&mut Hook::default(),
 			)
 		});
 		first.traces(&self.init, &nodes)

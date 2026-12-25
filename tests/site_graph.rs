@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use klaw::{Bound, Error, Machine, checker};
+use klaw::Machine;
 
 #[expect(dead_code, reason = "the example's `main` runs only as an example")]
 #[path = "../examples/job_cancel.rs"]
@@ -157,14 +157,9 @@ fn graph_matches_klaw() {
 	assert_eq!(last.state, violation.trace().replay().finish());
 	assert_eq!(flags(&last.state), ["cancel_req", "canceled", "completed"]);
 	assert_eq!((broken.nodes.len(), broken.depth()), (9, 4));
-	// A violation carries no counts, so bound the search: klaw needs all 9 states to find it.
-	let bounded = |states| checker(Job::<false>::default()).max_states(states).check();
-	assert_eq!(bounded(9).unwrap_err().rule(), Some(rule));
-	let Err(Error::Exceeded(exceeded)) = bounded(8) else {
-		panic!("klaw found the violation within 8 states");
-	};
-	assert_eq!(exceeded.bound, Bound::States(8));
-	assert_eq!(exceeded.levels, [1, 2, 3, 2]);
+	// klaw needs all 9 states to find it, stepping out of the level above the last.
+	let stats = violation.stats.expect("a search counts");
+	assert_eq!((stats.distinct, stats.depth), (9, 3));
 
 	let stats = check::<true>().unwrap().stats;
 	assert_eq!(

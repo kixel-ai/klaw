@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::step::Taken;
-use crate::{Counterexample, Machine, Trace, Violation};
+use crate::{Breach, Machine, Trace, Violation, ViolationKind};
 
 /// A cursor from `init` that takes the events a test gives it, checking every rule on the way.
 ///
@@ -156,7 +156,7 @@ impl<M: Machine> Walk<M> {
 				})));
 			}
 		}
-		self.state.quiet().map_err(|rule| self.violation(rule, None))
+		(self.state.quiet()).map_err(|rule| self.violation(rule, ViolationKind::Quiet, None))
 	}
 
 	/// The state reached, the initial state before the first step.
@@ -200,7 +200,7 @@ impl<M: Machine> Walk<M> {
 	fn check_init(&mut self) -> Result<(), WalkError<M>> {
 		if !self.checked {
 			// No event was taken yet, so the trace is the initial state alone.
-			self.init.invariant().map_err(|rule| self.violation(rule, None))?;
+			(self.init.invariant()).map_err(|rule| self.violation(rule, ViolationKind::Invariant, None))?;
 			self.checked = true;
 		}
 		Ok(())
@@ -229,13 +229,16 @@ impl<M: Machine> Walk<M> {
 			return Err(refusal(event, None));
 		};
 		// A step that stays put reaches a state whose invariant already held.
-		let result = taken
-			.check(&self.state, &event)
-			.and_then(|()| taken.next.map_or(Ok(()), M::invariant));
+		let kind = taken.kind();
+		let step = taken.check(&self.state, &event).map_err(|rule| (rule, kind));
+		let result = step.and_then(|()| {
+			let invariant = taken.next.map_or(Ok(()), M::invariant);
+			invariant.map_err(|rule| (rule, ViolationKind::Invariant))
+		});
 		let moved = taken.next.is_some();
-		if let Err(rule) = result {
+		if let Err((rule, kind)) = result {
 			self.outputs.truncate(emitted);
-			return Err(self.violation(rule, Some(event)));
+			return Err(self.violation(rule, kind, Some(event)));
 		}
 		if moved {
 			std::mem::swap(&mut self.state, self.spare.as_mut().expect("the next state"));
@@ -244,14 +247,11 @@ impl<M: Machine> Walk<M> {
 		Ok(())
 	}
 
-	/// `rule`, broken by the path so far and then `last`.
-	fn violation(&self, rule: &'static str, last: Option<M::Event>) -> WalkError<M> {
+	/// `rule`, of a `kind`, broken by the path so far and then `last`.
+	fn violation(&self, rule: &'static str, kind: ViolationKind, last: Option<M::Event>) -> WalkError<M> {
 		let mut trace = self.trace();
 		trace.events.extend(last);
-		WalkError::Violation(Box::new(Violation {
-			rule,
-			path: Counterexample::Trace(trace),
-		}))
+		WalkError::Violation(Box::new(Breach { rule, kind }.violation(trace, None)))
 	}
 }
 

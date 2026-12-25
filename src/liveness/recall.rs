@@ -10,6 +10,7 @@ use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Exact, Matching, Numbered, Visited, Wide};
 use crate::parallel::record::Ledger;
+use crate::progress::Hook;
 use crate::{Bounds, Find, Machine, Parallel, Record, Run, Search};
 
 /// Matching by keys, `Q`s, each naming one state of the graph.
@@ -20,6 +21,8 @@ pub(super) trait Recall<Q>: Matching<Q> {
 	type Tag: Tag;
 	/// What is kept of the visited states while the graph is analyzed.
 	type Kept;
+	/// Whether [recalling](Recall::recall) any searches again.
+	const SEARCHES: bool;
 
 	/// Number `key` as the next, or else return, as `Err`, its number.
 	fn number(index: &mut Index<Self::Key, Self::Tag>, key: &Q, probe: Self::Probe) -> Result<u32, u32>;
@@ -48,6 +51,7 @@ impl<Q: Clone + Eq + Hash> Recall<Q> for Exact {
 	type Key = Q;
 	type Tag = u32;
 	type Kept = Chunks<Q>;
+	const SEARCHES: bool = false;
 
 	fn number(index: &mut Index<Q, u32>, key: &Q, probe: u64) -> Result<u32, u32> {
 		let rehash = |kept: &Q| Self::probe(Engine::detect(), kept);
@@ -90,6 +94,7 @@ impl<Q: Hash> Recall<Q> for Wide {
 	type Key = [u64; 2];
 	type Tag = ();
 	type Kept = Digest;
+	const SEARCHES: bool = true;
 
 	fn number(index: &mut Index<[u64; 2], ()>, _: &Q, probe: [u64; 2]) -> Result<u32, u32> {
 		insert_wide(index, probe)
@@ -127,7 +132,12 @@ impl<Q: Hash> Recall<Q> for Wide {
 			canonical,
 			mode: Find,
 		};
-		let done = run.search(Some(|_: &Offer<'_, M>, _, _| false), &mut again, &mut ());
+		let done = run.search(
+			Some(|_: &Offer<'_, M>, _, _| false),
+			&mut again,
+			&mut (),
+			&mut Hook::default(),
+		);
 		assert!(
 			matches!(done, Search::Done(_)) && again.digest == kept,
 			"a second search visited different states: `events` or `step` is not deterministic"

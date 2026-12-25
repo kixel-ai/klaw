@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::{Disabled, Machine, Stats};
+use crate::{Disabled, Machine, Stats, ViolationKind};
 
 /// What one [`Machine::step`] does: the next state, the rules it breaks, and the outputs it emits.
 ///
@@ -130,6 +130,15 @@ impl<'a, M: Machine> Taken<'a, M> {
 			None => stats.refused += 1,
 		}
 		taken
+	}
+
+	/// What kind of rule [`check`](Taken::check) finds broken, if any: apart from it, so that every
+	/// step's check still returns in registers.
+	pub(crate) fn kind(&self) -> ViolationKind {
+		match self.broken {
+			Some(_) => ViolationKind::StepRule,
+			None => ViolationKind::Transition,
+		}
 	}
 
 	/// The step's own broken rule, or else what [`Machine::transition`] says of it.

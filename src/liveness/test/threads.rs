@@ -483,9 +483,14 @@ where
 		canonical,
 		mode: Check,
 	};
-	let one = record::<_, _, _, K>(run, properties, Some(|_: &Offer<'_, Maze>, _, _| false))
-		.map_err(|_| ())
-		.expect("no rule");
+	let one = record::<_, _, _, K>(
+		run,
+		properties,
+		Some(|_: &Offer<'_, Maze>, _, _| false),
+		&mut Hook::default(),
+	)
+	.map_err(|_| ())
+	.expect("no rule");
 	for &threads in threads {
 		let workers = spread(checker(init.clone()), threads).searches;
 		let many = threads::record::<_, _, _, K>(run, workers, properties, &|_, _, _| false, || false);
@@ -617,9 +622,14 @@ fn analyzes_as_one_thread_does(shard: usize) {
 				canonical: &Identity,
 				mode: Check,
 			};
-			let one = record::<_, _, _, Exact>(run, &properties, Some(|_: &Offer<'_, Maze>, _, _| false))
-				.map_err(|_| ())
-				.expect("no rule");
+			let one = record::<_, _, _, Exact>(
+				run,
+				&properties,
+				Some(|_: &Offer<'_, Maze>, _, _| false),
+				&mut Hook::default(),
+			)
+			.map_err(|_| ())
+			.expect("no rule");
 			let graph = &one.graph;
 			overlapping += usize::from(graph.sets.len() > 0);
 			let levels = Levels::new(one.nodes.iter().map(|node| node.parent));

@@ -55,10 +55,11 @@ use crate::audit::Promises;
 use crate::coverage::{First, Offer, Reaches, Seen, require};
 use crate::hash::Engine;
 use crate::matching::{LiveCanonical, matching};
+use crate::progress::Hook;
 use crate::step::Taken;
 use crate::{
-	Check, Checker, Counterexample, End, Error, Machine, Node, Parallel, Record, Report, Run, Stats, Trace, Violation,
-	path, trace,
+	Bound, Check, Checker, Counterexample, End, Error, Exceeded, Machine, Node, Parallel, Record, Report, Run,
+	SearchPhase, Stats, Trace, Violation, ViolationKind, path, trace,
 };
 
 /// A machine whose environment promises some of its events fairness.
@@ -945,8 +946,9 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 		self.temporal(properties)
 	}
 
-	fn temporal<F: Scope<M>>(self, properties: &[Property<'_, M, F>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
+	fn temporal<F: Scope<M>>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
 		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
+		let progress = std::mem::take(&mut self.progress);
 		let goals = &self.goals.0;
 		// Each goal's first hit, and the events to it.
 		let mut hits: Vec<Option<(usize, End<M>)>> = goals.iter().map(|_| None).collect();
@@ -958,7 +960,7 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 			}
 			false
 		};
-		let (stats, nodes) = matching!(self.fingerprint, K => search::<M, F, C, K>(self.run(Check), properties, (!goals.is_empty()).then_some(observe)))?;
+		let (stats, nodes) = matching!(self.fingerprint, K => search::<M, F, C, K>(self.run(Check), properties, (!goals.is_empty()).then_some(observe), progress))?;
 		let names = self.goals.names();
 		let depths = hits.iter().map(|hit| hit.as_ref().map(|(depth, _)| *depth));
 		require(stats, names.iter().copied().zip(depths)).map_err(Error::Uncovered)?;
@@ -974,6 +976,7 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
 	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
+	mut progress: Hook<'_>,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
 	let Recorded {
 		stats,
@@ -981,10 +984,26 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 		graph,
 		classes,
 		visited,
-	} = record::<M, F, C, K>(run, properties, observe)?;
+	} = record::<M, F, C, K>(run, properties, observe, &mut progress)?;
+	if progress.tell(stats, SearchPhase::Analyze) {
+		// Every state was visited, so the last is the deepest.
+		let (events, _) = path(run.init, &nodes, nodes.len() as u32 - 1);
+		return Err(Error::Exceeded(Box::new(Exceeded {
+			bound: Bound::Stopped,
+			stats,
+			levels: progress.into_levels(),
+			trace: Trace {
+				init: run.init.clone(),
+				events,
+			},
+		})));
+	}
 	// The analysis reads the graph alone, so free the tables before it allocates.
 	let kept = K::keep(visited);
-	broken::<M, F, C, K>(run, properties, &nodes, graph, &classes, 1, |states| {
+	broken::<M, F, C, K>(run, properties, &nodes, stats, graph, &classes, 1, |states| {
+		if K::SEARCHES {
+			progress.tell(stats, SearchPhase::Replay);
+		}
 		K::recall(kept, run.init, run.bounds, run.canonical, states.into_iter())
 	})?;
 	Ok((stats, nodes))
@@ -1005,10 +1024,11 @@ fn record<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
 	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
+	progress: &mut Hook<'_>,
 ) -> Result<Recorded<F::Class, Index<K::Key, K::Tag>>, Error<Trace<M>>> {
 	let mut recorder = Recorder::<M, F, C::Key, K>::new(properties);
 	let mut nodes = Vec::new();
-	let done = run.search(observe, &mut recorder, &mut nodes);
+	let done = run.search(observe, &mut recorder, &mut nodes, progress);
 	let stats = run.verdict(&nodes, done)?;
 	let Recorder {
 		index: visited,
@@ -1028,11 +1048,13 @@ fn record<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 
 /// `Err` of the first of `properties` that `graph` breaks. `recall` is what the index kept of the
 /// key of each state given it, once the graph is freed. The analysis runs on up to `threads`
-/// threads.
+/// threads. `stats` is what the search covered.
+#[expect(clippy::too_many_arguments, reason = "all that the search recorded")]
 fn broken<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
 	nodes: &[Node],
+	stats: Stats,
 	mut graph: StateGraph,
 	classes: &Classes<F::Class>,
 	threads: usize,
@@ -1114,6 +1136,7 @@ fn broken<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 		},
 		|class, promised| classes.known(class, promised, &strong),
 		&properties[i],
+		stats,
 	);
 	Err(Error::Violation(Box::new(violation)))
 }
@@ -1313,6 +1336,7 @@ impl Replay {
 		is: impl Fn(&M, u32) -> bool,
 		known: impl Fn(&F::Class, bool) -> Option<usize>,
 		property: &Property<'_, M, F>,
+		stats: Stats,
 	) -> Violation<Trace<M>> {
 		let (mut events, mut state) = path(init, nodes, self.start);
 		assert!(
@@ -1370,7 +1394,14 @@ impl Replay {
 		};
 		Violation {
 			rule: property.name,
+			kind: match property.query() {
+				Query::Lasso(_) => ViolationKind::Liveness,
+				Query::Missed(..) => ViolationKind::Deadline,
+				Query::Wedged(_) => ViolationKind::Recoverability,
+				Query::Past(_) => ViolationKind::Past,
+			},
 			path,
+			stats: Some(stats),
 		}
 	}
 }

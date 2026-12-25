@@ -24,7 +24,7 @@ use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, SHARDS, Visited, part};
 use crate::step::Taken;
-use crate::{Check, Machine, Mode, Parallel, Run, Stats};
+use crate::{Check, Machine, Mode, Parallel, Run, Stats, ViolationKind};
 
 mod crew;
 pub(crate) mod record;
@@ -93,7 +93,11 @@ where
 		let mut visited = Visited::<C::Key, K>::default();
 		// A panic here stops the pass, as a thread's does, for the search on one thread to name.
 		let admit = std::panic::catch_unwind(AssertUnwindSafe(|| {
-			if self.mode.rule(|| self.init.invariant()).is_some() {
+			if self
+				.mode
+				.rule(ViolationKind::Invariant, || self.init.invariant())
+				.is_some()
+			{
 				return false;
 			}
 			let key = self.canonical.key(self.init);
@@ -414,7 +418,7 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>, G> Shared<'_, M, C, K, G>
 
 	/// `Err` if the new `state` breaks the invariant.
 	fn keeps(&self, state: &M) -> Result<(), Stopped> {
-		match self.run.mode.rule(|| state.invariant()) {
+		match self.run.mode.rule(ViolationKind::Invariant, || state.invariant()) {
 			Some(_) => Err(Stopped),
 			None => Ok(()),
 		}
@@ -625,7 +629,7 @@ where
 				continue;
 			};
 			quiet = false;
-			if mode.rule(|| taken.check(state, &event)).is_some() {
+			if mode.rule(taken.kind(), || taken.check(state, &event)).is_some() {
 				return Err(Stopped);
 			}
 			let Some(next) = taken.next else {
@@ -674,7 +678,7 @@ where
 		self.observing = true;
 		(shared.goal)(&Offer::State { state, quiet }, turn.depth);
 		self.observing = false;
-		if quiet && mode.rule(|| state.quiet()).is_some() {
+		if quiet && mode.rule(ViolationKind::Quiet, || state.quiet()).is_some() {
 			return Err(Stopped);
 		}
 		Ok(())

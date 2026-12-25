@@ -13,13 +13,15 @@
 //! 3. [Place](Turn::Place): put each share in order, which numbers its states as one thread
 //!    would, and check their invariant.
 //!
-//! Up to two more turns look at the level's steps again, up to where it stops, since only then is
+//! Up to three more turns look at the level's steps again, up to where it stops, since only then is
 //! it known which reach states within the bounds that keep the invariant:
 //!
 //! - [Settle](Turn::Settle): a search may keep more of its states and steps, in a [`Ledger`], as
 //!   one for a state graph does, and has each thread go over the steps it took.
 //! - [Offer](Turn::Offer): a check whose goals ask about steps offers them those of a level that
 //!   no search before it finished, stepping it again.
+//! - [Count](Turn::Count): where a rule broke, the threads may have stepped more of the level than
+//!   one would, so they count again what one thread steps until it stops.
 //!
 //! What stops a search is resolved by order too. A quiet rule broken, or a goal met, ends it at
 //! once, so only states before the first matter. A step that breaks a rule has a trace a step
@@ -42,8 +44,9 @@ use super::{AHEAD, BIN, NONE, Panic, SPARES, Spread};
 use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Mint, Note, SHARDS, Visited, part};
+use crate::progress::Hook;
 use crate::step::Taken;
-use crate::{End, Level, Machine, Mode, Node, Parallel, Record, ReplayLimit, Run, Search, Stats};
+use crate::{End, Level, Machine, Mode, Node, Parallel, Record, ReplayLimit, Run, Search, Stats, ViolationKind};
 
 /// What a search on several threads keeps of its states and steps beyond each state's way in.
 pub(crate) trait Ledger<M: Machine, P, N>: Sync {
@@ -249,7 +252,7 @@ where
 			Err(resume) => *resume,
 		};
 		let search = self.blame(nodes, |nodes, at| {
-			self.explore(level, Some(goal), &mut record, nodes, at)
+			self.explore(level, Some(goal), &mut record, nodes, at, &mut Hook::default())
 		});
 		// One thread asks a check's goal nothing once it is reached, so may pass where it panicked.
 		if let Search::Done(_) = search
@@ -419,7 +422,14 @@ where
 				});
 				let limit = stops.flatten().min().unwrap_or(u64::MAX);
 				let settles = L::Scribe::SETTLES && passed.is_none();
-				for (turn, takes) in [(Turn::Settle, settles), (Turn::Offer, offers)] {
+				let broken = least(found.iter().filter_map(|found| found.broken));
+				// The first stop of a check, whose counts it reports; a find reports none.
+				let stop = least(hit.into_iter().chain(broken)).filter(|_| checks);
+				for (turn, takes) in [
+					(Turn::Settle, settles),
+					(Turn::Offer, offers),
+					(Turn::Count, stop.is_some()),
+				] {
 					if !takes {
 						continue;
 					}
@@ -433,6 +443,22 @@ where
 				let plan = shared.read();
 				for found in &found {
 					nodes.extend_from_slice(&found.nodes);
+				}
+				let counted = stop.map(|stop| {
+					let next = first as usize + len;
+					// One thread admits the states reached before it stops, and one that breaks the
+					// invariant.
+					stats.distinct = next + usize::from(stop.child.is_some());
+					for (i, node) in nodes[next..].iter().enumerate() {
+						if order(node.parent, node.event) >= stop.at {
+							break;
+						}
+						stats.distinct += 1;
+						stats.queue = stats.queue.max(next + i - node.parent as usize);
+					}
+					shared.found(active)
+				});
+				for found in counted.as_ref().unwrap_or(&found) {
 					stats.generated += found.stats.generated;
 					stats.refused += found.stats.refused;
 					stats.quiet += found.stats.quiet;
@@ -442,7 +468,7 @@ where
 					break Search::Hit(hit, stats, plan.end(at));
 				}
 				let end = (first as usize + len) as u32;
-				if let Some(Stop { at, hit, child }) = least(found.iter().filter_map(|found| found.broken)) {
+				if let Some(Stop { at, hit, child }) = broken {
 					let end = match child {
 						None => plan.end(at),
 						Some(index) => End {
@@ -567,6 +593,7 @@ enum Turn {
 	Place,
 	Settle,
 	Offer,
+	Count,
 }
 
 /// The turn, set before any thread starts it and left alone until all are done.
@@ -1023,6 +1050,7 @@ where
 				Turn::Place => self.place(plan),
 				Turn::Settle => self.scribe.settle(plan.limit, |index| plan.state(index)),
 				Turn::Offer => self.offer(plan),
+				Turn::Count => self.tally(plan),
 			}
 		}));
 		if let Err(panic) = done {
@@ -1111,7 +1139,7 @@ where
 			let position = u32::try_from(position).ok().filter(|&position| position != LAST);
 			let position = position.expect("more than 2^32 events");
 			let order = order(index, position);
-			if let Some(hit) = mode.rule(|| taken.check(state, &event)) {
+			if let Some(hit) = mode.rule(taken.kind(), || taken.check(state, &event)) {
 				self.broke(order, hit, None);
 				broken = true;
 				continue;
@@ -1192,7 +1220,7 @@ where
 			&& let Some(hit) = mode.found()
 		{
 			self.hit(last, hit);
-		} else if quiet && let Some(hit) = mode.rule(|| state.quiet()) {
+		} else if quiet && let Some(hit) = mode.rule(ViolationKind::Quiet, || state.quiet()) {
 			self.hit(last, hit);
 		}
 	}
@@ -1226,6 +1254,44 @@ where
 						self.observing = false;
 					}
 				}
+			}
+		}
+	}
+
+	/// Step the level again, counting only what one thread steps of it before it stops: nothing
+	/// past the first [`hit`](Shared::hit), and past the first step that
+	/// [broke](Shared::broken) a rule, each state up to its first accepted step, which shows it is
+	/// not quiet.
+	fn tally(&mut self, plan: &Plan<M>) {
+		let shared = self.shared;
+		let (hit, broken) = (
+			shared.hit.load(Ordering::Relaxed),
+			shared.broken.load(Ordering::Relaxed),
+		);
+		let grain = grain(plan);
+		loop {
+			let from = shared.claimed.fetch_add(grain, Ordering::Relaxed);
+			if from >= plan.len {
+				return;
+			}
+			let to = plan.len.min(from + grain);
+			for (at, state) in (from..to).zip(plan.states(from, to)) {
+				let index = plan.first + at as u32;
+				if shared.panicked() || order(index, 0) > hit {
+					return;
+				}
+				self.events.clear();
+				state.events(&mut self.events);
+				let mut quiet = true;
+				for (event, position) in self.events.iter().zip(0..) {
+					if Taken::counted(state, event, &mut self.spare, &mut self.found.stats).is_some() {
+						quiet = false;
+						if order(index, position) > broken {
+							break;
+						}
+					}
+				}
+				self.found.stats.quiet += usize::from(quiet);
 			}
 		}
 	}
@@ -1471,7 +1537,11 @@ where
 			if shared.hit.load(Ordering::Relaxed) < at || shared.broken.load(Ordering::Relaxed) < at {
 				break;
 			}
-			if let Some(hit) = shared.run.mode.rule(|| self.found.next[i].invariant()) {
+			if let Some(hit) = shared
+				.run
+				.mode
+				.rule(ViolationKind::Invariant, || self.found.next[i].invariant())
+			{
 				self.broke(at, hit, Some((next + i) as u32));
 				break;
 			}

@@ -220,10 +220,13 @@ Call builders in this order: `checker(init)`, then `.parallel()` or `.threads(n)
 | `.properties(..)` given `eventually`, `settles`, `leads_to`, or `steps_settle` | Does not compile (`E0308`); those need `.live(..)` |
 | `.threads(4)` | Does not compile (`E0308`); pass `NonZeroUsize::new(4).unwrap()` |
 | `history(..)` run without `.max_depth(d)` or `.up_to(d)` | Does not compile (`E0599`) |
-| `history(..)` with `max_states`, `audit_limit`, `live`, `properties`, or `cover_step` | Does not compile (`E0599`); those are for `checker` |
+| `history(..)` with `max_states`, `audit_limit`, `live`, `properties`, or `cover_step` | Does not compile (`E0599`); those are for `checker`. Cap a history search with `.max_histories(n)` |
 | `history(..).up_to(d).threads(n)` or `.parallel()`, then `check` | Works, for a `Sync` model with `Send + Sync` events |
 | the same, then `cover*` or `find*` | Does not compile (`E0599`) |
 | `.cover*()`, then `.parallel()` or `.threads(n)`, on `checker` or `history` | Compiles, then **panics**. On `checker`, set the threads first; on `history`, cover on one thread |
+| `.on_progress(f)`, on `checker` or `history` | Works on one thread; `f` returns `ControlFlow`, and breaking stops the search, such as at a deadline |
+| `.on_progress(f)`, then `.parallel()` or `.threads(n)` | Compiles, then **panics** |
+| `.parallel()` or `.threads(n)`, then `.on_progress(f)` | Does not compile (`E0599`) |
 | `.cover*()`, then `find*` | Compiles, then **panics**; end with `check` |
 | `.live(&[])` or `.properties(&[])` | Compiles, then **panics**; use `check` |
 | Two `.cover*()` goals with one name | Compiles, then **panics** |
@@ -232,5 +235,5 @@ Call builders in this order: `checker(init)`, then `.parallel()` or `.threads(n)
 ## Results
 
 - `checker(..)`'s `check`, `live`, and `properties` return `Result<klaw::Report<M>, klaw::Error<klaw::Trace<M>>>`. `history(..)`'s `check` returns `Result<klaw::history::Report<E>, klaw::Error<Vec<E>>>`.
-- `Error` is `Violation`, `Exceeded` (a bound was passed: no verdict), or `Uncovered` (every rule held, but a `.cover*()` goal was never reached). Read a violation with `error.rule()` and `error.violation().unwrap().trace()`.
+- `Error` is `Violation`, `Exceeded` (a bound was passed or `.on_progress(..)` stopped it: no verdict; `bound` says which), or `Uncovered` (every rule held, but a `.cover*()` goal was never reached). Read a violation with `error.rule()` and `error.violation().unwrap().trace()`; its `kind` is a `klaw::ViolationKind`, and its `stats` what the search covered.
 - `find*` returns `Ok(Some(witness))`, `Ok(None)` when the goal is unreachable, or `Err(exceeded)`. It checks no rules.

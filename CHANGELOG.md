@@ -7,6 +7,12 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Added
 
+- `Checker::on_progress` and `Histories::on_progress` call back as a search on one thread runs, with a `Progress` of
+  its counts, levels, and `SearchPhase`. Breaking stops it with `Error::Exceeded` by `Bound::Stopped`, so a caller can
+  bound a search's time.
+- `Histories::max_histories(n)` bounds a history search by count, ending by `Bound::Histories`.
+- `Violation::kind`, a `ViolationKind`, says what kind of rule or property is broken, and `Violation::stats` what the
+  search covered, the same on any number of threads.
 - `llms.txt` in the published crate and on <https://klaw.kixel.me/llms.txt>: a one-page reference for coding agents, whose
   Rust blocks, like those of `README.md` and `skills/klaw/SKILL.md`, now run as doctests.
 - `wasm32-unknown-unknown` is a checked target, listed on docs.rs. Without WASM threads, `.parallel()` runs on one

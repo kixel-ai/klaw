@@ -17,10 +17,36 @@ use crate::{Bound, Machine, Step, Uncovered, checker};
 
 type Broken = Violation<Vec<u8>>;
 
+/// A violation without counts, whose kind the tests' rules name.
 fn broken(rule: &'static str, events: Vec<u8>) -> Broken {
+	let kind = match rule {
+		"Mid" | "Later" | "First" => ViolationKind::StepRule,
+		"Bad" | "Odd" | "Never" => ViolationKind::Invariant,
+		"Deadlock" | "Stuck" | "Empty" | "Unfinished" => ViolationKind::Quiet,
+		_ => unreachable!("{rule}"),
+	};
 	Violation {
 		rule,
+		kind,
 		path: Counterexample::Trace(events),
+		stats: None,
+	}
+}
+
+/// `violation` less the counts a search must give it.
+fn bare(violation: Broken) -> Broken {
+	assert!(violation.stats.is_some());
+	Violation {
+		stats: None,
+		..violation
+	}
+}
+
+/// `error`, if a [`Violation`], less its counts.
+fn uncounted(error: Error<Vec<u8>>) -> Error<Vec<u8>> {
+	match error {
+		Error::Violation(violation) => Error::Violation(Box::new(bare(*violation))),
+		error => error,
 	}
 }
 
@@ -732,7 +758,7 @@ fn verdicts_match_every_small_history() {
 			}
 			let (graph, _) = graph_check(Tiny { seed }, depth, Variant::Exact);
 			assert_eq!(
-				summary(&checked),
+				summary(&checked.clone().map_err(bare)),
 				summary(&graph),
 				"the graph checker disagrees: {}",
 				context()
@@ -1569,6 +1595,7 @@ impl Probe for Level {
 #[test]
 fn a_shorter_deadlock_later_in_the_level_wins() {
 	let (result, log) = check(Level { deadlock: true }, 2);
+	let result = result.map_err(bare);
 	assert_eq!(result, Err(broken("Deadlock", vec![2])));
 	let replayed: Vec<_> = log.replays.keys().cloned().collect();
 	// Neither `[0, 6]` nor `[1, 7]` is replayed.
@@ -1577,6 +1604,7 @@ fn a_shorter_deadlock_later_in_the_level_wins() {
 	assert_eq!(graph_check(Level { deadlock: true }, 2, Variant::Exact).0, result);
 
 	let (result, log) = check(Level { deadlock: false }, 2);
+	let result = result.map_err(bare);
 	assert_eq!(result, Err(broken("Bad", vec![0, 5])));
 	assert_eq!(log.replays.len(), 8);
 	assert_eq!(graph_check(Level { deadlock: false }, 2, Variant::Exact).0, result);
@@ -1613,7 +1641,7 @@ fn checks_the_empty_history_at_depth_zero() {
 		}
 	}
 	assert_eq!(
-		history(Broke).up_to(0).check(),
+		history(Broke).up_to(0).check().map_err(uncounted),
 		Err(Error::Violation(Box::new(broken("Never", vec![]))))
 	);
 	assert_eq!(history(Broke).up_to(0).find(|_, ()| false), Ok(None));
@@ -1799,7 +1827,7 @@ fn quiet_terminal_histories() {
 		);
 		assert_eq!(
 			summary(&graph_check(model, 2, Variant::Exact).0),
-			summary(&got),
+			summary(&got.clone().map_err(bare)),
 			"case {index}"
 		);
 		if got.is_ok() {
@@ -1840,8 +1868,8 @@ fn covered_terminal_histories() {
 			}
 			Err(rule) => {
 				let broken = Error::Violation(Box::new(broken(rule, terminal)));
-				assert_eq!(covered.unwrap_err(), broken);
-				assert_eq!(missing.unwrap_err(), broken);
+				assert_eq!(uncounted(covered.unwrap_err()), broken);
+				assert_eq!(uncounted(missing.unwrap_err()), broken);
 			}
 		}
 	}
@@ -1879,7 +1907,7 @@ fn quiet_root_history() {
 	assert_eq!(got.map(|stats| (stats.distinct, stats.depth)), Ok((1, 0)));
 	assert_eq!((log.replays[&vec![]].0, log.quiets), (2, 1));
 	let broken = Err(broken("Empty", vec![]));
-	assert_eq!(check(Root(Err("Empty")), 1).0, broken);
+	assert_eq!(check(Root(Err("Empty")), 1).0.map_err(bare), broken);
 	assert_eq!(graph_check(Root(Err("Empty")), 1, Variant::Exact).0, broken);
 
 	let (got, log) = check(Root(Err("Empty")), 0);
@@ -2148,7 +2176,7 @@ fn max_depth_matches_a_deeper_enumeration() {
 			};
 			let normalize_error = |error| match error {
 				Error::Exceeded(exceeded) => Error::Exceeded(normalize(exceeded)),
-				error => error,
+				error => uncounted(error),
 			};
 
 			let (model, log) = Recorded::new(Tiny { seed });
@@ -2294,7 +2322,10 @@ impl History for Midway {
 #[test]
 fn replay_rules_break_checks_and_not_finds() {
 	assert_eq!(
-		history(Midway { impure: false }).max_depth(2).check(),
+		history(Midway { impure: false })
+			.max_depth(2)
+			.check()
+			.map_err(uncounted),
 		Err(Error::Violation(Box::new(broken("First", vec![1]))))
 	);
 	let past = |model: &Midway, (): &()| !model.impure;
@@ -2308,4 +2339,229 @@ fn replay_rules_break_checks_and_not_finds() {
 #[should_panic(expected = "`replay` refused [0, 0, 0] but broke rule \"Impure\"")]
 fn a_refused_replay_breaking_a_rule_panics() {
 	let _ = history(Midway { impure: true }).max_depth(2).check();
+}
+
+/// What a check of `model` at `limit` and `histories` reports, less some counts, by listing every
+/// accepted history breadth first, sharing nothing with the search.
+fn listed(model: &Tiny, limit: Limit, histories: usize) -> (Result<(), Error<Vec<u8>>>, Stats) {
+	let (depth, last) = match limit {
+		Limit::MaxDepth(depth) => (depth, depth + 1),
+		Limit::UpTo(depth) => (depth, depth),
+	};
+	let mut all: Vec<(Vec<u8>, Result<(), &'static str>)> = Vec::new();
+	let mut terminals = Vec::new();
+	let mut level = vec![vec![]];
+	for length in 0..=last {
+		let mut next = Vec::new();
+		for history in &level {
+			let (seen, rule) = judge(model, history).ok().unwrap();
+			all.push((history.clone(), rule));
+			if length == last {
+				continue;
+			}
+			let mut offers = Vec::new();
+			for event in seen.offers {
+				if !offers.contains(&event) {
+					offers.push(event);
+				}
+			}
+			let children = offers.into_iter().map(|event| [&history[..], &[event]].concat());
+			let children: Vec<_> = children.filter(|child| judge(model, child).is_ok()).collect();
+			if children.is_empty() {
+				terminals.push((history.clone(), seen.quiet));
+			}
+			next.extend(children);
+		}
+		level = next;
+	}
+	let within = all.iter().filter(|(history, _)| history.len() <= depth).count();
+	let admitted = &all[..histories.min(within)];
+	let settled = |(history, _): &&(Vec<u8>, _)| admitted.iter().any(|(kept, _)| kept == history);
+	let terminals: Vec<_> = terminals.iter().filter(settled).collect();
+	let broke = admitted.iter().find(|(_, rule)| rule.is_err());
+	let quiet = terminals.iter().find(|(_, rule)| rule.is_err());
+	let stats = Stats {
+		distinct: admitted.len(),
+		depth: admitted.last().unwrap().0.len(),
+		quiet: terminals.len(),
+		..Stats::START
+	};
+	let first = match (broke, quiet) {
+		(Some(broke), quiet) if quiet.is_none_or(|(quiet, _)| broke.0.len() <= quiet.len()) => Some(broke),
+		(_, quiet) => quiet.copied(),
+	};
+	let result = match (first, all.get(admitted.len())) {
+		(Some((history, rule)), _) => Err(Error::Violation(Box::new(broken(rule.unwrap_err(), history.clone())))),
+		(None, None) => Ok(()),
+		(None, Some((past, _))) => Err(Error::Exceeded(Box::new(Exceeded {
+			bound: if admitted.len() == histories {
+				Bound::Histories(histories)
+			} else {
+				Bound::Depth(depth)
+			},
+			stats,
+			levels: (0..=stats.depth)
+				.map(|length| admitted.iter().filter(|(history, _)| history.len() == length).count())
+				.collect(),
+			trace: past.clone(),
+		}))),
+	};
+	(result, stats)
+}
+
+/// Every small drawn model at every depth and bound on histories: a check reports what listing them
+/// says, on one thread and on several, which agree on every count.
+fn max_histories_match_a_listing(shard: usize) {
+	let mut seen = BTreeMap::<&str, usize>::new();
+	for seed in (0..600).skip(shard).step_by(SHARDS) {
+		for limit in [Limit::UpTo(2), Limit::UpTo(3), Limit::MaxDepth(1), Limit::MaxDepth(3)] {
+			for n in 1..=12 {
+				let context = || format!("seed {seed} {limit:?} histories {n}");
+				let search = || {
+					let search = history(Tiny { seed }).max_histories(n);
+					match limit {
+						Limit::MaxDepth(depth) => search.max_depth(depth),
+						Limit::UpTo(depth) => search.up_to(depth),
+					}
+				};
+				let one = search().check();
+				let (want, stats) = listed(&Tiny { seed }, limit, n);
+				match (&one, &want) {
+					(Ok(report), Ok(())) => {
+						let got = report.stats;
+						assert_eq!(
+							(got.distinct, got.depth, got.quiet),
+							(stats.distinct, stats.depth, stats.quiet)
+						);
+						*seen.entry("pass").or_default() += 1;
+					}
+					(Err(Error::Violation(_)), Err(Error::Violation(_))) => {
+						assert_eq!(
+							&uncounted(one.clone().unwrap_err()),
+							want.as_ref().unwrap_err(),
+							"{}",
+							context()
+						);
+						*seen.entry("broken").or_default() += 1;
+					}
+					(Err(Error::Exceeded(got)), Err(Error::Exceeded(want))) => {
+						let counts = |exceeded: &Exceeded<Vec<u8>>| {
+							let Exceeded { stats, .. } = exceeded;
+							(stats.distinct, stats.depth, stats.quiet)
+						};
+						assert_eq!(counts(got), counts(want), "{}", context());
+						assert_eq!(
+							(got.bound, &got.levels, &got.trace),
+							(want.bound, &want.levels, &want.trace),
+							"{}",
+							context()
+						);
+						let kind = if got.bound == Bound::Histories(n) {
+							"histories"
+						} else {
+							"depth"
+						};
+						*seen.entry(kind).or_default() += 1;
+					}
+					_ => panic!("{one:?} want {want:?}: {}", context()),
+				}
+				assert_eq!(search().audit().check(), one, "{}", context());
+				for threads in [2, 5] {
+					assert_eq!(on(search(), threads).check(), one, "{threads} threads {}", context());
+				}
+			}
+		}
+	}
+	for kind in ["pass", "broken", "histories", "depth"] {
+		assert!(seen.get(kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
+	}
+}
+
+shards!(max_histories_match_a_listing);
+
+#[test]
+fn max_histories_of_zero_admits_nothing() {
+	let Err(Error::Exceeded(exceeded)) = history(Broken0).max_histories(0).up_to(3).check() else {
+		panic!("expected the empty history past the bound");
+	};
+	assert_eq!((exceeded.bound, exceeded.stats.distinct), (Bound::Histories(0), 0));
+	assert_eq!((&exceeded.levels[..], exceeded.trace.len()), (&[0][..], 0));
+	assert!(history(Broken0).max_histories(0).up_to(3).find(|_, ()| true).is_err());
+
+	/// Whose empty history is never even replayed.
+	struct Broken0;
+	impl History for Broken0 {
+		type Event = u8;
+		type Observation = ();
+
+		fn events(&self, _: &[u8], (): &(), _: &mut Vec<u8>) {
+			unreachable!();
+		}
+
+		fn replay(&self, _: &[u8], _: &mut ReplayCx) -> Result<(), Disabled> {
+			unreachable!();
+		}
+	}
+}
+
+/// Every small drawn model: a search told to go on reports what one without a callback does, and
+/// one told to stop before any replay does so there, unless the level already broke a rule.
+#[test]
+fn a_callback_stops_a_history_search_where_told() {
+	fn search<'a, H: History + 'a>(model: H, limit: Limit) -> Histories<'a, H> {
+		match limit {
+			Limit::MaxDepth(depth) => history(model).max_depth(depth),
+			Limit::UpTo(depth) => history(model).up_to(depth),
+		}
+	}
+	let mut seen = BTreeMap::<&str, usize>::new();
+	for seed in 0..150 {
+		for limit in [Limit::UpTo(3), Limit::MaxDepth(2)] {
+			let expected = search(Tiny { seed }, limit).check();
+			let mut calls = 0;
+			let got = search(Tiny { seed }, limit).on_progress(|progress| {
+				assert_eq!(progress.phase, crate::SearchPhase::Explore);
+				assert_eq!(progress.levels.len(), progress.stats.depth + 1);
+				calls += 1;
+				ControlFlow::Continue(())
+			});
+			assert_eq!(got.check(), expected, "seed {seed} {limit:?}");
+			for stop in 0..calls {
+				let (model, log) = Recorded::new(Tiny { seed });
+				let mut asked = 0;
+				let mut pending = false;
+				let got = search(model, limit)
+					.on_progress(|progress| {
+						asked += 1;
+						assert!(asked <= stop + 1, "asked again once broken off");
+						if asked <= stop {
+							return ControlFlow::Continue(());
+						}
+						let length = progress.levels.len();
+						let within = !matches!(limit, Limit::MaxDepth(depth) if length > depth);
+						pending = within
+							&& log.lock().unwrap().replays.keys().any(|path| {
+								path.len() == length && matches!(judge(&Tiny { seed }, path), Ok((_, Err(_))))
+							});
+						ControlFlow::Break(())
+					})
+					.check();
+				if pending {
+					assert_eq!(got, expected, "seed {seed} {limit:?} stop {stop}");
+					assert!(matches!(got, Err(Error::Violation(_))));
+					*seen.entry("pending").or_default() += 1;
+					continue;
+				}
+				let Err(Error::Exceeded(exceeded)) = got else {
+					panic!("{got:?} seed {seed} {limit:?} stop {stop}");
+				};
+				assert_eq!(exceeded.bound, Bound::Stopped);
+				assert_eq!(exceeded.trace.len(), exceeded.stats.depth);
+				assert_eq!(exceeded.trace.len() + 1, exceeded.levels.len());
+				assert!(judge(&Tiny { seed }, &exceeded.trace).is_ok());
+				*seen.entry("stopped").or_default() += 1;
+			}
+		}
+	}
+	assert!(seen["pending"] >= 20 && seen["stopped"] >= 20, "{seen:?}");
 }

@@ -182,6 +182,7 @@ mod matching;
 mod oracle;
 mod panic;
 mod parallel;
+mod progress;
 mod step;
 pub mod tasks;
 mod walk;
@@ -200,6 +201,7 @@ mod docs {
 pub use coverage::{Reached, Report, Uncovered, Witness};
 pub use history::{Histories, History, ReplayCx, history};
 pub use liveness::{Fair, Fairness, Graph, Liveness, Property};
+pub use progress::{Progress, SearchPhase};
 pub use step::Step;
 pub use tasks::{TaskId, TaskState, TaskStep, Tasks};
 pub use walk::{NotQuiet, Refusal, Walk, WalkError, walk};
@@ -209,12 +211,14 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 
 use coverage::{Goals, Local, Offer, Shared, quiet, state, step};
 use hash::Engine;
 use matching::{Canonical, Matching, Visited, Wide, matching};
 use parallel::Pass;
+use progress::Hook;
 use step::Taken;
 
 /// A pure state machine, a value advanced one event at a time, with the environment offering its
@@ -472,14 +476,62 @@ pub enum Counterexample<P> {
 	},
 }
 
+/// What kind of rule or [property](Property) a [`Violation`] breaks.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViolationKind {
+	/// [`Machine::invariant`] or [`History::invariant`].
+	Invariant,
+	/// A rule a step itself names, by [`Step::rule`] or [`Step::require`], or a history's replay
+	/// does, by [`ReplayCx::rule`] or [`ReplayCx::require`].
+	StepRule,
+	/// [`Machine::transition`].
+	Transition,
+	/// [`Machine::quiet`] or [`History::quiet`], which a deadlock breaks by default.
+	Quiet,
+	/// A property of fair behaviors, broken by a lasso, such as
+	/// [`eventually`](Property::eventually).
+	Liveness,
+	/// [`Property::recoverable`] and its variants.
+	Recoverability,
+	/// [`Property::eventually_within`] or [`Property::leads_to_within`].
+	Deadline,
+	/// A property of what came before, such as [`Property::once`].
+	Past,
+}
+
+/// A rule broken, before its path is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Breach {
+	rule: &'static str,
+	kind: ViolationKind,
+}
+
+impl Breach {
+	fn violation<P>(self, path: P, stats: Option<Stats>) -> Violation<P> {
+		Violation {
+			rule: self.rule,
+			kind: self.kind,
+			path: Counterexample::Trace(path),
+			stats,
+		}
+	}
+}
+
 /// A broken rule or property, and a shortest path that breaks it.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq)]
 pub struct Violation<P> {
 	/// The rule's or [property's](Property) name.
 	pub rule: &'static str,
+	/// What kind of rule or property it is.
+	pub kind: ViolationKind,
 	/// The path that breaks it.
 	pub path: Counterexample<P>,
+	/// What the search covered: for a rule, until it stopped there, and for a property, every
+	/// state. `None` for a [`Walk`], which searches nothing. [`Stats::depth`] is the depth a
+	/// [`Checker`] was expanding, so the last step of a trace may be one deeper.
+	pub stats: Option<Stats>,
 }
 
 impl<P> Violation<P> {
@@ -617,8 +669,8 @@ where
 
 impl<P> std::error::Error for Error<P> where Self: fmt::Display {}
 
-/// A search bound, as set on the [`Checker`] or [`Histories`]. A step past both bounds at once reports
-/// [`States`](Bound::States).
+/// A search bound, as set on the [`Checker`] or [`Histories`]. A step past a depth and a count at
+/// once reports the count, [`States`](Bound::States) or [`Histories`](Bound::Histories).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
@@ -627,6 +679,11 @@ pub enum Bound {
 	/// [`Checker::max_depth`]: this many steps from the initial state, or
 	/// [`Histories::max_depth`]: this many events.
 	Depth(usize),
+	/// The callback of [`Checker::on_progress`] or [`Histories::on_progress`] broke off the
+	/// search.
+	Stopped,
+	/// [`Histories::max_histories`]: this many distinct histories.
+	Histories(usize),
 }
 
 /// A search that reached past a bound, without a verdict: it admitted no state past it, but
@@ -646,7 +703,11 @@ pub enum Bound {
 ///   appear here. `live` and `properties` reached no verdict on any property, though they may
 ///   have evaluated property predicates.
 /// - A [history search](mod@crate::history) under [`max_depth`](Histories::max_depth) checked every
-///   history up to the depth, and none longer.
+///   history up to the depth, and none longer. Under [`max_histories`](Histories::max_histories)
+///   it checked every history it admitted.
+/// - [`Bound::Stopped`] differs: the search halts where its callback broke, so the states still
+///   queued were admitted and keep the invariant, but neither their quiet rule nor any step out of
+///   them was checked, and the last level of histories admitted was not asked its quiet rule.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq)]
 pub struct Exceeded<P> {
@@ -658,21 +719,23 @@ pub struct Exceeded<P> {
 	/// The states admitted at each depth from the initial state's, through
 	/// [`stats.depth`](Stats::depth), which shows where the search grew. Under a
 	/// [`States`](Bound::States) bound the deepest count stops at the bound, so that level may be
-	/// wider than it shows.
+	/// wider than it shows, and under [`Stopped`](Bound::Stopped) the states already found a level
+	/// deeper are only in [`stats.distinct`](Stats::distinct).
 	pub levels: Vec<usize>,
 	/// A shortest path to the first state past the bound, which shows what keeps the search
-	/// growing.
+	/// growing. Under [`Stopped`](Bound::Stopped), to the state it would have expanded next, or
+	/// once every state was visited, the last of them.
 	pub trace: P,
 }
 
 impl<P> Exceeded<P> {
 	/// Write what the search of `what` covered, up to the path.
 	fn summary(&self, f: &mut fmt::Formatter<'_>, what: &str) -> fmt::Result {
-		write!(
-			f,
-			"{:?} exceeded after {} distinct {what}, per depth [",
-			self.bound, self.stats.distinct
-		)?;
+		match self.bound {
+			Bound::Stopped => write!(f, "stopped by `on_progress`")?,
+			bound => write!(f, "{bound:?} exceeded")?,
+		}
+		write!(f, " after {} distinct {what}, per depth [", self.stats.distinct)?;
 		// The first levels and the last, which show the growth that hit the bound.
 		const HEAD: usize = 4;
 		const TAIL: usize = 6;
@@ -728,6 +791,7 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 		searches: Full,
 		goals: Goals::default(),
 		shared: Goals::default(),
+		progress: Hook::default(),
 		canonical: Identity,
 	}
 }
@@ -745,6 +809,8 @@ pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
 	/// choosing one type by `S` would make `'a` invariant, so a helper's `Checker<'static, _>`
 	/// could not take a goal borrowing a local.
 	shared: Goals<Shared<'a, M>>,
+	/// Called as a search on one thread runs.
+	pub(crate) progress: Hook<'a>,
 	pub(crate) init: M,
 	audit: Audit,
 	pub(crate) fingerprint: bool,
@@ -828,7 +894,13 @@ enum ReplayLimit {
 	Verdict(usize),
 	/// Only quietness matters at the depth of the deepest witness.
 	Coverage(usize),
+	/// Stop before expanding this state, where the first search was told to.
+	Stopped(u32),
 }
+
+/// How many states a search expands between two calls of [`on_progress`](Checker::on_progress)
+/// within a level, a power of two. Tests poll at every state, to stop at each.
+const POLL: usize = if cfg!(test) { 1 } else { 4096 };
 
 impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	/// Audit model contracts before the search, retaining every concrete state by equality.
@@ -1025,6 +1097,7 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 			searches: self.searches,
 			goals: self.goals,
 			shared: self.shared,
+			progress: self.progress,
 			canonical: Symmetry(f),
 		}
 	}
@@ -1126,6 +1199,7 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 			searches: self.searches,
 			goals: self.goals,
 			shared: self.shared,
+			progress: self.progress,
 			canonical: Quotient(f),
 		}
 	}
@@ -1215,7 +1289,9 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// # Panics
 	///
 	/// If [`cover`](Checker::cover) or its variants already registered a goal, which the
-	/// threads could not share unless it were `Sync`. Register goals after this call.
+	/// threads could not share unless it were `Sync`. Register goals after this call. Or if
+	/// [`on_progress`](Checker::on_progress) registered a callback, which only a search on one
+	/// thread calls.
 	///
 	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
 	pub fn threads(self, n: NonZeroUsize) -> Checker<'a, M, Parallel, C> {
@@ -1223,6 +1299,10 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 			self.goals.is_empty() && self.shared.is_empty(),
 			"call `.parallel()` or `.threads()` before registering `.cover*()` goals, as in \
 			 `.parallel().cover(...)`"
+		);
+		assert!(
+			!self.progress.is_set(),
+			"a search on several threads does not call `.on_progress()`: search on one thread"
 		);
 		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 		assert!(
@@ -1240,6 +1320,7 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 			},
 			goals: self.goals,
 			shared: self.shared,
+			progress: self.progress,
 			canonical: self.canonical,
 		}
 	}
@@ -1256,9 +1337,59 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	}
 }
 
+impl<'a, M: Machine, C> Checker<'a, M, Full, C> {
+	/// Call `f` as the search runs: before it expands each level of states, and each 4096 states.
+	/// Once `f` breaks it is not called again, and the search ends with [`Error::Exceeded`] by
+	/// [`Bound::Stopped`], unless it has already found a broken rule, which it reports once it is
+	/// done with the level. klaw reads no clock, so bound a search's time here:
+	///
+	/// ```
+	/// # use klaw::{Disabled, Machine, Step};
+	/// use std::ops::ControlFlow;
+	/// use std::time::{Duration, Instant};
+	///
+	/// /// A counter that never stops.
+	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// struct Counter(u64);
+	///
+	/// impl Machine for Counter {
+	///     type Event = ();
+	///
+	///     fn events(&self, out: &mut Vec<()>) {
+	///         out.push(());
+	///     }
+	///
+	///     fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	///         cx.mutate().0 += 1;
+	///         Ok(())
+	///     }
+	/// }
+	///
+	/// let deadline = Instant::now() + Duration::from_millis(1);
+	/// let search = klaw::checker(Counter(0)).on_progress(|_| match Instant::now() < deadline {
+	///     true => ControlFlow::Continue(()),
+	///     false => ControlFlow::Break(()),
+	/// });
+	/// let Err(klaw::Error::Exceeded(exceeded)) = search.check() else { panic!() };
+	/// assert_eq!(exceeded.bound, klaw::Bound::Stopped);
+	/// ```
+	///
+	/// A search on one thread alone calls it, also before each later [`SearchPhase`]. An
+	/// [audit](Checker::audit), which runs first, does not, nor does a [`Report`] replaying its
+	/// witnesses. The later of two callbacks wins.
+	pub fn on_progress(mut self, f: impl FnMut(&Progress<'_>) -> ControlFlow<()> + 'a) -> Self {
+		self.progress = Hook::new(f);
+		self
+	}
+}
+
 impl<M: Machine, C: Canonical<M>> Checker<'_, M, Full, C> {
-	fn safety(&self, observe: Option<impl Fn(&Offer<'_, M>, usize)>) -> Result<Stats, Error<Trace<M>>> {
-		matching!(self.fingerprint, K => self.run(Check).check::<K>(observe))
+	fn safety(
+		&self,
+		observe: Option<impl Fn(&Offer<'_, M>, usize)>,
+		progress: &mut Hook<'_>,
+	) -> Result<Stats, Error<Trace<M>>> {
+		matching!(self.fingerprint, K => self.run(Check).check::<K>(observe, progress))
 	}
 
 	/// A shortest path to a state `goal` holds in; `None` once every reachable state is visited
@@ -1294,13 +1425,15 @@ impl<M: Machine, C: Canonical<M>> Checker<'_, M, Full, C> {
 		self.seek(step(goal))
 	}
 
-	fn seek(self, goal: impl Fn(&Offer<'_, M>) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
+	fn seek(mut self, goal: impl Fn(&Offer<'_, M>) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
 		self.goalless();
 		self.validate(false, &[("find", Box::new(&goal))], None);
 		let mut nodes = Vec::new();
+		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Find);
+		let goal = Some(|offer: &Offer<'_, M>, _, _| goal(offer));
 		let found = matching!(self.fingerprint, K => {
-			run.search(Some(|offer: &Offer<'_, M>, _, _| goal(offer)), &mut Visited::<C::Key, K>::default(), &mut nodes)
+			run.search(goal, &mut Visited::<C::Key, K>::default(), &mut nodes, &mut progress)
 		});
 		run.witness(&nodes, found)
 	}
@@ -1370,7 +1503,7 @@ trait Mode: Copy {
 	type Hit: Copy + PartialEq + fmt::Debug + Send;
 
 	/// What a rule stops the search with, if checked and broken.
-	fn rule(self, rule: impl FnOnce() -> Result<(), &'static str>) -> Option<Self::Hit>;
+	fn rule(self, kind: ViolationKind, rule: impl FnOnce() -> Result<(), &'static str>) -> Option<Self::Hit>;
 
 	/// What a goal that holds stops the search with, if it does.
 	fn found(self) -> Option<Self::Hit>;
@@ -1386,14 +1519,14 @@ struct Find;
 
 impl Mode for Check {
 	/// The rule broken.
-	type Hit = &'static str;
+	type Hit = Breach;
 
 	#[inline]
-	fn rule(self, rule: impl FnOnce() -> Result<(), &'static str>) -> Option<&'static str> {
-		rule().err()
+	fn rule(self, kind: ViolationKind, rule: impl FnOnce() -> Result<(), &'static str>) -> Option<Breach> {
+		rule().err().map(|rule| Breach { rule, kind })
 	}
 
-	fn found(self) -> Option<&'static str> {
+	fn found(self) -> Option<Breach> {
 		None
 	}
 }
@@ -1402,7 +1535,7 @@ impl Mode for Find {
 	type Hit = ();
 
 	#[inline]
-	fn rule(self, _: impl FnOnce() -> Result<(), &'static str>) -> Option<()> {
+	fn rule(self, _: ViolationKind, _: impl FnOnce() -> Result<(), &'static str>) -> Option<()> {
 		None
 	}
 
@@ -1440,9 +1573,12 @@ impl<M, C, D> Run<'_, M, C, D> {
 
 impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 	/// Search, giving `observe`, unless `None`, each state or step offered and the events to there.
+	/// Only the first search is told to stop by `progress`: the second goes as far as that did,
+	/// so a callback reading a clock cannot part them.
 	fn check<K: Matching<C::Key>>(
 		self,
 		observe: Option<impl Fn(&Offer<'_, M>, usize)>,
+		progress: &mut Hook<'_>,
 	) -> Result<Stats, Error<Trace<M>>> {
 		let goal = observe.as_ref().map(|observe| {
 			move |offer: &Offer<'_, M>, depth, _| {
@@ -1453,25 +1589,38 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 		// The visited set is a temporary, so it and the frontier are freed before a replay
 		// allocates its own.
 		let first = std::panic::catch_unwind(AssertUnwindSafe(|| {
-			self.search(goal, &mut Visited::<C::Key, K>::default(), &mut ())
+			self.search(goal, &mut Visited::<C::Key, K>::default(), &mut (), progress)
 		}));
 		let first = first.unwrap_or_else(|payload| {
+			if progress.panicked() {
+				// Not the model, so no events led to it.
+				std::panic::resume_unwind(payload);
+			}
 			// The model panicked, so search again keeping each state's way in, to name the events
 			// to where it does. A search that now passes the panic is not deterministic.
-			self.search(goal, &mut Visited::<C::Key, K>::default(), &mut Vec::new());
+			self.search(
+				goal,
+				&mut Visited::<C::Key, K>::default(),
+				&mut Vec::new(),
+				&mut Hook::default(),
+			);
 			std::panic::resume_unwind(payload)
 		});
 		// The search is deterministic, so a second one ends at the same verdict and depth, and
 		// keeping each state's way in costs only the states up to there.
-		let depth = match &first {
+		let (stats, limit) = match &first {
 			Search::Done(stats) => return Ok(*stats),
-			Search::Hit(_, stats, _) | Search::Exceeded(_, stats, _, _) => stats.depth,
+			Search::Exceeded(Bound::Stopped, stats, _, end) => (stats, ReplayLimit::Stopped(end.index)),
+			Search::Hit(_, stats, _) | Search::Exceeded(_, stats, _, _) => (stats, ReplayLimit::Verdict(stats.depth)),
 		};
+		// The verdict stands, so what this answers changes nothing.
+		progress.tell(*stats, SearchPhase::Replay);
 		let mut nodes = Vec::new();
-		let replay = self.until(ReplayLimit::Verdict(depth)).search(
+		let replay = self.until(limit).search(
 			Some(|_: &Offer<'_, M>, _, _| false),
 			&mut Visited::<C::Key, K>::default(),
 			&mut nodes,
+			&mut Hook::default(),
 		);
 		assert!(
 			replay.same(&first),
@@ -1481,13 +1630,12 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 	}
 
 	/// A search's verdict, its trace replayed along `nodes`.
-	fn verdict(self, nodes: &[Node], search: Search<M, &'static str>) -> Result<Stats, Error<Trace<M>>> {
+	fn verdict(self, nodes: &[Node], search: Search<M, Breach>) -> Result<Stats, Error<Trace<M>>> {
 		match search {
 			Search::Done(stats) => Ok(stats),
-			Search::Hit(rule, _, end) => Err(Error::Violation(Box::new(Violation {
-				rule,
-				path: Counterexample::Trace(trace(self.init, nodes, end)),
-			}))),
+			Search::Hit(breach, stats, end) => Err(Error::Violation(Box::new(
+				breach.violation(trace(self.init, nodes, end), Some(stats)),
+			))),
 			Search::Exceeded(bound, stats, levels, end) => Err(Error::Exceeded(Box::new(Exceeded {
 				bound,
 				stats,
@@ -1752,6 +1900,7 @@ enum What {
 	Fairness,
 	Goal,
 	Quiet,
+	Progress,
 }
 
 impl What {
@@ -1777,6 +1926,7 @@ impl What {
 			Self::Fairness => "`fairness` or a property",
 			Self::Goal => "a goal",
 			Self::Quiet => "`quiet`",
+			Self::Progress => "`on_progress`",
 		}
 	}
 }
@@ -1785,7 +1935,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	/// Visit every reachable state until the [`Mode`] stops the search, matching states by
 	/// their canonical keys, and keeping each state's way in in `tree`. `goal` is given each state
 	/// or step offered, the events to there, and the index of the state it is in or leaves; `None`
-	/// spares offering any.
+	/// spares offering any. `progress` is told how far it is, and may stop it.
 	///
 	/// If the model panics, panic again naming the events to where it did, if `tree` keeps them.
 	fn search<K: Matching<C::Key>>(
@@ -1793,9 +1943,10 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		goal: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
 		record: &mut impl Record<M, C::Key, K>,
 		tree: &mut impl Tree,
+		progress: &mut Hook<'_>,
 	) -> Search<M, D::Hit> {
 		self.blame(tree, |tree, at| match self.start(record, tree, at) {
-			Ok(level) => self.explore(level, goal, record, tree, at),
+			Ok(level) => self.explore(level, goal, record, tree, at, progress),
 			Err(search) => search,
 		})
 	}
@@ -1837,7 +1988,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 			};
 			return Err(Search::Exceeded(bound, empty, vec![0], root()));
 		}
-		if let Some(hit) = self.mode.rule(|| init.invariant()) {
+		if let Some(hit) = self.mode.rule(ViolationKind::Invariant, || init.invariant()) {
 			return Err(Search::Hit(hit, Stats::START, root()));
 		}
 		at.what.set(What::keying::<M, C>());
@@ -1860,6 +2011,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		record: &mut impl Record<M, C::Key, K>,
 		tree: &mut impl Tree,
 		at: &At,
+		progress: &mut Hook<'_>,
 	) -> Search<M, D::Hit> {
 		let Self {
 			bounds,
@@ -1901,6 +2053,12 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		// A rule broken by a step out of this level, reported once the level's quiet states and
 		// goals, whose traces are a step shorter, are checked.
 		let mut deeper: Option<(D::Hit, End<M>)> = None;
+		// The state to call `progress` or stop before expanding, past every one if neither, so a
+		// search without a callback pays one comparison a state.
+		let mut due = match bounds.replay {
+			Some(ReplayLimit::Stopped(index)) => index as usize,
+			_ => progress.now(expanded),
+		};
 		while let Some(state) = queue.pop_front() {
 			// Admitting a state checked that its index fits.
 			let index = expanded as u32;
@@ -1915,9 +2073,27 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				stats.depth += 1;
 				levels.push(stats.distinct - level_end);
 				level_end = stats.distinct;
+				due = progress.now(expanded).min(due);
+			}
+			at.state(index, None);
+			if expanded == due {
+				mark(What::Progress);
+				let stops = bounds.replay.is_some() || progress.explore(stats, &levels);
+				// A rule already broken is reported once the level is done, as if never told to stop.
+				if stops && deeper.is_none() {
+					// Cloned, as moving it would cost every state a check of whether it was.
+					let end = Offer::State {
+						state: &state,
+						quiet: false,
+					}
+					.end(index);
+					// In place of any bound passed in this level, as less is now known.
+					passed = Some((Bound::Stopped, stats.depth, end));
+					break;
+				}
+				due = progress.due(expanded, POLL);
 			}
 			expanded += 1;
-			at.state(index, None);
 			mark(What::Property);
 			record.expand(&state);
 			mark(What::Events);
@@ -1940,7 +2116,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				let after = taken.next.unwrap_or(&state);
 				if passed.as_ref().is_none_or(|(_, depth, _)| *depth == stats.depth) {
 					mark(What::Transition);
-					if let Some(hit) = mode.rule(|| taken.check(&state, &event)) {
+					if let Some(hit) = mode.rule(taken.kind(), || taken.check(&state, &event)) {
 						deeper = Some((hit, Offer::step(&state, &event, after).end(index)));
 						continue;
 					}
@@ -2006,7 +2182,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				stats.distinct += 1;
 				at.state(child, None);
 				mark(What::Invariant);
-				if let Some(hit) = mode.rule(|| next.invariant()) {
+				if let Some(hit) = mode.rule(ViolationKind::Invariant, || next.invariant()) {
 					let end = End {
 						index: child,
 						state: next,
@@ -2038,7 +2214,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				return Search::Hit(hit, stats, offer.end(index));
 			}
 			mark(What::Quiet);
-			if quiet && let Some(hit) = mode.rule(|| state.quiet()) {
+			if quiet && let Some(hit) = mode.rule(ViolationKind::Quiet, || state.quiet()) {
 				return Search::Hit(hit, stats, offer.end(index));
 			}
 		}
@@ -2120,7 +2296,7 @@ mod tests {
 	}
 
 	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-	enum Rule {
+	pub(crate) enum Rule {
 		Invariant,
 		/// A step into the node, by the step itself.
 		Step,
@@ -2444,6 +2620,7 @@ mod tests {
 				Some(|_: &Offer<'_, _>, _, _| false),
 				&mut Visited::<Graph, Wide>::default(),
 				&mut (),
+				&mut Hook::default(),
 			);
 			let Search::Hit(_, stats, _) = search else {
 				panic!("passed instead of breaking a rule");
@@ -2604,16 +2781,16 @@ mod tests {
 	/// A walk along a random graph whose events are its edges, whose rules break at chosen
 	/// nodes, and whose `Hash` may merge nodes, so fingerprint and exact matching differ.
 	#[derive(Clone)]
-	struct Net {
-		at: u8,
-		spec: Arc<Spec>,
+	pub(crate) struct Net {
+		pub(crate) at: u8,
+		pub(crate) spec: Arc<Spec>,
 	}
 
-	struct Spec {
-		edges: Vec<(u8, u8)>,
-		broken: Vec<(Rule, u8)>,
+	pub(crate) struct Spec {
+		pub(crate) edges: Vec<(u8, u8)>,
+		pub(crate) broken: Vec<(Rule, u8)>,
 		/// Nodes `Hash` reads as one, the rest by themselves.
-		merged: u8,
+		pub(crate) merged: u8,
 	}
 
 	impl fmt::Debug for Net {
@@ -2699,7 +2876,18 @@ mod tests {
 		};
 		match result {
 			Ok(stats) => format!("pass {stats:?}"),
-			Err(Error::Violation(violation)) => format!("{} {:?}", violation.rule, steps(violation.trace())),
+			Err(Error::Violation(violation)) => {
+				let kind = match violation.rule {
+					"invariant" => ViolationKind::Invariant,
+					"step" => ViolationKind::StepRule,
+					"transition" => ViolationKind::Transition,
+					"Deadlock" => ViolationKind::Quiet,
+					rule => unreachable!("{rule}"),
+				};
+				assert_eq!(violation.kind, kind);
+				let stats = violation.stats.expect("a search counts");
+				format!("{} {:?} {stats:?}", violation.rule, steps(violation.trace()))
+			}
 			Err(Error::Uncovered(_)) => unreachable!(),
 			Err(Error::Exceeded(exceeded)) => {
 				format!(
@@ -2726,6 +2914,7 @@ mod tests {
 			Some(|_: &Offer<'_, _>, _, _| false),
 			&mut Visited::<Net, K>::default(),
 			&mut nodes,
+			&mut Hook::default(),
 		);
 		outcome(run.verdict(&nodes, done))
 	}
@@ -2772,7 +2961,7 @@ mod tests {
 				};
 				assert_eq!(got, expected, "{:?} {:?}", init.spec.edges, init.spec.broken);
 				let kind = match got.split_once(' ') {
-					Some(("invariant", "[]")) => "initial invariant",
+					Some(("invariant", rest)) if rest.starts_with("[] ") => "initial invariant",
 					Some((kind, _)) if kind.starts_with("States") => "States",
 					Some((kind, _)) if kind.starts_with("Depth") => "Depth",
 					Some((kind, _)) => kind,

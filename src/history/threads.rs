@@ -8,7 +8,8 @@ use std::thread;
 
 use super::{Evaluator, Extended, Histories, History, Level, Limit, Outcome, Report, Scratch, Verdict};
 use super::{broken, distinct, offered, search, write_path};
-use crate::{Check, Error};
+use crate::progress::Hook;
+use crate::{Breach, Check, Error};
 
 /// The histories a level needs for each further thread.
 const SPREAD: usize = 4;
@@ -20,6 +21,7 @@ pub struct Threaded<H> {
 	pub(super) model: H,
 	pub(super) audit: bool,
 	pub(super) limit: Limit,
+	pub(super) histories: Option<usize>,
 	pub(super) threads: NonZeroUsize,
 	/// The histories a level needs for each further thread.
 	pub(super) spread: usize,
@@ -114,7 +116,8 @@ impl<H: History> Histories<'_, H> {
 	/// # Panics
 	///
 	/// If [`cover`](Histories::cover) or [`cover_quiet`](Histories::cover_quiet) registered a
-	/// goal, which this would not check.
+	/// goal, which this would not check, or [`on_progress`](Histories::on_progress) a callback, which
+	/// it would not call.
 	///
 	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
 	pub fn threads(self, n: NonZeroUsize) -> Threaded<H> {
@@ -122,6 +125,10 @@ impl<H: History> Histories<'_, H> {
 			self.goals.is_empty(),
 			"a history check on several threads does not check registered `.cover*()` goals: check \
 			 them on one thread"
+		);
+		assert!(
+			!self.progress.is_set(),
+			"a history check on several threads does not call `.on_progress()`: check on one thread"
 		);
 		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 		assert!(
@@ -132,6 +139,7 @@ impl<H: History> Histories<'_, H> {
 			model: self.model,
 			audit: self.audit,
 			limit: self.depth.0,
+			histories: self.histories,
 			threads: n,
 			spread: SPREAD,
 		}
@@ -164,25 +172,25 @@ where
 			goals: &[],
 		};
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.threads, self.spread);
-		match search(&evaluator, self.limit, ahead) {
+		match search(&evaluator, self.limit, self.histories, &mut Hook::default(), ahead) {
 			Outcome::Complete(stats, _) => Ok(Report {
 				stats,
 				witnesses: Vec::new(),
 			}),
-			Outcome::Hit(rule, events) => Err(broken(rule, events)),
+			Outcome::Hit(breach, stats, events) => Err(broken(breach, stats, events)),
 			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
 		}
 	}
 }
 
 /// Extend `level`'s first parents, in order, on up to `threads` threads, one for each `spread` of
-/// them: all of them unless one breaks a rule or panics, and none where one thread is enough.
+/// them: all of them unless one breaks a rule or panics or they fill the bound, and none where one thread is enough.
 fn spread<H, G>(
 	evaluator: &Evaluator<'_, H, Check, G>,
 	level: &Level<'_, H::Event>,
 	threads: NonZeroUsize,
 	spread: usize,
-) -> Vec<Extended<H::Event, &'static str>>
+) -> Vec<Extended<H::Event, Breach>>
 where
 	H: History + Sync,
 	H::Event: Send + Sync,
@@ -199,6 +207,8 @@ where
 	// Once a rule breaks or a history panics, every parent still unclaimed comes later, where the
 	// search needs little or nothing, so it is left to the search.
 	let stop = AtomicBool::new(false);
+	// Likewise once the first parents' children pass the bound on histories.
+	let accepted = AtomicUsize::new(0);
 	let work = || {
 		let mut runs = Vec::new();
 		let mut path = Vec::new();
@@ -211,7 +221,8 @@ where
 			let run: Vec<_> = (first..(first + grain).min(parents))
 				.map(|slot| {
 					let extended = extend(evaluator, level, slot, &mut path, &mut scratch);
-					if extended.stops() {
+					let children = accepted.fetch_add(extended.accepted(), Ordering::Relaxed) + extended.accepted();
+					if extended.stops() || !level.past && children > level.room {
 						stop.store(true, Ordering::Relaxed);
 					}
 					extended
@@ -241,7 +252,7 @@ fn extend<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 	slot: usize,
 	path: &mut Vec<H::Event>,
 	scratch: &mut Scratch<H::Event>,
-) -> Extended<H::Event, &'static str> {
+) -> Extended<H::Event, Breach> {
 	let mut extended = Extended::default();
 	// Only `extended` is read after a panic, and a verdict enters it whole.
 	let caught = catch_unwind(AssertUnwindSafe(|| {
@@ -275,6 +286,12 @@ fn extend<H: History, G: Fn(&H, &H::Observation, bool) -> bool>(
 }
 
 impl<E, H> Extended<E, H> {
+	fn accepted(&self) -> usize {
+		(self.children.iter())
+			.filter(|(verdict, _)| matches!(verdict, Verdict::Accepted(_)))
+			.count()
+	}
+
 	/// Whether the search ends by this level, if it reaches this parent.
 	fn stops(&self) -> bool {
 		let broken = matches!(self.children.last(), Some((Verdict::Broken(_), _)));
