@@ -14,10 +14,6 @@ Settled 2026-12-26 (triage, `/quest-import`): folded [#144](https://github.com/k
 
 - Maintainer (action): Once the updated site is live, try the live 5-model WASM playground on [klaw.kixel.me](https://klaw.kixel.me/) in Chrome, Firefox, and Safari (Buggy vs. Fixed toggle, live `states/sec` HUD, Stop/respawn, local `.klaw-trace.json` drop, and JS-disabled static fallback), try the [agent prompt](https://klaw.kixel.me/) on a Rust project, and share the site once the results are useful.
 
-## Required
-
-- [Deploy klaw.kixel.me with agent docs and live WASM playground](/quest/m0/deploy-site.md) - publishes the live WASM playground, agent docs, and `0.7.0` benchmarks before cross-browser trial
-
 ## Closes
 
 - [#144](https://github.com/kixel-ai/klaw/issues/144)
