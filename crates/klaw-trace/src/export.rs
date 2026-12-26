@@ -3,13 +3,14 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
+use std::hash::Hash;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use klaw::{Bound, Machine, Stats, ViolationKind};
 
 use crate::diff::diff;
-use crate::graph::{Graph, explore};
+use crate::graph::{Graph, explore_by};
 use crate::json::{Emitter, Json};
 use crate::source::{Cursor, Source, Steps, Taken};
 use crate::tasks::Task;
@@ -167,13 +168,58 @@ impl<'a, R: Source + ?Sized> Exporter<'a, R> {
 
 	/// Include the graph of states reachable from `init`, searched again, unless there are more
 	/// than `max_states`. It takes no step past a broken rule, except along the result's path.
-	pub fn with_graph(mut self, init: &R::State, max_states: usize) -> Self
+	///
+	/// It tells states apart by equality, so draw a search reduced by
+	/// [`quotient`](klaw::Checker::quotient) or [`canonical`](klaw::Checker::canonical) by
+	/// [`with_graph_by`](Exporter::with_graph_by) instead.
+	pub fn with_graph(self, init: &R::State, max_states: usize) -> Self
 	where
 		R::State: Machine<Event = R::Event> + 'a,
 		R::Event: PartialEq,
 	{
+		self.with_graph_by(init, max_states, Clone::clone)
+	}
+
+	/// As [`with_graph`](Exporter::with_graph), for a search reduced by
+	/// [`quotient`](klaw::Checker::quotient) or [`canonical`](klaw::Checker::canonical), given the
+	/// same `key`. States with equal keys share one node, which shows the first of them found, so
+	/// a cycle that returns only to its key closes, and `max_states` counts keys.
+	///
+	/// ```
+	/// use klaw::{Disabled, Machine, Step};
+	/// use klaw_trace::Exporter;
+	///
+	/// /// Counts forever, though only whether the count is odd matters.
+	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// struct Count(u64);
+	///
+	/// impl Machine for Count {
+	///     type Event = ();
+	///
+	///     fn events(&self, out: &mut Vec<()>) {
+	///         out.push(());
+	///     }
+	///
+	///     fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	///         cx.mutate().0 += 1;
+	///         Ok(())
+	///     }
+	/// }
+	///
+	/// let odd = |count: &Count| count.0 % 2 == 1;
+	/// let result = klaw::checker(Count(0)).quotient(odd).audit_limit(10).check();
+	/// let json = Exporter::new(&result).with_graph_by(&Count(0), 2, odd).to_json();
+	/// assert!(json.contains(r#""edges":[{"from":0,"to":1,"event":"()"},{"from":1,"to":0,"event":"()"}]"#));
+	/// ```
+	pub fn with_graph_by<F, K>(mut self, init: &R::State, max_states: usize, key: F) -> Self
+	where
+		R::State: Machine<Event = R::Event> + 'a,
+		R::Event: PartialEq,
+		F: Fn(&R::State) -> K + 'a,
+		K: Eq + Hash,
+	{
 		let init = init.clone();
-		self.graph = Some(Box::new(move |path| explore(&init, max_states, path)));
+		self.graph = Some(Box::new(move |path| explore_by(&init, max_states, &key, path)));
 		self
 	}
 

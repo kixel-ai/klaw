@@ -701,6 +701,303 @@ fn equal_states_that_print_apart_share_a_node() {
 	assert_eq!(nodes.len(), 2);
 }
 
+/// The depth of each node a graph drew, by the state it shows.
+fn drawn_nodes(graph: &Json) -> Vec<(String, usize)> {
+	let nodes = graph.get("nodes").and_then(Json::array).unwrap();
+	nodes
+		.iter()
+		.map(|node| (text(node, "debug"), count(node, "depth")))
+		.collect()
+}
+
+fn drawn_edges(graph: &Json) -> Vec<(usize, usize, String)> {
+	let edges = graph.get("edges").and_then(Json::array).unwrap();
+	edges
+		.iter()
+		.map(|edge| (count(edge, "from"), count(edge, "to"), text(edge, "event")))
+		.collect()
+}
+
+fn drawn_path(graph: &Json) -> Vec<usize> {
+	let path = graph.get("path").and_then(Json::array).unwrap();
+	path.iter().filter_map(Json::uint).collect()
+}
+
+/// Resends a packet that may be lost, numbering each try without bound.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Sender {
+	seq: u64,
+	in_flight: bool,
+	acked: bool,
+}
+
+impl Sender {
+	fn key(&self) -> (bool, bool) {
+		(self.in_flight, self.acked)
+	}
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Packet {
+	Send,
+	Lose,
+	Deliver,
+}
+
+impl Machine for Sender {
+	type Event = Packet;
+
+	fn events(&self, out: &mut Vec<Packet>) {
+		out.extend([Packet::Send, Packet::Lose, Packet::Deliver]);
+	}
+
+	fn step(&self, event: Packet, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		match event {
+			Packet::Send if !self.in_flight && !self.acked => {
+				let next = cx.mutate();
+				next.seq += 1;
+				next.in_flight = true;
+			}
+			Packet::Lose | Packet::Deliver if self.in_flight => {
+				let next = cx.mutate();
+				next.in_flight = false;
+				next.acked = event == Packet::Deliver;
+			}
+			_ => return Err(Disabled),
+		}
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.acked { Ok(()) } else { Err("GaveUp") }
+	}
+}
+
+impl Fair for Sender {
+	type Class = ();
+
+	fn fairness(&self, _: &Packet, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
+	}
+}
+
+#[test]
+fn a_reduced_graph_closes_a_quotient_lasso() {
+	let init = Sender {
+		seq: 0,
+		in_flight: false,
+		acked: false,
+	};
+	let result = klaw::checker(init.clone())
+		.quotient(Sender::key)
+		.audit_limit(100)
+		.live(&[Property::eventually("Acked", |s: &Sender| s.acked)]);
+	assert!(result.as_ref().unwrap_err().violation().unwrap().is_lasso());
+
+	// Its states never end, so no bound draws them all.
+	let exact = read(&Exporter::new(&result).with_graph(&init, 16).to_json());
+	assert!(exact.get("graph").is_none());
+
+	let document = read(&Exporter::new(&result).with_graph_by(&init, 16, Sender::key).to_json());
+	let graph = document.get("graph").unwrap();
+	assert_eq!(drawn_nodes(graph).len(), 3);
+	let entry = count(document.get("path").unwrap(), "cycle_entry_step");
+	let path = drawn_path(graph);
+	assert!(path.len() > entry + 1);
+	assert_eq!(path.last(), Some(&path[entry]));
+	// The path closes, though the state it ends in is another.
+	let steps = document.get("steps").and_then(Json::array).unwrap();
+	assert_ne!(steps.last().unwrap().get("state"), steps[entry].get("state"));
+
+	// The bound counts keys.
+	let graph = |max| {
+		let json = Exporter::new(&result).with_graph_by(&init, max, Sender::key).to_json();
+		read(&json).get("graph").cloned()
+	};
+	assert!(graph(3).is_some());
+	assert!(graph(2).is_none());
+}
+
+/// Walks a small graph, counting its steps without bound.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Rover {
+	edges: std::rc::Rc<[Vec<usize>]>,
+	at: usize,
+	steps: u64,
+}
+
+impl Machine for Rover {
+	type Event = usize;
+
+	fn events(&self, out: &mut Vec<usize>) {
+		out.extend(0..self.edges[self.at].len());
+	}
+
+	fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let to = *self.edges[self.at].get(event).ok_or(Disabled)?;
+		let next = cx.mutate();
+		next.at = to;
+		next.steps += 1;
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+impl Fair for Rover {
+	type Class = ();
+
+	fn fairness(&self, _: &usize, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
+	}
+}
+
+/// Every reduced graph is the one its machine walks, found here by relaxing its table.
+#[test]
+fn reduced_graphs_match_brute_force() {
+	const NODES: usize = 6;
+	let mut random = Random::new(7);
+	let mut lassos = 0;
+	for _ in 0..200 {
+		let edges: Vec<Vec<usize>> = (0..NODES)
+			.map(|_| (0..random.below(4)).map(|_| random.below(NODES)).collect())
+			.collect();
+		let mut depths = [usize::MAX; NODES];
+		depths[0] = 0;
+		for _ in 0..NODES {
+			for (from, tos) in edges.iter().enumerate() {
+				for &to in tos {
+					depths[to] = depths[to].min(depths[from].saturating_add(1));
+				}
+			}
+		}
+		let reached: BTreeSet<_> = (0..NODES).filter(|&n| depths[n] < usize::MAX).collect();
+		let expected: BTreeSet<_> = reached
+			.iter()
+			.flat_map(|&from| (edges[from].iter().enumerate()).map(move |(event, &to)| (from, to, event.to_string())))
+			.collect();
+
+		let init = Rover {
+			edges: edges.into(),
+			at: 0,
+			steps: 0,
+		};
+		let result = klaw::checker(init.clone())
+			.quotient(|rover| rover.at)
+			.audit_limit(100)
+			.live(&[Property::eventually("Arrives", |rover: &Rover| rover.at == NODES - 1)]);
+		let json = Exporter::new(&result)
+			.with_graph_by(&init, reached.len(), |rover: &Rover| rover.at)
+			.to_json();
+		let document = read(&json);
+		let graph = document.get("graph").unwrap();
+		// A node shows a whole state, whose `at` is its key.
+		let at = |debug: &str| count(&parse(debug), "at");
+		let nodes: Vec<_> = drawn_nodes(graph).iter().map(|(debug, _)| at(debug)).collect();
+		assert_eq!(nodes[0], 0);
+		assert_eq!(nodes.len(), reached.len());
+		assert_eq!(nodes.iter().copied().collect::<BTreeSet<_>>(), reached);
+		for (node, (_, depth)) in nodes.iter().zip(drawn_nodes(graph)) {
+			assert_eq!(depth, depths[*node]);
+		}
+		let drawn = drawn_edges(graph);
+		assert_eq!(drawn.len(), expected.len());
+		let drawn = drawn
+			.into_iter()
+			.map(|(from, to, event)| (nodes[from], nodes[to], event));
+		assert_eq!(drawn.collect::<BTreeSet<_>>(), expected);
+
+		let steps = document.get("steps").and_then(Json::array).unwrap();
+		let path = drawn_path(graph);
+		assert_eq!(path.len(), steps.len());
+		for (step, &node) in steps.iter().zip(&path) {
+			assert_eq!(at(&text(step.get("state").unwrap(), "debug")), nodes[node]);
+		}
+		if let Err(error) = &result {
+			let violation = error.violation().unwrap();
+			assert_eq!(path.last(), Some(&path[violation.trace().events.len()]));
+			lassos += usize::from(violation.cycle().is_some_and(|cycle| !cycle.is_empty()));
+		}
+	}
+	assert!(lassos > 10, "{lassos}");
+}
+
+/// Two switches, told apart only by their places.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Switches([bool; 2]);
+
+impl Machine for Switches {
+	type Event = usize;
+
+	fn events(&self, out: &mut Vec<usize>) {
+		out.extend([1, 0]);
+	}
+
+	fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		if self.0[event] {
+			return Err(Disabled);
+		}
+		cx.mutate().0[event] = true;
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Err("Full")
+	}
+}
+
+#[test]
+fn a_canonical_search_draws_its_reduced_graph() {
+	let sorted = |switches: &Switches| {
+		let mut switches = switches.0;
+		switches.sort_unstable();
+		switches
+	};
+	let init = Switches([false; 2]);
+	let result = klaw::checker(init.clone()).canonical(sorted).check();
+	let document = read(&Exporter::new(&result).with_graph_by(&init, 3, sorted).to_json());
+	let graph = document.get("graph").unwrap();
+	let stats = result.unwrap_err().violation().unwrap().stats.unwrap();
+	assert_eq!(drawn_nodes(graph).len(), stats.distinct);
+	assert_eq!(drawn_edges(graph).len(), stats.generated);
+	assert_eq!(drawn_path(graph), [0, 1, 2]);
+}
+
+/// A walk is the path it took, and a `find` gives a witness or the bound it passed.
+#[test]
+fn walks_and_finds() {
+	let init = Counter::new(Fault::Invariant);
+	let mut walk = klaw::walk(init.clone());
+	walk.step(Event::Inc { by: 1 }).unwrap();
+	let document = read(&Exporter::new(&walk).with_graph(&init, 100).to_json());
+	assert_eq!(text(document.get("path").unwrap(), "kind"), "witness");
+	assert_eq!(drawn_path(document.get("graph").unwrap()), [0, 1]);
+	same_steps(&document, &replayed(walk.as_trace().replay()));
+	assert_eq!(to_json(&walk), to_json(walk.as_trace()));
+
+	let exceeded = klaw::checker(Counter::new(Fault::Loop))
+		.max_depth(1)
+		.find(|c| c.n == TOP)
+		.unwrap_err();
+	let document = read(&to_json(&exceeded));
+	assert_eq!(text(&document, "outcome"), "exceeded");
+	assert_eq!(text(document.get("bound").unwrap(), "kind"), "depth");
+	same_steps(&document, &replayed(exceeded.trace.replay()));
+
+	let model = Handoff { notify: true };
+	let exceeded = klaw::history(Handoff { notify: true })
+		.max_depth(9)
+		.max_histories(2)
+		.find(|_, _| false)
+		.unwrap_err();
+	let document = read(&to_json(&Observed::new(&model, &exceeded)));
+	assert_eq!(text(&document, "outcome"), "exceeded");
+	assert_eq!(text(document.get("bound").unwrap(), "kind"), "histories");
+	same_steps(&document, &observed(&model, &exceeded.trace));
+}
+
 /// Two tasks, the first waking the second only if it runs last.
 #[derive(Debug)]
 struct Handoff {

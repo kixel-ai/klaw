@@ -56,7 +56,3 @@ Why existing `Checker::audit()` and `Checker::audit_limit(n)` do not solve this 
   - `Checker::audit_merges(self)` restricted to reduced checkers (`Symmetry` and `Quotient`) (Recommended) - makes the contract unmistakable ("audit every merge edge of the reduction") and prevents callers on an exact `Identity` checker from confusing it with `audit()`.
   - `Checker::audit_quotient(self)` restricted to `Quotient` (and `Symmetry`) - ties directly to `.quotient()`, slightly narrower naming if also used with `.canonical()`.
   - Offer `audit_merges(self)` on all `Checker`s (behaving identically to `audit()` on `Identity`) - lets generic helpers call `.audit_merges()` uniformly, at the cost of a redundant alias when no reduction is configured.
-
-## Related
-
-- [Complete klaw-trace Source impls and add quotient graph export](/quest/m2/trace-export-sources-and-quotient-graph.md) - exports the reduced state graph for `.quotient()` and `.canonical()` models

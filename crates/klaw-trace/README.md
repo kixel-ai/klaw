@@ -49,10 +49,34 @@ assert!(page.starts_with("<!doctype html>"));
 # Ok::<(), klaw_trace::Invalid>(())
 ```
 
-- `to_json`, `write_json`, and `save_if_env` export the `Result` of `check`, `live`, or `properties`, or the report, error, violation, or trace in it.
+- `to_json`, `write_json`, and `save_if_env` export the `Result` of `check`, `live`, or `properties`, or the report, error, violation, or trace in it. They also export a `klaw::Walk`, and the witness or passed bound of a `find`, but not a `find` that reached nothing, which checks no rules.
 - `Exporter` adds what klaw cannot know: the model's name, the messages a step sends, each task of a `klaw::Tasks`, or a small state graph.
+- `Exporter::with_graph(&init, max_states)` includes the graph of states reachable from `init`, unless there are more than `max_states`. For a search with `.quotient(key)` or `.canonical(key)`, `Exporter::with_graph_by(&init, max_states, key)` draws its reduced graph, one node for each key, so a lasso that returns only to its key still closes.
 - `Observed` replays a history search's result against its model, for the states its events alone do not have.
 - `validate` checks a document from anywhere, `format_diff` prints one, `Summary` says its verdict and events in brief, and `render_html` turns one into a page that works offline.
+
+In a test, `save_if_env` takes the name of an environment variable, and writes the trace to the file it names only where it is set:
+
+```rust
+# use klaw::{Disabled, Machine, Step};
+# #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+# struct Light(bool);
+# impl Machine for Light {
+#     type Event = ();
+#     fn events(&self, out: &mut Vec<()>) { out.push(()); }
+#     fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+#         cx.mutate().0 = !self.0;
+#         Ok(())
+#     }
+# }
+let result = klaw::checker(Light(false)).check();
+// `KLAW_TRACE_OUT=light.json cargo test` writes `light.json`.
+if let Some(path) = klaw_trace::save_if_env("KLAW_TRACE_OUT", &result)? {
+    eprintln!("trace saved to {}", path.display());
+}
+result.unwrap();
+# Ok::<(), std::io::Error>(())
+```
 
 ## klaw.trace.v1
 

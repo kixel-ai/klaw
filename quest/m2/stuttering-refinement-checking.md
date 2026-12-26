@@ -76,4 +76,3 @@ Shadow state embedded inside `M` has two major drawbacks:
 
 - [Add reduced-graph merge auditing for replay-backed and infinite-concrete quotients](/quest/m2/quotient-merge-audit.md) - shares reduced-graph merge consistency checking when combining `.quotient()` with `.refines()`
 - [Accept owned and borrowed names on coverage goals and Property](/quest/m2/dynamic-goal-and-property-names.md) - coordinates `name` parameter type (`&'static str` vs `Cow<'static, str>`)
-- [Complete klaw-trace Source impls and add quotient graph export](/quest/m2/trace-export-sources-and-quotient-graph.md) - `klaw-trace` exports violations produced by `Checker::refines`

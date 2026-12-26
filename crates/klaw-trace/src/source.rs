@@ -7,11 +7,27 @@ use std::slice;
 use klaw::history::{self, History};
 use klaw::{
 	Bound, Counterexample, Error, Exceeded, Machine, Reached, Replay, ReplayCx, Report, Stats, Trace, Violation,
-	ViolationKind,
+	ViolationKind, Walk,
 };
 
-/// A result to export: what a check, `live`, `properties`, `find`, or [`klaw::walk()`] returns, or
-/// the [`Report`], [`Error`], [`Violation`], [`Exceeded`], or [`Trace`] in it.
+/// A result to export: what a check, `live`, `properties`, or [`klaw::walk()`] returns, or the
+/// [`Report`], [`Error`], [`Violation`], [`Exceeded`], or [`Trace`] in it.
+///
+/// Of a `find`, export the witness in its `Ok(Some(_))` or the [`Exceeded`] in its `Err`. Its
+/// `Ok(None)` is no document: it checks no rules, so it cannot say that they hold.
+///
+/// ```compile_fail,E0277
+/// # use klaw::{Disabled, Machine, Step};
+/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// # struct Idle;
+/// # impl Machine for Idle {
+/// #     type Event = ();
+/// #     fn events(&self, _: &mut Vec<()>) {}
+/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> { Err(Disabled) }
+/// # }
+/// let found = klaw::checker(Idle).find(|_| false).unwrap();
+/// klaw_trace::to_json(&found); // An `Option`, which may be `None`.
+/// ```
 ///
 /// A history search returns only events, so its steps have no states unless it is
 /// [`Observed`]. Only this crate implements it.
@@ -340,6 +356,14 @@ impl<M: Machine + fmt::Debug> Verdict for Trace<M> {
 	}
 }
 
+impl<M: Machine + fmt::Debug> Verdict for Walk<M> {
+	type Path = Trace<M>;
+
+	fn read(&self) -> Document<'_, Trace<M>> {
+		found(self.as_trace())
+	}
+}
+
 impl<E: fmt::Debug> Verdict for Vec<E> {
 	type Path = Self;
 
@@ -388,6 +412,15 @@ impl<P: Steps> Verdict for Exceeded<P> {
 			}),
 			..Document::new("exceeded")
 		}
+	}
+}
+
+/// What a `find` that passes its bound returns.
+impl<P: Steps> Verdict for Box<Exceeded<P>> {
+	type Path = P;
+
+	fn read(&self) -> Document<'_, P> {
+		(**self).read()
 	}
 }
 
