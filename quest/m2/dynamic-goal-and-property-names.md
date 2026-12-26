@@ -53,4 +53,3 @@ Every real multi-peer / multi-outcome protocol suite generates parameterized wit
 ## Related
 
 - [Support cover and find on multi-threaded Histories](/quest/m2/parallel-history-cover-and-find.md) - parallel `Histories` coverage goals should accept the same `impl Into<Cow<'static, str>>` name type
-- [Complete Trace, TraceStep, Error, WalkError, Walk, and Progress traits and accessors](/quest/m2/result-and-trace-ergonomics.md) - coordinates accessor signatures on `Error` and `WalkError`

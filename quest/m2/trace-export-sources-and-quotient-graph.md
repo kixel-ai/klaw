@@ -17,7 +17,7 @@ Non-goals: duplicating graph depth-poisoning or duplicate-edge fixes tracked in 
    - Critically, `find` / `find_quiet` / `find_step` check **no rules**, and `klaw-trace` (`crates/klaw-trace/src/text.rs:227` and `crates/klaw-trace/assets/viewer.js:440`) renders `outcome: "passed"` with `path.kind: "none"` as `"Every rule holds"`. Exporting `find` returning `Ok(None)` as `"passed"` would falsely claim `"Every rule holds"` even on a machine with a broken invariant.
    - **Fix**:
      - Implement `Verdict` for `Box<Exceeded<P>>` (delegating to `(**self).read()`) so `find*`'s `Err(exceeded)` exports directly (including through `Observed::new` for `Histories::find*`).
-     - Implement `Verdict` for `klaw::Walk<M>` (`where M: Machine + fmt::Debug`) using `Walk::as_trace(&self) -> &Trace<M>` (from [Complete Trace, TraceStep, Error, WalkError, Walk, and Progress traits and accessors](/quest/m2/result-and-trace-ergonomics.md)), returning `found(self.as_trace())`.
+	   - Implement `Verdict` for `klaw::Walk<M>` (`where M: Machine + fmt::Debug`) using `Walk::as_trace(&self) -> &Trace<M>`, returning `found(self.as_trace())`.
      - Keep `klaw.trace.v1` unchanged and update `source.rs:13`'s doc comment to say `find` exports its `Some(witness)` path or `Err(exceeded)` bound rather than an unreached `None`.
 
 2. **`Exporter::with_graph` breaks on `.quotient()` / `.canonical()` models (`crates/klaw-trace/src/export.rs:172-181`, `crates/klaw-trace/src/graph.rs:26-130`)**
@@ -37,7 +37,3 @@ Non-goals: duplicating graph depth-poisoning or duplicate-edge fixes tracked in 
 
 - Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Keep `klaw.trace.v1` unchanged: implement `Verdict` only for `Box<Exceeded<P>>` and `Walk<M>`, and update `source.rs:13`'s doc comment to say `find` exports its `Some(witness)` or `Err(exceeded)` — avoids changing `klaw.trace.v1` and guarantees no `find` result can ever be misreported as `"Every rule holds"` (rejected: adding an explicit `"unreached"` outcome to `klaw.trace.v1`).
 - Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Add `Exporter::with_graph_by(&init, max_states, key)` alongside `with_graph(&init, max_states)` — keeps exact-state calls concise while allowing `.quotient()`/`.canonical()` callers to pass the same key closure directly without changing `klaw`'s result types (rejected: adding a `.graph_key(key)` setting on `Exporter`; carrying the reduction key on `Report`/`Error`).
-
-## Required
-
-- [Complete Trace, TraceStep, Error, WalkError, Walk, and Progress traits and accessors](/quest/m2/result-and-trace-ergonomics.md) - provides `Walk::as_trace` for zero-clone `Source` export of `klaw::Walk<M>`

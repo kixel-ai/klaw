@@ -123,9 +123,6 @@ impl<'h> Driver<'h> {
 pub(crate) fn stats<R, P>(result: &Result<R, Error<P>>, report: impl Fn(&R) -> Stats) -> Stats {
 	match result {
 		Ok(passed) => report(passed),
-		Err(Error::Violation(violation)) => violation.stats.expect("a search counts its states"),
-		Err(Error::Exceeded(exceeded)) => exceeded.stats,
-		Err(Error::Uncovered(uncovered)) => uncovered.stats,
-		Err(_) => unreachable!("an error newer than this crate, which is built with the klaw beside it"),
+		Err(error) => error.stats().expect("a search counts its states"),
 	}
 }

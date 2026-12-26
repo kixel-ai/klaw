@@ -23,6 +23,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   Rust blocks, like those of `README.md` and `skills/klaw/SKILL.md`, now run as doctests.
 - `wasm32-unknown-unknown` is a checked target, listed on docs.rs. Without WASM threads, `.parallel()` runs on one
   thread and `.threads(n)` panics at once for more, rather than when a level grows wide enough to spread.
+- `Trace`, `TraceStep`, `WalkError`, and `Progress` have the expected comparison and cloning traits, `Walk::as_trace`
+  borrows a walk's path, and result errors expose accessors for their payloads and search statistics.
 
 ### Changed
 

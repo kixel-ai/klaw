@@ -7,7 +7,7 @@ use crate::Stats;
 /// How far a running search is, as given to [`Checker::on_progress`](crate::Checker::on_progress)
 /// and [`Histories::on_progress`](crate::Histories::on_progress).
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress<'a> {
 	/// The counts so far. [`depth`](Stats::depth) is the depth being expanded, though
 	/// [`distinct`](Stats::distinct) already counts what that reached a level deeper.

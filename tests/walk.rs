@@ -436,6 +436,47 @@ fn a_failed_batch_keeps_the_steps_that_passed() {
 }
 
 #[test]
+fn walk_error_accessors_and_borrowed_trace_are_ergonomic() {
+	let graph = Graph {
+		edges: vec![Edge {
+			from: 0,
+			to: 1,
+			everywhere: false,
+			step: false,
+			transition: false,
+		}],
+		invariant: 0,
+		quiet: 0,
+	};
+	let mut walk = walk_of(&graph);
+	assert_eq!(walk.as_trace().events, []);
+
+	let refused = walk.step(9).unwrap_err();
+	assert_eq!(refused, refused.clone());
+	assert!(refused.refusal().is_some());
+	assert!(refused.not_quiet().is_none());
+	assert!(refused.violation().is_none());
+	assert!(refused.into_violation().is_none());
+
+	let not_quiet = walk.check_quiet().unwrap_err();
+	assert_eq!(not_quiet.not_quiet().unwrap().taken, 0);
+	assert!(not_quiet.refusal().is_none());
+
+	let broken_graph = Graph {
+		invariant: 1 << 1,
+		..graph
+	};
+	let mut broken = walk_of(&broken_graph);
+	let violation = broken.step(0).unwrap_err();
+	assert_eq!(violation, violation.clone());
+	assert_eq!(violation.into_violation().unwrap().rule, "invariant");
+
+	assert_eq!(walk.step(0).unwrap().node, 1);
+	assert_eq!(walk.as_trace().events, [0]);
+	assert_eq!(walk.as_trace(), &walk.trace());
+}
+
+#[test]
 fn a_refusal_after_acting_panics() {
 	let ask: [fn(&mut Walk<Count>); 2] = [|walk| drop(walk.step(1)), |walk| drop(walk.check_quiet())];
 	for ask in ask {

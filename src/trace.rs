@@ -17,6 +17,26 @@ pub struct Trace<M: Machine> {
 	pub events: Vec<M::Event>,
 }
 
+impl<M: Machine> Clone for Trace<M> {
+	fn clone(&self) -> Self {
+		Self {
+			init: self.init.clone(),
+			events: self.events.clone(),
+		}
+	}
+}
+
+impl<M: Machine> PartialEq for Trace<M>
+where
+	M::Event: PartialEq,
+{
+	fn eq(&self, other: &Self) -> bool {
+		self.init == other.init && self.events == other.events
+	}
+}
+
+impl<M: Machine> Eq for Trace<M> where M::Event: Eq {}
+
 impl<M: Machine> Trace<M> {
 	/// A cursor stepping a copy of the initial state through the trace's events.
 	pub fn replay(&self) -> Replay<'_, M> {
@@ -107,6 +127,37 @@ pub struct TraceStep<M: Machine> {
 	/// What the step [emitted](Step::emit), formatted by `Debug`, in order.
 	pub outputs: Vec<String>,
 }
+
+impl<M: Machine> Clone for TraceStep<M> {
+	fn clone(&self) -> Self {
+		Self {
+			event: self.event.clone(),
+			state: self.state.clone(),
+			outputs: self.outputs.clone(),
+		}
+	}
+}
+
+impl<M: Machine + fmt::Debug> fmt::Debug for TraceStep<M> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("TraceStep")
+			.field("event", &self.event)
+			.field("state", &self.state)
+			.field("outputs", &self.outputs)
+			.finish()
+	}
+}
+
+impl<M: Machine> PartialEq for TraceStep<M>
+where
+	M::Event: PartialEq,
+{
+	fn eq(&self, other: &Self) -> bool {
+		self.event == other.event && self.state == other.state && self.outputs == other.outputs
+	}
+}
+
+impl<M: Machine> Eq for TraceStep<M> where M::Event: Eq {}
 
 /// The steps a formatted trace shows from its start and its end; it elides those between,
 /// so a long trace of growing states formats in bounded space rather than quadratic.
