@@ -1,0 +1,131 @@
+//! A small state graph, explored again for the viewer to draw.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use klaw::{Machine, WalkError};
+
+use crate::source::Cursor;
+
+pub(crate) struct Graph {
+	/// Each state's `Debug` text and depth, the initial one first.
+	pub(crate) nodes: Vec<(String, usize)>,
+	pub(crate) edges: Vec<Edge>,
+	/// The node at each step of the path.
+	pub(crate) path: Vec<usize>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Edge {
+	pub(crate) from: usize,
+	pub(crate) to: usize,
+	pub(crate) event: String,
+}
+
+/// The graph reachable from `init`, with every state of `path`, or `None` past `max` states.
+///
+/// Like a check, it takes no step out of a state whose invariant is broken or that only a broken
+/// step reaches.
+pub(crate) fn explore<M>(
+	init: &M,
+	max: usize,
+	path: Option<&mut dyn Cursor<State = M, Event = M::Event>>,
+) -> Option<Graph>
+where
+	M: Machine + fmt::Debug,
+	M::Event: PartialEq,
+{
+	let mut found = Found::new(max);
+	found.node(init, 0)?;
+	let mut queue = vec![(0, init.clone())];
+	let mut queued = vec![true];
+	let mut events = Vec::new();
+	let mut at = 0;
+	while let Some((from, state)) = queue.get(at).cloned() {
+		at = at.saturating_add(1);
+		let depth = found.depth(from).saturating_add(1);
+		events.clear();
+		state.events(&mut events);
+		for event in events.drain(..) {
+			let text = format!("{event:?}");
+			// Only klaw makes a `Step`, so a walk of one event takes it.
+			let mut walk = klaw::walk(state.clone());
+			let (next, holds) = match walk.step(event) {
+				Ok(next) => (next.clone(), true),
+				Err(WalkError::Violation(violation)) if !violation.trace().events.is_empty() => {
+					(violation.replay().finish(), false)
+				}
+				Err(_) => continue,
+			};
+			let to = found.node(&next, depth)?;
+			found.edges.push(Edge { from, to, event: text });
+			queued.resize(found.nodes.len(), false);
+			if let Some(queued) = queued.get_mut(to)
+				&& holds
+				&& !*queued
+			{
+				*queued = true;
+				queue.push((to, next));
+			}
+		}
+	}
+
+	let mut steps = Vec::new();
+	if let Some(path) = path {
+		let mut from = found.node(path.state()?, 0)?;
+		steps.push(from);
+		while let Some(taken) = path.step() {
+			let depth = found.depth(from).saturating_add(1);
+			let to = found.node(taken.after, depth)?;
+			let event = format!("{:?}", taken.event);
+			let edge = Edge { from, to, event };
+			if !found.edges.contains(&edge) {
+				// A search that checks no rules goes on past a broken one.
+				found.edges.push(edge);
+			}
+			steps.push(to);
+			from = to;
+		}
+	}
+	Some(Graph {
+		nodes: found.nodes,
+		edges: found.edges,
+		path: steps,
+	})
+}
+
+struct Found<M> {
+	max: usize,
+	index: HashMap<M, usize>,
+	nodes: Vec<(String, usize)>,
+	edges: Vec<Edge>,
+}
+
+impl<M: Machine + fmt::Debug> Found<M> {
+	fn new(max: usize) -> Self {
+		Self {
+			max,
+			index: HashMap::new(),
+			nodes: Vec::new(),
+			edges: Vec::new(),
+		}
+	}
+
+	fn depth(&self, node: usize) -> usize {
+		self.nodes.get(node).map_or(0, |(_, depth)| *depth)
+	}
+
+	/// The node of `state`, added at `depth` if it is new, or `None` if that is one too many.
+	fn node(&mut self, state: &M, depth: usize) -> Option<usize> {
+		if let Some(&node) = self.index.get(state) {
+			return Some(node);
+		}
+		let node = self.nodes.len();
+		if node == self.max {
+			return None;
+		}
+		self.nodes.push((format!("{state:?}"), depth));
+		self.index.insert(state.clone(), node);
+		Some(node)
+	}
+}

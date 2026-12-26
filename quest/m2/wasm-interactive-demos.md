@@ -52,10 +52,6 @@ Settled design choices:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Canonical klaw.trace.v1 JSON exporter and shared trace viewer](/quest/m2/canonical-trace-json-and-viewer.md) - provides `klaw-trace` JSON export and the shared `viewer.js` explorer mounted by the playground
-
 ## Related
 
 - [Ship klaw trace CLI for terminal diffs and offline HTML reports](/quest/m2/klaw-trace-cli.md) - parallel CLI consumer of `klaw-trace`

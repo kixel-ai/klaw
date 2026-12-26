@@ -1,6 +1,6 @@
 """Stage the public files for klaw.kixel.me: the vector logo in assets/klaw.svg, a benchmark chart, the code and
 state graphs of examples/job_cancel.rs, which tests/site_graph.rs exports, and the plain-text docs
-agents read."""
+agents read, and klaw-trace's viewer."""
 
 import json
 import os
@@ -22,6 +22,8 @@ out.mkdir(parents=True)
 # Only publish the assets we ship, even when the checkout has local files.
 for name in ("site.js", "style.css", "night.png", "og.png", "robots.txt", "sitemap.xml"):
 	shutil.copyfile(site / name, out / name)
+for name in ("viewer.js", "viewer.css"):
+	shutil.copyfile(root / "crates/klaw-trace/assets" / name, out / name)
 (out / "fonts").mkdir()
 for family in ("JetBrainsMono", "SpaceGrotesk"):
 	for suffix in (".woff2", "-OFL.txt"):

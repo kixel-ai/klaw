@@ -196,6 +196,8 @@ fn unspawned_task_id_has_no_state() {
 	assert_eq!(tasks.output(ghost), None);
 	assert!(!tasks.is_ready(ghost));
 	assert!(!tasks.is_active(ghost));
+	assert!(!tasks.is_background(ghost));
+	assert!(!tasks.is_orphaned(ghost));
 }
 
 #[test]
@@ -642,6 +644,15 @@ fn foreground_predicates_match_definition() {
 				.iter()
 				.position(|&(background, state)| !background && state == (TaskState::Parked, false));
 			assert_eq!(tasks.orphaned().map(TaskId::index), orphaned, "{spec:?}");
+			assert_eq!(
+				tasks.ids().map(TaskId::index).collect::<Vec<_>>(),
+				Vec::from_iter(0..spec.len())
+			);
+			for (id, &(background, state)) in tasks.ids().zip(&spec) {
+				assert_eq!(tasks.is_background(id), background, "{spec:?}");
+				let orphaned = !background && state == (TaskState::Parked, false);
+				assert_eq!(tasks.is_orphaned(id), orphaned, "{spec:?}");
+			}
 			assert_eq!(tasks.is_settled(), settled, "{spec:?}");
 			assert_eq!(tasks.all_done(), all_done, "{spec:?}");
 			assert_eq!(

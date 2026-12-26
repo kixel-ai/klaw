@@ -1,0 +1,1002 @@
+//! Every result klaw returns, exported and compared with klaw's own replay of it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
+use std::ops::ControlFlow;
+
+use klaw::{
+	Bound, Disabled, Error, Fair, Fairness, History, Machine, Property, ReplayCx, Step, TaskStep, Tasks, ViolationKind,
+};
+
+use super::*;
+use crate::debug::{parse, raw, typed};
+use crate::diff::{Change, Op, apply};
+use crate::json::Json;
+
+/// A small deterministic generator (SplitMix64).
+pub(crate) struct Random(u64);
+
+impl Random {
+	pub(crate) fn new(seed: u64) -> Self {
+		Self(seed)
+	}
+
+	pub(crate) fn below(&mut self, n: usize) -> usize {
+		self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+		let mut z = self.0;
+		z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+		z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+		((z ^ (z >> 31)) % n as u64) as usize
+	}
+
+	pub(crate) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+		&items[self.below(items.len())]
+	}
+}
+
+/// Pieces of `Debug` text put together at random, some of which parse.
+pub(crate) fn garbage(random: &mut Random) -> String {
+	const PIECES: [&str; 34] = [
+		"1", "-2", "1.5", "true", "a", "Foo", "Foo { ", "Foo(", "a: ", "b: ", ", ", ", ", " }", " }", ")", ")", "[",
+		"]", "]", "{", "}", "}", "(", "\"x\"", "\"", "'\"'", "'", "\\", "..", ",)", ": ", " ", "é", "[]",
+	];
+	let len = random.below(12);
+	(0..len).map(|_| *random.pick(&PIECES)).collect()
+}
+
+/// A value of every standard form, whose fields are known without parsing.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Value {
+	Unit,
+	Number(i32),
+	Text(String),
+	List(Vec<Value>),
+	Map(BTreeMap<String, Value>),
+	Set(BTreeSet<Value>),
+	Pair((bool, Box<Value>)),
+	Node {
+		left: Option<Box<Value>>,
+		right: Box<Value>,
+	},
+}
+
+impl Value {
+	pub(crate) fn random(random: &mut Random, depth: usize) -> Self {
+		let text = |random: &mut Random| {
+			let len = random.below(4);
+			(0..len)
+				.map(|_| *random.pick(&['a', ',', ' ', ':', '"', '}', '\\', '\n', 'é']))
+				.collect()
+		};
+		let len = random.below(4);
+		match random.below(if depth == 0 { 3 } else { 8 }) {
+			0 => Self::Unit,
+			1 => Self::Number(random.below(200) as i32 - 100),
+			2 => Self::Text(text(random)),
+			3 => Self::List((0..len).map(|_| Self::random(random, depth - 1)).collect()),
+			4 => Self::Map(
+				(0..len)
+					.map(|_| (text(random), Self::random(random, depth - 1)))
+					.collect(),
+			),
+			5 => Self::Set((0..len).map(|_| Self::random(random, depth - 1)).collect()),
+			6 => Self::Pair((random.below(2) == 0, Box::new(Self::random(random, depth - 1)))),
+			_ => Self::Node {
+				left: (len > 1).then(|| Box::new(Self::random(random, depth - 1))),
+				right: Box::new(Self::random(random, depth - 1)),
+			},
+		}
+	}
+
+	/// Change something small in it, or nothing.
+	pub(crate) fn mutate(&mut self, random: &mut Random) {
+		let new = Self::random(random, 1);
+		match self {
+			Self::Unit | Self::Number(_) | Self::Text(_) => *self = new,
+			Self::List(items) => match random.below(3) {
+				0 => items.push(new),
+				1 => drop(items.pop()),
+				_ => items.iter_mut().for_each(|item| item.mutate(random)),
+			},
+			Self::Map(map) => match random.below(3) {
+				0 => drop(map.insert("new".to_owned(), new)),
+				1 => drop(map.pop_first()),
+				_ => map.values_mut().for_each(|value| value.mutate(random)),
+			},
+			Self::Set(set) => match random.below(2) {
+				0 => drop(set.insert(new)),
+				_ => drop(set.pop_first()),
+			},
+			Self::Pair((_, value)) => value.mutate(random),
+			Self::Node { left, right } => match (left, random.below(3)) {
+				(Some(left), 0) => left.mutate(random),
+				(left, 1) => *left = None,
+				_ => right.mutate(random),
+			},
+		}
+	}
+
+	pub(crate) fn fields(&self) -> Json {
+		let one = |name: &str, value| typed(name, vec![("0".to_owned(), value)]);
+		let entries = |entries| Json::Object(vec![("$entries".to_owned(), Json::Object(entries))]);
+		match self {
+			Self::Unit => typed("Unit", vec![]),
+			Self::Number(n) => one("Number", Json::Number(n.to_string())),
+			Self::Text(text) => one("Text", Json::String(text.clone())),
+			Self::List(items) => one("List", Json::Array(items.iter().map(Self::fields).collect())),
+			Self::Map(map) => one(
+				"Map",
+				entries(
+					map.iter()
+						.map(|(key, value)| (format!("{key:?}"), value.fields()))
+						.collect(),
+				),
+			),
+			Self::Set(set) => one(
+				"Set",
+				entries(set.iter().map(|value| (format!("{value:?}"), Json::Null)).collect()),
+			),
+			Self::Pair((a, b)) => one(
+				"Pair",
+				typed(
+					"()",
+					vec![("0".to_owned(), Json::Bool(*a)), ("1".to_owned(), b.fields())],
+				),
+			),
+			Self::Node { left, right } => {
+				let left = match left {
+					Some(left) => one("Some", left.fields()),
+					None => typed("None", vec![]),
+				};
+				typed(
+					"Node",
+					vec![("left".to_owned(), left), ("right".to_owned(), right.fields())],
+				)
+			}
+		}
+	}
+}
+
+/// What klaw says one step did.
+struct Expected {
+	event: Option<String>,
+	state: Option<String>,
+	outputs: Vec<String>,
+}
+
+fn replayed<M: Machine + Debug>(mut replay: klaw::Replay<'_, M>) -> Vec<Expected> {
+	let mut steps = vec![Expected {
+		event: None,
+		state: Some(format!("{:?}", replay.state())),
+		outputs: vec![],
+	}];
+	while let Some(event) = replay.step() {
+		steps.push(Expected {
+			event: Some(format!("{event:?}")),
+			state: Some(format!("{:?}", replay.state())),
+			outputs: replay.outputs().to_vec(),
+		});
+	}
+	steps
+}
+
+fn text(value: &Json, name: &str) -> String {
+	value
+		.get(name)
+		.and_then(Json::str)
+		.unwrap_or_else(|| panic!("no {name}"))
+		.to_owned()
+}
+
+fn count(value: &Json, name: &str) -> usize {
+	value
+		.get(name)
+		.and_then(Json::uint)
+		.unwrap_or_else(|| panic!("no {name}"))
+}
+
+/// Read a document that must be valid, rendering it every way.
+fn read(json: &str) -> Json {
+	validate(json).unwrap_or_else(|error| panic!("{error}\n{json}"));
+	for format in [Format::Ansi, Format::Markdown, Format::Compact] {
+		assert!(!format_diff(json, format).unwrap().is_empty());
+	}
+	render_html(json).unwrap();
+	Json::parse(json).unwrap()
+}
+
+/// Check steps against what klaw replays, and each one's changes by making them.
+fn same_steps(holder: &Json, expected: &[Expected]) {
+	let steps = holder.get("steps").and_then(Json::array).unwrap();
+	assert_eq!(steps.len(), expected.len());
+	let mut fields: Option<Json> = None;
+	for (step, expected) in steps.iter().zip(expected) {
+		assert_eq!(step.get("event").and_then(Json::str), expected.event.as_deref());
+		let state = step.get("state").unwrap();
+		assert_eq!(state.get("debug").and_then(Json::str), expected.state.as_deref());
+		let outputs = step.get("outputs").and_then(Json::array).unwrap();
+		assert_eq!(
+			outputs.iter().filter_map(Json::str).collect::<Vec<_>>(),
+			expected.outputs
+		);
+		let Some(debug) = &expected.state else {
+			assert_eq!(*state, Json::Null);
+			continue;
+		};
+		let next = state.get("fields").unwrap();
+		assert_eq!(*next, parse(debug));
+		if let Some(fields) = &mut fields {
+			for change in step.get("diff").and_then(Json::array).unwrap() {
+				let name = text(change, "op");
+				let (op, _) = Op::ALL.into_iter().find(|(_, known)| *known == name).unwrap();
+				let change = Change {
+					path: text(change, "path"),
+					op,
+					before: change.get("before").cloned(),
+					after: change.get("after").cloned(),
+				};
+				apply(fields, &change).unwrap();
+			}
+			assert_eq!(fields, next);
+		}
+		fields = Some(next.clone());
+	}
+}
+
+/// A counter with a slot for every way to fail.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Counter {
+	fault: Fault,
+	n: u8,
+	log: Vec<Option<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Fault {
+	None,
+	Invariant,
+	StepRule,
+	Transition,
+	Quiet,
+	/// Never reaches the top from 1, though 0 can.
+	Trap,
+	/// Goes around forever.
+	Loop,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+	Inc { by: u8 },
+	Reset,
+	Idle,
+}
+
+const TOP: u8 = 3;
+
+impl Counter {
+	fn new(fault: Fault) -> Self {
+		Self {
+			fault,
+			n: 0,
+			log: vec![],
+		}
+	}
+}
+
+impl Machine for Counter {
+	type Event = Event;
+
+	fn events(&self, out: &mut Vec<Event>) {
+		out.extend([Event::Inc { by: 1 }, Event::Reset, Event::Idle]);
+	}
+
+	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		match event {
+			Event::Inc { by } if self.n < TOP && !(self.fault == Fault::Trap && self.n == 2) => {
+				cx.require(self.fault != Fault::StepRule || self.n < 2, "StepsLow");
+				cx.emit(|| ("bell", self.n));
+				if self.n == 1 {
+					cx.emit(|| "again");
+				}
+				let next = cx.mutate();
+				next.n += by;
+				next.log.push((by > 1).then_some(by));
+			}
+			Event::Reset if self.fault == Fault::Loop && self.n > 1 => {
+				let next = cx.mutate();
+				next.n = 0;
+				next.log.clear();
+			}
+			Event::Idle if self.fault == Fault::Trap && self.n == 2 => {}
+			_ => return Err(Disabled),
+		}
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		if self.fault == Fault::Invariant && self.n == 2 {
+			Err("NotTwo")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn transition(&self, _: &Event, next: &Self) -> Result<(), &'static str> {
+		if self.fault == Fault::Transition && next.n == TOP {
+			Err("NeverTop")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.fault == Fault::Quiet {
+			Err("Stopped")
+		} else {
+			Ok(())
+		}
+	}
+}
+
+impl Fair for Counter {
+	type Class = ();
+
+	fn fairness(&self, _: &Event, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
+	}
+}
+
+type Checked<'a> = Result<klaw::Report<'a, Counter>, Error<klaw::Trace<Counter>>>;
+
+/// Check a violation's document, returning it.
+fn same_violation(result: &Checked<'_>, kind: ViolationKind, name: &str) -> Json {
+	let violation = result.as_ref().unwrap_err().violation().unwrap();
+	assert_eq!(violation.kind, kind);
+	let init = Counter::new(violation.trace().init.fault);
+	let document = read(&Exporter::new(result).with_graph(&init, 100).to_json());
+	assert_eq!(text(&document, "outcome"), "violation");
+	assert_eq!(text(&document, "violation_kind"), name);
+	assert_eq!(text(&document, "rule"), violation.rule);
+	let stats = violation.stats.unwrap();
+	assert_eq!(count(document.get("stats").unwrap(), "distinct"), stats.distinct);
+	same_steps(&document, &replayed(violation.replay()));
+	let path = document.get("path").unwrap();
+	assert_eq!(count(path, "stem"), violation.trace().events.len());
+	match violation.cycle() {
+		Some(cycle) => {
+			assert_eq!(text(path, "kind"), "lasso");
+			assert_eq!(count(path, "cycle"), cycle.len());
+			assert_eq!(count(path, "cycle_entry_step"), violation.trace().events.len());
+		}
+		None => assert_eq!(text(path, "kind"), "trace"),
+	}
+	assert!(document.get("graph").is_some());
+	// The error and the violation in it are the same document.
+	assert_eq!(to_json(result), to_json(result.as_ref().unwrap_err()));
+	assert_eq!(to_json(result), to_json(violation));
+	document
+}
+
+#[test]
+fn broken_rules() {
+	for (fault, kind, name) in [
+		(Fault::Invariant, ViolationKind::Invariant, "invariant"),
+		(Fault::StepRule, ViolationKind::StepRule, "step_rule"),
+		(Fault::Transition, ViolationKind::Transition, "transition"),
+		(Fault::Quiet, ViolationKind::Quiet, "quiet"),
+	] {
+		same_violation(&klaw::checker(Counter::new(fault)).check(), kind, name);
+	}
+
+	// A walk reports the same path, without having searched.
+	let init = Counter::new(Fault::Invariant);
+	let result = klaw::checker(init.clone()).check();
+	let events = result.as_ref().unwrap_err().violation().unwrap().trace().events.clone();
+	let error = klaw::walk(init).run(events).unwrap_err();
+	let walked = read(&to_json(error.violation().unwrap()));
+	assert_eq!(
+		walked.get("steps"),
+		Json::parse(&to_json(&result)).unwrap().get("steps")
+	);
+	assert!(walked.get("stats").is_none());
+}
+
+#[test]
+fn broken_properties() {
+	let trap = || klaw::checker(Counter::new(Fault::Trap));
+	let result = trap().properties(&[Property::recoverable("CanTop", |c: &Counter| c.n == TOP)]);
+	same_violation(&result, ViolationKind::Recoverability, "recoverability");
+	let result = trap().properties(&[Property::eventually_within("SoonTwo", 1, |c: &Counter| c.n == 2)]);
+	same_violation(&result, ViolationKind::Deadline, "deadline");
+	let result = trap().properties(&[Property::once("OnlyAfterTop", |c: &Counter| c.n == 1, |c| c.n == TOP)]);
+	same_violation(&result, ViolationKind::Past, "past");
+}
+
+#[test]
+fn lassos() {
+	let tops = [Property::eventually("Tops", |c: &Counter| c.n == TOP)];
+	let result = klaw::checker(Counter::new(Fault::Loop)).live(&tops);
+	let cyclic = same_violation(&result, ViolationKind::Liveness, "liveness");
+	let path = cyclic.get("path").unwrap();
+	assert!(count(path, "cycle") > 0);
+	let steps = cyclic.get("steps").and_then(Json::array).unwrap();
+	assert_eq!(text(&steps[count(path, "stem")], "segment"), "stem");
+	assert_eq!(text(steps.last().unwrap(), "segment"), "cycle");
+	assert_eq!(
+		steps.last().unwrap().get("state"),
+		steps[count(path, "stem")].get("state")
+	);
+
+	let stuck = klaw::checker(Counter::new(Fault::Trap)).live(&tops);
+	let stuttering = same_violation(&stuck, ViolationKind::Liveness, "liveness");
+	assert_eq!(count(stuttering.get("path").unwrap(), "cycle"), 0);
+	let printed = format_diff(&to_json(&stuck), Format::Compact).unwrap();
+	assert!(printed.contains("then nothing changes, forever\n"), "{printed}");
+
+	// A quotient's cycle returns to a state that only shares the key, whose steps still differ.
+	let result = klaw::checker(Counter::new(Fault::Loop))
+		.quotient(|c| (c.fault, c.n))
+		.live(&tops);
+	same_violation(&result, ViolationKind::Liveness, "liveness");
+}
+
+#[test]
+fn exceeded_searches() {
+	let checker = || klaw::checker(Counter::new(Fault::Loop));
+	for (result, kind, limit) in [
+		(checker().max_states(2).check(), "states", Some(2)),
+		(checker().max_depth(1).check(), "depth", Some(1)),
+		(
+			checker().on_progress(|_| ControlFlow::Break(())).check(),
+			"stopped",
+			None,
+		),
+	] {
+		let Err(Error::Exceeded(exceeded)) = &result else {
+			panic!("expected a bound to pass");
+		};
+		let document = read(&to_json(&result));
+		assert_eq!(to_json(&**exceeded), to_json(&result));
+		assert_eq!(text(&document, "outcome"), "exceeded");
+		let bound = document.get("bound").unwrap();
+		assert_eq!(text(bound, "kind"), kind);
+		assert_eq!(bound.get("limit").and_then(Json::uint), limit);
+		let levels = document.get("levels").and_then(Json::array).unwrap();
+		assert_eq!(
+			levels.iter().filter_map(Json::uint).collect::<Vec<_>>(),
+			exceeded.levels
+		);
+		same_steps(&document, &replayed(exceeded.trace.replay()));
+	}
+}
+
+#[test]
+fn passes_and_witnesses() {
+	let init = Counter::new(Fault::None);
+	let result = klaw::checker(init.clone())
+		.cover("top", |c| c.n == TOP)
+		.cover_step("second", |_, _, c| c.n == 2)
+		.check();
+	let report = result.as_ref().unwrap();
+	let json = Exporter::new(&result)
+		.model_name("counter")
+		.elapsed_ms(12)
+		.matching("exact")
+		.with_graph(&init, 4)
+		.to_json();
+	let document = read(&json);
+	assert_eq!(text(&document, "outcome"), "passed");
+	assert_eq!(text(&document, "model"), "counter");
+	assert_eq!(text(&document, "matching"), "exact");
+	assert_eq!(count(&document, "elapsed_ms"), 12);
+	same_steps(&document, &[]);
+	let witnesses = document.get("witnesses").and_then(Json::array).unwrap();
+	for (json, name) in witnesses.iter().zip(["top", "second"]) {
+		assert_eq!(text(json, "name"), name);
+		let trace = report.witness(name).unwrap();
+		same_steps(json, &replayed(trace.replay()));
+		// A witness by itself is a path that breaks nothing.
+		let alone = read(&to_json(trace));
+		assert_eq!(text(alone.get("path").unwrap(), "kind"), "witness");
+		assert_eq!(alone.get("steps"), json.get("steps"));
+	}
+	assert_eq!(witnesses.len(), 2);
+	assert_eq!(
+		count(document.get("stats").unwrap(), "generated"),
+		report.stats.generated
+	);
+	let graph = document.get("graph").unwrap();
+	assert_eq!(
+		graph.get("nodes").and_then(Json::array).unwrap().len(),
+		report.stats.distinct
+	);
+	assert_eq!(
+		graph.get("edges").and_then(Json::array).unwrap().len(),
+		report.stats.generated
+	);
+
+	// One state too many.
+	let json = Exporter::new(&result).with_graph(&init, 3).to_json();
+	assert!(read(&json).get("graph").is_none());
+
+	let result = klaw::checker(init)
+		.cover("one", |c| c.n == 1)
+		.cover("nine", |c| c.n == 9)
+		.check();
+	let document = read(&to_json(&result));
+	assert_eq!(text(&document, "outcome"), "uncovered");
+	let missing = document.get("missing").and_then(Json::array).unwrap();
+	assert_eq!(missing, [Json::String("nine".into())]);
+	assert_eq!(
+		count(&document.get("reached").and_then(Json::array).unwrap()[0], "depth"),
+		1
+	);
+}
+
+/// A search that checks no rules may pass through states a check stops at.
+#[test]
+fn a_graph_follows_its_path_past_a_broken_rule() {
+	let init = Counter::new(Fault::Invariant);
+	let trace = klaw::checker(init.clone()).find(|c| c.n == TOP).unwrap().unwrap();
+	let document = read(&Exporter::new(&trace).with_graph(&init, 100).to_json());
+	let path = document
+		.get("graph")
+		.unwrap()
+		.get("path")
+		.and_then(Json::array)
+		.unwrap();
+	assert_eq!(path.len(), 4);
+}
+
+/// A lamp whose identity leaves out how often it was switched.
+#[derive(Clone, Debug)]
+struct Lamp {
+	on: bool,
+	switched: u32,
+}
+
+impl PartialEq for Lamp {
+	fn eq(&self, other: &Self) -> bool {
+		self.on == other.on
+	}
+}
+
+impl Eq for Lamp {}
+
+impl std::hash::Hash for Lamp {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		self.on.hash(state);
+	}
+}
+
+impl Machine for Lamp {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+
+	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let next = cx.mutate();
+		next.on = !next.on;
+		next.switched += 1;
+		Ok(())
+	}
+}
+
+impl Fair for Lamp {
+	type Class = ();
+
+	fn fairness(&self, _: &(), _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
+	}
+}
+
+#[test]
+fn equal_states_that_print_apart_share_a_node() {
+	let init = Lamp { on: false, switched: 0 };
+	let result = klaw::checker(init.clone()).live(&[Property::settles("Settles", |lamp: &Lamp| lamp.on)]);
+	let document = read(&Exporter::new(&result).with_graph(&init, 10).to_json());
+	let steps = document.get("steps").and_then(Json::array).unwrap();
+	assert_ne!(steps[0].get("state"), steps.last().unwrap().get("state"));
+	let nodes = document
+		.get("graph")
+		.unwrap()
+		.get("nodes")
+		.and_then(Json::array)
+		.unwrap();
+	assert_eq!(nodes.len(), 2);
+}
+
+/// Two tasks, the first waking the second only if it runs last.
+#[derive(Debug)]
+struct Handoff {
+	notify: bool,
+}
+
+#[derive(Debug)]
+#[expect(dead_code, reason = "only printed")]
+struct Seen {
+	tasks: Tasks<'static>,
+	polls: usize,
+}
+
+impl History for Handoff {
+	type Event = TaskStep;
+	type Observation = Seen;
+
+	fn events(&self, _: &[TaskStep], seen: &Seen, out: &mut Vec<TaskStep>) {
+		seen.tasks.offer(out);
+	}
+
+	fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Seen, Disabled> {
+		use std::cell::{Cell, RefCell};
+		use std::rc::Rc;
+		use std::task::{Poll, Waker};
+
+		let ready = Rc::new(Cell::new(false));
+		let waker = Rc::new(RefCell::new(None::<Waker>));
+		let mut tasks = Tasks::new();
+		tasks.spawn_background(std::future::pending());
+		tasks.spawn({
+			let (ready, waker, notify) = (ready.clone(), waker.clone(), self.notify);
+			async move {
+				ready.set(true);
+				let waker = waker.borrow_mut().take();
+				if let (true, Some(waker)) = (notify, waker) {
+					waker.wake();
+				}
+			}
+		});
+		tasks.spawn(std::future::poll_fn(move |cx| {
+			if ready.get() {
+				return Poll::Ready(());
+			}
+			*waker.borrow_mut() = Some(cx.waker().clone());
+			Poll::Pending
+		}));
+		tasks.replay(history)?;
+		Ok(Seen {
+			tasks,
+			polls: history.len(),
+		})
+	}
+
+	fn invariant(&self, seen: &Seen) -> Result<(), &'static str> {
+		seen.tasks.check_stuck()
+	}
+
+	fn quiet(&self, seen: &Seen) -> Result<(), &'static str> {
+		seen.tasks.check_settled()
+	}
+}
+
+fn observed(model: &Handoff, events: &[TaskStep]) -> Vec<Expected> {
+	(0..=events.len())
+		.map(|n| Expected {
+			event: n.checked_sub(1).map(|last| format!("{:?}", events[last])),
+			state: Some(format!(
+				"{:?}",
+				model.replay(&events[..n], &mut ReplayCx::default()).unwrap()
+			)),
+			outputs: vec![],
+		})
+		.collect()
+}
+
+#[test]
+fn histories_and_tasks() {
+	let model = Handoff { notify: false };
+	let result = klaw::history(Handoff { notify: false }).max_depth(6).check();
+	let violation = result.as_ref().unwrap_err().violation().unwrap();
+	assert_eq!(violation.rule, "LostWakeup");
+	let events = violation.trace();
+
+	// Klaw keeps only the events.
+	let document = read(&to_json(&result));
+	let mut expected = observed(&model, events);
+	for step in &mut expected {
+		step.state = None;
+	}
+	same_steps(&document, &expected);
+
+	let seen = Observed::new(&model, &result);
+	let exporter = Exporter::new(&seen)
+		.actors(["scheduler"])
+		.with_tasks(|seen| tasks::snapshot(&seen.tasks))
+		.with_flow(|_, event, _| match event {
+			TaskStep::Poll(id) => vec![Flow::new("scheduler", id.to_string(), "poll")],
+			TaskStep::Cancel(id) => vec![Flow::new("scheduler", id.to_string(), "cancel").dropped()],
+		});
+	let document = read(&exporter.to_json());
+	same_steps(&document, &observed(&model, events));
+	let steps = document.get("steps").and_then(Json::array).unwrap();
+	for (n, step) in steps.iter().enumerate() {
+		let pool = model.replay(&events[..n], &mut ReplayCx::default()).unwrap().tasks;
+		let tasks = step.get("tasks").and_then(Json::array).unwrap();
+		assert_eq!(tasks.len(), 3);
+		for (id, task) in pool.ids().zip(tasks) {
+			assert_eq!(count(task, "id"), id.index());
+			assert_eq!(text(task, "role") == "background", id.index() == 0);
+			assert_eq!(
+				text(task, "state"),
+				format!("{:?}", pool.state(id).unwrap()).to_lowercase()
+			);
+			assert_eq!(*task.get("orphaned").unwrap(), Json::Bool(pool.orphaned() == Some(id)));
+		}
+	}
+	// A model may show only some of its tasks.
+	let foreground = Exporter::new(&seen).with_tasks(|seen| {
+		let mut tasks = tasks::snapshot(&seen.tasks);
+		tasks.retain(|task| !task.background);
+		tasks
+	});
+	let json = foreground.to_json();
+	read(&json);
+	let error = validate(&json.replacen(r#""id":2"#, r#""id":1"#, 1)).unwrap_err();
+	assert_eq!(error.at, "steps[0].tasks[1].id");
+	let orphaned = steps.last().unwrap().get("tasks").and_then(Json::array).unwrap()[2].get("orphaned");
+	assert_eq!(orphaned, Some(&Json::Bool(true)));
+	let actors = document.get("actors").and_then(Json::array).unwrap();
+	assert_eq!(actors[0], Json::String("scheduler".into()));
+	assert!(actors.contains(&Json::String("task 2".into())));
+
+	let fixed = Handoff { notify: true };
+	let search = klaw::history(Handoff { notify: true }).max_depth(6);
+	let result = search.cover("done", |_, seen| seen.tasks.all_done()).check();
+	let witness = result.as_ref().unwrap().witness("done").unwrap();
+	let document = read(&to_json(&Observed::new(&fixed, &result)));
+	same_steps(
+		&document.get("witnesses").and_then(Json::array).unwrap()[0],
+		&observed(&fixed, witness),
+	);
+
+	let result = klaw::history(Handoff { notify: true })
+		.max_depth(9)
+		.max_histories(2)
+		.check();
+	let document = read(&to_json(&result));
+	assert_eq!(text(document.get("bound").unwrap(), "kind"), "histories");
+	assert!(matches!(result, Err(Error::Exceeded(e)) if e.bound == Bound::Histories(2)));
+}
+
+/// A document with every member, to corrupt.
+fn full() -> String {
+	let init = Counter::new(Fault::Loop);
+	let result = klaw::checker(init.clone()).live(&[Property::eventually("Tops", |c: &Counter| c.n == TOP)]);
+	Exporter::new(&result)
+		.model_name("counter")
+		.with_flow(|_, event, _| match event {
+			Event::Inc { .. } => vec![Flow::new("a", "b", "inc")],
+			_ => vec![],
+		})
+		.with_graph(&init, 100)
+		.to_json()
+}
+
+/// Every value in `document`, by the member names and indices leading to it.
+fn places(value: &Json, at: Vec<usize>, out: &mut Vec<Vec<usize>>) {
+	out.push(at.clone());
+	let children: Vec<&Json> = match value {
+		Json::Array(items) => items.iter().collect(),
+		Json::Object(fields) => fields.iter().map(|(_, value)| value).collect(),
+		_ => vec![],
+	};
+	for (i, child) in children.into_iter().enumerate() {
+		let mut at = at.clone();
+		at.push(i);
+		places(child, at, out);
+	}
+}
+
+fn at<'a>(mut value: &'a mut Json, place: &[usize]) -> &'a mut Json {
+	for &i in place {
+		value = match value {
+			Json::Array(items) => &mut items[i],
+			Json::Object(fields) => &mut fields[i].1,
+			_ => panic!("no such place"),
+		};
+	}
+	value
+}
+
+fn written(value: &Json) -> String {
+	let mut text = String::new();
+	json::Emitter::new(&mut text).value(value).unwrap();
+	text
+}
+
+/// Changing the type of any value, or dropping or adding a member, is noticed.
+#[test]
+fn corrupt_documents_are_refused() {
+	let document = read(&full());
+	let mut all = Vec::new();
+	places(&document, vec![], &mut all);
+	assert!(all.len() > 100);
+	for place in &all {
+		let mut corrupt = document.clone();
+		*at(&mut corrupt, place) = Json::Array(vec![Json::Null]);
+		assert!(validate(&written(&corrupt)).is_err(), "{place:?}");
+
+		let mut corrupt = document.clone();
+		if let Json::Object(fields) = at(&mut corrupt, place) {
+			fields.push(("$extra".to_owned(), Json::Bool(true)));
+			assert!(validate(&written(&corrupt)).is_err(), "{place:?}");
+		}
+		let members = at(&mut document.clone(), place).object().map_or(0, Vec::len);
+		for i in 0..members {
+			let mut corrupt = document.clone();
+			let Json::Object(fields) = at(&mut corrupt, place) else {
+				unreachable!()
+			};
+			let (name, _) = fields.remove(i);
+			// Only what a search may not know is optional.
+			let optional = ["model", "stats", "graph", "flow"].contains(&name.as_str());
+			assert_eq!(
+				validate(&written(&corrupt)).is_ok(),
+				optional,
+				"{place:?} without {name}"
+			);
+		}
+	}
+}
+
+#[test]
+fn parts_that_disagree_are_refused() {
+	let json = full();
+	for (from, to, at) in [
+		("klaw.trace.v1", "klaw.trace.v2", "format"),
+		(r#""outcome":"violation""#, r#""outcome":"passed""#, "rule"),
+		(r#""liveness""#, r#""invariant""#, "path.kind"),
+		(r#""liveness""#, r#""luck""#, "violation_kind"),
+		(r#""stem":0"#, r#""stem":1"#, "path.cycle_entry_step"),
+		(r#""cycle":3"#, r#""cycle":2"#, "steps"),
+		(r#""index":1"#, r#""index":2"#, "steps[1].index"),
+		(r#""segment":"cycle""#, r#""segment":"stem""#, "steps[1].segment"),
+		(r#""event":null"#, r#""event":"Reset""#, "steps[0].event"),
+		(r#""before":0,"after":1"#, r#""before":0,"after":2"#, "steps[1].diff"),
+		(r#""before":0,"after":1"#, r#""before":3,"after":1"#, "steps[1].diff[0]"),
+		(r#""op":"added""#, r#""op":"changed""#, "steps[1].diff[1].before"),
+		(r#""actors":["a","b"]"#, r#""actors":["a"]"#, "steps[1].flow[0].to"),
+		(r#""actors":["a","b"]"#, r#""actors":["a","b","a"]"#, "actors"),
+		(r#""path":[0,1,2,0]"#, r#""path":[0,1,2]"#, "graph.path"),
+		(r#""path":[0,1,2,0]"#, r#""path":[0,2,1,0]"#, "graph.path[1]"),
+		(r#""from":0,"to":1"#, r#""from":0,"to":2"#, "graph.path[1]"),
+		(r#""from":0,"to":1"#, r#""from":0,"to":9"#, "graph.edges[0].to"),
+		(r#""depth":2}"#, r#""depth":1000000}"#, "graph.nodes[2].depth"),
+	] {
+		assert!(json.contains(from), "{from} in {json}");
+		let error = validate(&json.replacen(from, to, 1)).unwrap_err();
+		assert_eq!(error.at, at, "{error}");
+	}
+}
+
+/// A state whose text attacks whatever shows it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Hostile(bool);
+
+const PAYLOAD: &str = "</script><script>alert(1)</script><!-- \x1b[31m `code` **bold** \r\n- item";
+
+impl fmt::Debug for Hostile {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "{PAYLOAD}{}", self.0)
+	}
+}
+
+impl Machine for Hostile {
+	type Event = String;
+
+	fn events(&self, out: &mut Vec<String>) {
+		out.push(PAYLOAD.to_owned());
+	}
+
+	fn step(&self, _: String, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0 = !self.0;
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		if self.0 { Err(PAYLOAD) } else { Ok(()) }
+	}
+}
+
+#[test]
+fn text_cannot_escape_its_place() {
+	let result = klaw::checker(Hostile(false)).check();
+	let json = Exporter::new(&result).model_name(PAYLOAD).to_json();
+	let document = read(&json);
+	let fields = document.get("steps").and_then(Json::array).unwrap()[0]
+		.get("state")
+		.unwrap()
+		.get("fields");
+	assert_eq!(fields, Some(&raw(&format!("{:?}", Hostile(false)))));
+
+	let page = render_html(&json).unwrap();
+	// The document and the viewer, and nothing the state wrote.
+	assert_eq!(page.matches("<script").count(), 2);
+	assert_eq!(page.matches("</script").count(), 2);
+	assert!(!page.contains("<!--"));
+	let embedded = page
+		.split_once(r#"id="klaw-trace">"#)
+		.unwrap()
+		.1
+		.split_once("</script>")
+		.unwrap()
+		.0;
+	assert_eq!(Json::parse(embedded).unwrap(), document);
+
+	for format in [Format::Markdown, Format::Compact] {
+		let text = format_diff(&json, format).unwrap();
+		assert!(text.chars().all(|c| c == '\n' || !c.is_control()));
+		assert!(!text.contains("\n- item"));
+	}
+	let ansi = format_diff(&json, Format::Ansi).unwrap();
+	assert!(ansi.contains("\\u{1b}[31m"));
+}
+
+#[test]
+fn formats() {
+	let result = klaw::checker(Counter::new(Fault::Invariant)).check();
+	let json = Exporter::new(&result).model_name("a_b").to_json();
+	assert_eq!(
+		format_diff(&json, Format::Compact).unwrap(),
+		"a_b: NotTwo broken after 2 steps (3 distinct)\n\
+		 0: Counter { fault: Invariant, n: 0, log: [] }\n\
+		 1: Inc { by: 1 } | n: 0 → 1 | log[0]: +None | emits (\"bell\", 0)\n\
+		 2: Inc { by: 1 } | n: 1 → 2 | log[1]: +None | emits (\"bell\", 1) | emits \"again\"\n"
+	);
+	assert_eq!(
+		format_diff(&json, Format::Markdown).unwrap(),
+		"a\\_b: **NotTwo broken after 2 steps** (3 distinct)\n\n\
+		 - 0: `Counter { fault: Invariant, n: 0, log: [] }`\n\
+		 - 1: `Inc { by: 1 }`\n  - `n`: `0` → `1`\n  - `log[0]`: +`None`\n  - emits `(\"bell\", 0)`\n\
+		 - 2: `Inc { by: 1 }`\n  - `n`: `1` → `2`\n  - `log[1]`: +`None`\n  - emits `(\"bell\", 1)`\n  - emits `\"again\"`\n"
+	);
+	let ansi = format_diff(&json, Format::Ansi).unwrap();
+	assert!(ansi.contains("\n   n: \x1b[31m0\x1b[0m → \x1b[32m1\x1b[0m\n"), "{ansi}");
+	assert_eq!(format_diff("{}", Format::Compact).unwrap_err().at, "format");
+	assert!(render_html("[").is_err());
+}
+
+#[test]
+fn files() {
+	let trace = klaw::walk(Counter::new(Fault::None)).into_trace();
+	let path = std::env::temp_dir().join(format!("klaw-trace-{}.json", std::process::id()));
+	write_json(&path, &trace).unwrap();
+	assert_eq!(std::fs::read_to_string(&path).unwrap(), to_json(&trace));
+	std::fs::remove_file(&path).unwrap();
+	assert!(write_json(path.join("missing"), &trace).is_err());
+
+	struct Full;
+	impl io::Write for Full {
+		fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+			Err(io::ErrorKind::StorageFull.into())
+		}
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+	let error = Exporter::new(&trace).write_to(Full).unwrap_err();
+	assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+	assert_eq!(save_if_env("KLAW_TRACE_NEVER_SET", &trace).unwrap(), None);
+}
+
+/// Runs this test again with the variable set, as the environment of a test is shared.
+#[test]
+fn saves_where_the_environment_says() {
+	const VAR: &str = "KLAW_TRACE_TEST_OUT";
+	let trace = klaw::walk(Counter::new(Fault::None)).into_trace();
+	if let Some(path) = save_if_env(VAR, &trace).unwrap() {
+		assert_eq!(std::fs::read_to_string(path).unwrap(), to_json(&trace));
+		return;
+	}
+	let path = std::env::temp_dir().join(format!("klaw-trace-env-{}.json", std::process::id()));
+	let status = std::process::Command::new(std::env::current_exe().unwrap())
+		.args(["--exact", "test::saves_where_the_environment_says"])
+		.env(VAR, &path)
+		.status()
+		.unwrap();
+	assert!(status.success());
+	assert_eq!(std::fs::read_to_string(&path).unwrap(), to_json(&trace));
+	std::fs::remove_file(path).unwrap();
+}

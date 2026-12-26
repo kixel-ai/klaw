@@ -1,0 +1,193 @@
+/* The look of viewer.js. A page's own `--bg` and other tokens, such as klaw.kixel.me's, win over
+   the ones here. Every rule starts with `.klaw-trace`, so none reaches the page around it. */
+.klaw-trace-page {
+	margin: 0;
+	padding: clamp(.75rem, 2.5vw, 2rem);
+	min-height: 100vh;
+	box-sizing: border-box;
+	background: #090c19;
+}
+.klaw-trace {
+	--kt-bg: var(--bg, #090c19);
+	--kt-text: var(--text, #fffaee);
+	--kt-dim: var(--dim, #b5b8cc);
+	--kt-line: var(--line, #272b43);
+	--kt-orange: var(--orange, #ff8644);
+	--kt-mint: var(--mint, #5cebc6);
+	--kt-red: var(--red, #ff6b7d);
+	--kt-blue: #8ed4ff;
+	--kt-mono: var(--mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace);
+	--kt-panel: #0f1427;
+	--kt-raised: #1a2039;
+	color-scheme: dark;
+	max-width: 100rem;
+	margin-inline: auto;
+	color: var(--kt-text);
+	background: var(--kt-bg);
+	font: 500 .95rem/1.5 Space, system-ui, sans-serif;
+	text-align: left;
+}
+.klaw-trace:focus { outline: none }
+.klaw-trace, .klaw-trace * { box-sizing: border-box }
+.klaw-trace [hidden] { display: none }
+.klaw-trace p { margin: 0; color: inherit; font-size: inherit }
+.klaw-trace code, .klaw-trace pre { font: 500 .85rem/1.5 var(--kt-mono); overflow-wrap: anywhere; white-space: pre-wrap; tab-size: 2 }
+.klaw-trace button, .klaw-trace select, .klaw-trace .kt-load {
+	margin: 0;
+	border: 1px solid var(--kt-line);
+	border-radius: .5rem;
+	background: var(--kt-panel);
+	color: var(--kt-text);
+	font: inherit;
+	cursor: pointer;
+}
+.klaw-trace button:hover:enabled, .klaw-trace select:hover, .klaw-trace .kt-load:hover { border-color: var(--kt-dim); color: var(--kt-text) }
+.klaw-trace button:disabled { opacity: .4; cursor: default }
+.klaw-trace :is(button, select, input, summary, [role=button]):focus-visible, .klaw-trace .kt-load:focus-within {
+	outline: 2px solid var(--kt-mint);
+	outline-offset: 2px;
+}
+.klaw-trace.kt-dropping { outline: 2px dashed var(--kt-mint); outline-offset: .5rem }
+
+.klaw-trace .kt-tone-bad { --kt-tone: var(--kt-red) }
+.klaw-trace .kt-tone-warn { --kt-tone: var(--kt-orange) }
+.klaw-trace .kt-tone-good { --kt-tone: var(--kt-mint) }
+.klaw-trace .kt-head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .8rem; margin-bottom: .9rem }
+.klaw-trace .kt-badge {
+	border: 1px solid var(--kt-tone);
+	border-radius: 99px;
+	padding: .1rem .7rem;
+	color: var(--kt-tone);
+	font: 700 .75rem/1.6 var(--kt-mono);
+}
+.klaw-trace .kt-title { font-size: 1.35rem; line-height: 1.25; letter-spacing: -.02em; overflow-wrap: anywhere }
+.klaw-trace .kt-model { color: var(--kt-dim); font: 500 .9rem var(--kt-mono) }
+.klaw-trace .kt-facts { margin-left: auto; color: var(--kt-dim); font-size: .85rem; font-variant-numeric: tabular-nums }
+.klaw-trace .kt-picker { display: block; margin-bottom: .9rem; color: var(--kt-dim) }
+.klaw-trace .kt-picker select { max-width: 100%; padding: .35rem .6rem }
+
+.klaw-trace .kt-controls { display: flex; align-items: center; gap: .4rem; margin-bottom: .8rem }
+.klaw-trace .kt-controls button { display: grid; place-items: center; flex: none; width: 2.4rem; height: 2.4rem; padding: 0 }
+.klaw-trace .kt-icon { display: block; width: 1.05rem; height: 1.05rem; overflow: visible }
+.klaw-trace .kt-icon path { fill: currentColor; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round }
+.klaw-trace .kt-controls .kt-play, .klaw-trace .kt-controls .kt-play:hover:enabled { border-color: var(--kt-orange); background: var(--kt-orange); color: #150f19 }
+.klaw-trace input[type=range] { flex: 1; min-width: 4rem; height: 1.5rem; margin: 0 .5rem; accent-color: var(--kt-orange); cursor: pointer }
+.klaw-trace .kt-place { flex: none; min-width: 4.5rem; color: var(--kt-dim); font: 500 .85rem var(--kt-mono); text-align: right }
+
+.klaw-trace .kt-panes { display: grid; grid-template-columns: minmax(11rem, 17rem) minmax(0, 1fr) minmax(0, 1.15fr); gap: .8rem; height: clamp(24rem, 68vh, 46rem) }
+.klaw-trace .kt-no-visual { grid-template-columns: minmax(11rem, 22rem) minmax(0, 1fr) }
+.klaw-trace .kt-steps, .klaw-trace .kt-pane { min-width: 0; border: 1px solid var(--kt-line); border-radius: .75rem; background: var(--kt-panel); overflow: auto }
+.klaw-trace .kt-steps { padding: .4rem }
+.klaw-trace .kt-step { display: flex; gap: .6rem; width: 100%; border-color: transparent; background: none; padding: .4rem .55rem; text-align: left }
+.klaw-trace .kt-step + .kt-step { margin-top: 1px }
+.klaw-trace .kt-step code { min-width: 0; color: var(--kt-dim); font-size: .82rem }
+.klaw-trace .kt-index { flex: none; min-width: 2ch; color: var(--kt-dim); font: 500 .82rem/1.55 var(--kt-mono); text-align: right }
+.klaw-trace .kt-step.kt-tone-bad .kt-index, .klaw-trace .kt-step.kt-tone-warn .kt-index { color: var(--kt-tone); font-weight: 800 }
+.klaw-trace .kt-step[aria-current] { border-color: var(--kt-line); background: var(--kt-raised) }
+.klaw-trace .kt-step[aria-current] code { color: var(--kt-text) }
+/* A bracket around what repeats. */
+.klaw-trace .kt-cycle { margin: .35rem 0 .2rem .2rem; border: 2px solid var(--kt-orange); border-right: none; border-radius: .6rem 0 0 .6rem; padding: .2rem 0 .2rem .15rem }
+.klaw-trace .kt-cycle-note { display: block; padding: .15rem .55rem .25rem; color: var(--kt-orange); font-size: .82rem; font-weight: 700 }
+
+.klaw-trace .kt-state { padding: .9rem 1rem }
+.klaw-trace .kt-state > * + * { margin-top: .75rem }
+.klaw-trace .kt-event code { font-size: 1rem; font-weight: 700 }
+.klaw-trace .kt-callout { border-left: 3px solid var(--kt-tone); border-radius: .2rem .5rem .5rem .2rem; padding: .5rem .8rem; background: color-mix(in srgb, var(--kt-tone) 14%, transparent); font-weight: 600; overflow-wrap: anywhere }
+.klaw-trace .kt-outputs { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem; color: var(--kt-dim); font-size: .85rem }
+.klaw-trace .kt-outputs code { border: 1px solid var(--kt-line); border-radius: .4rem; padding: .05rem .45rem; color: var(--kt-blue); font-size: .8rem }
+.klaw-trace .kt-legend { display: flex; flex-wrap: wrap; gap: .2rem .9rem; color: var(--kt-dim); font-size: .82rem }
+.klaw-trace .kt-tree { font: 500 .85rem/1.65 var(--kt-mono); overflow-wrap: anywhere }
+.klaw-trace .kt-nest { margin-left: .35rem; border-left: 1px solid var(--kt-line); padding-left: 1rem }
+.klaw-trace .kt-field { border-radius: .3rem }
+.klaw-trace .kt-name, .klaw-trace .kt-value { color: var(--kt-dim) }
+.klaw-trace :is(.kt-changed, .kt-added, .kt-removed) { margin-left: -.4rem; padding-left: .4rem }
+.klaw-trace .kt-changed { background: color-mix(in srgb, var(--kt-orange) 13%, transparent) }
+.klaw-trace .kt-added { background: color-mix(in srgb, var(--kt-mint) 11%, transparent) }
+.klaw-trace .kt-removed { background: color-mix(in srgb, var(--kt-red) 11%, transparent) }
+.klaw-trace :is(.kt-changed, .kt-added, .kt-removed) > .kt-name { color: var(--kt-text) }
+.klaw-trace del { color: var(--kt-red); text-decoration-thickness: 1px }
+.klaw-trace ins { color: var(--kt-mint); font-weight: 700; text-decoration: none }
+.klaw-trace .kt-arrow { color: var(--kt-dim) }
+.klaw-trace summary { width: fit-content; color: var(--kt-dim); font-size: .82rem; cursor: pointer }
+.klaw-trace pre { margin: .5rem 0 0; padding: 0; color: var(--kt-dim) }
+
+.klaw-trace .kt-visual { display: flex; flex-direction: column; overflow: hidden }
+.klaw-trace .kt-visual > :not(.kt-tabs) { flex: 1; min-height: 0; display: flex; flex-direction: column }
+.klaw-trace .kt-alone { height: clamp(20rem, 60vh, 40rem) }
+.klaw-trace .kt-visual > [hidden] { display: none }
+.klaw-trace .kt-visual .kt-legend { flex: none; padding: .55rem .9rem; border-top: 1px solid var(--kt-line) }
+.klaw-trace .kt-tabs { flex: none; display: flex; gap: .3rem; padding: .45rem; border-bottom: 1px solid var(--kt-line) }
+.klaw-trace .kt-tabs button { border-color: transparent; background: none; padding: .2rem .75rem; color: var(--kt-dim); font-size: .88rem; font-weight: 600 }
+.klaw-trace .kt-tabs [aria-pressed=true] { background: var(--kt-raised); color: var(--kt-text) }
+.klaw-trace .kt-frame { flex: 1; min-height: 0; overflow: auto; padding: .8rem }
+.klaw-trace .kt-frame > svg { display: block; flex: none; max-width: none; margin-inline: auto; font: 500 12px var(--kt-mono) }
+.klaw-trace .kt-frame text { fill: var(--kt-dim); text-anchor: middle }
+.klaw-trace .kt-frame .kt-start { text-anchor: start }
+.klaw-trace .kt-frame path { stroke: #59607f; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round }
+.klaw-trace [role=button] { cursor: pointer }
+.klaw-trace .kt-row { fill: transparent }
+.klaw-trace .kt-hit:hover .kt-row { fill: #ffffff0a }
+.klaw-trace .kt-now .kt-row { fill: var(--kt-raised) }
+
+.klaw-trace .kt-lane rect { fill: var(--kt-raised); stroke: var(--kt-line) }
+.klaw-trace .kt-lane text { fill: var(--kt-text); font-weight: 700 }
+.klaw-trace .kt-lane path { stroke: var(--kt-line); stroke-dasharray: 3 4 }
+.klaw-trace .kt-flow path { stroke: var(--kt-blue); stroke-width: 1.75 }
+.klaw-trace .kt-in-cycle .kt-flow path { stroke: var(--kt-orange) }
+.klaw-trace .kt-flow.kt-dropped path { stroke: var(--kt-red); stroke-dasharray: 5 4 }
+.klaw-trace .kt-flow.kt-dropped .kt-cross { stroke-width: 2.5; stroke-dasharray: none }
+.klaw-trace .kt-now .kt-flow path { stroke-width: 2.75 }
+.klaw-trace .kt-now text { fill: var(--kt-text); font-weight: 700 }
+
+.klaw-trace .kt-ready { --kt-fill: var(--kt-mint); --kt-ink: #071a16 }
+.klaw-trace .kt-parked { --kt-fill: #333b60; --kt-ink: #fffaee }
+.klaw-trace .kt-done { --kt-fill: #1b2c4a; --kt-ink: var(--kt-blue) }
+.klaw-trace .kt-cancelled { --kt-fill: #1c2033; --kt-ink: #9a9fb8 }
+.klaw-trace .kt-orphaned { --kt-fill: var(--kt-red); --kt-ink: #1a0a12 }
+.klaw-trace .kt-task rect { fill: var(--kt-fill) }
+.klaw-trace .kt-frame .kt-task text { fill: var(--kt-ink); font-weight: 700 }
+.klaw-trace .kt-now .kt-task rect { stroke: var(--kt-text); stroke-width: 1.5 }
+.klaw-trace .kt-frame .kt-task-name { text-anchor: start; fill: var(--kt-text) }
+.klaw-trace .kt-frame text.kt-in-cycle { fill: var(--kt-orange) }
+.klaw-trace .kt-key { display: inline-grid; place-items: center; width: 1.3rem; height: 1.3rem; margin-right: .35rem; border-radius: .3rem; background: var(--kt-fill); color: var(--kt-ink); font: 700 .72rem var(--kt-mono) }
+
+.klaw-trace .kt-edge path { stroke: #434a68 }
+.klaw-trace .kt-frame .kt-edge text { fill: var(--kt-text); paint-order: stroke; stroke: var(--kt-panel); stroke-width: 4; font-size: 11px; pointer-events: none }
+.klaw-trace .kt-edge.kt-on-path path { stroke: var(--kt-blue); stroke-width: 2.25 }
+.klaw-trace .kt-edge.kt-in-cycle path { stroke: var(--kt-orange); stroke-width: 2.25 }
+.klaw-trace .kt-node circle { fill: var(--kt-raised); stroke: #59607f; stroke-width: 1.5 }
+.klaw-trace .kt-node.kt-on-path circle { stroke: var(--kt-blue); stroke-width: 2.25 }
+.klaw-trace .kt-node.kt-in-cycle circle { stroke: var(--kt-orange); stroke-width: 2.25 }
+.klaw-trace .kt-node.kt-bad circle { stroke: var(--kt-red); stroke-width: 2.25 }
+.klaw-trace .kt-frame .kt-node text { fill: var(--kt-text); font-size: 11px }
+.klaw-trace .kt-node.kt-now circle { fill: var(--kt-text); stroke-width: 3.5 }
+.klaw-trace .kt-frame .kt-node.kt-now text { fill: var(--kt-bg) }
+
+.klaw-trace .kt-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .7rem; margin-top: .9rem; color: var(--kt-dim); font-size: .85rem }
+.klaw-trace .kt-load { position: relative; overflow: hidden; padding: .3rem .8rem }
+.klaw-trace .kt-load input { position: absolute; inset: 0; opacity: 0; cursor: pointer }
+.klaw-trace .kt-problem { margin-top: .6rem; color: var(--kt-red); font-weight: 600 }
+.klaw-trace .kt-problem:empty { display: none }
+.klaw-trace .kt-empty { border: 1px solid var(--kt-line); border-radius: .75rem; background: var(--kt-panel); padding: 1.6rem; color: var(--kt-dim); text-align: center }
+
+@media (max-width: 1100px) {
+	.klaw-trace .kt-panes { grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr); height: auto }
+	.klaw-trace .kt-steps { max-height: 26rem }
+	.klaw-trace .kt-state { height: 26rem }
+	.klaw-trace .kt-visual { grid-column: 1 / -1; height: 26rem }
+}
+@media (max-width: 640px) {
+	.klaw-trace .kt-panes { grid-template-columns: minmax(0, 1fr) }
+	.klaw-trace .kt-steps { max-height: 11rem }
+	.klaw-trace .kt-state { height: 22rem }
+	.klaw-trace .kt-facts { margin-left: 0 }
+	.klaw-trace .kt-controls { flex-wrap: wrap; justify-content: center }
+	.klaw-trace .kt-controls button { width: 2.75rem; height: 2.75rem }
+	.klaw-trace input[type=range] { order: 1; flex-basis: 60% }
+	.klaw-trace .kt-place { order: 2 }
+}
+@media (prefers-reduced-motion: no-preference) {
+	.klaw-trace .kt-row, .klaw-trace .kt-node circle { transition: fill .15s }
+	.klaw-trace :is(.kt-changed, .kt-added) ins { animation: kt-arrive .35s }
+	@keyframes kt-arrive { from { opacity: 0 } }
+}

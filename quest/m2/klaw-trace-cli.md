@@ -32,10 +32,6 @@ Settled design choices:
 
 Public API: adds companion workspace binary crate `crates/klaw-cli` (`klaw` executable). Wire: consumes `klaw.trace.v1`.
 
-## Required
-
-- [Canonical klaw.trace.v1 JSON exporter and shared trace viewer](/quest/m2/canonical-trace-json-and-viewer.md) - supplies `klaw_trace::{validate, format_diff, render_html}` and packaged viewer assets
-
 ## Related
 
 - [Build live WASM playground and trace explorer on klaw.kixel.me](/quest/m2/wasm-interactive-demos.md) - shares the exact same `klaw.trace.v1` format and viewer assets

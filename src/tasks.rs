@@ -95,6 +95,13 @@ struct Task<'a, T> {
 	slot: Slot<'a, T>,
 }
 
+impl<T> Task<'_, T> {
+	/// Whether this is a foreground task that [`Slot::is_orphaned`].
+	fn is_orphaned(&self) -> bool {
+		self.role == Role::Foreground && self.slot.is_orphaned()
+	}
+}
+
 enum Slot<'a, T> {
 	Active {
 		future: Pin<Box<dyn Future<Output = T> + 'a>>,
@@ -340,6 +347,22 @@ impl<'a, T> Tasks<'a, T> {
 		matches!(self.state(id), Some(TaskState::Ready | TaskState::Parked))
 	}
 
+	/// Whether `id` was spawned by [`Tasks::spawn_background`].
+	pub fn is_background(&self, id: TaskId) -> bool {
+		self.tasks.get(id.0).is_some_and(|task| task.role == Role::Background)
+	}
+
+	/// Whether `id` is a parked foreground task that nothing can ever wake again, as
+	/// [`Tasks::orphaned`] finds the first of.
+	pub fn is_orphaned(&self, id: TaskId) -> bool {
+		self.tasks.get(id.0).is_some_and(Task::is_orphaned)
+	}
+
+	/// Every task ever spawned, whatever its state, in spawn order.
+	pub fn ids(&self) -> impl Iterator<Item = TaskId> + '_ {
+		(0..self.tasks.len()).map(TaskId)
+	}
+
 	/// Every [`TaskState::Ready`] task, in spawn order.
 	pub fn ready(&self) -> impl Iterator<Item = TaskId> + '_ {
 		self.tasks
@@ -376,10 +399,7 @@ impl<'a, T> Tasks<'a, T> {
 	/// [`Tasks::spawn_background`] tasks are excluded: a driver may park forever on purpose, such as
 	/// on [`std::future::pending`].
 	pub fn orphaned(&self) -> Option<TaskId> {
-		self.tasks
-			.iter()
-			.position(|task| task.role == Role::Foreground && task.slot.is_orphaned())
-			.map(TaskId)
+		self.tasks.iter().position(Task::is_orphaned).map(TaskId)
 	}
 
 	/// Whether a foreground task is [`Tasks::orphaned`], or is still active while no task,

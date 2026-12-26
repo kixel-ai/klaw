@@ -28,6 +28,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [workspace]
+members = ["crates/klaw-trace"]
 resolver = "3"
 
 [workspace.lints.clippy]

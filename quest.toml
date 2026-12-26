@@ -47,7 +47,7 @@ zizmor --offline --quiet .github
 [tests.deny]
 tier = "gate"
 phase = "fast"
-paths = ["Cargo.toml", "Cargo.lock", "deny.toml"]
+paths = ["Cargo.toml", "Cargo.lock", "crates/klaw-trace/Cargo.toml", "deny.toml"]
 run = """
 cargo fetch --locked
 cargo deny --locked --offline check licenses bans sources
@@ -55,11 +55,11 @@ cargo deny --locked --offline check licenses bans sources
 
 [tests.clippy]
 tier = "gate"
-paths = ["src/", "tests/", "examples/", "Cargo.toml", "Cargo.lock", "clippy.toml", ".cargo/"]
+paths = ["src/", "tests/", "examples/", "crates/", "Cargo.toml", "Cargo.lock", "clippy.toml", ".cargo/"]
 caches = ["mbx"]
 run = """
 export CARGO_TARGET_DIR=.tmp/target-clippy
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo shear
 cargo sort --workspace --check --no-format
 """
@@ -67,39 +67,40 @@ cargo sort --workspace --check --no-format
 # docs.rs and the browser build klaw for WASM.
 [tests.wasm-check]
 tier = "gate"
-paths = ["src/", "Cargo.toml", "Cargo.lock", ".cargo/"]
+paths = ["src/", "crates/", "Cargo.toml", "Cargo.lock", ".cargo/"]
 caches = ["mbx"]
-run = "CARGO_TARGET_DIR=.tmp/target-wasm cargo check --locked --target wasm32-unknown-unknown"
+run = "CARGO_TARGET_DIR=.tmp/target-wasm cargo check --locked --workspace --target wasm32-unknown-unknown"
 
 # `Engine::detect` in src/hash.rs picks AES instructions at runtime, so a pass holds only for the same CPU features.
 [tests.test]
 tier = "gate"
 cpu_features = true
-paths = ["src/", "tests/", "examples/", "Cargo.toml", "Cargo.lock", ".cargo/", ".config/nextest.toml"]
+paths = ["src/", "tests/", "examples/", "crates/", "Cargo.toml", "Cargo.lock", ".cargo/", ".config/nextest.toml"]
 caches = ["mbx"]
 run = """
-cargo nextest run --locked
+cargo nextest run --locked --workspace
 cargo run --locked --example history
 cargo run --locked --example async_tasks
 cargo run --locked --example job_cancel
 cargo run --locked --example liveness_fairness
 cargo run --locked --example graph_properties
 cargo run --locked --example parallel_symmetry
+cargo run --locked --package klaw-trace --example report -- .tmp/klaw-trace-report
 """
 
 # Broken intra-doc links and other rustdoc warnings, which docs.rs would publish silently.
 [tests.doc]
 tier = "gate"
-paths = ["src/", "Cargo.toml", "Cargo.lock", ".cargo/", "README.md"]
+paths = ["src/", "crates/", "Cargo.toml", "Cargo.lock", ".cargo/", "README.md"]
 caches = ["mbx"]
-run = 'CARGO_TARGET_DIR=.tmp/target-doc RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps'
+run = 'CARGO_TARGET_DIR=.tmp/target-doc RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps'
 
 [tests.doctest]
 tier = "gate"
 cpu_features = true
-paths = ["src/", "Cargo.toml", "Cargo.lock", ".cargo/", "README.md", "skills/klaw/SKILL.md", "llms.txt"]
+paths = ["src/", "crates/", "Cargo.toml", "Cargo.lock", ".cargo/", "README.md", "skills/klaw/SKILL.md", "llms.txt"]
 caches = ["mbx"]
-run = "CARGO_TARGET_DIR=.tmp/target-doctest cargo test --locked --doc"
+run = "CARGO_TARGET_DIR=.tmp/target-doctest cargo test --locked --workspace --doc"
 
 # Type-checks the benchmarks that need only klaw and tests their models; the rest need crates or sources the gate does not download.
 [tests.bench-check]
@@ -130,6 +131,8 @@ tier = "gate"
 cpu_features = true
 paths = [
     "site/",
+    "crates/klaw-trace/assets/",
+    "crates/klaw-trace/Cargo.toml",
     "assets/klaw.svg",
     "assets/charts/vs-tlc-dark.svg",
     "justfile",
