@@ -43,7 +43,8 @@ Existing past-time operators in `src/liveness/past.rs:13-41` (`Once`, `Historica
    - For `Property::until`, add a dedicated `Form::Until` in `src/liveness/lasso.rs:14` (do **not** reuse `Form::LeadsTo`'s `mark == 1` check, which would fail whenever bit 2 `kept` is set!):
      - Safety check: run the `weak_until` search above.
      - Liveness check (`Form::Until`): `starts = { s | (mark(s) & 0b011) == 0b001 }` (`from && !until`) and `stays = { s | (mark(s) & 0b010) == 0 }` (`!until`), using the fair-component lasso search (and respecting any liveness assumptions if combined with conditional assumptions).
-     - Order the reported counterexample between safety and liveness failures per `## Waiting`.
+     - Report the finite `weak_until` safety failure before any liveness lasso failure (matching `klaw`'s safety-before-liveness precedence).
+     - Add `ViolationKind::Until` (`#[non_exhaustive]` in `src/error.rs:34`, updating `KINDS` and `kind_str` in `crates/klaw-trace/src/export.rs:535,549`, `KINDS` in `crates/klaw-trace/assets/viewer.js:415`, and the kind table in `crates/klaw-trace/README.md:66`) for `Property::weak_until` and the safety failure branch of `Property::until`.
    - Ensure full support across `Checker::properties()`, `Checker::live()`, `.parallel()`, `.quotient()`, `.fingerprint()`, and `Checker::audit()` (`src/audit.rs:160-200`).
 
 ### Verification
@@ -53,17 +54,12 @@ Existing past-time operators in `src/liveness/past.rs:13-41` (`Once`, `Historica
   - Differential test against a brute-force explicit-path / product-graph oracle on random graphs (including cycles and weak/strong fairness) verifying exact agreement on both pass/fail and minimal counterexample validity.
   - Differential test in `tests/tlc_oracle.rs` comparing `klaw` against TLC on `[](P => (Q W R))` and `[](P => (Q U R))`.
   - Replay every returned counterexample trace/lasso against the machine and verify exact parity between single-threaded, `.parallel()`, and `.quotient()`.
-  - If `ViolationKind::Until` is chosen under `## Waiting`, add `klaw-trace` tests covering export, validation, `Summary`, `format_diff`, and `render_html` (`viewer.js` `KINDS["until"]`).
+  - Add `klaw-trace` tests covering `ViolationKind::Until` export, validation, `Summary`, `format_diff`, and `render_html` (`viewer.js` `KINDS["until"]`).
 
-## Waiting
+### Settled decisions
 
-- Maintainer: When `Property::until` is violated by both a finite `weak_until` safety failure (`!kept` before `until`) and a fair lasso staying in `!until` forever, which counterexample should `Checker::live` report?
-  - Report the finite `weak_until` failure first (Recommended) - matches `klaw`'s safety-before-liveness precedence and gives the shortest finite trace where `kept` actually broke rather than an infinite lasso.
-  - Compare stem lengths and report whichever violation has the shorter prefix - minimizes stem length, at the cost of sometimes surfacing a lasso when a finite safety violation exists at nearly the same depth.
-
-- Maintainer: Which `ViolationKind` should `Property::weak_until` (and the safety failure branch of `Property::until`) report?
-  - Add `ViolationKind::Until` (`#[non_exhaustive]` in `src/error.rs:34`, updating `KINDS` and `kind_str` in `crates/klaw-trace/src/export.rs:535,549`, `KINDS` in `crates/klaw-trace/assets/viewer.js:415`, and the kind table in `crates/klaw-trace/README.md:66`) (Recommended) - keeps `ViolationKind::Past` truthful to past-time properties (`once`, `historically`, `since`) and avoids mislabeling forward-time `weak_until` violations as `"past"` in `klaw.trace.v1`.
-  - Reuse `ViolationKind::Past` for all graph-level `Property<_, Graph>` violations (broadening its doc comment to cover safety-temporal properties) - avoids adding an enum variant and updating `klaw-trace`, at the cost of calling a forward-time property `Past`.
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ When `Property::until` is violated by both a finite `weak_until` safety failure (`!kept` before `until`) and a fair lasso staying in `!until` forever, report the finite `weak_until` failure first — matches `klaw`'s safety-before-liveness precedence and gives the shortest finite trace where `kept` actually broke (rejected: comparing stem lengths).
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ Add `ViolationKind::Until` (`#[non_exhaustive]` in `src/error.rs:34`, updating `klaw-trace` `KINDS`/`kind_str`/`viewer.js`/`README.md`) for `Property::weak_until` and the safety failure branch of `Property::until` — keeps `ViolationKind::Past` truthful to past-time properties (rejected: reusing `ViolationKind::Past`).
 
 ## Related
 

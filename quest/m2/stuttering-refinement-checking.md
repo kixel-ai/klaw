@@ -24,20 +24,21 @@ Shadow state embedded inside `M` has two major drawbacks:
 
 1. **Named refinement API (`src/search.rs`, `src/lib.rs`)**
    - Add a builder method on `Checker` (for both `Exact` and `Parallel`, and any `C: Canonical<M>`):
-     - `pub fn refines<Spec, F>(self, name: &'static str, spec_init: Spec, view: F) -> Self` (or `impl Into<Cow<'static, str>>` once dynamic names land) where `Spec: Machine`, `F: Fn(&M) -> Spec + 'a` (plus `Sync` on `Parallel` and `Spec: Sync` when needed; see `## Waiting` on `spec_init` vs init predicate).
+     - `pub fn refines<Spec, F>(self, name: &'static str, spec_init: Spec, view: F) -> Self` (or `impl Into<Cow<'static, str>>` once dynamic names land) where `Spec: Machine`, `F: Fn(&M) -> Spec + 'a` (plus `Sync` on `Parallel` and `Spec: Sync` when needed), checking `view(&init) == spec_init`.
      - The explicit `name` parameter matches `Property` and `.cover*()`, so composing multiple `.refines(...)` specs (e.g., `"Delivery"` and `"Accounting"`) always identifies which specification broke in `Violation.rule`, `Display`, and `klaw-trace`.
    - Store the refinement checker(s) as type-erased boxed closure hooks on `Checker` (keeping `Checker`'s public type parameters unchanged and imposing zero overhead when `.refines(...)` is unused).
+   - Report refinement failures using a new `ViolationKind::Refinement` variant (`#[non_exhaustive]` in `src/error.rs:34`, updating `KINDS` and `kind_str` in `crates/klaw-trace/src/export.rs:535,549`, `KINDS` in `crates/klaw-trace/assets/viewer.js:415`, and the kind table in `crates/klaw-trace/README.md:66`).
    - Each hook checks four obligations:
-     1. **Initial state**: before expanding depth 0, check `view(&init) == spec_init`. On mismatch, return a depth-0 `Violation` naming `name`.
-     2. **Abstract invariant**: on every newly reached concrete state `s`, evaluate `let a = view(s); a.invariant()?`. On `Err(spec_rule)`, return a `Violation` with the shortest concrete trace to `s` (reporting `spec_rule` or `name` per `## Waiting`).
+     1. **Initial state**: before expanding depth 0, check `view(&init) == spec_init`. On mismatch, return a depth-0 `Violation` (`ViolationKind::Refinement`) naming `name`.
+     2. **Abstract invariant**: on every newly reached concrete state `s`, evaluate `let a = view(s); a.invariant()?`. On `Err(spec_rule)`, return a `Violation` (`ViolationKind::Refinement`) with `Violation.rule = spec_rule` and the shortest concrete trace to `s`.
      3. **Stuttering step simulation**: on every enabled concrete transition `s --e--> s'` (checked alongside `Machine::transition`):
         - Compute `a = view(s)` (reused across outgoing edges of `s`) and `a_next = view(s')`.
         - If `a == a_next`: **stuttering step — allowed immediately** (zero abstract `events()` call).
         - If `a != a_next`: enumerate `a.events(&mut spec_events)` (reusing a scratch `Vec<Spec::Event>` per worker thread) and search for at least one enabled `se` whose `Spec::step(&a, &se, ...)` produces `candidate == a_next` AND passes both `Step::require` and `Spec::transition(&a, &se, &candidate)` (with no broken rule).
-        - If no legal abstract step connects `a` to `a_next`, return a `Violation` naming `name` on the shortest concrete trace ending in `s --e--> s'`.
+        - If no legal abstract step connects `a` to `a_next`, return a `Violation` (`ViolationKind::Refinement`) naming `name` on the shortest concrete trace ending in `s --e--> s'`.
      4. **Abstract quietness & quiet rule**: on every quiet concrete state `s`, compute `a = view(s)`:
-        - First enumerate `a.events(&mut spec_events)` and verify that **every offered abstract event is refused** (`Err(Disabled)` from `Spec::step`). If any abstract event is enabled, return a `Violation` naming `name` (the concrete implementation deadlocked in a state where the abstract specification can still make progress).
-        - Then evaluate `a.quiet()?`. On `Err(spec_rule)`, return a `Violation` with the shortest concrete trace to `s`.
+        - First enumerate `a.events(&mut spec_events)` and verify that **every offered abstract event is refused** (`Err(Disabled)` from `Spec::step`). If any abstract event is enabled, return a `Violation` (`ViolationKind::Refinement`) naming `name` (the concrete implementation deadlocked in a state where the abstract specification can still make progress).
+        - Then evaluate `a.quiet()?`. On `Err(spec_rule)`, return a `Violation` (`ViolationKind::Refinement`) with `Violation.rule = spec_rule` and the shortest concrete trace to `s`.
 
 2. **Soundness with reductions, parallelism, and auditing (`src/audit.rs`, `src/liveness.rs`)**
    - **Single-pass integration**:
@@ -62,15 +63,10 @@ Shadow state embedded inside `M` has two major drawbacks:
   - **Audit catches broken abstraction**: non-deterministic `view`, `.quotient(key)` merging two concrete states with different `view(s)` values, and `.canonical(key)` merging two concrete states with disagreeing refinement verdicts.
   - **Differential oracle test**: on random pairs of concrete and abstract state graphs + random projection maps `view: V_impl -> V_spec`, compare `Checker::refines` against a brute-force explicit-graph refinement oracle verifying exact pass/fail agreement and minimal counterexample trace validity (under both single-thread and `.parallel()`).
 
-## Waiting
+### Settled decisions
 
-- Maintainer: Which `ViolationKind` and `Violation.rule` should refinement failures report?
-  - Add `ViolationKind::Refinement` (`#[non_exhaustive]` in `src/error.rs:34`, updating `KINDS` and `kind_str` in `crates/klaw-trace/src/export.rs:535,549`, `KINDS` in `crates/klaw-trace/assets/viewer.js:415`, and the kind table in `crates/klaw-trace/README.md:66`) using the `.refines(name, ...)` name as `Violation.rule` (and returning `spec_rule` when `Spec::invariant` / `Spec::quiet` fails, or `name` for init/step/non-quiet-abstract failures) (Recommended) - makes refinement violations immediately distinguishable from concrete-machine rule failures in programmatic assertions and `klaw-trace` reports while identifying which spec failed.
-  - Reuse existing `ViolationKind::{Invariant, Transition, Quiet}` without adding an enum variant (using `name` as `Violation.rule` for init/step/non-quiet-abstract failures and `spec_rule` for abstract invariant/quiet failures) - avoids touching `ViolationKind` and `klaw-trace`, at the cost of conflating concrete rule failures with unsimulated abstract jumps.
-
-- Maintainer: How should `Checker::refines` specify allowed initial abstract states?
-  - `Checker::refines(name, spec_init: Spec, view: impl Fn(&M) -> Spec)` checking `view(&init) == spec_init` (Recommended) - matches `klaw::checker(init)`'s single-initial-state ergonomics and covers nearly all protocol refinements with zero boilerplate.
-  - Accept an initial predicate `view_init: impl Fn(&Spec) -> bool` (or add a companion `refines_from`) - supports specifications with multiple valid abstract initial states, at the cost of slightly noisier call sites for the common single-init case.
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ Add `ViolationKind::Refinement` (`#[non_exhaustive]` in `src/error.rs:34`, updating `klaw-trace` `KINDS`/`kind_str`/`viewer.js`/`README.md`), reporting `spec_rule` when `Spec::invariant` / `Spec::quiet` fails and `.refines(name, ...)` `name` for init/step/non-quiet-abstract failures — makes refinement violations immediately distinguishable from concrete-machine rule failures (rejected: reusing `ViolationKind::{Invariant, Transition, Quiet}`).
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ Use `Checker::refines(name, spec_init: Spec, view: impl Fn(&M) -> Spec)` checking `view(&init) == spec_init` — matches `klaw::checker(init)`'s single-initial-state ergonomics with zero boilerplate (rejected: taking an initial predicate `view_init: impl Fn(&Spec) -> bool`).
 
 ## Related
 

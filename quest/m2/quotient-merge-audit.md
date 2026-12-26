@@ -2,7 +2,7 @@
 
 ## Goal
 
-Give `.quotient(key)` and `.canonical(key)` models a sound, terminating audit mode (`Checker::audit_merges` or name picked under `## Waiting`) that audits every merge edge 1 step from an expanded representative across the entire reduced graph without expanding the unbounded concrete state space.
+Give `.quotient(key)` and `.canonical(key)` models a sound, terminating audit mode (`Checker::audit_merges`) that audits every merge edge 1 step from an expanded representative across the entire reduced graph without expanding the unbounded concrete state space.
 
 Non-goals: replacing full concrete `Checker::audit()` on bounded exact models, or claiming that checking 1-step merges from expanded representatives catches multi-step divergences reachable only by continuing to expand a merged state.
 
@@ -23,7 +23,7 @@ Why existing `Checker::audit()` and `Checker::audit_limit(n)` do not solve this 
 ### Concrete design
 
 1. **Reduced-graph merge exploration (`src/audit.rs`, `src/search.rs`)**
-   - Add an `Audit::Merges` mode (exposed via `.audit_merges()`, see `## Waiting`) alongside `Audit::Full` and `Audit::Limit(usize)`.
+   - Add an `Audit::Merges` mode exposed via `Checker::audit_merges(self)` (restricted to reduced checkers `Symmetry` and `Quotient`) alongside `Audit::Full` and `Audit::Limit(usize)`.
    - Explore the state graph using the checker's reduced matcher (`C: Canonical<M>`, i.e., `Symmetry` or `Quotient`), storing at most **one canonical representative concrete state** per distinct key `id` (respecting `max_states` and `max_depth`).
    - For every expanded representative `rep` (with key `id`):
      - Run the existing state and step audit logic (`src/audit.rs:50-62, 441-447`): check determinism of `key`, `invariant`, `quiet`, `goals`, `marks`, `events`, `step`, `transition`, `fairness`, `holds`, plus `Eq`/`Hash` consistency and fingerprint collision checks, recording `rep`'s `Behavior`.
@@ -50,12 +50,9 @@ Why existing `Checker::audit()` and `Checker::audit_limit(n)` do not solve this 
   - **Determinism and key-contract bugs**: non-deterministic `key`, `Eq`/`Hash` disagreement, or non-deterministic `step` on a merged state are all caught with clear panics.
   - **Differential check on small finite quotients**: on random finite quotients, verify (a) **soundness** — every `.audit_merges()` failure is also a full `.audit()` failure — and (b) **completeness for 1-step merges** — every failure where a concrete state 1 step from an expanded representative disagrees in `Behavior` with its key's representative is caught by `.audit_merges()`. Also include a targeted 2-step-only divergence test documenting the exact boundary where full `.audit()` catches what `.audit_merges()` skips.
 
-## Waiting
+### Settled decisions
 
-- Maintainer: What should the method name and receiver scope be?
-  - `Checker::audit_merges(self)` restricted to reduced checkers (`Symmetry` and `Quotient`) (Recommended) - makes the contract unmistakable ("audit every merge edge of the reduction") and prevents callers on an exact `Identity` checker from confusing it with `audit()`.
-  - `Checker::audit_quotient(self)` restricted to `Quotient` (and `Symmetry`) - ties directly to `.quotient()`, slightly narrower naming if also used with `.canonical()`.
-  - Offer `audit_merges(self)` on all `Checker`s (behaving identically to `audit()` on `Identity`) - lets generic helpers call `.audit_merges()` uniformly, at the cost of a redundant alias when no reduction is configured.
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ Name the method `Checker::audit_merges(self)` and restrict it to reduced checkers (`Symmetry` and `Quotient`) — makes the contract unmistakable ("audit every merge edge of the reduction") and prevents callers on an exact `Identity` checker from confusing it with `audit()` (rejected: `Checker::audit_quotient`; offering `audit_merges` on all `Checker`s).
 
 ## Related
 

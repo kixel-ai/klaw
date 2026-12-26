@@ -23,7 +23,7 @@ Every real multi-peer / multi-outcome protocol suite generates parameterized wit
    - Store `Cow<'static, str>` in `Witness.name`, `Reached.name`, `Uncovered.missing: Vec<Cow<'static, str>>`, and internal `Goals` storage.
    - Existing static calls like `.cover("Reached", ...)` keep zero heap allocation (`Cow::Borrowed`), and `assert_eq!(w.name, "Reached")` continues to compile unchanged (`Cow<'static, str>: PartialEq<&str>`).
 
-2. **Property names & `Violation.rule` (`src/liveness.rs:271-595`, `src/error.rs:76-205`)** (scoped per `## Waiting`)
+2. **Property names & `Violation.rule` (`src/liveness.rs:271-595`, `src/error.rs:76-205`)**
    - Change all `Property::*` constructors (`eventually`, `settles`, `leads_to`, `steps_settle`, `recoverable`, `can_reach`, `recoverable_within`, `can_reach_within`, `eventually_within`, `leads_to_within`, `once`, `historically`, `since`, plus any new constructors) to accept `name: impl Into<Cow<'static, str>>`, storing `name: Cow<'static, str>` on `Property`.
    - Change `Violation.rule` from `&'static str` to `Cow<'static, str>` and `Error::rule(&self) -> Option<&str>` (keeping `WalkError::rule` returning `&'static str` since `walk` checks only `Machine` rules).
    - `Machine` and `History` rule methods stay `&'static str` and wrap into `Cow::Borrowed(rule)` only on the cold violation-construction path — zero allocation on passing runs and zero changes required in any `impl Machine` / `impl History`.
@@ -44,11 +44,9 @@ Every real multi-peer / multi-outcome protocol suite generates parameterized wit
   - Register dynamically named `Property` instances in a loop; verify failing violations report the exact formatted name via `violation.rule`, `err.rule()`, `Display`, and `klaw_trace::to_json`.
   - Update existing tests affected by the breaking type change (`tests/tlc_oracle.rs`, `tests/common/history.rs`, `tests/history.rs:625`), update `CHANGELOG.md`, and verify `tests/trace.rs::errors_stay_small` passes.
 
-## Waiting
+### Settled decisions
 
-- Maintainer: Should `Cow<'static, str>` apply to both `.cover*()` goal names AND `Property` / `Violation.rule`, or only `.cover*()` goal names?
-  - Apply `impl Into<Cow<'static, str>>` to both `.cover*()` goals and `Property` / `Violation.rule` (with `Error::rule(&self) -> Option<&str>`) (Recommended) - solves both parameterized coverage goals and parameterized per-peer/per-entity liveness/temporal properties cleanly before 1.0, with zero hot-path overhead; breaking changes are `Reached` losing `Copy`, `e.missing.iter().copied()`, and direct `&'static str` matches on `violation.rule` (all straightforward mechanical updates documented in `CHANGELOG.md`).
-  - Apply `impl Into<Cow<'static, str>>` only to `.cover*()` goals (`Witness`, `Reached`, `Uncovered`) and leave `Property.name` / `Violation.rule` / `Error::rule()` as `&'static str` - avoids changing `Violation.rule` and `Error::rule()` (`Reached` still loses `Copy` and `Uncovered::missing` changes), at the cost of leaving parameterized `Property` loops stuck with duplicate static names.
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ Apply `impl Into<Cow<'static, str>>` to both `.cover*()` goals and `Property` / `Violation.rule` (with `Error::rule(&self) -> Option<&str>`) — solves both parameterized coverage goals and parameterized per-entity liveness/temporal properties cleanly before 1.0 with zero hot-path overhead, documenting mechanical breaking updates in `CHANGELOG.md` (rejected: applying `Cow<'static, str>` only to `.cover*()` goals).
 
 ## Related
 

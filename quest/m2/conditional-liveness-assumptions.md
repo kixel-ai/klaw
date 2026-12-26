@@ -26,9 +26,9 @@ Downstream protocol models routinely need conditional liveness such as *"once fa
    - Add chainable builders returning `Self` (multiple calls compose conjunctively):
      - `.assuming_settles(pred)` (`<>[]P`): state predicate `Fn(&M) -> bool + Sync + 'a`.
      - `.assuming_often(pred)` (`[]<>P`): state predicate `Fn(&M) -> bool + Sync + 'a`.
-     - `.assuming_steps(pred)` (`<>[][A]_vars`): step predicate (exact signature per `## Waiting`).
-     - `.assuming_often_steps(pred)` (`[]<><<A>>_vars`): step predicate (exact signature per `## Waiting`).
-   - **Never silently ignore assumptions on non-lasso properties**: `Property<'a, M, Liveness>` also includes non-lasso queries (`Query::Missed`, `Query::Past`, `Query::Wedged` in `src/liveness.rs:301` — i.e., `eventually_within`, `leads_to_within`, `recoverable`, `can_reach`, `recoverable_within`, `can_reach_within`, `once`, `historically`, `since`), which never run the fair-component lasso search. Enforce at construction time (per `## Waiting`: panic immediately in `.assuming_*()` when `!matches!(self.query, Query::Lasso(_))`, or gate the builders behind a lasso-only type) so an assumption can never be silently dropped.
+     - `.assuming_steps(pred)` (`<>[][A]_vars`): step predicate `Fn(&M, &M::Event, &M) -> bool + Sync + 'a` (under `impl<'a, M: Machine> Property<'a, M, Liveness>`).
+     - `.assuming_often_steps(pred)` (`[]<><<A>>_vars`): step predicate `Fn(&M, &M::Event, &M) -> bool + Sync + 'a` (under `impl<'a, M: Machine> Property<'a, M, Liveness>`).
+   - **Never silently ignore assumptions on non-lasso properties**: `Property<'a, M, Liveness>` also includes non-lasso queries (`Query::Missed`, `Query::Past`, `Query::Wedged` in `src/liveness.rs:301` — i.e., `eventually_within`, `leads_to_within`, `recoverable`, `can_reach`, `recoverable_within`, `can_reach_within`, `once`, `historically`, `since`), which never run the fair-component lasso search. Panic immediately in `.assuming_*()` when `!matches!(self.query, Query::Lasso(_))` with a clear message listing supported lasso forms so an assumption can never be silently dropped.
    - Record state-assumption bits in `StateGraph::marks` alongside existing property state marks, and step-assumption bits per edge in `StateGraph` (extending the compact edge-bit storage already used by `steps_settle` at `src/liveness.rs:351`).
 
 2. **Exact fair-component and cycle-synthesis semantics (`src/liveness/fair.rs`, `src/liveness/lasso.rs`, `src/liveness.rs`)**
@@ -60,15 +60,10 @@ Downstream protocol models routinely need conditional liveness such as *"once fa
 - Add unit tests verifying that attaching an assumption to a non-lasso property (`leads_to_within`, `eventually_within`, `recoverable`, `once`, `since`) is rejected loudly rather than silently ignored.
 - Replay every counterexample lasso produced in tests against the machine and assert the cycle stays inside every `<>[]P` state, takes only `<>[][A]_vars` edges, visits every `[]<>P` state and `[]<><<A>>_vars` edge at least once, and satisfies every `Fair` class.
 
-## Waiting
+### Settled decisions
 
-- Maintainer: What predicate signature should `.assuming_steps(...)` and `.assuming_often_steps(...)` take?
-  - `Fn(&M, &M::Event, &M) -> bool + Sync + 'a` (Recommended) - lets downstream models write `.assuming_steps(|_, e, _| !matches!(e, Event::Crash(_)))` directly with zero ghost fields; requires scoping the step-assumption methods under `impl<'a, M: Machine> Property<'a, M, Liveness>`, keeping `Property<'a, M, F>`'s type parameters unchanged.
-  - `Fn(&M, &M) -> bool + Sync + 'a` - matches `Property::steps_settle` (`src/liveness.rs:351`) without touching `M::Event`, at the cost of forcing callers to encode event kinds into state whenever two distinct events share the same `(before, after)` pair (e.g., a failed crash/retry that leaves state unchanged).
-
-- Maintainer: How should assumptions be prevented on non-lasso `Property<'a, M, Liveness>` forms (`*_within`, `recoverable*`, `can_reach*`, `once`, `historically`, `since`)?
-  - Panic immediately in `.assuming_*()` when called on a non-lasso `Property` with a clear message listing supported lasso forms (Recommended) - keeps `&[Property<'_, M>]` homogeneous so callers can mix assumed lasso properties with deadlines and past-time properties in one `Checker::live(&[...])` slice while guaranteeing no assumption is ever silently ignored.
-  - Introduce a distinct lasso-property type (with `Into<Property<'a, M, Liveness>>`) so `.assuming_*()` is a compile-time error on non-lasso forms - catches misuse at compile time, at the cost of `.into()` boilerplate in mixed `live(&[...])` property lists.
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ `.assuming_steps(...)` and `.assuming_often_steps(...)` take `Fn(&M, &M::Event, &M) -> bool + Sync + 'a` under `impl<'a, M: Machine> Property<'a, M, Liveness>` — lets downstream models match on `M::Event` directly with zero ghost fields while keeping `Property<'a, M, F>`'s type parameters unchanged (rejected: `Fn(&M, &M) -> bool + Sync + 'a`).
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ Panic immediately in `.assuming_*()` when called on a non-lasso `Property` with a clear message listing supported lasso forms — keeps `&[Property<'_, M>]` homogeneous in `Checker::live(&[...])` while guaranteeing no assumption is silently ignored (rejected: introducing a distinct lasso-property wrapper type).
 
 ## Related
 

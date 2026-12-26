@@ -43,7 +43,7 @@ Non-goals: changing the `klaw.trace.v1` JSON schema, adding external CLI/JSON de
    - Provide:
      - `Comparison::format(&self, format: Format) -> String` supporting `Format::Ansi`, `Format::Markdown` (clean GitHub PR summary table with outcome badge, stat deltas, witness diffs, and first divergence), and `Format::Compact`.
      - `Comparison::is_regression(&self) -> bool`.
-     - Machine-readable JSON output (`Comparison::to_json(&self) -> String`) per `## Waiting`.
+     - Machine-readable JSON output (`Comparison::to_json(&self) -> String` / `--json`) with explicit versioned format tag (`"format": "klaw.compare.v1"`) documented in `crates/klaw-trace/README.md`.
    - Add `klaw trace compare <before.json> <after.json> [--format ansi|markdown|compact] [--json] [--fail-on-regression]` to `klaw-cli`:
      - **Distinct exit codes** (documented in `--help` and `crates/klaw-cli/README.md`):
        - `0`: success (and no regression when `--fail-on-regression` is set),
@@ -57,21 +57,15 @@ Non-goals: changing the `klaw.trace.v1` JSON schema, adding external CLI/JSON de
 
 - Add unit tests in `crates/klaw-trace/src/test.rs`:
   - Segment-boundary and ancestor tests: `told` matches `told`, `told[0]`, `told.a`, does NOT match `told_other`; `--only conn.seq` keeps a parent replacement at `conn` (`Open { seq: 3 } -> Closed`) and whole-state replacement at `""`; `--hide conn.seq` does NOT hide a parent replacement at `conn`; combined `--only` + `--hide`; step with all changes filtered prints `(N hidden)` instead of `unchanged`; hostile characters escaped safely across `Ansi`, `Markdown`, and `Compact`.
-  - `Comparison::new` across all outcome pairs (`passed -> passed`, `passed -> violation`, `exceeded -> violation`, `uncovered -> violation`, `violation(A) -> violation(B)`, `violation -> passed`, `passed -> uncovered`, `passed -> exceeded`, `exceeded -> uncovered`), witness added/removed/depth-shifted, zero-baseline stats, diverging trace/lasso steps, invalid `before` vs invalid `after` error attribution, and round-trip JSON parsing if `to_json` is selected.
+  - `Comparison::new` across all outcome pairs (`passed -> passed`, `passed -> violation`, `exceeded -> violation`, `uncovered -> violation`, `violation(A) -> violation(B)`, `violation -> passed`, `passed -> uncovered`, `passed -> exceeded`, `exceeded -> uncovered`), witness added/removed/depth-shifted, zero-baseline stats, diverging trace/lasso steps, invalid `before` vs invalid `after` error attribution, and round-trip `Comparison::to_json` parsing verifying `"format": "klaw.compare.v1"`.
 - Add CLI integration tests in `crates/klaw-cli/tests/cli.rs`:
   - `klaw trace diff --only ... --hide ...` (repeatable flags and `--flag=value`).
   - `klaw trace compare before.json after.json` in `ansi`, `markdown`, `compact`, and `--json`, verifying exit `0` on unchanged/fixed, exit `1` on missing/corrupt baseline file, exit `2` on usage error, and exit `3` on `--fail-on-regression` regression (including `exceeded -> violation`).
 
-## Waiting
+### Settled decisions
 
-- Maintainer: What should `klaw trace compare --fail-on-regression` treat as a regression?
-  - Verdict and witness regressions (`non-violation -> violation`, `violation(A) -> violation(B)`, `passed -> exceeded/uncovered`, or any witness present in `before` lost in `after`) (Recommended) - catches every newly introduced bug (even when baseline ended `exceeded`), stays deterministic across machines, and never flakes on benign model refactors that legitimately shift state counts.
-  - Also add opt-in numeric threshold flags (`--max-state-growth-pct <n>`, `--max-state-drop-pct <n>`) alongside verdict regressions - catches accidental state-space explosions or accidental pruning regressions in CI, at the cost of extra CLI surface area.
-
-- Maintainer: Should `klaw trace compare` expose a machine-readable JSON output (`Comparison::to_json` / `--json`), and if so, should it carry a versioned schema?
-  - Expose `Comparison::to_json` / `--json` with an explicit versioned format tag (`"format": "klaw.compare.v1"`) documented in `crates/klaw-trace/README.md` (Recommended) - gives CI bots and coding agents a stable, versioned schema without ambiguity.
-  - Expose an unversioned JSON object matching `Summary::to_json` (`crates/klaw-trace/src/summary.rs`) - lighter footprint and consistent with `klaw trace summary --json`, at the cost of no explicit schema version tag.
-  - Omit `--json` / `to_json` and ship only ANSI/Markdown/Compact text output plus exit code `3` - smallest API surface, at the cost of forcing CI scripts to parse text if they want structured stat deltas.
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ Treat verdict and witness regressions (`non-violation -> violation`, `violation(A) -> violation(B)`, `passed -> exceeded/uncovered`, or any witness present in `before` lost in `after`) as regressions under `klaw trace compare --fail-on-regression` — catches every newly introduced bug deterministically without flaking on benign state-count shifts (rejected: also adding opt-in numeric state-growth/drop threshold flags).
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ Expose `Comparison::to_json` / `--json` with an explicit versioned format tag (`"format": "klaw.compare.v1"`) documented in `crates/klaw-trace/README.md` — gives CI bots and coding agents a stable, versioned schema without ambiguity (rejected: unversioned JSON object; omitting JSON output).
 
 ## Related
 
