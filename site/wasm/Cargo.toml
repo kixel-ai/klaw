@@ -23,13 +23,8 @@ undocumented_unsafe_blocks = "deny"
 
 [workspace]
 
-# The tests search up to 296,373 states.
-[profile.dev]
-opt-level = 1
-
 [profile.release]
-# "s" searches about a quarter faster, but does not fit the budget in `site/build.py`.
-opt-level = "z"
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = "symbols"

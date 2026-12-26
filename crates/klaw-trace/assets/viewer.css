@@ -1,5 +1,5 @@
-/* The look of viewer.js. A page's own `--bg` and other tokens, such as klaw.kixel.me's, win over
-   the ones here. Every rule starts with `.klaw-trace`, so none reaches the page around it. */
+/* The look of viewer.js. A page's own `--bg` and other tokens win over the ones here.
+   Every rule starts with `.klaw-trace`, so none reaches the page around it. */
 .klaw-trace-page {
 	margin: 0;
 	padding: clamp(.75rem, 2.5vw, 2rem);

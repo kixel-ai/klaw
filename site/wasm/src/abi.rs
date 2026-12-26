@@ -6,47 +6,16 @@
 
 use std::sync::Once;
 
-use crate::{Host, Phase, Tick, buffer, catalog};
+use crate::{buffer, catalog};
 
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
 	/// The time in milliseconds.
 	safe fn klaw_now_ms() -> f64;
 
-	/// Show how far the search is, returning 0 to go on. `levels` points to `len` 32-bit counts,
-	/// which are valid only during the call.
-	safe fn klaw_progress(
-		distinct: usize,
-		generated: usize,
-		depth: usize,
-		phase: u32,
-		levels: *const usize,
-		len: usize,
-	) -> u32;
-
 	/// Take the UTF-8 message of a panic, valid only during the call. A trap follows, after which
 	/// nothing here may be called again.
 	safe fn klaw_panic(message: *const u8, len: usize);
-}
-
-struct Worker;
-
-impl Host for Worker {
-	fn now_ms(&mut self) -> f64 {
-		klaw_now_ms()
-	}
-
-	fn progress(&mut self, tick: &Tick<'_>) -> bool {
-		let phase = match tick.phase {
-			Phase::Explore => 0,
-			Phase::Replay => 1,
-			Phase::Analyze => 2,
-			Phase::Done => 3,
-		};
-		let stats = tick.stats;
-		let (levels, len) = (tick.levels.as_ptr(), tick.levels.len());
-		klaw_progress(stats.distinct, stats.generated, stats.depth, phase, levels, len) != 0
-	}
 }
 
 /// Tell the host of a panic, which otherwise shows only as a trap.
@@ -84,7 +53,7 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
 	drop(unsafe { buffer::reclaim(ptr, len) });
 }
 
-/// The models and their settings, as JSON.
+/// The models, as JSON.
 #[unsafe(no_mangle)]
 pub extern "C" fn list_models() -> u64 {
 	report_panics();
@@ -103,5 +72,5 @@ pub unsafe extern "C" fn run_model(ptr: *mut u8, len: usize) -> u64 {
 	let request = unsafe { buffer::reclaim(ptr, len) };
 	let request = String::from_utf8(request).expect("a request is UTF-8");
 	// The page builds requests from `list_models`, so a bad one is a bug to report as a panic is.
-	give(crate::run(&request, &mut Worker).unwrap_or_else(|problem| panic!("bad request {request:?}: {problem}")))
+	give(crate::run(&request, klaw_now_ms).unwrap_or_else(|problem| panic!("bad request {request:?}: {problem}")))
 }

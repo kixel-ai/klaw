@@ -381,5 +381,4 @@ pub mod configs {
 }
 
 #[cfg(test)]
-#[path = "world/test.rs"]
 mod test;

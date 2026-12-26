@@ -137,7 +137,6 @@ paths = [
     "site/",
     "crates/klaw-cli/Cargo.toml",
     "crates/klaw-trace/",
-    "bench/compare/models/",
     "assets/klaw.svg",
     "assets/charts/vs-tlc-dark.svg",
     "justfile",

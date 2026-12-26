@@ -8,39 +8,19 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use klaw::{Disabled, History, ReplayCx, TaskId, TaskState, Tasks};
-use klaw_trace::{Flow, Observed, tasks};
+use klaw::{Disabled, History, ReplayCx, TaskId, Tasks};
+use klaw_trace::{Observed, tasks};
 
-use crate::catalog::{Choice, Knob, Model, Request};
-use crate::driver::{Driver, MAX_HISTORIES, stats};
+use crate::catalog::Model;
+use crate::driver::{Driver, MAX_HISTORIES};
 
 pub(crate) const MODEL: Model = Model {
 	id: "semaphore",
 	title: "Async semaphore",
-	about: "Real Rust futures share a semaphore with one permit. klaw polls them in every order, and cancels them at any await, as a timeout or select! would.",
-	bug: "A waiter cancelled just after it was woken keeps the wakeup to itself.",
-	fix: "Dropping a woken waiter wakes the next one in line.",
+	about: "Three Rust futures share one permit, and cancelling one must never strand another.",
+	bug: "A cancelled waiter takes its wakeup with it.",
+	fix: "Dropping a woken waiter wakes the next in line.",
 	unit: "histories",
-	knobs: &[
-		Knob {
-			id: "waiters",
-			label: "Waiters behind the holder",
-			options: &[Choice::new("2", "2"), Choice::new("3", "3"), Choice::new("4", "4")],
-			when: &[],
-		},
-		Knob {
-			id: "cancels",
-			label: "Cancellations",
-			options: &[Choice::new("1", "1"), Choice::new("2", "2")],
-			when: &[],
-		},
-		Knob {
-			id: "spurious",
-			label: "Spurious polls",
-			options: &[Choice::new("0", "None"), Choice::new("1", "1")],
-			when: &[],
-		},
-	],
 	run,
 };
 
@@ -162,8 +142,6 @@ async fn yield_now() {
 enum Turn {
 	Poll(TaskId),
 	Cancel(TaskId),
-	/// Poll a task that nothing woke, as an executor may.
-	PollSpuriously(TaskId),
 }
 
 impl std::fmt::Debug for Turn {
@@ -171,7 +149,6 @@ impl std::fmt::Debug for Turn {
 		match self {
 			Self::Poll(id) => write!(f, "poll {id}"),
 			Self::Cancel(id) => write!(f, "cancel {id}"),
-			Self::PollSpuriously(id) => write!(f, "poll {id} spuriously"),
 		}
 	}
 }
@@ -197,11 +174,9 @@ impl std::fmt::Debug for Seen {
 }
 
 /// Tasks that each take the permit, yield once, and give it back.
+#[derive(Clone, Copy)]
 struct Contention {
 	fixed: bool,
-	tasks: usize,
-	cancels: usize,
-	spurious: usize,
 }
 
 impl History for Contention {
@@ -209,14 +184,9 @@ impl History for Contention {
 	type Observation = Seen;
 
 	fn events(&self, history: &[Turn], seen: &Seen, out: &mut Vec<Turn>) {
-		let taken = |which: fn(&Turn) -> bool| history.iter().filter(|turn| which(turn)).count();
 		out.extend(seen.tasks.ready().map(Turn::Poll));
-		if taken(|turn| matches!(turn, Turn::Cancel(_))) < self.cancels {
+		if !history.iter().any(|turn| matches!(turn, Turn::Cancel(_))) {
 			out.extend(seen.tasks.active().map(Turn::Cancel));
-		}
-		if taken(|turn| matches!(turn, Turn::PollSpuriously(_))) < self.spurious {
-			let parked = seen.tasks.active().filter(|&id| !seen.tasks.is_ready(id));
-			out.extend(parked.map(Turn::PollSpuriously));
 		}
 	}
 
@@ -229,14 +199,13 @@ impl History for Contention {
 			forwarded: false,
 		})));
 		let mut tasks = Tasks::new();
-		for _ in 0..self.tasks {
+		for _ in 0..3 {
 			tasks.spawn(work(semaphore.clone()));
 		}
 		for turn in history {
 			match *turn {
 				Turn::Poll(id) => drop(tasks.poll(id)?),
 				Turn::Cancel(id) => tasks.cancel(id)?,
-				Turn::PollSpuriously(id) => drop(tasks.poll_spurious(id)?),
 			}
 		}
 		let shared = semaphore.0.borrow();
@@ -262,42 +231,14 @@ impl History for Contention {
 	}
 }
 
-fn flow(before: &Seen, turn: &Turn, after: &Seen) -> Vec<Flow> {
-	let semaphore = "semaphore";
-	let (Turn::Poll(id) | Turn::Cancel(id) | Turn::PollSpuriously(id)) = *turn;
-	let task = id.to_string();
-	let mut flows = Vec::new();
-	if matches!(turn, Turn::Cancel(_)) {
-		flows.push(Flow::new(&task, &task, "cancelled").dropped());
-	}
-	if after.permits < before.permits {
-		flows.push(Flow::new(semaphore, &task, "permit"));
-	} else if after.permits > before.permits {
-		flows.push(Flow::new(&task, semaphore, "release"));
-	} else if after.waiting.len() > before.waiting.len() {
-		flows.push(Flow::new(&task, semaphore, "wait"));
-	}
-	for other in after.tasks.ids().filter(|&other| other != id) {
-		if before.tasks.state(other) == Some(TaskState::Parked) && after.tasks.is_ready(other) {
-			flows.push(Flow::new(semaphore, other.to_string(), "wake"));
-		}
-	}
-	flows
-}
-
-fn run(request: &Request, driver: &Driver<'_>) -> String {
-	let model = || Contention {
-		fixed: request.fixed,
-		tasks: usize::from(request.number("waiters")) + 1,
-		cancels: request.number("cancels").into(),
-		spurious: request.number("spurious").into(),
-	};
-	// No history is this long: each task is polled a few times at most, and then is done.
-	let mut search = klaw::history(model())
-		.max_depth(64)
+fn run(fixed: bool, driver: &Driver<'_>) -> String {
+	let model = Contention { fixed };
+	// A woken task can lose the permit and park again. Require every history to end by turn nine.
+	let mut search = klaw::history(model)
+		.max_depth(9)
 		.max_histories(MAX_HISTORIES)
 		.on_progress(driver.watch());
-	if request.fixed {
+	if fixed {
 		search = search
 			.cover_quiet("every task finishes", |_, seen| seen.tasks.all_done())
 			.cover_quiet("a cancelled waiter passes its wakeup on", |_, seen| seen.forwarded);
@@ -306,12 +247,9 @@ fn run(request: &Request, driver: &Driver<'_>) -> String {
 		search = search.audit();
 	}
 	let result = search.check();
-	let model = model();
 	let seen = Observed::new(&model, &result);
 	driver
-		.finish(stats(&result, |report| report.stats), &seen, "async semaphore", "exact")
+		.finish(&seen, MODEL.title)
 		.with_tasks(|seen| tasks::snapshot(&seen.tasks))
-		.actors(["semaphore"])
-		.with_flow(flow)
 		.to_json()
 }
