@@ -654,3 +654,23 @@ fn random_step_goals_see_only_admitted_states() {
 	}
 	assert!(cfg!(miri) || kinds.iter().all(|&n| n > 50), "{kinds:?}");
 }
+
+/// The goals missed and reached, each in the order registered, with only the counts a reader needs.
+#[test]
+fn uncovered_reads_as_a_sentence() {
+	let uncovered = |run: Checker<'_, Ring>| run.check().unwrap_err().to_string();
+	assert_eq!(
+		uncovered(checker(ring(3)).cover("never", |_| false)),
+		"uncovered goals [\"never\"] after 3 distinct (depth 2, 0 quiet)"
+	);
+	let run = checker(ring(3))
+		.cover("two", |r| r.at == 2)
+		.cover("never", |_| false)
+		.cover("start", |r| r.at == 0)
+		.cover_quiet("stuck", |_| true);
+	assert_eq!(
+		uncovered(run),
+		"uncovered goals [\"never\", \"stuck\"] after 3 distinct (depth 2, 0 quiet); \
+		 reached: \"two\" (depth 2), \"start\" (depth 0)"
+	);
+}

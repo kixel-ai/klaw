@@ -28,6 +28,14 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 - The README opens with a runnable model and its counterexample, and compares klaw with other tools. The crate docs are
   split into sections, and say which types are only builder markers and how the two `Report` types differ.
+- `Checker::audit` and `audit_limit` say how two states sharing a `canonical` or `quotient` key differ, such as by which
+  goal, property, or step and its fairness, rather than dumping what they compared. Where the model answers differently
+  when asked again they say that it is not deterministic and show both answers, and a hash collision says whether a state
+  or its key hashes too little.
+- A panicking goal or property is named, and told apart from `fairness`, without an audit too.
+- `Walk` panics again naming the callback and events where the machine panicked, as a `Checker` does.
+- `Uncovered` displays its main counts and the goals reached, rather than the `Debug` of its `Stats`.
+- The panic where `Machine::step` refuses an event after acting on it says how to refuse one.
 
 ### Fixed
 

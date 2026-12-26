@@ -293,7 +293,7 @@ fn ended(result: Result<Report<'_, Maze>, Error<Trace<Maze>>>) -> String {
 			bound.levels,
 			steps(bound.trace.replay())
 		),
-		Err(Error::Uncovered(uncovered)) => format!("uncovered {uncovered:?} {:?}", uncovered.reached),
+		Err(Error::Uncovered(uncovered)) => format!("uncovered {uncovered:?} {:?}", uncovered.stats),
 	}
 }
 
@@ -440,7 +440,8 @@ fn every_end(quotient: bool, shard: usize) {
 		"panic klaw: `events`",
 		"panic klaw: `step`",
 		"panic klaw: `quiet`",
-		"panic klaw: a",
+		"panic klaw: goal",
+		"panic klaw: property",
 	];
 	let live = [
 		"trace recovers",
@@ -487,14 +488,14 @@ where
 	let one = record::<_, _, _, K>(
 		run,
 		properties,
-		Some(|_: &Offer<'_, Maze>, _, _| false),
+		Some(|_: &Offer<'_, Maze>, _, _, _: Option<&At>| false),
 		&mut Hook::default(),
 	)
 	.map_err(|_| ())
 	.expect("no rule");
 	for &threads in threads {
 		let workers = spread(checker(init.clone()), threads).searches;
-		let many = threads::record::<_, _, _, K>(run, workers, properties, &|_, _, _| false, || false);
+		let many = threads::record::<_, _, _, K>(run, workers, properties, &|_, _, _, _| false, || false);
 		let many = many.map_err(|_| ()).expect("no rule").expect("no panic");
 		assert_eq!(many.stats, one.stats);
 		let ways = |nodes: &[Node]| nodes.iter().map(|node| (node.parent, node.event)).collect::<Vec<_>>();
@@ -626,7 +627,7 @@ fn analyzes_as_one_thread_does(shard: usize) {
 			let one = record::<_, _, _, Exact>(
 				run,
 				&properties,
-				Some(|_: &Offer<'_, Maze>, _, _| false),
+				Some(|_: &Offer<'_, Maze>, _, _, _: Option<&At>| false),
 				&mut Hook::default(),
 			)
 			.map_err(|_| ())
@@ -1010,7 +1011,7 @@ fn a_goal_reached_first_hides_its_later_panic() {
 		let early = spread(checker(fan(vec![(Fault::InGoal, 1)])), threads);
 		assert_eq!(
 			caught(|| ended(early.cover("two", two).live(&settles(64)))),
-			"panic klaw: a goal panicked after events [0]: InGoal 1"
+			"panic klaw: goal \"two\" panicked after events [0]: InGoal 1"
 		);
 	}
 }

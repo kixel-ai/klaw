@@ -10,7 +10,7 @@ use crate::coverage::{Goals, require};
 use crate::error::Breach;
 use crate::panic::{Payload, blame, context};
 use crate::progress::Hook;
-use crate::search::{Check, Find, Mode};
+use crate::search::{Check, Find, Mode, What};
 use crate::{Bound, Counterexample, Disabled, Error, Exceeded, Progress, Stats, Violation, ViolationKind, Witness};
 
 /// A model whose state is the events it accepted, checked by replaying each candidate history
@@ -642,7 +642,7 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 				(self.audit || hit.is_none())
 					&& blame(
 						|| goal(self.model, observation, terminal),
-						|| context(&format!("goal {name:?}"), &path, None),
+						|| context(What::Goal(Some(name)), &path, None),
 					)
 			})
 			.map(|(index, _)| index)

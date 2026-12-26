@@ -34,7 +34,7 @@ pub(crate) fn repanic(payload: Payload, context: impl fmt::Display) -> ! {
 }
 
 /// A model callback's panic context: `what`, the callback, panicked after `events`, on `event` if stepping.
-pub(crate) fn context(what: &str, events: &dyn fmt::Debug, event: Option<&dyn fmt::Debug>) -> String {
+pub(crate) fn context(what: impl fmt::Display, events: &dyn fmt::Debug, event: Option<&dyn fmt::Debug>) -> String {
 	match event {
 		Some(event) => format!("klaw: {what} panicked on {event:?} after events {events:?}"),
 		None => format!("klaw: {what} panicked after events {events:?}"),

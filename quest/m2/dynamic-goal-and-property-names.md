@@ -35,7 +35,7 @@ Every real multi-peer / multi-outcome protocol suite generates parameterized wit
      - `Reached` (`src/coverage.rs:24`) loses `Copy` (remains `Clone`).
      - Callers matching directly on `violation.rule` with string patterns (e.g., `match violation.rule { "Eventually" => ... }` in `tests/tlc_oracle.rs`) or storing `violation.rule` as `&'static str` (`tests/common/history.rs`) must borrow via `violation.rule.as_ref()` / `err.rule()`.
      - Callers copying `Uncovered::missing` entries (e.g., `e.missing.iter().copied()` in `tests/history.rs:625`) must borrow (`iter().map(Cow::as_ref)` or iterate `&Cow`).
-   - **Coordination with [Sharpen audit, Uncovered, Walk, and un-audited panic diagnostics](/quest/m1/audit-and-panic-diagnostics.md)**: that quest adds `Temporal::property_name(&self, index: usize)` and a stack `Cell` inside `At` to track the active goal/property name on panic. Because `Cell` requires `Copy` and cannot store `Cow<'static, str>`, whichever quest lands second adapts cleanly by returning `&str` from `Temporal::property_name(&self, index: usize) -> &str` and storing `Cell<Option<usize>>` (the goal or property index, resolved from the slice only inside the panic hook) in `At`.
+   - **Coordination with Sharpen audit, Uncovered, Walk, and un-audited panic diagnostics**: that quest adds `Temporal::property_name(&self, index: usize)` and a stack `Cell` inside `At` to track the active goal/property name on panic. Because `Cell` requires `Copy` and cannot store `Cow<'static, str>`, whichever quest lands second adapts cleanly by returning `&str` from `Temporal::property_name(&self, index: usize) -> &str` and storing `Cell<Option<usize>>` (the goal or property index, resolved from the slice only inside the panic hook) in `At`.
 
 ### Verification
 
@@ -52,6 +52,5 @@ Every real multi-peer / multi-outcome protocol suite generates parameterized wit
 
 ## Related
 
-- [Sharpen audit, Uncovered, Walk, and un-audited panic diagnostics](/quest/m1/audit-and-panic-diagnostics.md) - coordinates `Temporal::property_name` (`&str`) and `At`'s `Cell` (index instead of `&'static str`) with `Cow<'static, str>` names
 - [Support cover and find on multi-threaded Histories](/quest/m2/parallel-history-cover-and-find.md) - parallel `Histories` coverage goals should accept the same `impl Into<Cow<'static, str>>` name type
 - [Complete Trace, TraceStep, Error, WalkError, Walk, and Progress traits and accessors](/quest/m2/result-and-trace-ergonomics.md) - coordinates accessor signatures on `Error` and `WalkError`

@@ -120,7 +120,7 @@ fn ended(result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> String {
 			let (events, cycle) = (&violation.trace().events, violation.cycle());
 			format!("broken {} {events:?} {cycle:?}", violation.rule)
 		}
-		Err(Error::Uncovered(uncovered)) => format!("uncovered {uncovered:?}"),
+		Err(Error::Uncovered(uncovered)) => format!("uncovered {uncovered:?} {:?}", uncovered.stats),
 		Err(Error::Exceeded(exceeded)) => panic!("unbounded, yet {exceeded:?}"),
 	}
 }

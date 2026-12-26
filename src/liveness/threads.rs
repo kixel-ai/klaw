@@ -26,7 +26,7 @@ use crate::hash::Engine;
 use crate::matching::LiveCanonical;
 use crate::parallel::record::{Ledger, Scribe, Watch, order};
 use crate::progress::Hook;
-use crate::search::{Check, Node, Run};
+use crate::search::{At, Check, Node, Run, What};
 use crate::step::Taken;
 use crate::{Error, Machine, Parallel, Stats, Trace};
 
@@ -37,7 +37,7 @@ pub(super) fn search<M, F, C, K>(
 	run: Run<'_, M, C, Check>,
 	workers: Parallel,
 	properties: &[Property<'_, M, F>],
-	goal: &(impl Fn(&Offer<'_, M>, usize, u32) -> bool + Sync),
+	goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 	steps: impl Fn() -> bool,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>>
 where
@@ -78,7 +78,7 @@ pub(super) fn record<M, F, C, K>(
 	run: Run<'_, M, C, Check>,
 	workers: Parallel,
 	properties: &[Property<'_, M, F>],
-	goal: &(impl Fn(&Offer<'_, M>, usize, u32) -> bool + Sync),
+	goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 	steps: impl Fn() -> bool,
 ) -> Result<Option<Recorded<F::Class, (K::Shared, Digest)>>, Error<Trace<M>>>
 where
@@ -436,8 +436,9 @@ struct Watcher<'l, M: Machine, F: Scope<M>> {
 }
 
 impl<M: Machine, F: Scope<M>> Watch<M> for Watcher<'_, M, F> {
-	fn expand(&mut self, state: &M) {
+	fn expand(&mut self, state: &M, at: &At) {
 		for property in self.properties {
+			at.what.set(What::Property(property.name));
 			property.mark(state);
 		}
 	}
@@ -446,7 +447,8 @@ impl<M: Machine, F: Scope<M>> Watch<M> for Watcher<'_, M, F> {
 		stutters(state, next, self.matched)
 	}
 
-	fn step(&mut self, state: &M, event: &M::Event, next: &M) {
+	fn step(&mut self, state: &M, event: &M::Event, next: &M, at: &At) {
+		at.what.set(What::Fairness);
 		F::promise(state, event, next, &mut self.promised);
 		for (class, strong) in self.promised.drain(..).filter_map(Fairness::promise) {
 			match self.classes.get(&class) {
@@ -457,6 +459,7 @@ impl<M: Machine, F: Scope<M>> Watch<M> for Watcher<'_, M, F> {
 			}
 		}
 		for property in self.properties {
+			at.what.set(What::Property(property.name));
 			property.holds(state, next);
 		}
 	}

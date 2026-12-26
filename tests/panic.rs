@@ -178,23 +178,30 @@ fn checker_names_a_panicking_goal() {
 		assert!(c.0 != 2, "goal boom");
 		false
 	};
+	// A goal sought has no name, unlike one to cover.
 	let expected = "klaw: a goal panicked after events [Two]: goal boom";
+	let covered = "klaw: goal \"two\" panicked after events [Two]: goal boom";
 	let init = || Counter(0, Fault::Goal);
 	assert_eq!(message(|| drop(checker(init()).find(goal))), expected);
 	assert_eq!(message(|| drop(checker(init()).audit().find(goal))), expected);
-	assert_eq!(message(|| drop(checker(init()).cover("two", goal).check())), expected);
+	assert_eq!(message(|| drop(checker(init()).cover("two", goal).check())), covered);
+	assert_eq!(
+		message(|| drop(checker(init()).audit().cover("two", goal).check())),
+		covered
+	);
 	let two = NonZeroUsize::new(2).unwrap();
 	assert_eq!(message(|| drop(checker(init()).threads(two).find(goal))), expected);
 	assert_eq!(
 		message(|| drop(checker(init()).threads(two).cover("two", goal).check())),
-		expected
+		covered
 	);
 
 	let step = |_: &Counter, _: &Add, after: &Counter| {
 		assert!(after.0 != 3, "step boom");
 		false
 	};
-	let expected = "klaw: a goal panicked on Two after events [One]: step boom";
+	let sought = "klaw: a goal panicked on Two after events [One]: step boom";
+	let covered = "klaw: goal \"three\" panicked on Two after events [One]: step boom";
 	let runs: [Run<'_>; 6] = [
 		("find", Box::new(|| drop(checker(init()).find_step(step)))),
 		("audit", Box::new(|| drop(checker(init()).audit().find_step(step)))),
@@ -219,6 +226,67 @@ fn checker_names_a_panicking_goal() {
 		),
 	];
 	for (run, check) in runs {
+		let expected = if run.contains("cover") || run == "live" {
+			covered
+		} else {
+			sought
+		};
+		assert_eq!(message(check), expected, "{run}");
+	}
+}
+
+/// Of several goals and properties, the one that panics is named, not the first or the last asked.
+#[test]
+fn checker_names_which_goal_or_property_panicked() {
+	let two = NonZeroUsize::new(2).unwrap();
+	let boom = |c: &Counter| {
+		assert!(c.0 != 2, "boom");
+		false
+	};
+	let still = |c: &Counter, _: &Counter| boom(c);
+	let covered = || {
+		checker(Counter(0, Fault::Goal))
+			.cover("first", |c| c.0 == 1)
+			.cover("middle", boom)
+			.cover("last", |c| c.0 == 3)
+	};
+	let shared = || {
+		checker(Counter(0, Fault::Goal))
+			.threads(two)
+			.cover("first", |c| c.0 == 1)
+			.cover("middle", boom)
+			.cover("last", |c| c.0 == 3)
+	};
+	let calm = || Property::eventually("three", |c: &Counter| c.0 == 3);
+	let ends = || Property::steps_settle("ends", |_: &Counter, _: &Counter| true);
+	let state = || [calm(), Property::settles("middle", boom), ends()];
+	let step = || [ends(), Property::steps_settle("middle", still), calm()];
+	let goal = "klaw: goal \"middle\" panicked after events [Two]: boom";
+	let marked = "klaw: property \"middle\" panicked after events [Two]: boom";
+	let stepped = "klaw: property \"middle\" panicked on One after events [Two]: boom";
+	let plain = || checker(Counter(0, Fault::Goal));
+	let runs: [(&str, Run<'_>); 10] = [
+		(goal, ("check", Box::new(|| drop(covered().check())))),
+		(goal, ("audit", Box::new(|| drop(covered().audit().check())))),
+		(goal, ("parallel", Box::new(|| drop(shared().check())))),
+		(goal, ("live", Box::new(|| drop(covered().live(&[calm()]))))),
+		(goal, ("parallel live", Box::new(|| drop(shared().live(&[calm()]))))),
+		(marked, ("state", Box::new(|| drop(plain().live(&state()))))),
+		(
+			marked,
+			("parallel state", Box::new(|| drop(plain().threads(two).live(&state())))),
+		),
+		(stepped, ("step", Box::new(|| drop(plain().live(&step()))))),
+		(
+			stepped,
+			("parallel step", Box::new(|| drop(plain().threads(two).live(&step())))),
+		),
+		(
+			stepped,
+			("audited step", Box::new(|| drop(plain().audit().live(&step())))),
+		),
+	];
+	for (expected, (run, check)) in runs {
 		assert_eq!(message(check), expected, "{run}");
 	}
 }
@@ -229,41 +297,25 @@ fn live_names_panicking_fairness_and_properties() {
 		assert!(c.0 != 2, "property boom");
 		false
 	}
-	let live = |fault, property: fn() -> Property<'static, Counter>, audit| {
-		let run = || {
-			let run = checker(Counter(0, fault));
-			if audit { run.audit() } else { run }
-		};
+	// Named alike on one thread, on two, and audited.
+	let live = |fault, property: fn() -> Property<'static, Counter>| {
+		let run = || checker(Counter(0, fault));
 		let one = message(|| drop(run().live(&[property()])));
 		let two = NonZeroUsize::new(2).unwrap();
 		assert_eq!(message(|| drop(run().threads(two).live(&[property()]))), one);
+		assert_eq!(message(|| drop(run().audit().live(&[property()]))), one);
 		one
 	};
-	let still = || Property::steps_settle("still", |_, _| true);
 	assert_eq!(
-		live(Fault::Fairness, still, false),
-		"klaw: `fairness` or a property panicked on One after events [Two]: fairness boom"
-	);
-	assert_eq!(
-		live(Fault::Fairness, still, true),
+		live(Fault::Fairness, || Property::steps_settle("still", |_, _| true)),
 		"klaw: `fairness` panicked on One after events [Two]: fairness boom"
 	);
-	let state = || Property::eventually("state", boom);
 	assert_eq!(
-		live(Fault::Goal, state, false),
-		"klaw: a property panicked after events [Two]: property boom"
-	);
-	assert_eq!(
-		live(Fault::Goal, state, true),
+		live(Fault::Goal, || Property::eventually("state", boom)),
 		"klaw: property \"state\" panicked after events [Two]: property boom"
 	);
-	let step = || Property::steps_settle("step", |c, _| boom(c));
 	assert_eq!(
-		live(Fault::Goal, step, false),
-		"klaw: `fairness` or a property panicked on One after events [Two]: property boom"
-	);
-	assert_eq!(
-		live(Fault::Goal, step, true),
+		live(Fault::Goal, || Property::steps_settle("step", |c, _| boom(c))),
 		"klaw: property \"step\" panicked on One after events [Two]: property boom"
 	);
 }

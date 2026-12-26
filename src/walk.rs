@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::error::Breach;
+use crate::panic::{blame, context};
 use crate::step::Taken;
 use crate::{Machine, Trace, Violation, ViolationKind};
 
@@ -115,7 +116,7 @@ impl<M: Machine> Walk<M> {
 	///
 	/// # Panics
 	///
-	/// If the machine refuses the event after acting on it, as [`Machine::step`] forbids.
+	/// As [`run`](Walk::run).
 	pub fn step(&mut self, event: M::Event) -> Result<&M, WalkError<M>>
 	where
 		M::Event: PartialEq,
@@ -128,6 +129,10 @@ impl<M: Machine> Walk<M> {
 	/// # Panics
 	///
 	/// If the machine refuses an event after acting on it, as [`Machine::step`] forbids.
+	///
+	/// If the machine panics, such as by a `debug_assert!`, again with a `String` naming what
+	/// panicked and the events taken to there, before the original message. A payload that is not a
+	/// string is resumed after printing them.
 	pub fn run(&mut self, events: impl IntoIterator<Item = M::Event>) -> Result<&M, WalkError<M>>
 	where
 		M::Event: PartialEq,
@@ -144,20 +149,25 @@ impl<M: Machine> Walk<M> {
 	///
 	/// # Panics
 	///
-	/// If the machine refuses an event after acting on it, as [`Machine::step`] forbids.
+	/// As [`run`](Walk::run).
 	pub fn check_quiet(&mut self) -> Result<(), WalkError<M>> {
 		self.check_init()?;
 		self.offered.clear();
-		self.state.events(&mut self.offered);
+		blame(
+			|| self.state.events(&mut self.offered),
+			|| context("`events`", &self.events, None),
+		);
 		for event in self.offered.drain(..) {
-			if Taken::new(&self.state, &event, &mut self.spare, None).is_ok() {
+			let step = || Taken::new(&self.state, &event, &mut self.spare, None).is_ok();
+			if blame(step, || context("`step`", &self.events, Some(&event))) {
 				return Err(WalkError::NotQuiet(Box::new(NotQuiet {
 					taken: self.events.len(),
 					event,
 				})));
 			}
 		}
-		(self.state.quiet()).map_err(|rule| self.violation(rule, ViolationKind::Quiet, None))
+		let quiet = blame(|| self.state.quiet(), || context("`quiet`", &self.events, None));
+		quiet.map_err(|rule| self.violation(rule, ViolationKind::Quiet, None))
 	}
 
 	/// The state reached, the initial state before the first step.
@@ -201,7 +211,8 @@ impl<M: Machine> Walk<M> {
 	fn check_init(&mut self) -> Result<(), WalkError<M>> {
 		if !self.checked {
 			// No event was taken yet, so the trace is the initial state alone.
-			(self.init.invariant()).map_err(|rule| self.violation(rule, ViolationKind::Invariant, None))?;
+			let invariant = blame(|| self.init.invariant(), || context("`invariant`", &self.events, None));
+			invariant.map_err(|rule| self.violation(rule, ViolationKind::Invariant, None))?;
 			self.checked = true;
 		}
 		Ok(())
@@ -220,21 +231,33 @@ impl<M: Machine> Walk<M> {
 			}))
 		};
 		self.offered.clear();
-		self.state.events(&mut self.offered);
+		blame(
+			|| self.state.events(&mut self.offered),
+			|| context("`events`", &self.events, None),
+		);
 		if !self.offered.contains(&event) {
 			return Err(refusal(event, Some(std::mem::take(&mut self.offered))));
 		}
 
 		let emitted = self.outputs.len();
-		let Ok(taken) = Taken::new(&self.state, &event, &mut self.spare, Some(&mut self.outputs)) else {
+		let step = blame(
+			|| Taken::new(&self.state, &event, &mut self.spare, Some(&mut self.outputs)),
+			|| context("`step`", &self.events, Some(&event)),
+		);
+		let Ok(taken) = step else {
 			return Err(refusal(event, None));
 		};
 		// A step that stays put reaches a state whose invariant already held.
 		let kind = taken.kind();
-		let step = taken.check(&self.state, &event).map_err(|rule| (rule, kind));
-		let result = step.and_then(|()| {
-			let invariant = taken.next.map_or(Ok(()), M::invariant);
-			invariant.map_err(|rule| (rule, ViolationKind::Invariant))
+		let step = blame(
+			|| taken.check(&self.state, &event),
+			|| context("`transition`", &self.events, Some(&event)),
+		);
+		let result = step.map_err(|rule| (rule, kind)).and_then(|()| {
+			let invariant = || taken.next.map_or(Ok(()), M::invariant);
+			// As a check names it, by the events to the state it is asked of.
+			let to = || Vec::from_iter(self.events.iter().chain([&event]));
+			blame(invariant, || context("`invariant`", &to(), None)).map_err(|rule| (rule, ViolationKind::Invariant))
 		});
 		let moved = taken.next.is_some();
 		if let Err((rule, kind)) = result {

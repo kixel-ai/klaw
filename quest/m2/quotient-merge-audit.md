@@ -59,5 +59,4 @@ Why existing `Checker::audit()` and `Checker::audit_limit(n)` do not solve this 
 
 ## Related
 
-- [Sharpen audit, Uncovered, Walk, and un-audited panic diagnostics](/quest/m1/audit-and-panic-diagnostics.md) - shared `Behavior` disagreement formatting and panic-context conventions in `src/audit.rs`
 - [Complete klaw-trace Source impls and add quotient graph export](/quest/m2/trace-export-sources-and-quotient-graph.md) - exports the reduced state graph for `.quotient()` and `.canonical()` models

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::progress::Hook;
-use crate::search::{End, Node, ReplayLimit, path};
+use crate::search::{At, End, Node, ReplayLimit, What, path};
 use crate::step::Taken;
 
 /// A shortest path to a named goal.
@@ -44,7 +44,19 @@ pub struct Uncovered {
 
 impl fmt::Display for Uncovered {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "uncovered goals {:?} after {:?}", self.missing, self.stats)
+		let Stats {
+			distinct, depth, quiet, ..
+		} = self.stats;
+		let missing = &self.missing;
+		write!(
+			f,
+			"uncovered goals {missing:?} after {distinct} distinct (depth {depth}, {quiet} quiet)"
+		)?;
+		for (i, Reached { name, depth }) in self.reached.iter().enumerate() {
+			let lead = if i == 0 { "; reached:" } else { "," };
+			write!(f, "{lead} {name:?} (depth {depth})")?;
+		}
+		Ok(())
 	}
 }
 
@@ -259,17 +271,30 @@ impl<P: ?Sized> Goals<P> {
 		self.0.iter().map(|_| OnceLock::new()).collect()
 	}
 
-	/// Note each goal first reached by `offer`, `depth` events in.
-	fn observe<M: Machine>(&self, depths: &Depths, offer: &Offer<'_, M>, depth: usize)
+	/// Note each goal first reached by `offer`, `depth` events in, and in `at` each asked.
+	fn observe<M: Machine>(&self, depths: &Depths, offer: &Offer<'_, M>, depth: usize, at: Option<&At>)
 	where
 		P: Fn(&Offer<'_, M>) -> bool,
 	{
-		for ((_, holds), reached) in self.0.iter().zip(depths) {
-			if reached.get().is_none() && holds(offer) {
+		for (goal, reached) in self.0.iter().zip(depths) {
+			if reached.get().is_none() && ask(goal, offer, at) {
 				reached.set(depth).expect("unreached");
 			}
 		}
 	}
+}
+
+/// Whether the goal `name` holds of `offer`, noting in `at`, which only a search on one thread has,
+/// that it is asked.
+pub(crate) fn ask<M: Machine, P: Fn(&Offer<'_, M>) -> bool + ?Sized>(
+	(name, holds): &(&'static str, Box<P>),
+	offer: &Offer<'_, M>,
+	at: Option<&At>,
+) -> bool {
+	if let Some(at) = at {
+		at.what.set(What::Goal(Some(name)));
+	}
+	holds(offer)
 }
 
 /// The events in each goal's shortest witness, once reached. Even parallel workers finish a
@@ -397,7 +422,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 		self.validate(true, &self.goals.0, None);
 		let mut progress = std::mem::take(&mut self.progress);
 		let depths = self.goals.unreached();
-		let observe = |offer: &Offer<'_, M>, depth: usize| self.goals.observe(&depths, offer, depth);
+		let observe = |offer: &Offer<'_, M>, depth, at: Option<&At>| self.goals.observe(&depths, offer, depth, at);
 		let stats = self.safety((!self.goals.is_empty()).then_some(observe), &mut progress)?;
 		report(stats, self.goals.names(), depths, move |depths| self.witnesses(depths))
 	}
@@ -411,7 +436,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 		let run = self.run(Find).until(first.limit());
 		matching!(self.fingerprint, K => {
 			run.search(
-				Some(|offer: &Offer<'_, M>, depth, index| first.observe(offer, depth, index)),
+				Some(|offer: &Offer<'_, M>, depth, index, at: Option<&At>| first.observe(offer, depth, index, at)),
 				&mut Visited::<C::Key, K>::default(),
 				&mut nodes,
 				&mut Hook::default(),
@@ -454,18 +479,18 @@ impl<'g, P: ?Sized> First<'g, P> {
 
 	/// Note the goals `offer`, `depth` events in and in or out of state `index`, reaches, and
 	/// return whether no later state can reach any first. Several threads may each offer a level's
-	/// states in any order.
-	fn observe<M: Machine>(&self, offer: &Offer<'_, M>, depth: usize, index: u32) -> bool
+	/// states in any order. Note in `at` each goal asked.
+	fn observe<M: Machine>(&self, offer: &Offer<'_, M>, depth: usize, index: u32, at: Option<&At>) -> bool
 	where
 		P: Fn(&Offer<'_, M>) -> bool,
 	{
 		let index = u64::from(index);
 		let mut last = true;
-		for (((_, holds), expected), first) in self.goals.0.iter().zip(self.depths).zip(&self.indices) {
+		for ((goal, expected), first) in self.goals.0.iter().zip(self.depths).zip(&self.indices) {
 			if first.load(Ordering::Relaxed) <= index {
 				continue;
 			}
-			if *expected == depth && holds(offer) {
+			if *expected == depth && ask(goal, offer, at) {
 				first.fetch_min(index, Ordering::Relaxed);
 			} else {
 				last = false;
@@ -582,17 +607,17 @@ impl<'g, P: ?Sized> Seen<'g, P> {
 	}
 
 	/// Note each goal reached by `offer`, `depth` events in, and in the second pass in or out of
-	/// state `index`.
-	pub(crate) fn observe<M: Machine>(&self, offer: &Offer<'_, M>, depth: usize, index: Option<u32>)
+	/// state `index`. Note in `at` each goal asked.
+	pub(crate) fn observe<M: Machine>(&self, offer: &Offer<'_, M>, depth: usize, index: Option<u32>, at: Option<&At>)
 	where
 		P: Fn(&Offer<'_, M>) -> bool,
 	{
-		for (((_, holds), reached), first) in self.goals.0.iter().zip(&self.depths).zip(&self.indices) {
+		for ((goal, reached), first) in self.goals.0.iter().zip(&self.depths).zip(&self.indices) {
 			let open = match index {
 				None => reached.get().is_none_or(|&reached| reached == depth),
 				Some(index) => u64::from(index) < first.load(Ordering::Relaxed),
 			};
-			if open && holds(offer) {
+			if open && ask(goal, offer, at) {
 				// Another thread may have set it, in this level, so to this depth.
 				let _ = reached.set(depth);
 				if let Some(index) = index {
@@ -624,7 +649,7 @@ where
 		self.validate(true, &goals.0, None);
 		let seen = Seen::new(goals);
 		let stats = self.safety(
-			|offer, depth, index| seen.observe(offer, depth, index),
+			|offer, depth, index, at| seen.observe(offer, depth, index, at),
 			|again| seen.steps(again),
 		)?;
 		report(stats, goals.names(), seen.depths, move |depths| self.witnesses(depths))
@@ -635,7 +660,7 @@ where
 		let first = First::new(&self.shared, depths);
 		let mut nodes = Vec::new();
 		let run = self.run(Find).until(first.limit());
-		let goal = |offer: &Offer<'_, M>, depth, index| first.observe(offer, depth, index);
+		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| first.observe(offer, depth, index, at);
 		matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, |_| false, &mut nodes));
 		first.traces(&self.init, &nodes)
 	}
