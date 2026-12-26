@@ -965,7 +965,7 @@ where
 	found: Found<M, D::Hit, K::Note, L::Stamp>,
 	/// How long it took to expand the level, but for waiting on the others, if that is timed.
 	busy: Option<Duration>,
-	/// Whether it is asking the goal, or the scribe, what one thread might not.
+	/// Whether this worker is calling the goal.
 	observing: bool,
 	/// The bin it is filling for each part.
 	bins: Bins<'l, M, C, K, L>,
@@ -1166,9 +1166,7 @@ where
 			};
 			let key = shared.run.canonical.key(next);
 			let probe = K::probe(shared.engine, &key);
-			self.observing = L::Scribe::SETTLES;
 			let slot = self.scribe.step(state, position, next);
-			self.observing = false;
 			if let Some(part) = &mut held {
 				let note = K::Note::mint(&mut part.mint, &shared.minted);
 				let visited = if plan.last {

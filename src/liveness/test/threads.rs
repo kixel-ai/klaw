@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::super::lasso::{Path, Search};
@@ -780,6 +781,77 @@ fn a_stutter_is_told_by_its_key() {
 			assert!(end.contains(TOLD_APART), "{end}");
 		}
 	}
+}
+
+/// Match by `at` so only the stutter check calls the machine's `Eq`. It panics once, then
+/// succeeds when the worker's level is searched again on one thread.
+#[derive(Clone, Debug)]
+struct PanicsInStutter {
+	at: bool,
+	breaks_invariant: bool,
+	panic: Arc<AtomicBool>,
+}
+
+impl PartialEq for PanicsInStutter {
+	fn eq(&self, other: &Self) -> bool {
+		assert!(!self.panic.swap(false, Ordering::Relaxed), "eq during stutter");
+		self.at == other.at
+	}
+}
+
+impl Eq for PanicsInStutter {}
+
+impl Hash for PanicsInStutter {
+	fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+		self.at.hash(hasher);
+	}
+}
+
+impl Machine for PanicsInStutter {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+
+	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().at = true;
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		(!self.breaks_invariant || !self.at).then_some(()).ok_or("invariant")
+	}
+}
+
+impl Fair for PanicsInStutter {
+	type Class = ();
+
+	fn fairness(&self, _: &(), _: &Self, _: &mut Vec<Fairness>) {}
+}
+
+#[test]
+fn a_stutter_check_panic_survives_a_successful_replay() {
+	let run = |breaks_invariant| {
+		let init = PanicsInStutter {
+			at: false,
+			breaks_invariant,
+			panic: Arc::new(AtomicBool::new(true)),
+		};
+		checker(init).parallel().quotient(|state| state.at)
+	};
+	let recovers = [Property::recoverable("recovers", |_| true)];
+	let settles = [Property::settles("settles", |_| true)];
+	let graph = caught(|| format!("{:?}", run(false).properties(&recovers).is_ok()));
+	let live = caught(|| format!("{:?}", run(false).live(&settles).is_ok()));
+	assert_eq!(graph, "panic eq during stutter");
+	assert_eq!(live, "panic eq during stutter");
+
+	// Replay checks the new state's invariant before asking whether the step stutters.
+	let broken = violation(run(true).live(&settles));
+	assert_eq!(broken.rule, "invariant");
+	assert_eq!(broken.trace().events, [()]);
+	assert!(!broken.trace().init.panic.load(Ordering::Relaxed));
 }
 
 /// Neither fairness nor a predicate is ever asked of a step into a state that breaks the

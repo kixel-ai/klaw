@@ -33,6 +33,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 - `Checker::audit` and `audit_limit` panic where a `canonical` or `quotient` key tells equal states apart, however each is
   reached. They caught it only on a step from a state back into an equal one.
+- Parallel `Checker::live` and `Checker::properties` now propagate a panic while checking whether a step stutters
+  even when replaying the step on one thread succeeds.
 
 ## [0.7.0] - 2026-12-25
 
