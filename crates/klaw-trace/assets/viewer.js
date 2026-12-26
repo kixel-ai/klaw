@@ -356,7 +356,6 @@ globalThis.KlawTrace = (() => {
 				x[i] = width / 2 + (column - (order.length - 1) / 2) * gap;
 			});
 		}
-		const height = 52 + Math.max(0, levels.length - 1) * rise;
 
 		/// The curve of an edge, and where its label goes.
 		function route(from, to, rank, count, hasReverse) {
@@ -394,12 +393,16 @@ globalThis.KlawTrace = (() => {
 		}
 
 		const bundles = new Map();
+		const loopCounts = new Map();
 		edges.forEach((edge, i) => {
 			const key = `${edge.from},${edge.to}`;
 			const bundle = bundles.get(key) ?? [];
 			bundle.push(i);
 			bundles.set(key, bundle);
+			if (edge.from === edge.to) loopCounts.set(edge.from, (loopCounts.get(edge.from) ?? 0) + 1);
 		});
+		const loopRows = Math.max(0, ...loopCounts.values());
+		const height = 52 + Math.max(0, levels.length - 1) * rise + Math.max(0, loopRows - 2) * 14;
 		const reverse = new Set(edges.map((edge) => `${edge.to},${edge.from}`));
 		const onPath = new Map(); // The path's edges, each with the steps taking it.
 		for (let i = 1; i < steps.length; i++) {
