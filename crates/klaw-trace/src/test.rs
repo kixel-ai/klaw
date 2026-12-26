@@ -578,6 +578,69 @@ fn a_graph_follows_its_path_past_a_broken_rule() {
 	assert_eq!(path.len(), 4);
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GraphBranch(u8);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum GraphEvent {
+	BadJump,
+	A,
+	B,
+	C,
+}
+
+impl Machine for GraphBranch {
+	type Event = GraphEvent;
+
+	fn events(&self, out: &mut Vec<Self::Event>) {
+		match self.0 {
+			0 => out.extend([GraphEvent::BadJump, GraphEvent::A]),
+			1 => out.extend([GraphEvent::B, GraphEvent::B]),
+			2 => out.push(GraphEvent::C),
+			_ => {}
+		}
+	}
+
+	fn step(&self, event: Self::Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let next = match (self.0, event) {
+			(0, GraphEvent::BadJump) => 2,
+			(0, GraphEvent::A) => 1,
+			(1, GraphEvent::B) => 2,
+			(2, GraphEvent::C) => 3,
+			_ => return Err(Disabled),
+		};
+		cx.mutate().0 = next;
+		Ok(())
+	}
+
+	fn transition(&self, event: &Self::Event, _: &Self) -> Result<(), &'static str> {
+		if self.0 == 0 && *event == GraphEvent::BadJump {
+			Err("bad jump")
+		} else {
+			Ok(())
+		}
+	}
+}
+
+#[test]
+fn graph_depths_survive_broken_steps_and_duplicate_events() {
+	let init = GraphBranch(0);
+	let result = klaw::checker(init.clone()).check();
+	let document = read(&Exporter::new(&result).with_graph(&init, 10).to_json());
+	let graph = document.get("graph").unwrap();
+	let nodes = graph.get("nodes").and_then(Json::array).unwrap();
+	assert_eq!(
+		nodes
+			.iter()
+			.map(|node| node.get("depth").and_then(Json::uint).unwrap())
+			.collect::<Vec<_>>(),
+		[0, 1, 2, 3],
+	);
+	let edges = graph.get("edges").and_then(Json::array).unwrap();
+	assert_eq!(edges.len(), 4);
+	assert_eq!(edges.iter().filter(|edge| text(edge, "event") == "B").count(), 1);
+}
+
 /// A lamp whose identity leaves out how often it was switched.
 #[derive(Clone, Debug)]
 struct Lamp {
@@ -1132,4 +1195,102 @@ fn saves_where_the_environment_says() {
 	assert!(status.success());
 	assert_eq!(std::fs::read_to_string(&path).unwrap(), to_json(&trace));
 	std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn malformed_goals_and_graphs_are_refused() {
+	let graph_empty = r#"{"format":"klaw.trace.v1","outcome":"passed","path":{"kind":"none"},"steps":[],"graph":{"nodes":[],"edges":[],"path":[]}}"#;
+	let graph_sparse = r#"{"format":"klaw.trace.v1","outcome":"passed","path":{"kind":"none"},"steps":[],"graph":{"nodes":[{"debug":"a","depth":0},{"debug":"b","depth":0},{"debug":"c","depth":2}],"edges":[],"path":[]}}"#;
+	assert!(validate(graph_empty).is_err());
+	assert!(validate(graph_sparse).is_err());
+
+	let uncovered = |missing: &str, reached: &str| {
+		format!(
+			r#"{{"format":"klaw.trace.v1","outcome":"uncovered","missing":{missing},"reached":{reached},"path":{{"kind":"none"}},"steps":[]}}"#
+		)
+	};
+	assert!(validate(&uncovered(r#"["a","a"]"#, "[]")).is_err());
+	assert!(
+		validate(&uncovered(
+			r#"["a"]"#,
+			r#"[{"name":"b","depth":0},{"name":"b","depth":1}]"#
+		))
+		.is_err()
+	);
+	assert!(validate(&uncovered(r#"["a"]"#, r#"[{"name":"a","depth":0}]"#)).is_err());
+
+	let result = klaw::checker(Counter::new(Fault::None))
+		.cover("one", |c| c.n == 1)
+		.cover("two", |c| c.n == 2)
+		.check();
+	let witnesses = Exporter::new(&result).to_json();
+	let duplicate = witnesses.replacen(r#""name":"two""#, r#""name":"one""#, 1);
+	assert!(validate(&duplicate).is_err());
+}
+
+#[test]
+fn set_diffs_do_not_emit_empty_code_spans() {
+	let json = r#"{
+		"format":"klaw.trace.v1",
+		"outcome":"passed",
+		"path":{"kind":"witness","stem":2},
+		"steps":[
+			{"index":0,"segment":"stem","event":null,
+			 "state":{"debug":"SetState { set: {1} }","fields":{"$type":"SetState","set":{"$entries":{"1":null}}}},
+			 "diff":[],"outputs":[]},
+			{"index":1,"segment":"stem","event":"Add",
+			 "state":{"debug":"SetState { set: {1, 2} }","fields":{"$type":"SetState","set":{"$entries":{"1":null,"2":null}}}},
+			 "diff":[{"path":"set[\"2\"]","op":"added","after":null}],"outputs":[]},
+			{"index":2,"segment":"stem","event":"Remove",
+			 "state":{"debug":"SetState { set: {1} }","fields":{"$type":"SetState","set":{"$entries":{"1":null}}}},
+			 "diff":[{"path":"set[\"2\"]","op":"removed","before":null}],"outputs":[]}
+		]
+	}"#;
+	let markdown = format_diff(json, Format::Markdown).unwrap();
+	assert!(markdown.contains("+"), "{markdown}");
+	assert!(markdown.contains("-"), "{markdown}");
+	assert!(!markdown.contains("`  `"), "{markdown}");
+	let ansi = format_diff(json, Format::Ansi).unwrap();
+	assert!(!ansi.contains("\x1b[32m\x1b[0m"), "{ansi:?}");
+	assert!(!ansi.contains("\x1b[31m\x1b[0m"), "{ansi:?}");
+}
+
+#[test]
+fn html_renders_edge_case_traces() {
+	let empty_flow = r#"{
+		"format":"klaw.trace.v1","outcome":"passed",
+		"path":{"kind":"witness","stem":1},
+		"steps":[
+			{"index":0,"segment":"stem","event":null,"state":null,"diff":[],"outputs":[]},
+			{"index":1,"segment":"stem","event":"Go","state":null,"diff":[],"outputs":[],"flow":[]}
+		]
+	}"#;
+	let one_tuple = r#"{
+		"format":"klaw.trace.v1","outcome":"passed",
+		"path":{"kind":"witness","stem":0},
+		"steps":[
+			{"index":0,"segment":"stem","event":null,
+			 "state":{"debug":"TupleState { value: (1,) }","fields":{"$type":"TupleState","value":{"$type":"()","0":1}}},
+			 "diff":[],"outputs":[]}
+		]
+	}"#;
+	let parallel = r#"{
+		"format":"klaw.trace.v1","outcome":"passed",
+		"path":{"kind":"none"},"steps":[],
+		"graph":{"nodes":[{"debug":"S","depth":0},{"debug":"T","depth":1}],
+		          "edges":[{"from":0,"to":1,"event":"A"},{"from":0,"to":1,"event":"B"}],"path":[]}
+	}"#;
+	let non_injective_witness = r#"{
+		"format":"klaw.trace.v1","outcome":"passed",
+		"path":{"kind":"none"},"steps":[],
+		"witnesses":[{"name":"goal","steps":[
+			{"index":0,"segment":"stem","event":null,"state":{"debug":"S","fields":{"$type":"S"}},"diff":[],"outputs":[]},
+			{"index":1,"segment":"stem","event":"Go","state":{"debug":"S","fields":{"$type":"S"}},"diff":[],"outputs":[]}
+		]}],
+		"graph":{"nodes":[{"debug":"S","depth":0},{"debug":"S","depth":1},{"debug":"S","depth":1}],
+		          "edges":[{"from":0,"to":1,"event":"Go"},{"from":0,"to":2,"event":"Go"}],"path":[]}
+	}"#;
+	for json in [empty_flow, one_tuple, parallel, non_injective_witness] {
+		render_html(json).unwrap();
+	}
 }

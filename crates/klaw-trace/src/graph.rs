@@ -1,6 +1,6 @@
 //! A small state graph, explored again for the viewer to draw.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use klaw::{Machine, WalkError};
@@ -39,6 +39,7 @@ where
 	found.node(init, 0)?;
 	let mut queue = vec![(0, init.clone())];
 	let mut queued = vec![true];
+	let mut broken = Vec::new();
 	let mut events = Vec::new();
 	let mut at = 0;
 	while let Some((from, state)) = queue.get(at).cloned() {
@@ -57,17 +58,25 @@ where
 				}
 				Err(_) => continue,
 			};
+			if !holds {
+				broken.push((from, text, next));
+				continue;
+			}
 			let to = found.node(&next, depth)?;
-			found.edges.push(Edge { from, to, event: text });
+			found.edge(Edge { from, to, event: text });
 			queued.resize(found.nodes.len(), false);
 			if let Some(queued) = queued.get_mut(to)
-				&& holds
 				&& !*queued
 			{
 				*queued = true;
 				queue.push((to, next));
 			}
 		}
+	}
+	for (from, event, next) in broken {
+		let depth = found.depth(from).saturating_add(1);
+		let to = found.node(&next, depth)?;
+		found.edge(Edge { from, to, event });
 	}
 
 	let mut steps = Vec::new();
@@ -79,10 +88,8 @@ where
 			let to = found.node(taken.after, depth)?;
 			let event = format!("{:?}", taken.event);
 			let edge = Edge { from, to, event };
-			if !found.edges.contains(&edge) {
-				// A search that checks no rules goes on past a broken one.
-				found.edges.push(edge);
-			}
+			// A search that checks no rules goes on past a broken one.
+			found.edge(edge);
 			steps.push(to);
 			from = to;
 		}
@@ -99,6 +106,7 @@ struct Found<M> {
 	index: HashMap<M, usize>,
 	nodes: Vec<(String, usize)>,
 	edges: Vec<Edge>,
+	edge_keys: HashSet<(usize, usize, String)>,
 }
 
 impl<M: Machine + fmt::Debug> Found<M> {
@@ -108,6 +116,14 @@ impl<M: Machine + fmt::Debug> Found<M> {
 			index: HashMap::new(),
 			nodes: Vec::new(),
 			edges: Vec::new(),
+			edge_keys: HashSet::new(),
+		}
+	}
+
+	fn edge(&mut self, edge: Edge) {
+		let key = (edge.from, edge.to, edge.event.clone());
+		if self.edge_keys.insert(key) {
+			self.edges.push(edge);
 		}
 	}
 

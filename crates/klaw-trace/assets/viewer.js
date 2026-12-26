@@ -66,7 +66,10 @@ globalThis.KlawTrace = (() => {
 		const named = items.map(([name, , item]) => (item === null ? name : `${name}: ${text(item)}`));
 		if (isMap(value)) return `{${named.join(", ")}}`;
 		const type = value.$type === "()" ? "" : value.$type;
-		if (type === "" || "0" in value) return `${type}(${items.map(([, , item]) => text(item)).join(", ")})`;
+		if (type === "" || "0" in value) {
+			const tuple = items.map(([, , item]) => text(item)).join(", ");
+			return `${type}(${tuple}${type === "" && items.length === 1 ? "," : ""})`;
+		}
 		if (value.$rest) named.push("..");
 		return named.length ? `${type} { ${named.join(", ")} }` : type;
 	}
@@ -76,7 +79,7 @@ globalThis.KlawTrace = (() => {
 		if (Array.isArray(value)) return ["[", "]"];
 		if (isMap(value)) return ["{", "}"];
 		const type = value.$type === "()" ? "" : value.$type;
-		return "0" in value ? [`${type}(`, ")"] : [`${type} {`, value.$rest ? ".. }" : "}"];
+		return type === "" || "0" in value ? [`${type}(`, ")"] : [`${type} {`, value.$rest ? ".. }" : "}"];
 	}
 
 	/// A state as nested rows, marking what `changes` say the step changed.
@@ -106,7 +109,8 @@ globalThis.KlawTrace = (() => {
 				);
 			}
 			if (change?.op === "added") {
-				return el("div", { class: "kt-field kt-added" }, label, el("ins", {}, value === null ? "added" : text(value)));
+				const addedLabel = value === null && name !== "" ? el("span", { class: "kt-name" }, `${name}: `) : label;
+				return el("div", { class: "kt-field kt-added" }, addedLabel, el("ins", {}, value === null ? "added" : text(value)));
 			}
 			const items = children(value, path);
 			const gone = removed.get(path) ?? [];
@@ -187,7 +191,8 @@ globalThis.KlawTrace = (() => {
 
 	/// Messages between actors, down the page.
 	function sequence(trace, steps, seek) {
-		const actors = trace.actors;
+		const actors = trace.actors ?? [];
+		if (!actors.length) return [el("p", { class: "kt-empty" }, "There are no actors in this sequence."), () => {}];
 		const [lane, row, top] = [Math.max(120, 432 / actors.length), 34, 44];
 		const x = (actor) => lane * (actors.indexOf(actor) + 0.5);
 		const width = lane * actors.length;
@@ -313,9 +318,23 @@ globalThis.KlawTrace = (() => {
 	/// The searched states a level at a time, with the path of `steps`, if any, through them.
 	function graph(trace, steps, main, seek) {
 		const { nodes, edges } = trace.graph;
-		// Only the main path is given. A witness's states are found by their text.
+		if (!nodes.length) return [el("p", { class: "kt-empty" }, "There are no states in this graph."), () => {}];
+		// Only the main path is given. A witness's states are found by walking its events.
 		const byText = new Map(nodes.map((node, i) => [node.debug, i]));
-		const path = main ? trace.graph.path : steps.map((step) => byText.get(step.state?.debug) ?? -1);
+		const witnessPath = () => {
+			const path = [0];
+			for (let i = 1; i < steps.length; i++) {
+				const from = path[i - 1];
+				const event = steps[i].event;
+				const choices = edges.filter((edge) => edge.from === from && edge.event === event);
+				const debug = steps[i].state?.debug;
+				const byDebug = choices.find((edge) => nodes[edge.to].debug === debug);
+				const to = byDebug?.to ?? (choices.length === 1 ? choices[0].to : byText.get(debug) ?? -1);
+				path.push(to);
+			}
+			return path;
+		};
+		const path = main ? trace.graph.path : witnessPath();
 		const entry = trace.path.cycle_entry_step;
 		const levels = [];
 		nodes.forEach((node, i) => {
@@ -324,7 +343,7 @@ globalThis.KlawTrace = (() => {
 		});
 		const above = nodes.map(() => []);
 		for (const { from, to } of edges) if (nodes[from].depth < nodes[to].depth) above[to].push(from);
-		const wide = Math.max(...levels.map((level) => level?.length ?? 0));
+		const wide = Math.max(1, ...Array.from(levels, (level) => level?.length ?? 0));
 		const [gap, rise, r] = [Math.max(40, Math.min(110, 420 / wide)), 74, 12];
 		const width = Math.max(300, wide * gap + 40);
 		const x = [];
@@ -337,18 +356,26 @@ globalThis.KlawTrace = (() => {
 				x[i] = width / 2 + (column - (order.length - 1) / 2) * gap;
 			});
 		}
-		const height = 52 + (levels.length - 1) * rise;
+		const height = 52 + Math.max(0, levels.length - 1) * rise;
 
 		/// The curve of an edge, and where its label goes.
-		function route(from, to) {
+		function route(from, to, rank, count) {
+			const fan = (rank - (count - 1) / 2) * 18;
 			if (from === to) {
-				return [`M${x[from] + 8} ${y[from] - 9}c26 -16 26 34 2 19`, x[from] + 30, y[from] + 4, "kt-start"];
+				const size = 26 + Math.abs(fan);
+				const lift = 16 + Math.abs(fan) * 0.7;
+				return [
+					`M${x[from] + 8 + fan} ${y[from] - 9}c${size} -${lift} ${size} ${lift + 18} ${2 + fan} 19`,
+					x[from] + 30 + fan,
+					y[from] + 4 + fan,
+					"kt-start",
+				];
 			}
 			const [dx, dy] = [x[to] - x[from], y[to] - y[from]];
 			const length = Math.hypot(dx, dy);
 			const [ux, uy] = [dx / length, dy / length];
 			// Down is straight. Other edges bow aside, so that both ways between two states show.
-			const bow = dy === rise ? 0 : Math.min(60, 14 + length * 0.18);
+			const bow = (dy === rise ? 0 : Math.min(60, 14 + length * 0.18)) + fan;
 			const [cx, cy] = [x[from] + dx / 2 - uy * bow * 2, y[from] + dy / 2 + ux * bow * 2];
 			const toward = (px, py, tx, ty, by) => {
 				const l = Math.hypot(tx - px, ty - py) || 1;
@@ -363,15 +390,23 @@ globalThis.KlawTrace = (() => {
 			return [`M${sx} ${sy}Q${cx} ${cy} ${ex} ${ey}${head}`, lx, ly + 4, ""];
 		}
 
+		const bundles = new Map();
+		edges.forEach((edge, i) => {
+			const key = `${edge.from},${edge.to}`;
+			const bundle = bundles.get(key) ?? [];
+			bundle.push(i);
+			bundles.set(key, bundle);
+		});
 		const onPath = new Map(); // The path's edges, each with the steps taking it.
 		for (let i = 1; i < steps.length; i++) {
 			const key = JSON.stringify([path[i - 1], path[i], steps[i].event]);
 			onPath.set(key, [...(onPath.get(key) ?? []), i]);
 		}
-		const lines = edges.map((edge) => {
+		const lines = edges.map((edge, i) => {
 			const taken = onPath.get(JSON.stringify([edge.from, edge.to, edge.event]));
 			const kind = !taken ? "" : taken.some((i) => i > (entry ?? Infinity)) ? " kt-in-cycle" : " kt-on-path";
-			const [d, lx, ly, names] = route(edge.from, edge.to);
+			const bundle = bundles.get(`${edge.from},${edge.to}`);
+			const [d, lx, ly, names] = route(edge.from, edge.to, bundle.indexOf(i), bundle.length);
 			return svg(
 				"g",
 				{ class: `kt-edge${kind}` },
@@ -682,7 +717,7 @@ globalThis.KlawTrace = (() => {
 		const detail = el("div", { class: "kt-pane kt-state", "aria-live": "polite" });
 		const views = [];
 		if (steps.some((step) => step.tasks?.length)) views.push(["Tasks", ...timeline(steps, jump)]);
-		if (steps.some((step) => step.flow)) views.push(["Sequence", ...sequence(trace, steps, jump)]);
+		if (steps.some((step) => step.flow?.length)) views.push(["Sequence", ...sequence(trace, steps, jump)]);
 		if (trace.graph) views.push(["Graph", ...graph(trace, steps, main, jump)]);
 		let shown = 0;
 		const tabs = views.map(([name], i) =>

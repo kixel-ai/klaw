@@ -128,17 +128,25 @@ impl Printer {
 			let (before, after) = (change.get("before").map(render), change.get("after").map(render));
 			match (before, after) {
 				(Some(before), Some(after)) => {
-					self.code(Tone::Bad, &before);
+					if !before.is_empty() {
+						self.code(Tone::Bad, &before);
+					}
 					self.out.push_str(" → ");
-					self.code(Tone::Good, &after);
+					if !after.is_empty() {
+						self.code(Tone::Good, &after);
+					}
 				}
 				(None, Some(after)) => {
 					self.put(Tone::Good, "+");
-					self.code(Tone::Good, &after);
+					if !after.is_empty() {
+						self.code(Tone::Good, &after);
+					}
 				}
 				(Some(before), None) => {
 					self.put(Tone::Bad, "-");
-					self.code(Tone::Bad, &before);
+					if !before.is_empty() {
+						self.code(Tone::Bad, &before);
+					}
 				}
 				(None, None) => {}
 			}
