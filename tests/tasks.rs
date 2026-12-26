@@ -1,10 +1,11 @@
+//! Polling real futures by hand and under a history search, through the public API.
+
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
 use std::rc::Rc;
-use std::task::Poll;
+use std::task::{Poll, Waker};
 
-use super::*;
-use crate::{History, ReplayCx, history};
+use klaw::{Disabled, History, ReplayCx, TaskId, TaskState, TaskStep, Tasks, history};
 
 #[test]
 fn self_wake_keeps_task_ready() {
@@ -178,18 +179,20 @@ fn cancel_drops_future_immediately_and_can_wake_peers() {
 	assert!(!tasks.all_done());
 }
 
-/// The ID of the second task of a larger pool, which a one-task pool never spawned.
-fn ghost() -> TaskId {
-	let mut larger = Tasks::new();
-	larger.spawn(async {});
-	larger.spawn(async {})
+/// The ID of the task any pool spawns after `index` others.
+fn nth(index: usize) -> TaskId {
+	let mut tasks = Tasks::new();
+	for _ in 0..index {
+		tasks.spawn(async {});
+	}
+	tasks.spawn(async {})
 }
 
 #[test]
 fn unspawned_task_id_has_no_state() {
 	let mut tasks = Tasks::new();
 	tasks.spawn(async {});
-	let ghost = ghost();
+	let ghost = nth(1);
 	assert_eq!(ghost.index(), 1);
 	assert_eq!(ghost.to_string(), "task 1");
 	assert_eq!(tasks.state(ghost), None);
@@ -205,7 +208,7 @@ fn unspawned_task_id_has_no_state() {
 fn poll_panics_on_unspawned_task_id() {
 	let mut tasks = Tasks::new();
 	tasks.spawn(async {});
-	let _ = tasks.poll(ghost());
+	let _ = tasks.poll(nth(1));
 }
 
 #[test]
@@ -213,7 +216,7 @@ fn poll_panics_on_unspawned_task_id() {
 fn cancel_panics_on_unspawned_task_id() {
 	let mut tasks = Tasks::new();
 	tasks.spawn(async {});
-	let _ = tasks.cancel(ghost());
+	let _ = tasks.cancel(nth(1));
 }
 
 #[test]
@@ -332,8 +335,8 @@ impl History for Orphan {
 
 #[test]
 fn orphaned_waker_is_caught_on_the_step_that_loses_it() {
-	let first = TaskId(0);
-	let second = TaskId(1);
+	let first = nth(0);
+	let second = nth(1);
 	for (model, steps) in [
 		(Orphan::Unregistered, vec![TaskStep::Poll(first)]),
 		(
@@ -369,7 +372,7 @@ fn surviving_or_background_wakers_are_not_orphaned() {
 		let covered = history(model)
 			.max_depth(7)
 			.audit()
-			.cover("parked", |_, tasks| tasks.state(TaskId(0)) == Some(TaskState::Parked))
+			.cover("parked", |_, tasks| tasks.state(nth(0)) == Some(TaskState::Parked))
 			.cover("all_done", |_, tasks| tasks.all_done())
 			.check()
 			.unwrap();
@@ -490,7 +493,7 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 		.audit()
 		.cover("both_done", |_, t| t.all_done())
 		.cover("cancel_wakes_peer", |_, t| {
-			t.state(TaskId(0)) == Some(TaskState::Cancelled) && t.state(TaskId(1)) == Some(TaskState::Done)
+			t.state(nth(0)) == Some(TaskState::Cancelled) && t.state(nth(1)) == Some(TaskState::Done)
 		})
 		.check()
 		.unwrap();
@@ -507,11 +510,7 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 	assert_eq!(err.rule(), Some("LostWakeup"));
 	assert_eq!(
 		err.violation().unwrap().trace(),
-		&[
-			TaskStep::Poll(TaskId(0)),
-			TaskStep::Poll(TaskId(1)),
-			TaskStep::Cancel(TaskId(0))
-		]
+		&[TaskStep::Poll(nth(0)), TaskStep::Poll(nth(1)), TaskStep::Cancel(nth(0))]
 	);
 }
 
@@ -723,7 +722,7 @@ impl History for StaleWaker {
 
 #[test]
 fn stale_waker_is_caught_on_the_poll_that_keeps_it() {
-	let (consumer, producer) = (TaskId(0), TaskId(1));
+	let (consumer, producer) = (nth(0), nth(1));
 	let steps = [consumer, producer, consumer].map(TaskStep::Poll);
 
 	let fixed = StaleWaker { update: true };
@@ -819,7 +818,7 @@ impl History for SpuriousRecv {
 
 	fn invariant(&self, tasks: &Self::Observation) -> Result<(), &'static str> {
 		tasks.check_stuck()?;
-		match tasks.output(TaskId(0)) {
+		match tasks.output(nth(0)) {
 			Some(None) => Err("Garbage"),
 			_ => Ok(()),
 		}
@@ -832,7 +831,7 @@ impl History for SpuriousRecv {
 
 #[test]
 fn missing_spurious_guard_is_caught_only_by_spurious_polls() {
-	let receiver = TaskId(0);
+	let receiver = nth(0);
 	// Woken polls alone never expose the missing guard, and a guarded future passes either way.
 	for (guarded, max_spurious) in [(false, 0), (true, 0), (true, 2)] {
 		let covered = history(SpuriousRecv { guarded, max_spurious })
@@ -908,5 +907,5 @@ fn poll_spurious_polls_any_active_task_once() {
 fn poll_spurious_panics_on_unspawned_task_id() {
 	let mut tasks = Tasks::new();
 	tasks.spawn(async {});
-	let _ = tasks.poll_spurious(ghost());
+	let _ = tasks.poll_spurious(nth(1));
 }

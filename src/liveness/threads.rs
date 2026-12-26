@@ -26,8 +26,9 @@ use crate::hash::Engine;
 use crate::matching::LiveCanonical;
 use crate::parallel::record::{Ledger, Scribe, Watch, order};
 use crate::progress::Hook;
+use crate::search::{Check, Node, Run};
 use crate::step::Taken;
-use crate::{Check, Error, Machine, Node, Parallel, Run, Stats, Trace};
+use crate::{Error, Machine, Parallel, Stats, Trace};
 
 /// As [`search`](super::search), on up to the threads of `workers`, except that `goal` is asked of
 /// any states and steps of a level, in any order, and of steps only in levels before which `steps`

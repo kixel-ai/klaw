@@ -1,0 +1,249 @@
+//! History models drawn from a seed, logging what a search asks of them.
+#![allow(dead_code, reason = "each suite that shares this uses its own part of it")]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use klaw::{Disabled, History, ReplayCx, Stats, Violation, ViolationKind, history};
+
+/// A broken rule and the history that breaks it: a [`Violation`] without counts, which the tests
+/// can build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Broken {
+	pub rule: &'static str,
+	pub kind: ViolationKind,
+	pub events: Vec<u8>,
+}
+
+/// A broken rule, whose kind the tests' rules name.
+pub fn broken(rule: &'static str, events: Vec<u8>) -> Broken {
+	let kind = match rule {
+		"Mid" | "Later" | "First" => ViolationKind::StepRule,
+		"Bad" | "Odd" | "Never" => ViolationKind::Invariant,
+		"Deadlock" | "Stuck" | "Empty" | "Unfinished" => ViolationKind::Quiet,
+		_ => unreachable!("{rule}"),
+	};
+	Broken { rule, kind, events }
+}
+
+/// `violation` less the counts a search must give it.
+pub fn bare(violation: Violation<Vec<u8>>) -> Broken {
+	assert!(violation.stats.is_some());
+	assert!(!violation.is_lasso());
+	Broken {
+		rule: violation.rule,
+		kind: violation.kind,
+		events: violation.trace().clone(),
+	}
+}
+
+/// A history model the tests can also ask for a goal, and for a key a broken checker would
+/// merge equal observations by.
+pub trait Probe: History<Event = u8> {
+	/// Whether the goal holds of a history observing this.
+	fn goal(&self, observation: &Self::Observation) -> bool;
+
+	fn key(&self, observation: &Self::Observation) -> u64;
+}
+
+/// What a fresh replay of `history` observes, and the replay rule or invariant it breaks.
+pub fn judge<P: Probe>(model: &P, history: &[u8]) -> Result<(P::Observation, Result<(), &'static str>), Disabled> {
+	let mut cx = ReplayCx::default();
+	let observation = model.replay(history, &mut cx)?;
+	let rule = cx.broken().map_or_else(|| model.invariant(&observation), Err);
+	Ok((observation, rule))
+}
+
+pub fn splitmix(mut z: u64) -> u64 {
+	z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+	z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+	z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+	z ^ (z >> 31)
+}
+
+/// A number drawn from `seed`, `history`, and what it is for.
+pub fn draw(seed: u64, history: &[u8], salt: u8) -> u64 {
+	let mut x = splitmix(seed ^ u64::from(salt) << 56);
+	for &event in history {
+		x = splitmix(x ^ (u64::from(event) + 1));
+	}
+	splitmix(x ^ history.len() as u64)
+}
+
+pub const ALPHABET: u8 = 3;
+
+/// A model drawn from a seed: which events each history offers, in which order and with which
+/// repeated, which extensions it refuses, and what each observes, all follow from hashing it.
+pub struct Tiny {
+	pub seed: u64,
+}
+
+/// What a [`Tiny`] history observes, with no derives: the search may not clone, compare, or
+/// hash it.
+pub struct Seen {
+	/// Few classes, so many histories observe the same.
+	pub class: u64,
+	/// Events offered from this observation so every differential test exercises reading it.
+	pub offers: Vec<u8>,
+	pub bad: bool,
+	pub odd: bool,
+	pub goal: bool,
+	pub quiet: Result<(), &'static str>,
+}
+
+impl History for Tiny {
+	type Event = u8;
+	type Observation = Seen;
+
+	fn events(&self, _: &[u8], seen: &Seen, out: &mut Vec<u8>) {
+		out.extend_from_slice(&seen.offers);
+	}
+
+	fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<Seen, Disabled> {
+		if !history.is_empty() && draw(self.seed, history, 20).is_multiple_of(3) {
+			return Err(Disabled);
+		}
+		cx.require(!draw(self.seed, history, 36).is_multiple_of(13), "Mid");
+		cx.require(
+			!draw(self.seed, history, 37).is_multiple_of(5) || cx.broken().is_none(),
+			"Later",
+		);
+		let mut offers: Vec<u8> = (0..ALPHABET)
+			.filter(|&event| !draw(self.seed, history, event).is_multiple_of(4))
+			.collect();
+		if draw(self.seed, history, 10).is_multiple_of(2) {
+			offers.reverse();
+		}
+		if let Some(&first) = offers.first()
+			&& draw(self.seed, history, 11).is_multiple_of(3)
+		{
+			offers.push(first);
+		}
+		Ok(Seen {
+			class: draw(self.seed, history, 30) % 3,
+			offers,
+			bad: draw(self.seed, history, 31).is_multiple_of(7),
+			odd: draw(self.seed, history, 32).is_multiple_of(11),
+			goal: draw(self.seed, history, 33).is_multiple_of(5),
+			quiet: match draw(self.seed, history, 34) % 3 {
+				0 => Ok(()),
+				1 => Err("Deadlock"),
+				_ => Err("Stuck"),
+			},
+		})
+	}
+
+	fn invariant(&self, seen: &Seen) -> Result<(), &'static str> {
+		match seen {
+			Seen { bad: true, .. } => Err("Bad"),
+			Seen { odd: true, .. } => Err("Odd"),
+			_ => Ok(()),
+		}
+	}
+
+	fn quiet(&self, seen: &Seen) -> Result<(), &'static str> {
+		seen.quiet
+	}
+}
+
+impl Probe for Tiny {
+	fn goal(&self, seen: &Seen) -> bool {
+		seen.goal
+	}
+
+	fn key(&self, seen: &Seen) -> u64 {
+		seen.class
+	}
+}
+
+/// What a search asked of a [`Recorded`] model.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Log {
+	/// Each history replayed, how many times, and whether it was accepted.
+	pub replays: BTreeMap<Vec<u8>, (usize, bool)>,
+	/// `invariant` calls.
+	pub invariants: usize,
+	/// `quiet` calls.
+	pub quiets: usize,
+	/// `goal` calls.
+	pub goals: usize,
+}
+
+/// `model`, logging every replay and invariant check into a log the test keeps.
+pub struct Recorded<P> {
+	pub model: P,
+	pub log: Arc<Mutex<Log>>,
+}
+
+impl<P: Probe> Recorded<P> {
+	pub fn new(model: P) -> (Self, Arc<Mutex<Log>>) {
+		let log = Arc::default();
+		(
+			Self {
+				model,
+				log: Arc::clone(&log),
+			},
+			log,
+		)
+	}
+}
+
+impl<P: Probe> History for Recorded<P> {
+	type Event = u8;
+	type Observation = P::Observation;
+
+	fn events(&self, history: &[u8], observation: &P::Observation, out: &mut Vec<u8>) {
+		self.model.events(history, observation, out);
+	}
+
+	fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<P::Observation, Disabled> {
+		let result = self.model.replay(history, cx);
+		let mut log = self.log.lock().unwrap();
+		log.replays.entry(history.to_vec()).or_insert((0, result.is_ok())).0 += 1;
+		result
+	}
+
+	fn invariant(&self, observation: &P::Observation) -> Result<(), &'static str> {
+		self.log.lock().unwrap().invariants += 1;
+		self.model.invariant(observation)
+	}
+
+	fn quiet(&self, observation: &P::Observation) -> Result<(), &'static str> {
+		self.log.lock().unwrap().quiets += 1;
+		self.model.quiet(observation)
+	}
+}
+
+impl<P: Probe> Probe for Recorded<P> {
+	fn goal(&self, observation: &P::Observation) -> bool {
+		self.log.lock().unwrap().goals += 1;
+		self.model.goal(observation)
+	}
+
+	fn key(&self, observation: &P::Observation) -> u64 {
+		self.model.key(observation)
+	}
+}
+
+pub fn unwrap_log(log: Arc<Mutex<Log>>) -> Log {
+	let log = Arc::into_inner(log).expect("the search dropped the model");
+	log.into_inner().unwrap()
+}
+
+pub fn check<P: Probe>(model: P, depth: usize) -> (Result<Stats, Violation<Vec<u8>>>, Log) {
+	let (model, log) = Recorded::new(model);
+	let result = history(model).up_to(depth).check().map(|report| report.stats);
+	let result = result.map_err(|error| error.into_violation().expect("cut off at the depth without goals"));
+	(result, unwrap_log(log))
+}
+
+pub const SEEDS: u64 = 1500;
+
+/// A label for the coverage tally.
+pub fn kind(result: &Result<Stats, Violation<Vec<u8>>>) -> String {
+	match result {
+		Ok(_) => "pass".to_string(),
+		Err(broken) if broken.trace().is_empty() => format!("{} at 0", broken.rule),
+		Err(broken) => broken.rule.to_string(),
+	}
+}

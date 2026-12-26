@@ -45,8 +45,9 @@ use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Mint, Note, SHARDS, Visited, part};
 use crate::progress::Hook;
+use crate::search::{End, Level, Mode, Node, Record, ReplayLimit, Run, Search};
 use crate::step::Taken;
-use crate::{End, Level, Machine, Mode, Node, Parallel, Record, ReplayLimit, Run, Search, Stats, ViolationKind};
+use crate::{Machine, Parallel, Stats, ViolationKind};
 
 /// What a search on several threads keeps of its states and steps beyond each state's way in.
 pub(crate) trait Ledger<M: Machine, P, N>: Sync {

@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, SHARDS, Visited, part};
+use crate::search::{Check, Mode, Run};
 use crate::step::Taken;
-use crate::{Check, Machine, Mode, Parallel, Run, Stats, ViolationKind};
+use crate::{Machine, Parallel, Stats, ViolationKind};
 
 mod crew;
 pub(crate) mod record;

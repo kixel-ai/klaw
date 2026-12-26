@@ -2,8 +2,9 @@
 
 use std::fmt;
 
+use crate::error::Breach;
 use crate::step::Taken;
-use crate::{Breach, Machine, Trace, Violation, ViolationKind};
+use crate::{Machine, Trace, Violation, ViolationKind};
 
 /// A cursor from `init` that takes the events a test gives it, checking every rule on the way.
 ///
@@ -354,6 +355,3 @@ impl<E: fmt::Debug> fmt::Display for NotQuiet<E> {
 		write!(f, "not quiet after {} steps: {:?} is enabled", self.taken, self.event)
 	}
 }
-
-#[cfg(test)]
-mod test;

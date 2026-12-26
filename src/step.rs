@@ -162,6 +162,3 @@ pub(crate) fn advance<M: Machine>(
 	}
 	Ok(())
 }
-
-#[cfg(test)]
-mod test;

@@ -1,11 +1,15 @@
 //! A serial preflight. The real search still chooses representatives, counts and traces.
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use super::*;
 use crate::coverage::Offer;
+use crate::hash::Engine;
 use crate::liveness::Scope;
+use crate::matching::{Matching, Wide};
 use crate::panic::{MATCHING, blame, context};
+use crate::step::Taken;
 
 /// Run `f`, the model's `what`, naming the events to here, and `event` if stepping, if it panics.
 fn guard<T>(what: &str, here: impl FnOnce() -> String, event: Option<&dyn fmt::Debug>, f: impl FnOnce() -> T) -> T {

@@ -11,7 +11,8 @@ use crate::hash::Engine;
 use crate::matching::{Canonical, Exact, Matching, Numbered, Visited, Wide};
 use crate::parallel::record::Ledger;
 use crate::progress::Hook;
-use crate::{Bounds, Find, Machine, Parallel, Record, Run, Search};
+use crate::search::{Bounds, Find, Record, Run, Search};
+use crate::{Machine, Parallel};
 
 /// Matching by keys, `Q`s, each naming one state of the graph.
 pub(super) trait Recall<Q>: Matching<Q> {

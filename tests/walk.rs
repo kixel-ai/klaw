@@ -3,7 +3,7 @@ use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use crate::{Checker, Disabled, Error, Machine, Refusal, Step, Walk, WalkError, checker, walk};
+use klaw::{Checker, Disabled, Error, Machine, Step, Walk, WalkError, checker, walk};
 
 const NODES: u8 = 4;
 const EDGES: u64 = 5;
@@ -421,12 +421,8 @@ fn a_failed_batch_keeps_the_steps_that_passed() {
 		panic!("took an event never offered");
 	};
 	assert_eq!(
-		*refusal,
-		Refusal {
-			step: 2,
-			event: 9,
-			offered: Some(vec![1, 2]),
-		}
+		(refusal.step, refusal.event, refusal.offered.as_deref()),
+		(2, 9, Some(&[1, 2][..]))
 	);
 	assert_eq!(refusal.to_string(), "step 2: `events` does not offer 9, only [1, 2]");
 

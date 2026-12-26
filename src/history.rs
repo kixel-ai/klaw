@@ -7,12 +7,11 @@ use std::ops::{ControlFlow, Range};
 use std::panic::resume_unwind;
 
 use crate::coverage::{Goals, require};
+use crate::error::Breach;
 use crate::panic::{Payload, blame, context};
 use crate::progress::Hook;
-use crate::{
-	Bound, Breach, Check, Counterexample, Disabled, Error, Exceeded, Find, Mode, Progress, Stats, Violation,
-	ViolationKind, Witness,
-};
+use crate::search::{Check, Find, Mode};
+use crate::{Bound, Counterexample, Disabled, Error, Exceeded, Progress, Stats, Violation, ViolationKind, Witness};
 
 /// A model whose state is the events it accepted, checked by replaying each candidate history
 /// from scratch, such as production code that cannot be cloned, compared, or hashed.

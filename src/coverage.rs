@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::progress::Hook;
+use crate::search::{End, Node, ReplayLimit, path};
 use crate::step::Taken;
 
 /// A shortest path to a named goal.

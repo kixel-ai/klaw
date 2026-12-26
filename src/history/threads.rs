@@ -8,8 +8,10 @@ use std::thread;
 
 use super::{Evaluator, Extended, Histories, History, Level, Limit, Outcome, Report, Scratch, Verdict};
 use super::{broken, distinct, offered, search, write_path};
+use crate::Error;
+use crate::error::Breach;
 use crate::progress::Hook;
-use crate::{Breach, Check, Error};
+use crate::search::Check;
 
 /// The histories a level needs for each further thread.
 const SPREAD: usize = 4;

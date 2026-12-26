@@ -1,124 +1,18 @@
 //! Rules about the past against a search of the machine beside an explicit monitor of it.
 
-use super::recover::steps;
-use super::*;
-use crate::tests::{SHARDS, shards};
-use crate::{Graph, Report};
+#[path = "common/liveness/mod.rs"]
+mod common;
+#[path = "common/shards.rs"]
+mod sharding;
+#[path = "common/support.rs"]
+mod support;
 
-/// A rule over node sets, in the order its constructor takes them.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Rule {
-	Once(u64, u64),
-	Historically(u64, u64),
-	Since(u64, u64, u64),
-}
-
-impl Rule {
-	pub(super) fn property<F>(self, name: &'static str) -> Property<'static, Walk, F> {
-		let at = |set| move |w: &Walk| has(set, w.at);
-		match self {
-			Self::Once(when, earlier) => Property::once(name, at(when), at(earlier)),
-			Self::Historically(when, always) => Property::historically(name, at(when), at(always)),
-			Self::Since(when, kept, since) => Property::since(name, at(when), at(kept), at(since)),
-		}
-	}
-
-	pub(super) fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {
-		let all = 1 << nodes;
-		// Few nodes ask, and most keep, so that a break is often deep.
-		let when = next(all) & next(all);
-		match next(3) {
-			0 => Self::Once(when, next(all)),
-			1 => Self::Historically(when, next(all) | next(all)),
-			_ => Self::Since(when, next(all) | next(all), next(all)),
-		}
-	}
-
-	/// The same rule over each set `f` maps this one's to.
-	pub(super) fn map(self, f: impl Fn(u64) -> u64) -> Self {
-		match self {
-			Self::Once(p, q) => Self::Once(f(p), f(q)),
-			Self::Historically(p, q) => Self::Historically(f(p), f(q)),
-			Self::Since(p, q, r) => Self::Since(f(p), f(q), f(r)),
-		}
-	}
-
-	fn when(self) -> u64 {
-		match self {
-			Self::Once(when, _) | Self::Historically(when, _) | Self::Since(when, ..) => when,
-		}
-	}
-
-	/// What a monitor says before any state.
-	fn unstarted(self) -> bool {
-		matches!(self, Self::Historically(..))
-	}
-
-	/// What a monitor that said `before` says at `node`.
-	fn monitor(self, before: bool, node: u8) -> bool {
-		match self {
-			Self::Once(_, earlier) => before || has(earlier, node),
-			Self::Historically(_, always) => before && has(always, node),
-			Self::Since(_, kept, since) => has(since, node) || before && has(kept, node),
-		}
-	}
-
-	/// Whether the end of `path` breaks the rule, by its definition.
-	fn breaks(self, path: &[u8]) -> bool {
-		let past = match self {
-			Self::Once(_, earlier) => path.iter().any(|&s| has(earlier, s)),
-			Self::Historically(_, always) => path.iter().all(|&s| has(always, s)),
-			Self::Since(_, kept, since) => {
-				(0..path.len()).any(|j| has(since, path[j]) && path[j + 1..].iter().all(|&s| has(kept, s)))
-			}
-		};
-		has(self.when(), path[path.len() - 1]) && !past
-	}
-
-	/// The length of a shortest path that breaks the rule, breadth first over each node paired
-	/// with what the monitor says there.
-	pub(super) fn shortest(self, spec: &Spec) -> Option<usize> {
-		let first = (0, self.monitor(self.unstarted(), 0));
-		let mut seen = vec![first];
-		let mut queue = VecDeque::from([(first, 0)]);
-		while let Some(((node, keeps), depth)) = queue.pop_front() {
-			if has(self.when(), node) && !keeps {
-				return Some(depth);
-			}
-			for &(from, to, _) in &spec.steps {
-				let next = (to, self.monitor(keeps, to));
-				if from == node && !seen.contains(&next) {
-					seen.push(next);
-					queue.push_back((next, depth + 1));
-				}
-			}
-		}
-		None
-	}
-}
-
-/// Check that `result` breaks `rule` with a replayable shortest trace, or passes if no path
-/// breaks it. Returns the trace's length.
-pub(super) fn agrees(init: &Walk, rule: Rule, result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> Option<usize> {
-	let expected = rule.shortest(&init.spec);
-	let context = || format!("{rule:?} on {:?}", init.spec.steps);
-	if expected.is_none() {
-		assert!(result.is_ok(), "{}", context());
-		return None;
-	}
-	assert!(result.is_err(), "{}", context());
-	let violation = violation(result);
-	assert!(matches!(violation.path, Counterexample::Trace(_)));
-	let mut path = vec![0];
-	for &event in &violation.trace().events {
-		let (from, to, _) = init.spec.steps[event];
-		assert_eq!(from, path[path.len() - 1], "{}", context());
-		path.push(to);
-	}
-	assert!(rule.breaks(&path), "{path:?} keeps {}", context());
-	assert_eq!(Some(path.len() - 1), expected, "{}", context());
-	expected
-}
+use common::past::{Rule, agrees};
+use common::recover::steps;
+use common::{N, Prop, Walk, WalkStep, has, oracle, random, validate, walk};
+use klaw::{Checker, Error, Graph, Property, checker};
+use sharding::{SHARDS, shards};
+use support::violation;
 
 /// Every graph of up to three nodes, stutters included, with every rule.
 fn matches_a_monitor_on_every_small_graph(shard: usize) {
@@ -257,8 +151,8 @@ fn a_quotient_matches_the_whole_graph() {
 		});
 		let init = walk(2 * nodes, &lifted);
 		for fingerprint in [false, true] {
-			let mut checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
-			checker.fingerprint = fingerprint;
+			let checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
+			let checker = if fingerprint { checker.fingerprint() } else { checker };
 			let result = checker.properties(&[rule.property("rule")]);
 			broken += usize::from(agrees(&init, rule, result).is_some());
 		}

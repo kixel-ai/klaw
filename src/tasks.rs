@@ -428,6 +428,3 @@ impl<'a, T> Tasks<'a, T> {
 		self.foreground().all(|slot| matches!(slot, Slot::Done(_)))
 	}
 }
-
-#[cfg(test)]
-mod test;

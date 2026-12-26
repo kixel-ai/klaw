@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::Hasher;
+use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

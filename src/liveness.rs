@@ -56,10 +56,11 @@ use crate::coverage::{First, Offer, Reaches, Seen, require};
 use crate::hash::Engine;
 use crate::matching::{LiveCanonical, matching};
 use crate::progress::Hook;
+use crate::search::{Check, End, Node, Record, Run, path, trace};
 use crate::step::Taken;
 use crate::{
-	Bound, Check, Checker, Counterexample, End, Error, Exceeded, Machine, Node, Parallel, Record, Report, Run,
-	SearchPhase, Stats, Trace, Violation, ViolationKind, path, trace,
+	Bound, Checker, Counterexample, Error, Exceeded, Machine, Parallel, Report, SearchPhase, Stats, Trace, Violation,
+	ViolationKind,
 };
 
 /// A machine whose environment promises some of its events fairness.

@@ -1,10 +1,12 @@
+//! What a step may do, and when its outputs are formatted, through the public API.
+
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{Disabled, Error, Fair, Fairness, Machine, Property, Step, checker};
+use klaw::{Disabled, Error, Fair, Fairness, Machine, Property, Step, checker};
 
 /// What a step does that a test looks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
