@@ -38,19 +38,13 @@ Non-goals: breaking existing public signatures, adding `Debug` bounds to `Machin
 - Add public-API tests in `tests/trace.rs`, `tests/walk.rs`, `tests/safety.rs`, and `tests/progress.rs` verifying:
   - `Clone`, `PartialEq`, and `Eq` on `Trace<M>`, `TraceStep<M>`, `Violation<Trace<M>>`, `Exceeded<Trace<M>>`, `Error<Trace<M>>`, `WalkError<M>`, and `Progress<'_>`, plus `Debug` on `TraceStep<M>`.
   - `Clone` on `Trace<M>` and `TraceStep<M>` still compiles when `M::Event` does not implement `PartialEq` or `M` does not implement `Debug`.
-  - `Error` accessors (`stats` and, if picked, `exceeded`/`into_exceeded`/`uncovered`/`into_uncovered`), `WalkError::{into_violation, refusal, not_quiet}`, and `Walk` trace access per `## Waiting`.
+  - `Error` accessors (`exceeded`, `into_exceeded`, `uncovered`, `into_uncovered`, `stats`), `WalkError::{into_violation, refusal, not_quiet}`, and `Walk::as_trace`.
 - Verify `site/wasm/src/driver.rs` compiles cleanly after replacing its manual `Error` match with `error.stats()`.
 
-## Waiting
+### Settled decisions
 
-- Maintainer: How should `Walk<M>` expose its recorded path without cloning?
-  - Store `trace: Trace<M>` inside `Walk<M>` and expose `Walk::as_trace(&self) -> &Trace<M>` alongside existing `trace()` / `into_trace()` (Recommended) - gives callers borrowed access to `init`, `events`, and `replay()` in one method and lets `klaw-trace` implement `Source` for `Walk<M>` without cloning.
-  - Expose separate `Walk::init(&self) -> &M` and `Walk::events(&self) -> &[M::Event]` accessors - avoids changing `Walk`'s internal layout, at the cost of two methods and no `&Trace<M>` for `klaw-trace` to borrow directly.
-  - Keep `Walk::trace(&self) -> Trace<M>` only and let callers clone - adds no new `Walk` method, at the cost of preventing zero-clone `Source` export of `&walk` in `klaw-trace`.
-
-- Maintainer: Which accessors should be added to `Error<P>` alongside `violation`, `into_violation`, and `rule`?
-  - Add all five: `exceeded`, `into_exceeded`, `uncovered`, `into_uncovered`, and `stats` (Recommended) - gives symmetric access to every variant of `#[non_exhaustive] Error<P>` without requiring wildcard `match` arms.
-  - Add only `Error::stats(&self) -> Option<Stats>` - minimal surface covering `site/wasm/src/driver.rs`, leaving `Exceeded` and `Uncovered` extraction to pattern matching.
+- Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Store `trace: Trace<M>` inside `Walk<M>` and expose `Walk::as_trace(&self) -> &Trace<M>` alongside existing `trace()` / `into_trace()` — gives callers borrowed access to `init`, `events`, and `replay()` in one method and lets `klaw-trace` implement `Source` for `Walk<M>` without cloning (rejected: separate `Walk::init`/`Walk::events` accessors; keeping `Walk::trace()` only).
+- Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Add all five `Error<P>` accessors (`exceeded`, `into_exceeded`, `uncovered`, `into_uncovered`, and `stats`) alongside `violation`, `into_violation`, and `rule` — gives symmetric access to every variant of `#[non_exhaustive] Error<P>` without wildcard match arms (rejected: adding only `Error::stats`).
 
 ## Related
 

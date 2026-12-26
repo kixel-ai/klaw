@@ -46,8 +46,6 @@ Non-goals: changing the `klaw.trace.v1` JSON schema, or duplicating the graph/va
   - `timeline` trace with `task 100 (bg)`
   - 0-step violation and 0-step stutter lasso (verifying Play is disabled).
 
-## Waiting
+### Settled decisions
 
-- Maintainer: In `format_diff`, should `step.tasks` print only tasks that appeared or changed since the previous step (plus all initial tasks on step 0), or every task on every step?
-  - Initial tasks on step 0, then only changed/new/orphaned tasks on later steps (Recommended) - matches `format_diff`'s diff-first design and keeps pools with 5+ tasks scannable in terminals and PR comments.
-  - Print every task's state on every step - gives a self-contained snapshot per line, at the cost of noisy repetition on every step.
+- Decided 2026-12-26 (maintainer, `/quest-run`): ✅ In `format_diff`, print all initial tasks on step 0, then only changed/new/orphaned tasks on later steps — matches `format_diff`'s diff-first design and keeps pools with 5+ tasks scannable in terminals and PR comments (rejected: printing every task's state on every step).

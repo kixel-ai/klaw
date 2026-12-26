@@ -44,11 +44,9 @@ Non-goals: adding external CLI parser crates (`klaw-cli` stays zero-external-dep
   - `--format=markdown`, `--out=report.html`, `--out=` rejection, `--version` / `-V`, `klaw trace help diff`, and `klaw help bogus` exiting 2.
   - `klaw trace diff --witness <name>` (present and missing witness name) and `klaw trace step <file> 0`, `<file> last`, `<file> 2 --json`, `<file> 1 --witness <name>`, and out-of-range step index exiting 1 with a clear range error.
 
-## Waiting
+### Settled decisions
 
-- Maintainer: Should single-step inspection be a new subcommand `klaw trace step <file.json> <index|last>` or a flag `--step <index|last>` on `klaw trace diff`?
-  - Dedicated `klaw trace step <file.json> <index|last> [--witness <name>] [--json]` subcommand (Recommended) - cleanly separates whole-trace diffs from single-step full-state inspection and supports `--json` naturally without overloading `diff --format`.
-  - Add `--step <index|last>` to `klaw trace diff` - avoids a fifth subcommand, at the cost of mixing diff-only and full-state output modes under `diff` and lacking `--json`.
+- Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Add a dedicated `klaw trace step <file.json> <index|last> [--witness <name>] [--json]` subcommand — cleanly separates whole-trace diffs from single-step full-state inspection and supports `--json` naturally without overloading `diff --format` (rejected: adding `--step <index|last>` to `klaw trace diff`).
 
 ## Related
 

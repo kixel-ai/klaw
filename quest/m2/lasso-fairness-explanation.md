@@ -25,7 +25,7 @@ When a `Fair` protocol (such as a distributed lease, two-phase commit, or retry 
      - **`disabled_weak`**: weakly fair classes enabled at some state in the cycle but never taken, recording the first cycle step index `stem + offset` where the class is disabled (highlighting the classic weak-vs-strong fairness trap).
      - **`never_enabled`**: classes (weak or strong) that are enabled at no state in the cycle (for a 0-step stutter cycle, every registered class is here, or empty when the machine never promised any class).
    - Keep `Violation<P>` compact (stored as `Option<Box<LassoFairness>>` inside `Violation`, which is already boxed inside `Error::Violation`, preserving `tests/trace.rs::errors_stay_small`).
-   - Add `Violation::lasso_fairness(&self) -> Option<&LassoFairness>` (or name picked under `## Waiting`) with `#[non_exhaustive]` `LassoFairness` and entry structs.
+   - Add `Violation::lasso_fairness(&self) -> Option<&LassoFairness>` with `#[non_exhaustive]` `LassoFairness` and entry structs.
 
 2. **Cycle boundary marker & elision safety (`src/error.rs:124-143`, `src/trace.rs:120-139`)**
    - Pass `cycle_entry: Option<(usize, usize)>` (stem length, cycle length) into `write_steps` (keeping `Trace::fmt` calling it with `None`).
@@ -42,12 +42,7 @@ When a `Fair` protocol (such as a distributed lease, two-phase commit, or retry 
   - Differential test on random fair graphs verifying every reported `taken` class actually appears on its cited cycle edge, every `disabled_weak` class is disabled at its cited cycle state and enabled somewhere in the cycle, and every `never_enabled` class is disabled at every cycle state.
   - Verify `tests/trace.rs::errors_stay_small` and long-lasso elision keep the cycle boundary visible.
 
-## Waiting
+### Settled decisions
 
-- Maintainer: How should `Violation<Trace<M>>`'s `Display` and public API expose the lasso fairness explanation?
-  - Store `Option<Box<LassoFairness>>` on `Violation`, expose `Violation::lasso_fairness(&self) -> Option<&LassoFairness>`, and print both the cycle separator and concise fairness footer in `Violation<Trace<M>>::fmt` (Recommended) - works automatically on `.unwrap()` and `?` without requiring callers to know a second method, while preserving the header prefix checked by existing tests.
-  - Keep `Violation<Trace<M>>::fmt` unchanged (only adding the cycle separator) and expose an opt-in `Violation::explain_fairness(&self) -> Option<LassoFairness<M::Class>> where M: Fair` method that replays the cycle on demand - avoids adding any field to `Violation` or changing `Display` output, at the cost of leaving `.unwrap()` / `cargo test` output silent about why a lasso was fair.
-
-- Maintainer: Should `klaw.trace.v1` also export the lasso fairness breakdown in a follow-up (or alongside this quest)?
-  - Keep this quest scoped to core `klaw` and defer any `klaw.trace.v1` schema addition until the core `LassoFairness` shape settles (Recommended) - avoids changing the strict `klaw.trace.v1` validator in the same PR.
-  - Add an optional `fairness` member to `klaw.trace.v1` and render it in `klaw-trace` (`format_diff`, `Summary`, `viewer.js`) in the same milestone - surfaces fairness diagnostics in CLI and HTML traces immediately, at the cost of a schema update to `klaw.trace.v1`.
+- Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Store `Option<Box<LassoFairness>>` on `Violation`, expose `Violation::lasso_fairness(&self) -> Option<&LassoFairness>`, and print both the cycle separator and concise fairness footer in `Violation<Trace<M>>::fmt` — works automatically on `.unwrap()` and `?` while preserving the header prefix checked by existing tests (rejected: keeping `Violation<Trace<M>>::fmt` unchanged and exposing an opt-in `explain_fairness` method).
+- Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Keep this quest scoped to core `klaw` and defer any `klaw.trace.v1` schema addition until the core `LassoFairness` shape settles — avoids changing the strict `klaw.trace.v1` validator in the same PR (rejected: adding an optional `fairness` member to `klaw.trace.v1` in the same milestone).

@@ -45,8 +45,6 @@ Non-goals: changing search semantics, adding `Debug` bounds to `Machine` or matc
    - Wrap model callbacks in `Walk::check_init`, `Walk::take`, and `Walk::check_quiet` (`src/walk.rs:131-248`) with `panic::blame(..., || panic::context(..., &self.events, event))` so a `debug_assert!` or panic partway through `klaw::walk(init).run(events)` reports which callback, event, and prefix panicked.
    - Update `tests/panic.rs:170-260` (and `tests/walk.rs:445` if `Walk` wraps `step` panics) to assert the sharper named messages, and add tests in `tests/audit.rs`, `tests/panic.rs`, `tests/walk.rs`, and `src/coverage/test.rs` covering every improved diagnostic (including `canonical` and `quotient` disagreements across invariant, quiet, goal, property, refused count, fairness, and successor target keys).
 
-## Waiting
+### Settled decisions
 
-- Maintainer: Should `Step`'s refusal-after-acting panic (`src/step.rs:116`, currently ``"`step` refused {event:?} but {acted}"``) also append a short fix hint (e.g., `"; refuse with Err(Disabled) before touching cx, or try on a clone and call cx.replace(next)"`), updating exact-match tests in `tests/step.rs:133` and `tests/walk.rs:445`?
-  - Append the fix hint and update `tests/step.rs:133` and `tests/walk.rs:445` to match (Recommended) - first-time users routinely hit this when wrapping fallible production helpers and immediately learn the `cx.replace(next)` pattern from the panic itself.
-  - Keep the short panic string unchanged - preserves exact-string assertions in callers that match the whole message rather than a substring.
+- Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Append the short fix hint (`; refuse with Err(Disabled) before touching cx, or try on a clone and call cx.replace(next)`) to `Step`'s refusal-after-acting panic (`src/step.rs:116`) and update exact-match tests in `tests/step.rs:133` and `tests/walk.rs:445` to match — first-time users routinely hit this when wrapping fallible production helpers and immediately learn the `cx.replace(next)` pattern from the panic itself (rejected: keeping the short panic string unchanged).
