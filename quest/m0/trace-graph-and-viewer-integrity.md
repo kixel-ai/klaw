@@ -21,12 +21,12 @@ Fix state-graph depth poisoning and duplicate edges in `Exporter::with_graph`, p
    - **Duplicate goal names**: `validate.rs:191-200, 245-257` accepts duplicate names in `witnesses`, `missing`, and `reached`, and goals listed in both `missing` and `reached`.
    - **Fix**:
      - Always harden `viewer.js`: change line 685 to `steps.some((step) => step.flow?.length)` and guard `actors?.length` inside `sequence()`; guard `!nodes.length` in `graph()` and replace `levels.map(...)` with `Array.from(levels, (level) => level?.length ?? 0)` (with `Math.max(1, ...)` and `Math.max(0, levels.length - 1)`).
-     - Tighten `validate.rs` and update `crates/klaw-trace/README.md` according to the second `## Waiting` decision below.
+     - Tighten `validate.rs` to reject degenerate `graph.nodes: []`, skipped `graph.nodes` depths, and duplicate/overlapping `witnesses`/`missing`/`reached` names, and document these invariants in `crates/klaw-trace/README.md`.
 
 3. **Parallel edge overlap & witness node mis-attribution in `viewer.js` (`crates/klaw-trace/assets/viewer.js:316-318, 343-365`)**
    - **Parallel edges**: `route(from, to)` (`viewer.js:343-364`) computes identical SVG paths and label coordinates `(lx, ly)` for multiple edges sharing the same `(from, to)` pair (including multiple self-loops), rendering arrows and event labels directly on top of each other.
      - **Fix**: Group edges by `(from, to)` and fan out `bow` (and self-loop arc size/offset) by edge index within the parallel bundle so each parallel edge and label is legible.
-   - **Witness graph node mis-attribution**: `viewer.js:317-318` looks up witness nodes solely via `new Map(nodes.map((node, i) => [node.debug, i]))`. When unequal states share `Debug` text (e.g., `finish_non_exhaustive()`), `byText` maps earlier states to the last matching node; when equal states print differently (e.g., `Lamp` in `crates/klaw-trace/src/test.rs:514`, whose `Eq` ignores a field printed by `Debug`, as `validate.rs:403` explicitly permits), `byText.get` returns `-1` and drops highlights from the Graph view. Fix according to the first `## Waiting` decision below.
+   - **Witness graph node mis-attribution**: `viewer.js:317-318` looks up witness nodes solely via `new Map(nodes.map((node, i) => [node.debug, i]))`. When unequal states share `Debug` text (e.g., `finish_non_exhaustive()`), `byText` maps earlier states to the last matching node; when equal states print differently (e.g., `Lamp` in `crates/klaw-trace/src/test.rs:514`, whose `Eq` ignores a field printed by `Debug`, as `validate.rs:403` explicitly permits), `byText.get` returns `-1` and drops highlights from the Graph view. Keep `klaw.trace.v1` unchanged and infer witness node indices in `viewer.js` by walking `graph.edges` from node `0` matching `(from, step.event)` (disambiguating multiple same-event edges by `node.debug`, falling back to `byText`).
 
 4. **Tuple, set-diff, and Markdown formatting bugs (`crates/klaw-trace/assets/viewer.js:69, 79, 97, 109, 132` & `crates/klaw-trace/src/text.rs:128-142`)**
    - `viewer.js:69` formats 1-tuples `{"$type": "()", "0": 1}` as `(1)` instead of `(1,)`.
@@ -38,20 +38,15 @@ Fix state-graph depth poisoning and duplicate edges in `Exporter::with_graph`, p
 
 - Add Rust tests in `crates/klaw-trace/src/test.rs` covering:
   - Broken-step depth poisoning (4-state model asserting exact `graph.nodes` depths) and duplicate-event edge deduplication.
-  - Validator behavior for empty `graph.nodes`, skipped `graph.nodes` depths, duplicate `witnesses`/`missing`/`reached` names, and `missing`/`reached` overlap (per the `## Waiting` pick).
+  - Validator rejections for empty `graph.nodes`, skipped `graph.nodes` depths, duplicate `witnesses`/`missing`/`reached` names, and `missing`/`reached` overlap.
   - `format_diff` with `Format::Markdown` and `Format::Ansi` on `BTreeSet` additions and removals (no ``+`  ` `` or empty escapes).
   - `render_html` succeeding on edge-case traces (empty `flow: []`, 1-tuples, parallel edges, non-injective `Debug` witnesses).
 - Manually verify the updated `viewer.js` in a browser via `klaw trace view --open` on fixtures exercising empty `flow: []`, sparse/empty graphs, 1-tuples, `BTreeSet` diffs, parallel edges, and non-injective `Debug` witnesses (no new JS test toolchain or gate test is added).
 
-## Waiting
+### Settled decisions
 
-- Maintainer: How should `viewer.js` resolve witness steps to `graph.nodes` when `Debug` text is non-injective or ignores fields compared by `Eq` (`crates/klaw-trace/assets/viewer.js:317-318`)?
-  - Keep `klaw.trace.v1` unchanged and infer witness node indices in `viewer.js` by walking `graph.edges` from node `0` matching `(from, step.event)` (disambiguating multiple same-event edges by `node.debug`, falling back to `byText`) (Recommended) - needs no schema change and keeps full compatibility with existing `klaw.trace.v1` validators (`graph_matches` at `crates/klaw-trace/src/validate.rs:376` rejects unknown members).
-  - Add `witness_paths` under `graph` in the trace schema - gives exact node indices even when distinct events from one state share `Debug` text and reach different nodes, but every already-built `klaw.trace.v1` validator (`validate`, `diff`, `summary`, `view`) rejects unknown members, so this requires either bumping to `klaw.trace.v2` or accepting a breaking v1 change.
-
-- Maintainer: Should `klaw_trace::validate` reject degenerate `graph.nodes: []`, skipped `graph.nodes` depths, and duplicate/overlapping `witnesses`/`missing`/`reached` names within `klaw.trace.v1`?
-  - Reject them in `validate.rs`, document the invariants in `crates/klaw-trace/README.md`, and keep defensive guards in `viewer.js` (Recommended) - `klaw-trace`'s own exporter never emits these malformed shapes and the crate is not yet published on crates.io.
-  - Harden only `viewer.js` and keep `validate.rs` accepting them - avoids tightening `klaw.trace.v1` validation without a version bump, at the cost of allowing synthetic documents with empty/sparse graphs or contradictory goal lists to pass `klaw trace validate`.
+- Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Keep `klaw.trace.v1` unchanged and infer witness node indices in `viewer.js` by walking `graph.edges` from node `0` matching `(from, step.event)` (disambiguating multiple same-event edges by `node.debug`, falling back to `byText`) — needs no schema change and keeps full compatibility with existing `klaw.trace.v1` validators (`graph_matches` rejects unknown members) (rejected: adding `witness_paths` under `graph` in the trace schema).
+- Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Reject degenerate `graph.nodes: []`, skipped `graph.nodes` depths, and duplicate/overlapping `witnesses`/`missing`/`reached` names in `validate.rs`, document the invariants in `crates/klaw-trace/README.md`, and keep defensive guards in `viewer.js` — `klaw-trace`'s own exporter never emits these malformed shapes and the crate is not yet published on crates.io (rejected: hardening only `viewer.js` while keeping `validate.rs` accepting them).
 
 ## Related
 
