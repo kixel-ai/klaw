@@ -334,7 +334,7 @@ globalThis.KlawTrace = (() => {
 			}
 			return path;
 		};
-		const path = main ? trace.graph.path : witnessPath();
+		const path = main ? trace.graph.path : steps.length ? witnessPath() : [];
 		const entry = trace.path.cycle_entry_step;
 		const levels = [];
 		nodes.forEach((node, i) => {
@@ -359,13 +359,14 @@ globalThis.KlawTrace = (() => {
 		const height = 52 + Math.max(0, levels.length - 1) * rise;
 
 		/// The curve of an edge, and where its label goes.
-		function route(from, to, rank, count) {
-			const fan = (rank - (count - 1) / 2) * 18;
+		function route(from, to, rank, count, hasReverse) {
+			const offset = (rank - (count - 1) / 2) * 18;
+			const fan = hasReverse && y[to] > y[from] ? rank * 18 : offset;
 			if (from === to) {
-				const size = 26 + Math.abs(fan);
+				const size = 26 + fan;
 				const lift = 16 + Math.abs(fan) * 0.7;
 				return [
-					`M${x[from] + 8 + fan} ${y[from] - 9}c${size} -${lift} ${size} ${lift + 18} ${2 + fan} 19`,
+					`M${x[from] + 8} ${y[from] - 9}c${size} -${lift} ${size} ${lift + 18} 2 19`,
 					x[from] + 30 + fan,
 					y[from] + 4 + fan,
 					"kt-start",
@@ -387,7 +388,8 @@ globalThis.KlawTrace = (() => {
 			const [nx, ny] = [(ey - ay) * 0.6, (ax - ex) * 0.6];
 			const head = `M${ax + nx} ${ay + ny}L${ex} ${ey}L${ax - nx} ${ay - ny}`;
 			const [lx, ly] = [(sx + 2 * cx + ex) / 4, (sy + 2 * cy + ey) / 4];
-			return [`M${sx} ${sy}Q${cx} ${cy} ${ex} ${ey}${head}`, lx, ly + 4, ""];
+			const labelOffset = (rank - (count - 1) / 2) * 14;
+			return [`M${sx} ${sy}Q${cx} ${cy} ${ex} ${ey}${head}`, lx, ly + 4 + labelOffset, ""];
 		}
 
 		const bundles = new Map();
@@ -397,6 +399,7 @@ globalThis.KlawTrace = (() => {
 			bundle.push(i);
 			bundles.set(key, bundle);
 		});
+		const reverse = new Set(edges.map((edge) => `${edge.to},${edge.from}`));
 		const onPath = new Map(); // The path's edges, each with the steps taking it.
 		for (let i = 1; i < steps.length; i++) {
 			const key = JSON.stringify([path[i - 1], path[i], steps[i].event]);
@@ -406,7 +409,13 @@ globalThis.KlawTrace = (() => {
 			const taken = onPath.get(JSON.stringify([edge.from, edge.to, edge.event]));
 			const kind = !taken ? "" : taken.some((i) => i > (entry ?? Infinity)) ? " kt-in-cycle" : " kt-on-path";
 			const bundle = bundles.get(`${edge.from},${edge.to}`);
-			const [d, lx, ly, names] = route(edge.from, edge.to, bundle.indexOf(i), bundle.length);
+			const [d, lx, ly, names] = route(
+				edge.from,
+				edge.to,
+				bundle.indexOf(i),
+				bundle.length,
+				reverse.has(`${edge.from},${edge.to}`),
+			);
 			return svg(
 				"g",
 				{ class: `kt-edge${kind}` },
