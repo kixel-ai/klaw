@@ -130,7 +130,9 @@ fn a_refusal_after_acting_panics() {
 		for (name, run) in runs {
 			let payload = catch_unwind(AssertUnwindSafe(run)).expect_err("accepted an impure refusal");
 			let message = payload.downcast_ref::<String>().expect("a string payload");
-			let expected = format!("klaw: `step` panicked on false after events []: `step` refused false but {acted}");
+			let expected = format!(
+				"klaw: `step` panicked on false after events []: `step` refused false but {acted}; refuse with Err(Disabled) before touching cx, or try on a clone and call cx.replace(next)"
+			);
 			assert_eq!(*message, expected, "{name}");
 		}
 	}

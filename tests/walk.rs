@@ -436,12 +436,135 @@ fn a_failed_batch_keeps_the_steps_that_passed() {
 }
 
 #[test]
+fn walk_error_accessors_and_borrowed_trace_are_ergonomic() {
+	let graph = Graph {
+		edges: vec![Edge {
+			from: 0,
+			to: 1,
+			everywhere: false,
+			step: false,
+			transition: false,
+		}],
+		invariant: 0,
+		quiet: 0,
+	};
+	let mut walk = walk_of(&graph);
+	assert_eq!(walk.as_trace().events, []);
+
+	let refused = walk.step(9).unwrap_err();
+	assert_eq!(refused, refused.clone());
+	assert!(refused.refusal().is_some());
+	assert!(refused.not_quiet().is_none());
+	assert!(refused.violation().is_none());
+	assert!(refused.into_violation().is_none());
+
+	let not_quiet = walk.check_quiet().unwrap_err();
+	assert_eq!(not_quiet.not_quiet().unwrap().taken, 0);
+	assert!(not_quiet.refusal().is_none());
+
+	let broken_graph = Graph {
+		invariant: 1 << 1,
+		..graph
+	};
+	let mut broken = walk_of(&broken_graph);
+	let violation = broken.step(0).unwrap_err();
+	assert_eq!(violation, violation.clone());
+	assert_eq!(violation.into_violation().unwrap().rule, "invariant");
+
+	assert_eq!(walk.step(0).unwrap().node, 1);
+	assert_eq!(walk.as_trace().events, [0]);
+	assert_eq!(walk.as_trace(), &walk.trace());
+}
+
+#[test]
 fn a_refusal_after_acting_panics() {
 	let ask: [fn(&mut Walk<Count>); 2] = [|walk| drop(walk.step(1)), |walk| drop(walk.check_quiet())];
 	for ask in ask {
 		let mut walk = walk(Count { n: 2, impure: true });
 		let payload = catch_unwind(AssertUnwindSafe(|| ask(&mut walk))).expect_err("accepted an impure refusal");
 		let message = payload.downcast_ref::<String>().expect("a string payload");
-		assert_eq!(message, "`step` refused 1 but changed the machine");
+		assert_eq!(
+			message,
+			"klaw: `step` panicked on 1 after events []: `step` refused 1 but changed the machine; refuse with Err(Disabled) before touching cx, or try on a clone and call cx.replace(next)"
+		);
 	}
+}
+
+/// Counts by one or two, panicking in one callback where it meets 3.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Fragile {
+	n: u8,
+	/// The callback to panic in.
+	bad: &'static str,
+}
+
+impl Fragile {
+	fn meets(&self, callback: &str, n: u8) {
+		assert!(self.bad != callback || n != 3, "{callback} boom");
+	}
+}
+
+impl Machine for Fragile {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		self.meets("events", self.n);
+		if self.n < 3 {
+			out.extend([1, 2]);
+		}
+	}
+
+	fn step(&self, by: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		self.meets("step", self.n + by);
+		cx.mutate().n += by;
+		Ok(())
+	}
+
+	fn transition(&self, _: &u8, next: &Self) -> Result<(), &'static str> {
+		self.meets("transition", next.n);
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		self.meets("invariant", self.n);
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		self.meets("quiet", self.n);
+		Ok(())
+	}
+}
+
+/// A panic names the callback, the event, and the events before it, as a check does.
+#[test]
+fn a_panic_names_where_the_walk_was() {
+	fn message(ask: impl FnOnce()) -> String {
+		let payload = catch_unwind(AssertUnwindSafe(ask)).expect_err("nothing panicked");
+		*payload.downcast::<String>().expect("a string payload")
+	}
+	let to_three = |bad| message(|| drop(walk(Fragile { n: 0, bad }).run([1, 2])));
+	let at_three = |bad| {
+		let mut walk = walk(Fragile { n: 0, bad });
+		walk.run([1, 2]).unwrap();
+		walk
+	};
+	for (bad, context) in [
+		("step", "`step` panicked on 2 after events [1]"),
+		("transition", "`transition` panicked on 2 after events [1]"),
+		("invariant", "`invariant` panicked after events [1, 2]"),
+	] {
+		assert_eq!(to_three(bad), format!("klaw: {context}: {bad} boom"));
+	}
+	let expected = "klaw: `events` panicked after events [1, 2]: events boom";
+	assert_eq!(message(|| drop(at_three("events").step(1))), expected);
+	assert_eq!(message(|| drop(at_three("events").check_quiet())), expected);
+	assert_eq!(
+		message(|| drop(at_three("quiet").check_quiet())),
+		"klaw: `quiet` panicked after events [1, 2]: quiet boom"
+	);
+	assert_eq!(
+		message(|| drop(walk(Fragile { n: 3, bad: "invariant" }).run([]))),
+		"klaw: `invariant` panicked after events []: invariant boom"
+	);
 }

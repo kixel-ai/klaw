@@ -53,8 +53,3 @@ Why existing `Checker::audit()` and `Checker::audit_limit(n)` do not solve this 
 ### Settled decisions
 
 - Decided 2026-12-26 (afk, `/quest-afk`): ✅ Name the method `Checker::audit_merges(self)` and restrict it to reduced checkers (`Symmetry` and `Quotient`) — makes the contract unmistakable ("audit every merge edge of the reduction") and prevents callers on an exact `Identity` checker from confusing it with `audit()` (rejected: `Checker::audit_quotient`; offering `audit_merges` on all `Checker`s).
-
-## Related
-
-- [Sharpen audit, Uncovered, Walk, and un-audited panic diagnostics](/quest/m1/audit-and-panic-diagnostics.md) - shared `Behavior` disagreement formatting and panic-context conventions in `src/audit.rs`
-- [Complete klaw-trace Source impls and add quotient graph export](/quest/m2/trace-export-sources-and-quotient-graph.md) - exports the reduced state graph for `.quotient()` and `.canonical()` models

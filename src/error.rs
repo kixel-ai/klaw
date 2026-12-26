@@ -188,6 +188,49 @@ impl<P> Error<P> {
 		}
 	}
 
+	/// The exceeded bound, or `None` if a rule was broken or goals were missed.
+	pub fn exceeded(&self) -> Option<&Exceeded<P>> {
+		match self {
+			Self::Exceeded(exceeded) => Some(exceeded),
+			Self::Violation(_) | Self::Uncovered(_) => None,
+		}
+	}
+
+	/// Consume the error into its exceeded bound, or `None` if a rule was broken or goals were
+	/// missed.
+	pub fn into_exceeded(self) -> Option<Exceeded<P>> {
+		match self {
+			Self::Exceeded(exceeded) => Some(*exceeded),
+			Self::Violation(_) | Self::Uncovered(_) => None,
+		}
+	}
+
+	/// The missed goals, or `None` if a rule was broken or the search exceeded a bound.
+	pub fn uncovered(&self) -> Option<&Uncovered> {
+		match self {
+			Self::Uncovered(uncovered) => Some(uncovered),
+			Self::Violation(_) | Self::Exceeded(_) => None,
+		}
+	}
+
+	/// Consume the error into its missed goals, or `None` if a rule was broken or the search
+	/// exceeded a bound.
+	pub fn into_uncovered(self) -> Option<Uncovered> {
+		match self {
+			Self::Uncovered(uncovered) => Some(*uncovered),
+			Self::Violation(_) | Self::Exceeded(_) => None,
+		}
+	}
+
+	/// The counts from the search, or `None` for a violation without search counts.
+	pub fn stats(&self) -> Option<Stats> {
+		match self {
+			Self::Violation(violation) => violation.stats,
+			Self::Exceeded(exceeded) => Some(exceeded.stats),
+			Self::Uncovered(uncovered) => Some(uncovered.stats),
+		}
+	}
+
 	/// The broken rule's or [property's](Property) name, or `None` if the search exceeded a
 	/// bound or missed goals.
 	pub fn rule(&self) -> Option<&'static str> {

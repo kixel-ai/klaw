@@ -11,7 +11,7 @@ use crate::hash::Engine;
 use crate::matching::{Canonical, Exact, Matching, Numbered, Visited, Wide};
 use crate::parallel::record::Ledger;
 use crate::progress::Hook;
-use crate::search::{Bounds, Find, Record, Run, Search};
+use crate::search::{At, Bounds, Find, Record, Run, Search};
 use crate::{Machine, Parallel};
 
 /// Matching by keys, `Q`s, each naming one state of the graph.
@@ -134,7 +134,7 @@ impl<Q: Hash> Recall<Q> for Wide {
 			mode: Find,
 		};
 		let done = run.search(
-			Some(|_: &Offer<'_, M>, _, _| false),
+			Some(|_: &Offer<'_, M>, _, _, _: Option<&At>| false),
 			&mut again,
 			&mut (),
 			&mut Hook::default(),
@@ -219,9 +219,9 @@ impl<M: Machine, Q: Hash> Record<M, Q, Wide> for Again<Q> {
 		self.seen.contains(key, probe).then_some(())
 	}
 
-	fn expand(&mut self, _: &M) {}
+	fn expand(&mut self, _: &M, _: &At) {}
 
-	fn step(&mut self, _: &M, _: &M::Event, _: &M, (): ()) {}
+	fn step(&mut self, _: &M, _: &M::Event, _: &M, (): (), _: &At) {}
 }
 
 /// As [`Recall`], for a search on several threads, which numbers states as it finds them.
@@ -352,7 +352,7 @@ impl<Q: Clone + Hash + Send> Share<Q> for Wide {
 		look(&[<Self as Matching<Q>>::probe(Engine::detect(), &init)]);
 		let (done, _) = run.record_in::<Self, _>(
 			workers,
-			&|_, _, _| false,
+			&|_, _, _, _| false,
 			|_| false,
 			&mut Vec::new(),
 			&Stamps,

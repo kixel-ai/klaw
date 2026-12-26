@@ -134,7 +134,7 @@ fn machine_contracts() {
 		(Fault::Events, "events"),
 		(Fault::Enabled, "step enabledness"),
 		(Fault::Next, "unequal states"),
-		(Fault::Output, "step outputs"),
+		(Fault::Output, "step output"),
 		(Fault::Rule, "step rule"),
 		(Fault::Transition, "transition"),
 		(Fault::Invariant, "invariant"),
@@ -158,7 +158,7 @@ fn machine_contracts() {
 	rejects("find", || {
 		let _ = checker(Model(0, Fault::None)).audit().find(|_| flip());
 	});
-	rejects("goal for", || {
+	rejects("goal \"find\" for 1 after []", || {
 		let _ = checker(Model(0, Fault::None)).audit().find_step(|_, _, _| flip());
 	});
 	rejects("unstable step", || {
@@ -1328,4 +1328,277 @@ fn refused_histories_break_no_rule() {
 		rejects(refused, || drop(run().find(|_, ()| false)));
 		rejects(refused, || drop(run().find_quiet(|_, ()| false)));
 	}
+}
+
+/// The whole of what `run` panics with.
+fn told(run: impl FnOnce()) -> String {
+	let error = catch_unwind(AssertUnwindSafe(run)).expect_err("audit accepted a broken model");
+	*error.downcast::<String>().expect("a string payload")
+}
+
+/// A key's disagreement names what differs, by the events to each state and to any key it steps to.
+#[test]
+fn a_disagreement_names_what_differs() {
+	let canonical = |fault| told(|| drop(checker(Model(0, fault)).canonical(group).audit().check()));
+	let leaves = "canonical key 2 disagrees after [1, 3] and [2, 4]";
+	assert_eq!(
+		canonical(Fault::AsymmetricRule),
+		format!("{leaves}: invariant: Ok(()) vs Err(\"bad\")")
+	);
+	assert_eq!(
+		canonical(Fault::AsymmetricQuiet),
+		format!("{leaves}: quiet: Ok(()) vs Err(\"quiet\")")
+	);
+	assert_eq!(
+		canonical(Fault::AsymmetricNext),
+		format!("{leaves}: quiet: no event is enabled vs 5 is enabled")
+	);
+	let forks = "canonical key 1 disagrees after [1] and [2]";
+	let into = "into key 2 (first reached after [1, 3])";
+	assert_eq!(
+		canonical(Fault::AsymmetricEdge),
+		format!(
+			"{forks}: steps like 3 {into}, breaking no rule: 1 after [1] vs none after [2]; \
+			 steps like 4 {into}, breaking \"edge\": none after [1] vs 1 after [2]"
+		)
+	);
+	let goals = || {
+		checker(Model(0, Fault::None))
+			.cover("any", |_| true)
+			.cover("one", |s| s.0 == 1)
+			.cover("two", |s| s.0 == 2)
+	};
+	let differ = "goal \"one\": true vs false, goal \"two\": false vs true";
+	assert_eq!(
+		told(|| drop(goals().canonical(group).audit().check())),
+		format!("{forks}: {differ}")
+	);
+	assert_eq!(
+		told(|| drop(goals().quotient(group).audit().check())),
+		format!("quotient key 1 disagrees after [1] and [2]: {differ}")
+	);
+
+	let uneven = |uneven| {
+		let key = |s: &Lopsided| if s.0 == 2 { 1 } else { s.0 };
+		told(|| drop(checker(Lopsided(0, uneven)).canonical(key).audit().check()))
+	};
+	let twins = "canonical key 1 disagrees after [0] and [1]";
+	assert_eq!(uneven(Uneven::Refusals), format!("{twins}: refused events: 0 vs 1"));
+	assert_eq!(
+		uneven(Uneven::Steps),
+		format!(
+			"{twins}: steps like 0 into key 2 (first reached after [0, 0]), breaking no rule: 2 after [0] vs 1 after [1]; \
+			 steps like 1 into key 3 (first reached after [0, 2]), breaking no rule: 1 after [0] vs 2 after [1]"
+		)
+	);
+}
+
+/// As [`a_disagreement_names_what_differs`], of what only a liveness search reads.
+#[test]
+fn a_disagreement_names_fairness_and_properties() {
+	let run = |split| {
+		checker(Twins(0, split))
+			.quotient(|t: &Twins| t.0 - u8::from(t.0 == 2))
+			.audit()
+	};
+	let live = |split, properties: &[Property<'_, Twins>]| told(|| drop(run(split).live(properties)));
+	let twins = "quotient key 1 disagrees after [0] and [1]";
+	let within = "steps like 0 into key 1 (first reached after [0]), breaking no rule";
+	let onward = "steps like 1 into key 2 (first reached after [0, 1]), breaking no rule";
+	let first = "some after [0] vs none after [1]";
+	let second = "none after [0] vs some after [1]";
+	let settles = [Property::settles("Settles", |t: &Twins| t.0 == 4)];
+	assert_eq!(
+		live(Split::Inner, &settles),
+		format!(
+			"{twins}: {within}, fairness [Weak(\"inner\")]: {first}; {within}, fairness [Weak(\"other\")]: {second}"
+		)
+	);
+	assert_eq!(
+		live(Split::Outer, &settles),
+		format!(
+			"{twins}: {onward}, fairness [Weak(\"outer\")]: {first}; {onward}, fairness [Weak(\"other\")]: {second}"
+		)
+	);
+	// The other key it leads to.
+	assert_eq!(
+		live(Split::Next, &settles),
+		format!(
+			"{twins}: {onward}, fairness [Weak(\"outer\")]: {first}; steps like 1 into key 3 (first reached after \
+			 [1, 1]), breaking no rule, fairness [Weak(\"outer\")]: {second}"
+		)
+	);
+	// Only one twin takes it, as no step into its own state counts.
+	assert_eq!(
+		live(Split::Stutter, &settles),
+		format!("{twins}: {within}, fairness [Weak(\"inner\")]: {first}")
+	);
+	let marks = [
+		Property::settles("Holds", |_| true),
+		Property::settles("P", |t: &Twins| t.0 != 2),
+	];
+	assert_eq!(
+		live(Split::None, &marks),
+		format!("{twins}: property \"P\": its state predicates disagree")
+	);
+	let judges = [
+		Property::settles("Holds", |_| true),
+		Property::steps_settle("P", |a: &Twins, b: &Twins| (a.0, b.0) != (2, 3)),
+	];
+	assert_eq!(
+		live(Split::None, &judges),
+		format!(
+			"{twins}: {onward}, fairness [Weak(\"outer\")], property \"P\" true: {first}; \
+			 {onward}, fairness [Weak(\"outer\")], property \"P\" false: {second}"
+		)
+	);
+	// A stutter is told apart by its goal alone.
+	assert_eq!(
+		told(|| drop(run(Split::Idle).cover_step("two", |_, e, _| *e == 2).live(&settles))),
+		format!(
+			"{twins}: steps like 2 into key 1 (first reached after [0]), breaking no rule, goal \"two\" true, \
+			 which no property reads: {second}"
+		)
+	);
+}
+
+/// Each answer that changes when asked again says so, and shows both.
+#[test]
+fn nondeterminism_shows_both_answers() {
+	for (fault, expected) in [
+		(
+			Fault::Events,
+			"`events` after [] is not deterministic: [0, 1, 2], then [0]",
+		),
+		(
+			Fault::Enabled,
+			"step enabledness for 1 after [] is not deterministic: accepted, then refused",
+		),
+		(
+			Fault::Next,
+			"step for 1 after [] is not deterministic: taken twice, it produced unequal states",
+		),
+		(
+			Fault::Output,
+			"step output for 1 after [] is not deterministic: [false], then [true]",
+		),
+		(
+			Fault::Rule,
+			"step rule for 1 after [] is not deterministic: Some(\"step\"), then None",
+		),
+		(
+			Fault::Transition,
+			"transition for 1 after [] is not deterministic: Ok(()), then Err(\"edge\")",
+		),
+		(
+			Fault::Invariant,
+			"invariant after [] is not deterministic: Ok(()), then Err(\"bad\")",
+		),
+		(
+			Fault::Quiet,
+			"quiet after [1, 3] is not deterministic: Ok(()), then Err(\"quiet\")",
+		),
+	] {
+		assert_eq!(told(|| drop(checker(Model(0, fault)).audit().check())), expected);
+	}
+	let run = || checker(Model(0, Fault::None)).audit();
+	assert_eq!(
+		told(|| drop(run().cover("calm", |_| false).cover("shaky", |_| flip()).check())),
+		"goal \"shaky\" after [] is not deterministic: false, then true"
+	);
+	assert_eq!(
+		told(|| drop(run().find_step(|_, _, _| flip()))),
+		"goal \"find\" for 1 after [] is not deterministic: false, then true"
+	);
+	assert_eq!(
+		told(|| drop(run().live(&[Property::settles("shaky", |_| flip())]))),
+		"property \"shaky\" after [] is not deterministic: its predicates answer differently when asked again"
+	);
+	assert_eq!(
+		told(|| drop(run().live(&[Property::steps_settle("shaky", |_, _| flip())]))),
+		"property \"shaky\" for 1 after [] is not deterministic: Some(false), then Some(true)"
+	);
+	assert_eq!(
+		told(|| drop(checker(Model(0, Fault::Fairness)).audit().live(&[never()]))),
+		"fairness for 1 after [] is not deterministic: [], then [Weak(())]"
+	);
+	// A key that reads a flag of its own.
+	let shaky = |s: &Model| (s.0, flip());
+	assert_eq!(
+		told(|| drop(checker(Model(0, Fault::None)).canonical(shaky).audit().check())),
+		"klaw: the canonical key panicked after events []: canonical is not deterministic: it returned unequal keys for \
+		 one state"
+	);
+}
+
+/// A goal that reads what a later one sets answers alike twice in a row, but not once every goal
+/// is asked again.
+#[test]
+fn goals_may_not_depend_on_each_other() {
+	let seen = Cell::new(false);
+	let run = checker(Model(0, Fault::None))
+		.cover("after", |_| seen.get())
+		.cover("mark", |s| {
+			seen.set(seen.get() || s.0 == 1);
+			s.0 == 1
+		});
+	assert_eq!(
+		told(|| drop(run.audit().check())),
+		"goal \"after\" after [1] is not deterministic: false, then true"
+	);
+}
+
+/// A collision says whether a state or its key hashes too little, and what to fix.
+#[test]
+fn a_collision_names_what_collides() {
+	let fix = "`Hash` must feed every field `Eq` compares";
+	let run = |fault| checker(Model(0, fault)).fingerprint().audit();
+	assert_eq!(
+		told(|| drop(run(Fault::Hash).check())),
+		format!("Hash collision for unequal states after [] and [1]: {fix}")
+	);
+	let keyed = |s: &Model| Model(group(s), Fault::Hash);
+	assert_eq!(
+		told(|| drop(run(Fault::None).canonical(keyed).check())),
+		format!("Hash collision for unequal canonical keys after [] and [1]: {fix}")
+	);
+	assert_eq!(
+		told(|| drop(run(Fault::None).quotient(keyed).check())),
+		format!("Hash collision for unequal quotient keys after [] and [1]: {fix}")
+	);
+}
+
+/// A reading that is not equal to itself, as a `NaN` is not.
+#[derive(Clone, Debug)]
+struct Reading;
+
+impl PartialEq for Reading {
+	fn eq(&self, _: &Self) -> bool {
+		false
+	}
+}
+
+impl Eq for Reading {}
+
+impl Hash for Reading {
+	fn hash<H: Hasher>(&self, _: &mut H) {}
+}
+
+impl Machine for Reading {
+	type Event = ();
+
+	fn events(&self, _: &mut Vec<()>) {}
+
+	fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		Err(Disabled)
+	}
+}
+
+#[test]
+fn a_state_must_equal_itself() {
+	assert_eq!(
+		told(|| drop(checker(Reading).audit().check())),
+		"klaw: `Hash` or `Eq` panicked after events []: a state is unequal to its clone: it must equal itself, and \
+		 `Clone` must keep all that `Eq` compares"
+	);
 }

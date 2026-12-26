@@ -500,8 +500,10 @@ fn coverage_uses_the_live_graph_after_checking_properties() {
 		panic!()
 	};
 	assert_eq!((e.reached[0].name, e.reached[0].depth), ("two", 2));
-	assert!(e.to_string().contains("never"));
-	assert!(e.to_string().contains("distinct: 3"));
+	assert_eq!(
+		e.to_string(),
+		"uncovered goals [\"never\"] after 3 distinct (depth 2, 0 quiet); reached: \"two\" (depth 2)"
+	);
 }
 
 #[test]

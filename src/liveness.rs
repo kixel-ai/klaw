@@ -52,11 +52,11 @@ use recover::Reverse;
 use store::Index;
 
 use crate::audit::Promises;
-use crate::coverage::{First, Offer, Reaches, Seen, require};
+use crate::coverage::{First, Offer, Reaches, Seen, ask, require};
 use crate::hash::Engine;
 use crate::matching::{LiveCanonical, matching};
 use crate::progress::Hook;
-use crate::search::{Check, End, Node, Record, Run, path, trace};
+use crate::search::{At, Check, End, Node, Record, Run, What, path, trace};
 use crate::step::Taken;
 use crate::{
 	Bound, Checker, Counterexample, Error, Exceeded, Machine, Parallel, Report, SearchPhase, Stats, Trace, Violation,
@@ -788,8 +788,8 @@ where
 	{
 		self.validate(true, &self.shared.0, Some(&mut Promises::new(properties)));
 		let seen = Seen::new(&self.shared);
-		let goal = |offer: &Offer<'_, M>, depth, index| {
-			seen.observe(offer, depth, Some(index));
+		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| {
+			seen.observe(offer, depth, Some(index), at);
 			false
 		};
 		let run = self.run(Check);
@@ -953,9 +953,9 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 		let goals = &self.goals.0;
 		// Each goal's first hit, and the events to it.
 		let mut hits: Vec<Option<(usize, End<M>)>> = goals.iter().map(|_| None).collect();
-		let observe = |offer: &Offer<'_, M>, depth, index| {
-			for ((_, holds), hit) in goals.iter().zip(&mut hits) {
-				if hit.is_none() && holds(offer) {
+		let observe = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| {
+			for (goal, hit) in goals.iter().zip(&mut hits) {
+				if hit.is_none() && ask(goal, offer, at) {
 					*hit = Some((depth, offer.end(index)));
 				}
 			}
@@ -976,7 +976,7 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
-	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
+	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 	mut progress: Hook<'_>,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
 	let Recorded {
@@ -1024,7 +1024,7 @@ struct Recorded<C, V> {
 fn record<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
-	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
+	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 	progress: &mut Hook<'_>,
 ) -> Result<Recorded<F::Class, Index<K::Key, K::Tag>>, Error<Trace<M>>> {
 	let mut recorder = Recorder::<M, F, C::Key, K>::new(properties);
@@ -1240,9 +1240,10 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 		K::number_of(&self.index, key, probe)
 	}
 
-	fn expand(&mut self, state: &M) {
+	fn expand(&mut self, state: &M, at: &At) {
 		self.graph.state();
 		for (property, marks) in self.properties.iter().zip(&mut self.graph.marks) {
+			at.what.set(What::Property(property.name));
 			marks.push(property.mark(state));
 		}
 	}
@@ -1260,7 +1261,8 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 		equal
 	}
 
-	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: u32) {
+	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: u32, at: &At) {
+		at.what.set(What::Fairness);
 		F::promise(state, event, next, &mut self.promised);
 		self.taken.clear();
 		// Borrowed rather than drained, and only the properties that judge steps visited, as a dev
@@ -1281,7 +1283,9 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 		canonical(&mut self.taken);
 		self.graph.edge(to, &self.taken);
 		for &i in &self.judges {
-			let holds = self.properties[i].holds(state, next).expect("a step predicate");
+			let property = &self.properties[i];
+			at.what.set(What::Property(property.name));
+			let holds = property.holds(state, next).expect("a step predicate");
 			self.graph.steps[i].push(u32::from(holds));
 		}
 	}

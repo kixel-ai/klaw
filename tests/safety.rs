@@ -726,9 +726,13 @@ fn error_accessors_distinguish_violations_from_other_failures() {
 	// Exceeded bound: not a violation, so accessors return `None` on both `check` and `live`.
 	let exceeded = checker(Relay::new(Bug::Invariant)).max_states(1).check().unwrap_err();
 	assert!(matches!(exceeded, Error::Exceeded(_)));
+	let exceeded_stats = exceeded.exceeded().unwrap().stats;
+	assert_eq!(exceeded.stats(), Some(exceeded_stats));
+	assert!(exceeded.uncovered().is_none());
 	assert_eq!(exceeded.rule(), None);
 	assert!(exceeded.violation().is_none());
-	assert!(exceeded.into_violation().is_none());
+	assert!(exceeded.clone().into_violation().is_none());
+	assert_eq!(exceeded.into_exceeded().unwrap().stats, exceeded_stats);
 
 	let live_exceeded = checker(Stuck(false))
 		.max_states(0)
@@ -742,7 +746,11 @@ fn error_accessors_distinguish_violations_from_other_failures() {
 	// Uncovered goals: not a violation, so accessors return `None`.
 	let uncovered = checker(Stuck(true)).cover("never", |_| false).check().unwrap_err();
 	assert!(matches!(uncovered, Error::Uncovered(_)));
+	let uncovered_stats = uncovered.uncovered().unwrap().stats;
+	assert_eq!(uncovered.stats(), Some(uncovered_stats));
+	assert!(uncovered.exceeded().is_none());
 	assert_eq!(uncovered.rule(), None);
 	assert!(uncovered.violation().is_none());
-	assert!(uncovered.into_violation().is_none());
+	assert!(uncovered.clone().into_violation().is_none());
+	assert_eq!(uncovered.into_uncovered().unwrap().stats, uncovered_stats);
 }

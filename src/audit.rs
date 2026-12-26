@@ -9,11 +9,26 @@ use crate::hash::Engine;
 use crate::liveness::Scope;
 use crate::matching::{Matching, Wide};
 use crate::panic::{MATCHING, blame, context};
+use crate::search::What;
 use crate::step::Taken;
 
 /// Run `f`, the model's `what`, naming the events to here, and `event` if stepping, if it panics.
-fn guard<T>(what: &str, here: impl FnOnce() -> String, event: Option<&dyn fmt::Debug>, f: impl FnOnce() -> T) -> T {
+fn guard<T>(
+	what: impl fmt::Display,
+	here: impl FnOnce() -> String,
+	event: Option<&dyn fmt::Debug>,
+	f: impl FnOnce() -> T,
+) -> T {
 	blame(f, || context(what, &format_args!("{}", here()), event))
+}
+
+/// Panic, naming `what` the model was asked twice, unless it answered alike.
+fn same<T: PartialEq + fmt::Debug>(first: &T, again: &T, what: impl FnOnce() -> String) {
+	assert!(
+		first == again,
+		"{} is not deterministic: {first:?}, then {again:?}",
+		what()
+	);
 }
 
 type Verdict = Result<(), &'static str>;
@@ -46,32 +61,190 @@ impl<T: Clone + Eq> Sample<T> {
 	}
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Behavior {
+/// What an audit compares of the states sharing a key.
+struct Behavior<E> {
 	invariant: Verdict,
+	/// Whether the state may stop, or `None` where an event is enabled or a broken invariant left
+	/// that unasked.
 	quiet: Option<Verdict>,
+	/// The first event enabled, which only an explanation reads.
+	enabled: Option<E>,
 	goals: Answers,
 	/// What each liveness property marks the state.
 	marks: Vec<u32>,
 	/// How many events the state refuses, which a symmetry keeps but a bisimulation need not, so
 	/// zero for a quotient.
 	refused: usize,
-	/// How many steps are alike, which a bisimulation need not keep either, so one for a quotient.
-	// Key indices let diagnostics name even keys without Debug.
-	successors: HashMap<(usize, Verdict, Answers, Option<Observed>), usize>,
+	/// How many steps are alike, which a bisimulation need not keep either, so one for a quotient,
+	/// and the first event taking one, which only an explanation reads.
+	successors: HashMap<Successor, (usize, E)>,
+}
+
+/// What an audit compares of a step.
+#[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Successor {
+	/// The number of the key it leads to, which an explanation can name without `Debug`.
+	key: usize,
+	verdict: Verdict,
+	/// None where the step breaks a rule or leads to a broken invariant, so that no goal is asked.
+	goals: Answers,
+	observed: Option<Observed>,
 }
 
 /// What a liveness search reads of a step into another state.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Observed {
-	/// The classes it takes, ascending, numbered as first seen, since `Debug` need not tell two apart.
-	classes: Vec<(usize, String)>,
+	/// The classes it takes, ascending, numbered as first seen, since `Debug` need not tell two
+	/// apart, each with whether it is strongly fair and its name.
+	classes: Vec<(usize, bool, String)>,
 	/// What each property's step predicate, if it has one, says of it.
 	holds: Vec<Option<bool>>,
 }
 
+/// A class's promise, as `Weak(..)` or `Strong(..)`.
+fn promise<C>(class: C, strong: bool) -> Fairness<C> {
+	if strong {
+		Fairness::Strong(class)
+	} else {
+		Fairness::Weak(class)
+	}
+}
+
+impl<E> PartialEq for Behavior<E> {
+	fn eq(&self, other: &Self) -> bool {
+		let count = |behavior: &Self, step| behavior.successors.get(step).map(|(count, _)| *count);
+		self.invariant == other.invariant
+			&& self.quiet == other.quiet
+			&& self.goals == other.goals
+			&& self.marks == other.marks
+			&& self.refused == other.refused
+			&& self.successors.len() == other.successors.len()
+			&& (self.successors.iter()).all(|(step, (alike, _))| count(other, step) == Some(*alike))
+	}
+}
+
+/// How to name what two [`Behavior`]s compare.
+struct Names<'n> {
+	/// The events to each state compared.
+	at: [&'n str; 2],
+	/// Each property's.
+	properties: Vec<&'static str>,
+	/// Whether to say how many steps are alike, or only whether any is.
+	counts: bool,
+	/// Whether goals are asked, of each step sound enough.
+	asks: bool,
+	/// The events first leading to the key of a number.
+	key: &'n dyn Fn(usize) -> String,
+}
+
+impl Names<'_> {
+	/// The first way that two unequal behaviors differ: what the states themselves answer, before
+	/// what their steps do.
+	fn explain<E: fmt::Debug>(&self, first: &Behavior<E>, second: &Behavior<E>) -> String {
+		let both = [first, second];
+		if first.invariant != second.invariant {
+			return format!("invariant: {:?} vs {:?}", first.invariant, second.invariant);
+		}
+		if first.quiet != second.quiet {
+			if let (Some(first), Some(second)) = (&first.quiet, &second.quiet) {
+				return format!("quiet: {first:?} vs {second:?}");
+			}
+			let [first, second] = both.map(|behavior| match &behavior.enabled {
+				Some(event) => format!("{event:?} is enabled"),
+				None => "no event is enabled".to_owned(),
+			});
+			return format!("quiet: {first} vs {second}");
+		}
+		if first.goals != second.goals {
+			return differing(first.goals.iter().zip(&second.goals), |((name, a), (_, b))| {
+				(a != b).then(|| format!("goal {name:?}: {a} vs {b}"))
+			});
+		}
+		if first.marks != second.marks {
+			let marks = self.properties.iter().zip(first.marks.iter().zip(&second.marks));
+			return differing(marks, |(name, (a, b))| {
+				(a != b).then(|| format!("property {name:?}: its state predicates disagree"))
+			});
+		}
+		if first.refused != second.refused {
+			return format!("refused events: {} vs {}", first.refused, second.refused);
+		}
+		// The least step that each state takes more often than the other.
+		let more = [(first, second), (second, first)].map(|(behavior, other)| {
+			let alike = |step| other.successors.get(step).map_or(0, |(count, _)| *count);
+			(behavior.successors.iter())
+				.filter(|(step, (count, _))| *count > alike(step))
+				.min_by_key(|(step, _)| *step)
+		});
+		let told = |numbered| more.map(|step| step.map(|(step, _)| self.step(step, numbered)));
+		let details = match told(false) {
+			// Classes that `Debug` alike.
+			[Some(a), Some(b)] if a == b => told(true),
+			details => details,
+		};
+		let steps = more.into_iter().flatten().zip(details.into_iter().flatten());
+		let steps = steps.map(|((step, (_, event)), details)| {
+			let [a, b] = both.map(|behavior| match behavior.successors.get(step) {
+				Some((count, _)) if self.counts => count.to_string(),
+				Some(_) => "some".to_owned(),
+				None => "none".to_owned(),
+			});
+			let [here, there] = self.at;
+			format!("steps like {event:?} {details}: {a} after {here} vs {b} after {there}")
+		});
+		steps.collect::<Vec<_>>().join("; ")
+	}
+
+	/// All that an audit compares of `step`, its classes numbered if `numbered`.
+	fn step(&self, step: &Successor, numbered: bool) -> String {
+		let Successor {
+			key,
+			verdict,
+			goals,
+			observed,
+		} = step;
+		let mut out = format!("into key {key} (first reached after {})", (self.key)(*key));
+		match verdict {
+			Ok(()) => out += ", breaking no rule",
+			Err(rule) => out += &format!(", breaking {rule:?}"),
+		}
+		if self.asks && goals.is_empty() {
+			out += ", too broken to ask a goal";
+		}
+		for (name, holds) in goals {
+			out += &format!(", goal {name:?} {holds}");
+		}
+		match observed {
+			Some(Observed { classes, holds }) => {
+				let classes = classes.iter().map(|(number, strong, name)| {
+					let strength = if *strong { "Strong" } else { "Weak" };
+					let number = if numbered { format!(" #{number}") } else { String::new() };
+					format!("{strength}({name}){number}")
+				});
+				out += &format!(", fairness [{}]", classes.collect::<Vec<_>>().join(", "));
+				for (name, holds) in self.properties.iter().zip(holds) {
+					if let Some(holds) = holds {
+						out += &format!(", property {name:?} {holds}");
+					}
+				}
+			}
+			None if !self.properties.is_empty() => out += ", which no property reads",
+			None => {}
+		}
+		out
+	}
+}
+
+/// What `explain` says of each of `items` that differ.
+fn differing<T>(items: impl Iterator<Item = T>, explain: impl Fn(T) -> Option<String>) -> String {
+	items.filter_map(explain).collect::<Vec<_>>().join(", ")
+}
+
 /// What [`Checker::live`] or [`Checker::properties`] asks of a model beyond what every search does.
 pub(crate) trait Temporal<M: Machine> {
+	/// Each property's name, in the order it is marked and judged.
+	fn names(&self) -> Vec<&'static str>;
+
 	/// Audit `state`, which keeps the invariant, reached by the events `here` names, returning
 	/// what each property marks it.
 	fn state(&self, state: &M, here: &dyn Fn() -> String) -> Vec<u32>;
@@ -106,12 +279,21 @@ impl<'p, M: Machine, F: Scope<M>> Promises<'p, M, F> {
 }
 
 impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
+	fn names(&self) -> Vec<&'static str> {
+		self.properties.iter().map(|property| property.name).collect()
+	}
+
 	fn state(&self, state: &M, here: &dyn Fn() -> String) -> Vec<u32> {
 		let mark = |property: &Property<'_, M, F>| {
-			let what = format!("property {:?}", property.name);
-			let mark = || guard(&what, here, None, || property.mark(state));
-			let first = mark();
-			assert_eq!(first, mark(), "{what} after {}", here());
+			let what = What::Property(property.name);
+			let mark = || guard(what, here, None, || property.mark(state));
+			let (first, again) = (mark(), mark());
+			// What it marks is klaw's own encoding of what its predicates say.
+			assert!(
+				first == again,
+				"{what} after {} is not deterministic: its predicates answer differently when asked again",
+				here()
+			);
 			first
 		};
 		self.properties.iter().map(mark).collect()
@@ -136,14 +318,16 @@ impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
 			});
 			out.into_iter().filter_map(Fairness::promise).collect()
 		};
-		let first = fairness();
+		let (first, again) = (fairness(), fairness());
 		// Neither their order nor a repeat says anything more.
-		assert_eq!(
-			HashSet::<_>::from_iter(first.clone()),
-			HashSet::from_iter(fairness()),
-			"fairness for {event:?} after {}",
-			here()
-		);
+		if HashSet::<_>::from_iter(&first) != HashSet::from_iter(&again) {
+			let [first, again] = [first, again]
+				.map(|promises| Vec::from_iter(promises.into_iter().map(|(class, strong)| promise(class, strong))));
+			panic!(
+				"fairness for {event:?} after {} is not deterministic: {first:?}, then {again:?}",
+				here()
+			);
+		}
 		let number = |(class, strong)| {
 			let name = format!("{class:?}");
 			let number = self.classes.len();
@@ -153,16 +337,16 @@ impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
 				"fairness promises class {name} both weak and strong fairness, by the steps to {at} and {}",
 				there()
 			);
-			(*number, name)
+			(*number, strong, name)
 		};
 		let mut classes: Vec<_> = first.into_iter().map(number).collect();
 		classes.sort_unstable();
 		classes.dedup();
 		let holds = |property: &Property<'_, M, F>| {
-			let what = format!("property {:?}", property.name);
-			let holds = || guard(&what, here, Some(event), || property.holds(state, next));
+			let what = What::Property(property.name);
+			let holds = || guard(what, here, Some(event), || property.holds(state, next));
 			let first = holds();
-			assert_eq!(first, holds(), "{what} for {event:?} after {}", here());
+			same(&first, &holds(), || format!("{what} for {event:?} after {}", here()));
 			first
 		};
 		let holds = self.properties.iter().map(holds).collect();
@@ -183,8 +367,20 @@ fn path<E: fmt::Debug>(links: &[(usize, E)], mut index: usize, last: Option<&E>)
 	format!("{events:?}")
 }
 
-fn debug_items<T: fmt::Debug>(items: &[T]) -> Vec<String> {
-	items.iter().map(|item| format!("{item:?}")).collect()
+/// What the model listed, each item formatted by `Debug`, since it need not be `Eq`.
+#[derive(PartialEq, Eq)]
+struct Items(Vec<String>);
+
+impl Items {
+	fn new<T: fmt::Debug>(items: &[T]) -> Self {
+		Self(items.iter().map(|item| format!("{item:?}")).collect())
+	}
+}
+
+impl fmt::Debug for Items {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "[{}]", self.0.join(", "))
+	}
 }
 
 /// Take a step twice, returning the state it reaches, that state's hash, and the rule it breaks,
@@ -204,13 +400,15 @@ fn step<M: Machine>(
 		broken.map(|broken| (spare.unwrap_or_else(|| state.clone()), broken, outputs))
 	};
 	let (first, second) = (step(), step());
-	assert_eq!(
-		first.is_ok(),
-		second.is_ok(),
-		"step enabledness for {event:?} after {}",
-		here()
+	let told = |step: &Result<_, _>| if step.is_ok() { "accepted" } else { "refused" };
+	assert!(
+		first.is_ok() == second.is_ok(),
+		"step enabledness for {event:?} after {} is not deterministic: {}, then {}",
+		here(),
+		told(&first),
+		told(&second)
 	);
-	let (Ok((next, broken, out)), Ok((other, again, outputs))) = (first, second) else {
+	let (Ok((next, broken, outputs)), Ok((other, again, others))) = (first, second) else {
 		return None;
 	};
 	let (equal, hash, rehash) = guard(MATCHING, &here, Some(event), || {
@@ -218,16 +416,17 @@ fn step<M: Machine>(
 	});
 	assert!(
 		equal,
-		"step for {event:?} after {} produced unequal states {hash:?} and {rehash:?}",
-		here(),
+		"step for {event:?} after {} is not deterministic: taken twice, it produced unequal states",
+		here()
 	);
 	assert!(
 		hash == rehash,
 		"step for {event:?} after {} produced equal states of unequal `Hash`",
 		here()
 	);
-	assert_eq!(broken, again, "step rule for {event:?} after {}", here());
-	assert_eq!(out, outputs, "step outputs for {event:?} after {}", here());
+	let what = |what| format!("{what} for {event:?} after {}", here());
+	same(&broken, &again, || what("step rule"));
+	same(&Items(outputs), &Items(others), || what("step output"));
 	let check = |next: &M| {
 		let taken = Taken {
 			next: Some(next),
@@ -236,7 +435,7 @@ fn step<M: Machine>(
 		guard("`transition`", &here, Some(event), || taken.check(state, event))
 	};
 	let verdict = check(&next);
-	assert_eq!(verdict, check(&other), "transition for {event:?} after {}", here());
+	same(&verdict, &check(&other), || what("transition"));
 	Some((next, hash, verdict))
 }
 
@@ -258,8 +457,23 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 		if limit == Some(0) || self.bounds.states == Some(0) {
 			return;
 		}
-		let ask =
-			|offer: &Offer<'_, M>| -> Answers { goals.iter().map(|(name, holds)| (*name, holds(offer))).collect() };
+		// What each goal answers of `offer`, at the events `here` names and by `event` if a step.
+		let ask = |offer: &Offer<'_, M>, here: &dyn Fn() -> String, event: Option<&M::Event>| -> Answers {
+			let ask = |(name, holds): &(&'static str, Box<P>)| {
+				// Only a check names its goals.
+				let what = What::Goal(rules.then_some(*name));
+				(*name, guard(what, here, event.map(|event| event as _), || holds(offer)))
+			};
+			// Every goal is asked before any is again, as one may read what another sets.
+			let [first, again]: [Answers; 2] = std::array::from_fn(|_| goals.iter().map(ask).collect());
+			for ((name, first), (_, again)) in first.iter().zip(&again) {
+				same(first, again, || match event {
+					Some(event) => format!("goal {name:?} for {event:?} after {}", here()),
+					None => format!("goal {name:?} after {}", here()),
+				});
+			}
+			first
+		};
 		let engine = Engine::detect();
 		let kind = match (C::REDUCED, C::BISIMILAR) {
 			(true, true) => "quotient",
@@ -276,8 +490,20 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 			let first = self.canonical.key(state).into_owned();
 			let second = self.canonical.key(state);
 			let (hash, rehash) = (Wide::probe(engine, &first), Wide::probe(engine, &*second));
-			assert!(first == *second, "{kind} returned unequal keys {hash:?} and {rehash:?}");
-			assert!(hash == rehash, "{kind} returned equal keys of unequal `Hash`");
+			if C::REDUCED {
+				assert!(
+					first == *second,
+					"{kind} is not deterministic: it returned unequal keys for one state"
+				);
+				assert!(hash == rehash, "{kind} returned equal keys of unequal `Hash`");
+			} else {
+				// The key is the state itself, compared with its clone.
+				assert!(
+					first == *second,
+					"a state is unequal to its clone: it must equal itself, and `Clone` must keep all that `Eq` compares"
+				);
+				assert!(hash == rehash, "a state and its clone are equal but of unequal `Hash`");
+			}
 			(first, hash)
 		};
 		let root = || path::<M::Event>(&[], 0, None);
@@ -291,14 +517,16 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 		if self.fingerprint {
 			fingerprints.insert(initial_hash, (initial.clone(), 0));
 		}
-		// Each key's number, its hash, and the step that first led to it, whose own state the audit
-		// may never keep.
+		// Each key's number and hash.
 		let mut keys = HashMap::new();
+		// By a key's number, the step that first led to it, whose own state the audit may never keep.
+		let mut firsts = Vec::<(usize, Option<M::Event>)>::new();
 		if C::REDUCED {
 			sampled_keys.keep(&initial, initial_hash, root);
-			keys.insert(initial, (0, initial_hash, 0, None));
+			keys.insert(initial, (0, initial_hash));
+			firsts.push((0, None));
 		}
-		let mut representatives = HashMap::<usize, (usize, Behavior)>::new();
+		let mut representatives = HashMap::<usize, (usize, Behavior<M::Event>)>::new();
 		// Each state's hash, index, and key's number.
 		let mut seen = HashMap::from([(self.init.clone(), (init_hash, 0, 0))]);
 		let mut links = Vec::new();
@@ -307,16 +535,18 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 			let here = || path(&links, index, None);
 			let check = || guard("`invariant`", here, None, || state.invariant());
 			let invariant = check();
-			assert_eq!(invariant, check(), "invariant after {}", here());
+			same(&invariant, &check(), || format!("invariant after {}", here()));
 			let valid = !rules || invariant.is_ok();
 			let mut events = Vec::new();
 			let mut again = Vec::new();
 			if valid {
 				guard("`events`", here, None, || state.events(&mut events));
 				guard("`events`", here, None, || state.events(&mut again));
-				assert_eq!(debug_items(&events), debug_items(&again), "events after {}", here());
+				same(&Items::new(&events), &Items::new(&again), || {
+					format!("`events` after {}", here())
+				});
 			}
-			let mut terminal = true;
+			let mut enabled = None;
 			let mut refused = 0;
 			let mut successors = HashMap::new();
 			let state_hash = guard(MATCHING, here, None, || Wide::probe(engine, &state));
@@ -326,7 +556,7 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 					refused += usize::from(!C::BISIMILAR);
 					continue;
 				};
-				terminal = false;
+				enabled.get_or_insert_with(|| event.clone());
 				if rules && verdict.is_err() && !C::REDUCED {
 					continue;
 				}
@@ -335,15 +565,7 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				let sound = || verdict.is_ok() && guard("`invariant`", reached, None, || next.invariant()).is_ok();
 				let answers = if !goals.is_empty() && (!rules || sound()) {
 					let offer = Offer::step(&state, &event, &next);
-					let answers = || guard("a goal", || path(&links, index, None), Some(&event), || ask(&offer));
-					let first = answers();
-					assert_eq!(
-						first,
-						answers(),
-						"goal for {event:?} after {}",
-						path(&links, index, None)
-					);
-					first
+					ask(&offer, &|| path(&links, index, None), Some(&event))
 				} else {
 					Vec::new()
 				};
@@ -373,9 +595,14 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				{
 					assert!(
 						*prior == target,
-						"Hash collision {fingerprint:?} for unequal keys after {} and {} + {event:?}",
+						"Hash collision for unequal {} after {} and {}: `Hash` must feed every field `Eq` compares",
+						if C::REDUCED {
+							format!("{kind} keys")
+						} else {
+							"states".to_owned()
+						},
 						path(&links, *at, None),
-						path(&links, index, None)
+						reached()
 					);
 				}
 				// Even past the frontier, no state may equal one seen but for its hash.
@@ -396,13 +623,15 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 					let count = keys.len();
 					let (id, prior) = match keys.entry(target.clone()) {
 						Entry::Occupied(entry) => {
-							let (id, prior, at, by) = entry.get();
-							(*id, (*prior != target_hash).then(|| path(&links, *at, by.as_ref())))
+							let (id, prior) = *entry.get();
+							let (at, by) = &firsts[id];
+							(id, (prior != target_hash).then(|| path(&links, *at, by.as_ref())))
 						}
 						Entry::Vacant(entry) => {
 							let prior = sampled_keys.conflict(&target, target_hash).map(str::to_owned);
 							sampled_keys.keep(&target, target_hash, reached);
-							entry.insert((count, target_hash, index, Some(event.clone())));
+							entry.insert((count, target_hash));
+							firsts.push((index, Some(event.clone())));
 							(count, prior)
 						}
 					};
@@ -442,7 +671,13 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				// breaks and no goal holds of it, but not where another steps within the key.
 				let idle = stutter && verdict.is_ok() && !answers.iter().any(|(_, holds)| *holds);
 				if C::REDUCED && !(C::BISIMILAR && idle) {
-					let alike = successors.entry((id, verdict, answers, taken)).or_insert(0);
+					let successor = Successor {
+						key: id,
+						verdict,
+						goals: answers,
+						observed: taken,
+					};
+					let (alike, _) = successors.entry(successor).or_insert_with(|| (0, event.clone()));
 					*alike = if C::BISIMILAR { 1 } else { *alike + 1 };
 				}
 				if known.is_some() || !within {
@@ -462,24 +697,19 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				Some(live) if valid => live.state(&state, &here),
 				_ => Vec::new(),
 			};
+			let terminal = enabled.is_none();
 			let quiet = (valid && terminal).then(|| {
 				let quiet = || guard("`quiet`", here, None, || state.quiet());
 				let rule = quiet();
-				assert_eq!(rule, quiet(), "quiet after {}", here());
+				same(&rule, &quiet(), || format!("quiet after {}", here()));
 				rule
 			});
 			let answers = if valid {
-				let answers = || {
-					guard("a goal", here, None, || {
-						ask(&Offer::State {
-							state: &state,
-							quiet: terminal,
-						})
-					})
+				let offer = Offer::State {
+					state: &state,
+					quiet: terminal,
 				};
-				let first = answers();
-				assert_eq!(first, answers(), "goal after {}", here());
-				first
+				ask(&offer, &here, None)
 			} else {
 				Vec::new()
 			};
@@ -489,22 +719,38 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 			let behavior = Behavior {
 				invariant,
 				quiet,
+				enabled,
 				goals: answers,
 				marks,
 				refused,
 				successors,
 			};
 			if let Some((at, first)) = representatives.get(&group) {
-				assert_eq!(
-					first,
-					&behavior,
-					"{kind} key {group} disagrees after {} and {}",
-					path(&links, *at, None),
-					here()
-				);
+				if *first != behavior {
+					let at = [path(&links, *at, None), here()];
+					let names = Names {
+						at: [&at[0], &at[1]],
+						properties: live.as_ref().map_or_else(Vec::new, |live| live.names()),
+						counts: !C::BISIMILAR,
+						asks: !goals.is_empty(),
+						key: &|key| {
+							let (at, by) = &firsts[key];
+							path(&links, *at, by.as_ref())
+						},
+					};
+					panic!(
+						"{kind} key {group} disagrees after {} and {}: {}",
+						at[0],
+						at[1],
+						names.explain(first, &behavior)
+					);
+				}
 			} else {
 				representatives.insert(group, (index, behavior));
 			}
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

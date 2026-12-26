@@ -204,7 +204,7 @@ fn steps_a_state_once_past_a_deeper_failure_for_its_quietness() {
 		assert_eq!((violation.rule, nodes), (rule, vec![1, 3]));
 
 		let search = checker(init).run(Check).search(
-			Some(|_: &Offer<'_, _>, _, _| false),
+			Some(|_: &Offer<'_, _>, _, _, _: Option<&At>| false),
 			&mut Visited::<Net, Wide>::default(),
 			&mut (),
 			&mut Hook::default(),
@@ -265,7 +265,7 @@ fn direct<K: Matching<Net>>(init: &Net, bounds: Bounds) -> String {
 		mode: Check,
 	};
 	let done = run.search(
-		Some(|_: &Offer<'_, _>, _, _| false),
+		Some(|_: &Offer<'_, _>, _, _, _: Option<&At>| false),
 		&mut Visited::<Net, K>::default(),
 		&mut nodes,
 		&mut Hook::default(),

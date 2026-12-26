@@ -113,7 +113,10 @@ impl<'a, M: Machine> Taken<'a, M> {
 				_ if emitted => "emitted an output",
 				_ => return Err(disabled),
 			};
-			panic!("`step` refused {event:?} but {acted}");
+			panic!(
+				"`step` refused {event:?} but {acted}; refuse with Err(Disabled) before touching cx, or try on a \
+				 clone and call cx.replace(next)"
+			);
 		}
 		Ok(Self {
 			next: if dirty { spare.as_ref() } else { None },

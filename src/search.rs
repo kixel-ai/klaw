@@ -149,17 +149,18 @@ impl<M, C, D> Run<'_, M, C, D> {
 }
 
 impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
-	/// Search, giving `observe`, unless `None`, each state or step offered and the events to there.
+	/// Search, giving `observe`, unless `None`, each state or step offered, the events to there, and
+	/// where to note the goal it asks.
 	/// Only the first search is told to stop by `progress`: the second goes as far as that did,
 	/// so a callback reading a clock cannot part them.
 	pub(crate) fn check<K: Matching<C::Key>>(
 		self,
-		observe: Option<impl Fn(&Offer<'_, M>, usize)>,
+		observe: Option<impl Fn(&Offer<'_, M>, usize, Option<&At>)>,
 		progress: &mut Hook<'_>,
 	) -> Result<Stats, Error<Trace<M>>> {
 		let goal = observe.as_ref().map(|observe| {
-			move |offer: &Offer<'_, M>, depth, _| {
-				observe(offer, depth);
+			move |offer: &Offer<'_, M>, depth, _, at: Option<&At>| {
+				observe(offer, depth, at);
 				false
 			}
 		});
@@ -194,7 +195,7 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 		progress.tell(*stats, SearchPhase::Replay);
 		let mut nodes = Vec::new();
 		let replay = self.until(limit).search(
-			Some(|_: &Offer<'_, M>, _, _| false),
+			Some(|_: &Offer<'_, M>, _, _, _: Option<&At>| false),
 			&mut Visited::<C::Key, K>::default(),
 			&mut nodes,
 			&mut Hook::default(),
@@ -251,12 +252,12 @@ where
 {
 	/// Search keeping no way into any state, then, if that stops, again keeping them, to where
 	/// one thread reaches the verdict. `observe` is given each state or step offered, the events
-	/// to there, and in the second the index of the state it is in or leaves. `steps` says, before
-	/// each level, whether it must be given that level's steps, in the second search if `true`.
+	/// to there, in the second the index of the state it is in or leaves, and, once on one thread,
+	/// where to note the goal it asks. `steps` says, before each level, whether it must be given that level's steps, in the second search if `true`.
 	pub(crate) fn check_parallel<K>(
 		self,
 		workers: Parallel,
-		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>) + Sync,
+		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>, Option<&At>) + Sync,
 		steps: impl Fn(bool) -> bool,
 	) -> Result<Stats, Error<Trace<M>>>
 	where
@@ -264,13 +265,15 @@ where
 		K::Small: Send,
 		K::Shard: Send,
 	{
-		let stop = match self.pass::<K>(workers, &|offer, depth| observe(offer, depth, None), || steps(false)) {
+		let stop = match self.pass::<K>(workers, &|offer, depth| observe(offer, depth, None, None), || {
+			steps(false)
+		}) {
 			Pass::Done(stats) => return Ok(stats),
 			Pass::Stopped(stop) => stop,
 		};
 		// Observe again, as one thread may reach an observer's panic before the verdict.
-		let goal = |offer: &Offer<'_, M>, depth, index| {
-			observe(offer, depth, Some(index));
+		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| {
+			observe(offer, depth, Some(index), at);
 			false
 		};
 		let mut nodes = Vec::new();
@@ -398,7 +401,7 @@ impl Tree for Vec<Node> {
 				offered.swap_remove(position as usize)
 			});
 			let event = event.as_ref().map(|event| event as &dyn fmt::Debug);
-			panic::context(at.what.get().name(), &events, event)
+			panic::context(at.what.get(), &events, event)
 		}));
 		match replayed {
 			Ok(context) => panic::repanic(payload, context),
@@ -420,8 +423,9 @@ pub(crate) trait Record<M: Machine, Q, K: Matching<Q>> {
 	/// The state keyed `key`, whose probe is `probe`, if visited, marking nothing.
 	fn seen(&self, key: &Q, probe: K::Probe) -> Option<Self::Id>;
 
-	/// The next state in index order is about to be expanded.
-	fn expand(&mut self, state: &M);
+	/// The next state in index order is about to be expanded, noting in `at` each property asked
+	/// of it.
+	fn expand(&mut self, state: &M, at: &At);
 
 	/// Whether a step of the state being expanded, `state`, into the visited `next`, known by
 	/// `to`, leads back to an equal state, so that it goes unrecorded; as does every step where
@@ -431,8 +435,9 @@ pub(crate) trait Record<M: Machine, Q, K: Matching<Q>> {
 	}
 
 	/// A step of the state being expanded, `state`, by `event` into the visited `next`, known
-	/// by `to`, that is no [stutter](Record::stutters).
-	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: Self::Id);
+	/// by `to`, that is no [stutter](Record::stutters), noting in `at` whether fairness or which
+	/// property is asked of it.
+	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: Self::Id, at: &At);
 }
 
 impl<M: Machine, Q, K: Matching<Q>> Record<M, Q, K> for Visited<Q, K> {
@@ -446,9 +451,9 @@ impl<M: Machine, Q, K: Matching<Q>> Record<M, Q, K> for Visited<Q, K> {
 		self.contains(key, probe).then_some(())
 	}
 
-	fn expand(&mut self, _: &M) {}
+	fn expand(&mut self, _: &M, _: &At) {}
 
-	fn step(&mut self, _: &M, _: &M::Event, _: &M, (): ()) {}
+	fn step(&mut self, _: &M, _: &M::Event, _: &M, (): (), _: &At) {}
 }
 
 /// What a search is evaluating: `what` of state `index`, or of its step by its `event`th event.
@@ -474,12 +479,14 @@ pub(crate) enum What {
 	Matching,
 	Canonical,
 	Quotient,
-	Property,
+	/// The property of this name.
+	Property(&'static str),
 	Events,
 	Step,
 	Transition,
 	Fairness,
-	Goal,
+	/// The goal of this name, or else the one a `find*` seeks.
+	Goal(Option<&'static str>),
 	Quiet,
 	Progress,
 }
@@ -493,35 +500,38 @@ impl What {
 			(false, _) => Self::Matching,
 		}
 	}
+}
 
-	pub(crate) fn name(self) -> &'static str {
-		match self {
+impl fmt::Display for What {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
 			Self::Invariant => "`invariant`",
 			Self::Matching => panic::MATCHING,
 			Self::Canonical => "the canonical key",
 			Self::Quotient => "the quotient key",
-			Self::Property => "a property",
+			Self::Property(name) => return write!(f, "property {name:?}"),
 			Self::Events => "`events`",
 			Self::Step => "`step`",
 			Self::Transition => "`transition`",
-			Self::Fairness => "`fairness` or a property",
-			Self::Goal => "a goal",
+			Self::Fairness => "`fairness`",
+			Self::Goal(Some(name)) => return write!(f, "goal {name:?}"),
+			Self::Goal(None) => "a goal",
 			Self::Quiet => "`quiet`",
 			Self::Progress => "`on_progress`",
-		}
+		})
 	}
 }
 
 impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	/// Visit every reachable state until the [`Mode`] stops the search, matching states by
 	/// their canonical keys, and keeping each state's way in in `tree`. `goal` is given each state
-	/// or step offered, the events to there, and the index of the state it is in or leaves; `None`
-	/// spares offering any. `progress` is told how far it is, and may stop it.
+	/// or step offered, the events to there, the index of the state it is in or leaves, and where to
+	/// note the named goal it asks; `None` spares offering any. `progress` is told how far it is, and may stop it.
 	///
 	/// If the model panics, panic again naming the events to where it did, if `tree` keeps them.
 	pub(crate) fn search<K: Matching<C::Key>>(
 		self,
-		goal: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
+		goal: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 		record: &mut impl Record<M, C::Key, K>,
 		tree: &mut impl Tree,
 		progress: &mut Hook<'_>,
@@ -588,7 +598,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	pub(crate) fn explore<K: Matching<C::Key>>(
 		self,
 		level: Level<M>,
-		mut goal: Option<impl FnMut(&Offer<'_, M>, usize, u32) -> bool>,
+		mut goal: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 		record: &mut impl Record<M, C::Key, K>,
 		tree: &mut impl Tree,
 		at: &At,
@@ -605,8 +615,8 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		let observed = goal.is_some() && mode.found().is_none();
 		let mut ask = |offer: &Offer<'_, M>, depth, index| match &mut goal {
 			Some(goal) => {
-				mark(What::Goal);
-				goal(offer, depth, index)
+				mark(What::Goal(None));
+				goal(offer, depth, index, Some(at))
 			}
 			None => false,
 		};
@@ -675,8 +685,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				due = progress.due(expanded, POLL);
 			}
 			expanded += 1;
-			mark(What::Property);
-			record.expand(&state);
+			record.expand(&state, at);
 			mark(What::Events);
 			events.clear();
 			state.events(&mut events);
@@ -738,8 +747,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					Err(to) => {
 						mark(What::Matching);
 						if !record.stutters(&state, next, &to) {
-							mark(What::Fairness);
-							record.step(&state, &event, next, to);
+							record.step(&state, &event, next, to, at);
 						}
 						if observed {
 							ask(&Offer::step(&state, &event, next), stats.depth + 1, index);
@@ -777,8 +785,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				at.state(index, step);
 				mark(What::Matching);
 				if !record.stutters(&state, &next, &to) {
-					mark(What::Fairness);
-					record.step(&state, &event, &next, to);
+					record.step(&state, &event, &next, to, at);
 				}
 				if observed {
 					ask(&Offer::step(&state, &event, &next), stats.depth + 1, index);

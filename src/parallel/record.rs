@@ -45,7 +45,7 @@ use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Mint, Note, SHARDS, Visited, part};
 use crate::progress::Hook;
-use crate::search::{End, Level, Mode, Node, Record, ReplayLimit, Run, Search};
+use crate::search::{At, End, Level, Mode, Node, Record, ReplayLimit, Run, Search};
 use crate::step::Taken;
 use crate::{Machine, Parallel, Stats, ViolationKind};
 
@@ -103,13 +103,13 @@ pub(crate) trait Scribe<M: Machine, N> {
 /// it panics where the ledger does.
 pub(crate) trait Watch<M: Machine> {
 	/// As [`Record::expand`].
-	fn expand(&mut self, state: &M);
+	fn expand(&mut self, state: &M, at: &At);
 
 	/// As [`Record::stutters`].
 	fn stutters(&self, state: &M, next: &M) -> bool;
 
 	/// As [`Record::step`].
-	fn step(&mut self, state: &M, event: &M::Event, next: &M);
+	fn step(&mut self, state: &M, event: &M::Event, next: &M, at: &At);
 }
 
 /// Nothing.
@@ -146,13 +146,13 @@ impl<M: Machine, N> Scribe<M, N> for () {
 }
 
 impl<M: Machine> Watch<M> for () {
-	fn expand(&mut self, _: &M) {}
+	fn expand(&mut self, _: &M, _: &At) {}
 
 	fn stutters(&self, _: &M, _: &M) -> bool {
 		true
 	}
 
-	fn step(&mut self, _: &M, _: &M::Event, _: &M) {}
+	fn step(&mut self, _: &M, _: &M::Event, _: &M, _: &At) {}
 }
 
 /// What a search that visited every state kept.
@@ -203,7 +203,7 @@ where
 	pub(crate) fn record<K>(
 		self,
 		workers: Parallel,
-		goal: &(impl Fn(&Offer<'_, M>, usize, u32) -> bool + Sync),
+		goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 		unchecked: impl Fn(usize) -> bool,
 		nodes: &mut Vec<Node>,
 	) -> Search<M, D::Hit>
@@ -223,7 +223,7 @@ where
 	pub(crate) fn record_in<'l, K, L>(
 		self,
 		workers: Parallel,
-		goal: &(impl Fn(&Offer<'_, M>, usize, u32) -> bool + Sync),
+		goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 		unchecked: impl Fn(usize) -> bool,
 		nodes: &mut Vec<Node>,
 		ledger: &'l L,
@@ -271,7 +271,7 @@ where
 	fn levels<'l, K, L>(
 		self,
 		workers: Parallel,
-		goal: &(impl Fn(&Offer<'_, M>, usize, u32) -> bool + Sync),
+		goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 		unchecked: impl Fn(usize) -> bool,
 		nodes: &mut Vec<Node>,
 		ledger: &'l L,
@@ -573,16 +573,16 @@ impl<M: Machine, Q, K: Matching<Q>, W: Watch<M>> Record<M, Q, K> for Again<Q, K,
 		(self.visited.contains(key, probe) && !new).then_some(())
 	}
 
-	fn expand(&mut self, state: &M) {
-		self.watch.expand(state);
+	fn expand(&mut self, state: &M, at: &At) {
+		self.watch.expand(state, at);
 	}
 
 	fn stutters(&self, state: &M, next: &M, (): &()) -> bool {
 		self.watch.stutters(state, next)
 	}
 
-	fn step(&mut self, state: &M, event: &M::Event, next: &M, (): ()) {
-		self.watch.step(state, event, next);
+	fn step(&mut self, state: &M, event: &M::Event, next: &M, (): (), at: &At) {
+		self.watch.step(state, event, next, at);
 	}
 }
 
@@ -1001,7 +1001,7 @@ where
 	C: Canonical<M>,
 	K: Matching<C::Key>,
 	D: Mode,
-	G: Fn(&Offer<'_, M>, usize, u32) -> bool,
+	G: Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool,
 	L: Ledger<M, K::Probe, K::Note>,
 {
 	fn new(shared: &'s Shared<'a, 'l, M, C, K, D, G, L>, index: usize) -> Self {
@@ -1112,7 +1112,7 @@ where
 		self.scribe.expand(index, state);
 		let ask = |observing: &mut bool, offer: &Offer<'_, M>, depth| {
 			*observing = true;
-			let holds = (shared.goal)(offer, depth, index);
+			let holds = (shared.goal)(offer, depth, index, None);
 			*observing = false;
 			holds
 		};
@@ -1249,7 +1249,7 @@ where
 					if let Ok(taken) = Taken::new(state, event, &mut self.spare, None) {
 						self.observing = true;
 						let offer = Offer::step(state, event, taken.next.unwrap_or(state));
-						(shared.goal)(&offer, plan.depth + 1, index);
+						(shared.goal)(&offer, plan.depth + 1, index, None);
 						self.observing = false;
 					}
 				}

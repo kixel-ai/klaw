@@ -116,6 +116,20 @@ fn polls_each_level_and_every_4096_states() {
 }
 
 #[test]
+fn progress_is_cloneable_and_comparable() {
+	let mut called = false;
+	let _ = checker(grid(0, None))
+		.on_progress(|progress| {
+			let clone = *progress;
+			assert_eq!(*progress, clone);
+			called = true;
+			ControlFlow::Break(())
+		})
+		.check();
+	assert!(called);
+}
+
+#[test]
 fn stops_mid_level_and_replays_there() {
 	// Broken off at the third call at one depth: the level's start, then twice within it.
 	let mut at_depth = (0, 0);

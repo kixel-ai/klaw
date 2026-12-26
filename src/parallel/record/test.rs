@@ -352,7 +352,7 @@ fn a_goal_reached_first_hides_its_later_panic() {
 		let early = spread(checker(fan(vec![(Fault::InGoal, 1)])), threads);
 		assert_eq!(
 			caught(|| checked(early.cover("two", two).check())),
-			"panic klaw: a goal panicked after events [0]: InGoal 1"
+			"panic klaw: goal \"two\" panicked after events [0]: InGoal 1"
 		);
 	}
 }

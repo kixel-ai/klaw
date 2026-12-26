@@ -7,6 +7,27 @@ use std::cell::Cell;
 
 use klaw::{Disabled, Error, Machine, Step, Trace, WalkError};
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CloneOnlyMachine(u8);
+
+#[derive(Clone, Debug)]
+struct CloneOnlyEvent;
+
+impl Machine for CloneOnlyMachine {
+	type Event = CloneOnlyEvent;
+
+	fn events(&self, out: &mut Vec<Self::Event>) {
+		out.push(CloneOnlyEvent);
+	}
+
+	fn step(&self, _event: Self::Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		// Keep the event deliberately non-comparable while producing a distinct next state.
+		// (The checker only requires `Clone + Debug` for events.)
+		cx.mutate().0 += 1;
+		Ok(())
+	}
+}
+
 /// The system allocator, counting the bytes the calling thread holds and the most it held.
 struct Counting;
 
@@ -155,4 +176,30 @@ fn errors_stay_small() {
 	assert!(size_of::<Error<Trace<Wide>>>() <= 16);
 	assert!(size_of::<Error<Vec<[u64; 32]>>>() <= 16);
 	assert!(size_of::<WalkError<Wide>>() <= 16);
+}
+
+#[test]
+fn traces_and_steps_are_cloneable_comparable_and_debuggable() {
+	let Error::Exceeded(exceeded) = klaw::checker(Log(Vec::new())).max_depth(2).check().unwrap_err() else {
+		panic!("expected a depth bound");
+	};
+	let trace = exceeded.trace;
+	assert_eq!(trace.clone(), trace);
+
+	let steps = trace.replay().steps();
+	assert_eq!(steps.clone(), steps);
+	assert!(format!("{:?}", steps[0]).contains("TraceStep"));
+}
+
+#[test]
+fn trace_and_steps_clone_without_debug_or_event_equality() {
+	fn assert_clone<T: Clone>(_: &T) {}
+
+	let Error::Exceeded(exceeded) = klaw::checker(CloneOnlyMachine(0)).max_depth(1).check().unwrap_err() else {
+		panic!("expected a depth bound");
+	};
+	let trace = exceeded.trace;
+	assert_clone(&trace);
+	let steps = trace.replay().steps();
+	assert_clone(&steps[0]);
 }
