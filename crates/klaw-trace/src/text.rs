@@ -1,5 +1,6 @@
 //! Prints a document as text: what each step changed.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::Invalid;
@@ -102,7 +103,7 @@ impl Printer {
 		self.out.extend([&fence, space, &text, space, &fence]);
 	}
 
-	fn step(&mut self, step: &Json) {
+	fn step(&mut self, step: &Json, previous_tasks: &mut Option<BTreeMap<u64, (String, String, bool)>>) {
 		let index = step.get("index").and_then(Json::uint).unwrap_or(0);
 		if self.format == Format::Markdown {
 			self.out.push_str("- ");
@@ -151,7 +152,107 @@ impl Printer {
 				(None, None) => {}
 			}
 		}
-		if index > 0 && changes.is_empty() && state.is_some() {
+		let mut diagnostic = false;
+		if let Some(tasks) = step.get("tasks").and_then(Json::array) {
+			let current: BTreeMap<_, _> = tasks
+				.iter()
+				.filter_map(|task| {
+					Some((
+						task.get("id")?.u64()?,
+						(
+							task.get("role")?.str()?.to_owned(),
+							task.get("state")?.str()?.to_owned(),
+							matches!(task.get("orphaned"), Some(Json::Bool(true))),
+						),
+					))
+				})
+				.collect();
+			if index == 0 {
+				self.part();
+				self.put(Tone::Dim, if current.is_empty() { "tasks: none" } else { "tasks: " });
+				for (n, (id, (role, state, orphaned))) in current.iter().enumerate() {
+					if n > 0 {
+						self.put(Tone::Dim, ", ");
+					}
+					let tone = if *orphaned {
+						Tone::Bad
+					} else if state == "done" {
+						Tone::Good
+					} else {
+						Tone::Dim
+					};
+					self.put(
+						tone,
+						&format!(
+							"task {id} {state}{}{}",
+							if *orphaned { " (orphaned)" } else { "" },
+							if role == "background" { " (bg)" } else { "" }
+						),
+					);
+				}
+				diagnostic = true;
+			} else if index > 0 {
+				for (id, (role, state, orphaned)) in &current {
+					let before = previous_tasks.as_ref().and_then(|tasks| tasks.get(id));
+					let changed = before
+						.is_none_or(|(_, old_state, old_orphaned)| old_state != state || old_orphaned != orphaned);
+					if !changed {
+						continue;
+					}
+					self.part();
+					let tone = if *orphaned {
+						Tone::Bad
+					} else if state == "done" {
+						Tone::Good
+					} else {
+						Tone::Dim
+					};
+					self.put(tone, &format!("task {id}: "));
+					if let Some((_, old_state, old_orphaned)) = before {
+						self.put(Tone::Dim, old_state);
+						self.put(Tone::Dim, " → ");
+						if *old_orphaned != *orphaned {
+							self.put(tone, &format!("{state}{}", if *orphaned { " (orphaned)" } else { "" }));
+						} else {
+							self.put(
+								tone,
+								&format!("{state}{}", if role == "background" { " (bg)" } else { "" }),
+							);
+						}
+					} else {
+						self.put(
+							tone,
+							&format!(
+								"{state}{}{}",
+								if *orphaned { " (orphaned)" } else { "" },
+								if role == "background" { " (bg)" } else { "" }
+							),
+						);
+					}
+					diagnostic = true;
+				}
+			}
+			*previous_tasks = Some(current);
+		}
+		for flow in step.get("flow").and_then(Json::array).unwrap_or_default() {
+			let from = flow.get("from").and_then(Json::str).unwrap_or_default();
+			let to = flow.get("to").and_then(Json::str).unwrap_or_default();
+			let label = flow.get("label").and_then(Json::str).unwrap_or_default();
+			let dropped = matches!(flow.get("dropped"), Some(Json::Bool(true)));
+			self.part();
+			self.put(
+				if dropped { Tone::Bad } else { Tone::Plain },
+				&if from == to {
+					format!("{from} ↻ {label}{}", if dropped { " (dropped)" } else { "" })
+				} else if dropped {
+					format!("{from} ✕ {to}: {label} (dropped)")
+				} else {
+					format!("{from} → {to}: {label}")
+				},
+			);
+			diagnostic = true;
+		}
+		if index > 0 && changes.is_empty() && state.is_some() && !diagnostic {
 			self.part();
 			self.put(Tone::Dim, "unchanged");
 		}
@@ -174,8 +275,9 @@ impl Printer {
 	}
 
 	fn steps(&mut self, path: &Json, entry: Option<usize>) {
+		let mut previous_tasks = None;
 		for step in path.get("steps").and_then(Json::array).unwrap_or_default() {
-			self.step(step);
+			self.step(step, &mut previous_tasks);
 			if entry.is_some() && step.get("index").and_then(Json::uint) == entry {
 				if self.format == Format::Markdown {
 					self.out.push('\n');

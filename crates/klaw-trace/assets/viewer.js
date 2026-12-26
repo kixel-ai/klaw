@@ -193,13 +193,17 @@ globalThis.KlawTrace = (() => {
 	function sequence(trace, steps, seek) {
 		const actors = trace.actors ?? [];
 		if (!actors.length) return [el("p", { class: "kt-empty" }, "There are no actors in this sequence."), () => {}];
-		const [lane, row, top] = [Math.max(120, 432 / actors.length), 34, 44];
+		const flows = steps.flatMap((step) => step.flow ?? []);
+		const widthOf = (flow) => Math.min(120, flow.label.length * 7.4);
+		const loopLabel = Math.max(0, ...flows.filter((flow) => flow.from === flow.to).map(widthOf));
+		const droppedLabel = Math.max(0, ...flows.filter((flow) => flow.dropped).map(widthOf));
+		const [lane, row, top] = [Math.max(120, 432 / actors.length, loopLabel * 2 + 80, droppedLabel * 2 + 36), 34, 44];
 		const x = (actor) => lane * (actors.indexOf(actor) + 0.5);
 		const width = lane * actors.length;
 		let y = top;
 		const groups = steps.slice(1).map((step) => {
-			const flows = step.flow ?? [];
-			const height = Math.max(flows.length, 1) * row;
+			const stepFlows = step.flow ?? [];
+			const height = Math.max(stepFlows.length, 1) * row;
 			const cycle = step.segment === "cycle" ? " kt-in-cycle" : "";
 			const group = svg(
 				"g",
@@ -207,21 +211,31 @@ globalThis.KlawTrace = (() => {
 				svg("rect", { class: "kt-row", x: 1, y: y + 1, width: width - 2, height: height - 2, rx: 5 }),
 				svg("title", {}, `${step.index}: ${step.event}`),
 			);
-			if (!flows.length) {
+			if (!stepFlows.length) {
 				group.append(
 					svg("text", { class: "kt-quiet", x: width / 2, y: y + row / 2 + 4 }, clip(`${step.index}: ${step.event}`, width / 7)),
 				);
 			}
-			flows.forEach((flow, i) => {
+			stepFlows.forEach((flow, i) => {
 				const [from, to, at] = [x(flow.from), x(flow.to), y + i * row + 23];
 				const own = from === to;
 				const side = to < from ? -1 : 1;
+				const loop = own ? (from === x(actors.at(-1)) ? -1 : 1) : 0;
 				// A lost message stops half way.
 				const end = flow.dropped ? (from + to) / 2 : to - side * 2;
 				const names = `kt-flow${flow.dropped ? " kt-dropped" : ""}`;
-				const line = own ? `M${from} ${at - 9}h26v12h-24` : `M${from} ${at}H${end}`;
-				const tip = own ? `M${from + 8} ${at - 1}l-6 4l6 4` : `M${end - side * 6} ${at - 4}L${end} ${at}L${end - side * 6} ${at + 4}`;
-				const cross = own ? [from + 26, at - 3] : [end, at];
+				const line = own
+					? `M${from} ${at - 9}c${loop * 26} -16 ${loop * 26} 16 ${loop * 2} 12`
+					: `M${from} ${at}H${end}`;
+				const tip = own
+					? `M${from + loop * 8} ${at - 1}L${from + loop * 2} ${at + 3}L${from + loop * 8} ${at + 7}`
+					: `M${end - side * 6} ${at - 4}L${end} ${at}L${end - side * 6} ${at + 4}`;
+				const cross = own ? [from + loop * 20, at - 2] : [end, at];
+				const labelX = own ? from + loop * 32 : (from + end) / 2;
+				const available = own
+					? Math.min(lane - 40, loop > 0 ? width - labelX - 8 : labelX - 8)
+					: Math.abs(end - from) - 12;
+				const label = clip(flow.label, Math.max(1, Math.floor(available / 7.4)));
 				group.append(
 					svg(
 						"g",
@@ -232,8 +246,10 @@ globalThis.KlawTrace = (() => {
 							: svg("path", { d: tip }),
 						svg(
 							"text",
-							own ? { class: "kt-start", x: from + 32, y: at } : { x: (from + end) / 2, y: at - 7 },
-							clip(flow.label, Math.max(12, (own ? lane / 2 - 32 : Math.abs(end - from)) / 7.4)),
+							own
+								? { class: loop > 0 ? "kt-start" : "kt-end", x: labelX, y: at }
+								: { x: labelX, y: at - 7 },
+							label,
 						),
 					),
 				);
@@ -264,9 +280,11 @@ globalThis.KlawTrace = (() => {
 
 	/// What each task is doing, across the page.
 	function timeline(steps, seek) {
-		const [left, cell, row, top] = [92, 34, 34, 26];
 		const roles = new Map(steps.flatMap((step) => step.tasks ?? []).map((task) => [task.id, task.role]));
 		const ids = [...roles.keys()].sort((a, b) => a - b);
+		const labels = ids.map((id) => `task ${id}${roles.get(id) === "background" ? " (bg)" : ""}`);
+		const left = Math.max(92, 8 + Math.max(0, ...labels.map((label) => label.length * 7.2)));
+		const [cell, row, top] = [34, 34, 26];
 		const count = ids.length;
 		const [width, height] = [left + steps.length * cell + 6, top + count * row + 6];
 		const columns = steps.map((step, i) => {
@@ -489,6 +507,53 @@ globalThis.KlawTrace = (() => {
 		}
 	}
 
+	/// Show search-depth growth or the goals of an uncovered search.
+	function diagnostics(trace) {
+		if (trace.outcome === "exceeded" && trace.levels?.length) {
+			const highest = Math.max(1, ...trace.levels);
+			const rows = trace.levels.map((count, depth) =>
+				el(
+					"div",
+					{ class: "kt-depth-row" },
+					el("span", { class: "kt-depth-label" }, `depth ${depth}`),
+					el("span", { class: "kt-depth-bar" }, el("i", { style: `width:${Math.max(1, (count / highest) * 100)}%` })),
+					el("b", {}, count.toLocaleString()),
+				),
+			);
+			return el("section", { class: "kt-diagnostics kt-depths" }, el("h2", {}, "Depth growth"), rows);
+		}
+		if (trace.outcome !== "uncovered") return null;
+		const goals = (title, items, tone, render) =>
+			el(
+				"section",
+				{ class: "kt-goals-section" },
+				el("h2", {}, title),
+				el(
+					"ul",
+					{},
+					items.map((item) =>
+						el(
+							"li",
+							{},
+							el("span", { class: `kt-goal-badge kt-goal-${tone}` }, tone),
+							el("span", {}, render(item)),
+						),
+					),
+				),
+			);
+		return el(
+			"section",
+			{ class: "kt-diagnostics kt-goals" },
+			el("h2", {}, "Coverage goals"),
+			el(
+				"div",
+				{ class: "kt-goals-grid" },
+				goals("Missing", trace.missing ?? [], "bad", (name) => name),
+				goals("Reached", trace.reached ?? [], "good", ({ name, depth }) => `${name} at depth ${depth.toLocaleString()}`),
+			),
+		);
+	}
+
 	const ICONS = {
 		first: "M6 5v14M19 5l-9 7l9 7z",
 		back: "M16 5l-9 7l9 7z",
@@ -600,11 +665,12 @@ globalThis.KlawTrace = (() => {
 			trace.model != null && el("span", { class: "kt-model" }, trace.model),
 			el("span", { class: "kt-facts" }, facts.join(" · ")),
 		);
+		const notice = diagnostics(trace);
 		if (!paths.length) {
 			const body = trace.graph
 				? el("div", { class: "kt-pane kt-visual kt-alone" }, graph(trace, [], false)[0])
 				: el("p", { class: "kt-empty" }, "There is no path to step through.");
-			return { parts: [head, body], start() {}, stop() {}, seek() {}, move() {} };
+			return { parts: [head, notice, body].filter(Boolean), start() {}, stop() {}, seek() {}, move() {} };
 		}
 
 		const body = el("div", { class: "kt-body" });
@@ -631,7 +697,7 @@ globalThis.KlawTrace = (() => {
 			el("div", { class: "kt-picker", role: "group", "aria-label": "Witnesses" }, el("span", {}, "Reached:"), choices);
 		choose(paths[0]);
 		return {
-			parts: [head, picker, body].filter(Boolean),
+			parts: [head, notice, picker, body].filter(Boolean),
 			start: () => current.seek(0),
 			stop: () => current.stop(),
 			seek: (step) => current.seek(step),
@@ -672,6 +738,7 @@ globalThis.KlawTrace = (() => {
 			next: () => jump(index === last && cycle ? entry + 1 : index + 1),
 			last: () => jump(last),
 			play() {
+				if (last === 0 && !cycle) return;
 				if (timer) return pause();
 				if (index === last && !cycle) seek(0);
 				timer = setInterval(tick, PLAY_MS);
@@ -774,6 +841,7 @@ globalThis.KlawTrace = (() => {
 			buttons.first.disabled = buttons.back.disabled = index === 0;
 			buttons.last.disabled = index === last;
 			buttons.next.disabled = index === last && !cycle;
+			buttons.play.disabled = last === 0 && !cycle;
 			entries.forEach((entry, i) => {
 				if (i === index) entry.setAttribute("aria-current", "step");
 				else entry.removeAttribute("aria-current");

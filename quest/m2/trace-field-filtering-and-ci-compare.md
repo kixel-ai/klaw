@@ -76,4 +76,3 @@ Non-goals: changing the `klaw.trace.v1` JSON schema, adding external CLI/JSON de
 ## Related
 
 - [Add stdin piping, --flag=value, --version, --witness, and trace step to klaw-cli](/quest/m2/cli-stdin-flags-and-step-inspect.md) - `--only`/`--hide` and `compare` share CLI flag-parsing and stdin handling conventions
-- [Surface tasks/flow in format_diff and levels/reached/sequence layout in viewer.js](/quest/m2/trace-diff-lanes-and-viewer-diagnostics.md) - touches `crates/klaw-trace/src/text.rs` (`Printer::step`)

@@ -48,6 +48,3 @@ Non-goals: adding external CLI parser crates (`klaw-cli` stays zero-external-dep
 
 - Decided 2026-12-26 (maintainer, `/quest-run`): ✅ Add a dedicated `klaw trace step <file.json> <index|last> [--witness <name>] [--json]` subcommand — cleanly separates whole-trace diffs from single-step full-state inspection and supports `--json` naturally without overloading `diff --format` (rejected: adding `--step <index|last>` to `klaw trace diff`).
 
-## Related
-
-- [Surface tasks/flow in format_diff and levels/reached/sequence layout in viewer.js](/quest/m2/trace-diff-lanes-and-viewer-diagnostics.md) - renders `tasks` and `flow` in `klaw_trace::format_diff`

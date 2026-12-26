@@ -70,6 +70,21 @@
 .klaw-trace .kt-picker button span { color: var(--kt-dim); font-weight: 500 }
 .klaw-trace .kt-picker [aria-pressed=true] { border-color: var(--kt-mint); background: var(--kt-raised) }
 
+.klaw-trace .kt-diagnostics { margin: 0 0 .9rem; border: 1px solid var(--kt-line); border-radius: .75rem; background: var(--kt-panel); padding: .75rem 1rem }
+.klaw-trace .kt-diagnostics h2, .klaw-trace .kt-goals-section h2 { margin: 0 0 .5rem; color: var(--kt-text); font-size: .9rem; font-weight: 700 }
+.klaw-trace .kt-depth-row { display: grid; grid-template-columns: 5.5rem minmax(5rem, 1fr) auto; align-items: center; gap: .7rem; min-height: 1.5rem; font: 500 .8rem var(--kt-mono); font-variant-numeric: tabular-nums }
+.klaw-trace .kt-depths { max-height: 16rem; overflow: auto }
+.klaw-trace .kt-depth-label { color: var(--kt-dim) }
+.klaw-trace .kt-depth-bar { height: .65rem; border-radius: 99px; background: var(--kt-raised); overflow: hidden }
+.klaw-trace .kt-depth-bar i { display: block; height: 100%; border-radius: inherit; background: var(--kt-orange) }
+.klaw-trace .kt-depth-row b { min-width: 4rem; color: var(--kt-text); text-align: right }
+.klaw-trace .kt-goals-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem }
+.klaw-trace .kt-goals-section ul { display: grid; gap: .35rem; margin: 0; padding: 0; list-style: none }
+.klaw-trace .kt-goals-section li { display: flex; align-items: baseline; gap: .5rem; overflow-wrap: anywhere; color: var(--kt-dim); font-size: .88rem }
+.klaw-trace .kt-goal-badge { flex: none; min-width: 3.5rem; border: 1px solid currentColor; border-radius: 99px; padding: .05rem .4rem; font: 700 .68rem var(--kt-mono); text-align: center; text-transform: uppercase }
+.klaw-trace .kt-goal-bad { color: var(--kt-red) }
+.klaw-trace .kt-goal-good { color: var(--kt-mint) }
+
 .klaw-trace .kt-controls { display: flex; align-items: center; gap: .4rem; margin-bottom: .8rem }
 .klaw-trace .kt-controls button { display: grid; place-items: center; flex: none; width: 2.4rem; height: 2.4rem; padding: 0 }
 .klaw-trace .kt-icon { display: block; width: 1.05rem; height: 1.05rem; overflow: visible }
@@ -127,6 +142,7 @@
 .klaw-trace .kt-frame > svg { display: block; flex: none; max-width: none; margin-inline: auto; font: 500 12px var(--kt-mono) }
 .klaw-trace .kt-frame text { fill: var(--kt-dim); text-anchor: middle }
 .klaw-trace .kt-frame .kt-start { text-anchor: start }
+.klaw-trace .kt-frame .kt-end { text-anchor: end }
 .klaw-trace .kt-frame path { stroke: #59607f; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round }
 .klaw-trace [role=button] { cursor: pointer }
 .klaw-trace .kt-row { fill: transparent }

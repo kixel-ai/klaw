@@ -1048,7 +1048,7 @@ fn counts_may_be_wider_than_a_pointer() {
 		let verdict = format!("No verdict: exceeded the bound of {n} (states)");
 		assert_eq!(
 			format_diff(&exceeded, Format::Compact).unwrap(),
-			format!("{verdict} ({n} distinct)\n0: the empty history\n")
+			format!("{verdict} ({n} distinct)\n0: the empty history | tasks: task {n} parked (bg)\n")
 		);
 		assert!(render_html(&exceeded).unwrap().contains(&format!("<title>{verdict}")));
 		assert_eq!(
@@ -1152,6 +1152,64 @@ fn formats() {
 	assert!(ansi.contains("\n   n: \x1b[31m0\x1b[0m → \x1b[32m1\x1b[0m\n"), "{ansi}");
 	assert_eq!(format_diff("{}", Format::Compact).unwrap_err().at, "format");
 	assert!(render_html("[").is_err());
+}
+
+#[test]
+fn format_diff_shows_tasks_and_flow_in_every_format() {
+	let json = r#"{
+		"format":"klaw.trace.v1","outcome":"passed",
+		"actors":["sender","receiver","self","<actor>"],
+		"path":{"kind":"witness","stem":2},
+		"steps":[
+			{"index":0,"segment":"stem","event":null,"state":null,"diff":[],"outputs":[],
+			 "tasks":[
+				{"id":0,"role":"foreground","state":"ready","orphaned":false},
+				{"id":1,"role":"background","state":"ready","orphaned":false}
+			 ]},
+			{"index":1,"segment":"stem","event":"Go","state":null,"diff":[],"outputs":[],
+			 "tasks":[
+				{"id":0,"role":"foreground","state":"parked","orphaned":false},
+				{"id":1,"role":"background","state":"ready","orphaned":false},
+				{"id":2,"role":"foreground","state":"parked","orphaned":true}
+			 ],
+			 "flow":[
+				{"from":"sender","to":"receiver","label":"deliver `* _ <x>","dropped":false},
+				{"from":"self","to":"self","label":"loop","dropped":false},
+				{"from":"self","to":"self","label":"lost loop","dropped":true},
+				{"from":"<actor>","to":"sender","label":"\u001b[31m--","dropped":true}
+			 ]},
+			{"index":2,"segment":"stem","event":"Done","state":null,"diff":[],"outputs":[],
+			 "tasks":[
+				{"id":0,"role":"foreground","state":"done","orphaned":false},
+				{"id":1,"role":"background","state":"done","orphaned":false},
+				{"id":2,"role":"foreground","state":"parked","orphaned":true}
+			 ]}
+		]
+	}"#;
+	for format in [Format::Ansi, Format::Markdown, Format::Compact] {
+		let text = format_diff(json, format).unwrap();
+		assert!(text.contains("tasks:"), "{text}");
+		assert!(text.contains("task 0"), "{text}");
+		assert!(text.contains("task 2"), "{text}");
+		assert!(text.contains("sender"), "{text}");
+		assert!(text.contains("receiver"), "{text}");
+		assert!(text.contains("self"), "{text}");
+		assert!(text.contains("dropped"), "{text}");
+	}
+	let compact = format_diff(json, Format::Compact).unwrap();
+	assert!(compact.contains("task 0: ready → parked"), "{compact}");
+	assert!(compact.contains("sender → receiver: deliver `* _ <x>"), "{compact}");
+	assert!(compact.contains("self ↻ loop"), "{compact}");
+	assert!(compact.contains("self ↻ lost loop (dropped)"), "{compact}");
+	assert!(
+		compact.contains("<actor> ✕ sender: \\u{1b}[31m-- (dropped)"),
+		"{compact}"
+	);
+	let markdown = format_diff(json, Format::Markdown).unwrap();
+	assert!(markdown.contains("deliver \\`\\* \\_ \\<x\\>"), "{markdown}");
+	assert!(markdown.contains("\\<actor\\>"), "{markdown}");
+	let ansi = format_diff(json, Format::Ansi).unwrap();
+	assert!(ansi.contains("\\u{1b}[31m--"), "{ansi}");
 }
 
 #[test]
