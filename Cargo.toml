@@ -28,7 +28,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [workspace]
-members = ["crates/klaw-trace"]
+members = [".", "crates/klaw-cli", "crates/klaw-trace"]
 # The site's WASM build, with a lockfile of its own.
 exclude = ["site/wasm"]
 resolver = "3"

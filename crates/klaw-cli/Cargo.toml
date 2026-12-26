@@ -1,0 +1,24 @@
+[package]
+name = "klaw-cli"
+description = "Diffs, summarizes, validates, and renders klaw's JSON traces from the command line"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kixel-ai/klaw"
+publish = false
+
+[[bin]]
+name = "klaw"
+path = "src/main.rs"
+# Its pages would overwrite the klaw library's.
+doc = false
+
+[dependencies]
+klaw-trace = { path = "../klaw-trace" }
+
+[dev-dependencies]
+klaw = { path = "../.." }
+
+[lints]
+workspace = true

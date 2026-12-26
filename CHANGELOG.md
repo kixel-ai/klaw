@@ -17,6 +17,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   is, so a tool can show the whole pool at each step.
 - `crates/klaw-trace`, in this repository but not on crates.io, exports a result as `klaw.trace.v1` JSON with what each
   step changed, and shows it as text or in an interactive offline page.
+- `crates/klaw-cli`, also only in this repository, is a `klaw` command that diffs, summarizes, validates, and renders
+  `klaw.trace.v1` files.
 - `llms.txt` in the published crate and on <https://klaw.kixel.me/llms.txt>: a one-page reference for coding agents, whose
   Rust blocks, like those of `README.md` and `skills/klaw/SKILL.md`, now run as doctests.
 - `wasm32-unknown-unknown` is a checked target, listed on docs.rs. Without WASM threads, `.parallel()` runs on one

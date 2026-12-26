@@ -203,6 +203,7 @@ Point your agent at [SKILL.md](skills/klaw/SKILL.md) for the full modeling workf
 [llms.txt](https://klaw.kixel.me/llms.txt) is a one-page API reference with templates to copy.
 
 [klaw-trace](https://github.com/kixel-ai/klaw/tree/main/crates/klaw-trace) exports a trace as JSON, a diff of each step, or an interactive page.
+[klaw-cli](https://github.com/kixel-ai/klaw/tree/main/crates/klaw-cli) prints and renders those files from the command line.
 
 ---
 

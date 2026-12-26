@@ -34,22 +34,22 @@ struct Printer {
 	out: String,
 }
 
-impl Printer {
-	/// `text`, which may be anything a trace holds, on one line and with no terminal codes.
-	fn safe(text: &str) -> String {
-		let mut safe = String::new();
-		for c in text.chars() {
-			if c.is_control() {
-				safe.extend(c.escape_default());
-			} else {
-				safe.push(c);
-			}
+/// `text`, which may be anything a trace holds, on one line and with no terminal codes.
+pub(crate) fn safe(text: &str) -> String {
+	let mut safe = String::new();
+	for c in text.chars() {
+		if c.is_control() {
+			safe.extend(c.escape_default());
+		} else {
+			safe.push(c);
 		}
-		safe
 	}
+	safe
+}
 
+impl Printer {
 	fn put(&mut self, tone: Tone, text: &str) {
-		let text = Self::safe(text);
+		let text = safe(text);
 		match (self.format, tone) {
 			(Format::Ansi, Tone::Plain) => self.out.push_str(&text),
 			(Format::Ansi, tone) => {
@@ -90,7 +90,7 @@ impl Printer {
 		if self.format != Format::Markdown {
 			return self.put(tone, text);
 		}
-		let text = Self::safe(text);
+		let text = safe(text);
 		// A fence longer than any run of backticks in the text, set off by spaces where it touches one.
 		let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
 		let fence = "`".repeat(longest.saturating_add(1));

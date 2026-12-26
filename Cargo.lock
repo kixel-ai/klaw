@@ -16,6 +16,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "klaw-cli"
+version = "0.1.0"
+dependencies = [
+ "klaw",
+ "klaw-trace",
+]
+
+[[package]]
 name = "klaw-trace"
 version = "0.1.0"
 dependencies = [

@@ -28,6 +28,7 @@ mod graph;
 mod html;
 mod json;
 mod source;
+mod summary;
 pub mod tasks;
 mod text;
 mod validate;
@@ -40,6 +41,7 @@ use std::path::{Path, PathBuf};
 
 pub use export::{Exporter, Flow};
 pub use source::{Observed, Source};
+pub use summary::Summary;
 pub use text::Format;
 
 /// The `format` of every document this version writes and reads.
@@ -111,9 +113,11 @@ impl Invalid {
 
 impl fmt::Display for Invalid {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		// The reason may name a member of the document, which may be from anywhere.
+		let reason = text::safe(&self.reason);
 		match self.at.as_str() {
-			"" => f.write_str(&self.reason),
-			at => write!(f, "{at}: {}", self.reason),
+			"" => f.write_str(&reason),
+			at => write!(f, "{at}: {reason}"),
 		}
 	}
 }

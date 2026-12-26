@@ -1,6 +1,6 @@
 # klaw-trace
 
-Exports what [klaw](https://klaw.kixel.me) returns as `klaw.trace.v1`, a JSON format that holds each step's state, what it changed, and what it emitted, and shows it as text or in an interactive page. It depends on nothing but klaw. It is not on crates.io yet, so take both from this repository: it cannot read the types of another copy of klaw.
+Exports what [klaw](https://klaw.kixel.me) returns as `klaw.trace.v1`, a JSON format that holds each step's state, what it changed, and what it emitted, and shows it as text or in an interactive page. It depends on nothing but klaw. It is not on crates.io yet, so take both from this repository: it cannot read the types of another copy of klaw. To read a saved file from the command line, use [klaw-cli](https://github.com/kixel-ai/klaw/tree/main/crates/klaw-cli).
 
 ```toml
 [dev-dependencies]
@@ -52,7 +52,7 @@ assert!(page.starts_with("<!doctype html>"));
 - `to_json`, `write_json`, and `save_if_env` export the `Result` of `check`, `live`, or `properties`, or the report, error, violation, or trace in it.
 - `Exporter` adds what klaw cannot know: the model's name, the messages a step sends, each task of a `klaw::Tasks`, or a small state graph.
 - `Observed` replays a history search's result against its model, for the states its events alone do not have.
-- `validate` checks a document from anywhere, `format_diff` prints one, and `render_html` turns one into a page that works offline.
+- `validate` checks a document from anywhere, `format_diff` prints one, `Summary` says its verdict and events in brief, and `render_html` turns one into a page that works offline.
 
 ## klaw.trace.v1
 

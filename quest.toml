@@ -47,7 +47,7 @@ zizmor --offline --quiet .github
 [tests.deny]
 tier = "gate"
 phase = "fast"
-paths = ["Cargo.toml", "Cargo.lock", "crates/klaw-trace/Cargo.toml", "deny.toml"]
+paths = ["Cargo.toml", "Cargo.lock", "crates/klaw-cli/Cargo.toml", "crates/klaw-trace/Cargo.toml", "deny.toml"]
 run = """
 cargo fetch --locked
 cargo deny --locked --offline check licenses bans sources
@@ -86,6 +86,9 @@ cargo run --locked --example liveness_fairness
 cargo run --locked --example graph_properties
 cargo run --locked --example parallel_symmetry
 cargo run --locked --package klaw-trace --example report -- .tmp/klaw-trace-report
+for trace in .tmp/klaw-trace-report/*.klaw-trace.json; do
+	cargo run --locked --package klaw-cli -- trace validate "$trace"
+done
 """
 
 # Broken intra-doc links and other rustdoc warnings, which docs.rs would publish silently.
@@ -132,6 +135,7 @@ tier = "gate"
 cpu_features = true
 paths = [
     "site/",
+    "crates/klaw-cli/Cargo.toml",
     "crates/klaw-trace/",
     "bench/compare/models/",
     "assets/klaw.svg",
