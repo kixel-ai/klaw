@@ -435,8 +435,45 @@ fn help() {
 			text.contains(&format!("Usage: klaw trace {command} <file.json>")),
 			"{text}"
 		);
+		for flag in ["--help", "-h"] {
+			assert_eq!(ok(&[&"trace", &command, &"trace.json", &flag]), text);
+		}
 		assert!(flags.iter().all(|flag| text.contains(flag)), "{text}");
 	}
+}
+
+#[test]
+fn dash_prefixed_files() {
+	let directory = directory("dashes");
+	let json = broken();
+	let page = klaw_trace::render_html(&json).unwrap();
+	let diff = klaw_trace::format_diff(&json, Format::Markdown).unwrap();
+	let ok = |args: &[&dyn AsRef<OsStr>]| {
+		let mut command = command(args);
+		command.current_dir(&directory);
+		let ran = run(command);
+		assert_eq!((ran.code, ran.err.as_str()), (Some(0), ""), "{}", ran.out);
+		ran.out
+	};
+
+	// Everything after `--` is a file, even what is a flag before it.
+	for name in ["-trace.json", "--bad.json", "-h", "--help", "--format", "--", "-"] {
+		save(&directory, name, &json);
+		assert_eq!(
+			ok(&[&"trace", &"validate", &"--", &name]),
+			format!("{name}: valid klaw.trace.v1\n")
+		);
+		assert_eq!(ok(&[&"trace", &"diff", &"--format", &"markdown", &"--", &name]), diff);
+	}
+
+	// A flag's value is no request for help.
+	save(&directory, "trace.json", &json);
+	fs::remove_file(directory.join("-h")).unwrap();
+	assert_eq!(ok(&[&"trace", &"view", &"trace.json", &"--out", &"-h"]), "-h\n");
+	assert_eq!(fs::read_to_string(directory.join("-h")).unwrap(), page);
+
+	assert_eq!(ok(&[&"trace", &"view", &"--", &"-trace.json"]), "-trace.html\n");
+	assert_eq!(fs::read_to_string(directory.join("-trace.html")).unwrap(), page);
 }
 
 #[test]
@@ -465,6 +502,12 @@ fn wrong_arguments() {
 		(&["trace", "summary", file, "--open"], "unknown flag `--open`"),
 		(&["trace", "view", file, "--out"], "--out needs a value"),
 		(&["trace", "view", file, "--out", "--open"], "--out needs a value"),
+		(&["trace", "view", file, "--out", "--help"], "--out needs a value"),
+		(&["trace", "view", "--out", "--", file], "--out needs a value"),
+		(&["trace", "diff", file, "--format", "-h"], "unknown format `-h`"),
+		(&["trace", "diff", "--"], "expected a trace file"),
+		(&["trace", "diff", file, "--", "--help"], "unexpected argument `--help`"),
+		(&["trace", "diff", "--", file, "-x"], "unexpected argument `-x`"),
 		(&["trace", "view", file, "-o"], "unknown flag `-o`"),
 		(&["trace", "validate", file, "--strict"], "unknown flag `--strict`"),
 	] {

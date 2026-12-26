@@ -14,7 +14,8 @@ Usage:
   klaw trace view <file.json> [--out <report.html>] [--open]
   klaw trace validate <file.json>
 
-Run `klaw trace <command> --help` for more on one.
+Run `klaw trace <command> --help` for more on one. After `--`, an argument that
+starts with `-` is a file.
 
 Exits with 0 on success whatever the trace's verdict, 1 when a file cannot be
 read, written, or opened or is not a valid trace, and 2 when the arguments are
@@ -98,15 +99,23 @@ pub fn parse(args: Vec<OsString>) -> Result<Request, String> {
 		Some("--help" | "-h" | "help") => return Ok(Request::Help(HELP)),
 		_ => return Err(format!("unknown command `trace {}`", name.display())),
 	};
-	let args: Vec<_> = args.collect();
-	if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-		return Ok(Request::Help(help));
-	}
 
-	let mut args = args.into_iter();
 	let mut file = None;
+	let mut positional_only = false;
 	while let Some(arg) = args.next() {
+		if positional_only || !arg.as_encoded_bytes().starts_with(b"-") {
+			if file.is_some() {
+				return Err(format!("unexpected argument `{}`", arg.display()));
+			}
+			file = Some(PathBuf::from(arg));
+			continue;
+		}
 		let given = match (arg.to_str(), &mut command) {
+			(Some("--"), _) => {
+				positional_only = true;
+				continue;
+			}
+			(Some("--help" | "-h"), _) => return Ok(Request::Help(help)),
 			(Some("--format"), Command::Diff { format }) => {
 				let value = args.next().ok_or("--format needs a value")?;
 				let value = match value.to_str() {
@@ -132,17 +141,12 @@ pub fn parse(args: Vec<OsString>) -> Result<Request, String> {
 				out.replace(value.into()).is_some()
 			}
 			(Some("--open"), Command::View { open, .. }) => std::mem::replace(open, true),
-			_ if arg.as_encoded_bytes().starts_with(b"-") => {
+			_ => {
 				return Err(format!(
 					"unknown flag `{}` for `trace {}`",
 					arg.display(),
 					name.display()
 				));
-			}
-			_ if file.is_some() => return Err(format!("unexpected argument `{}`", arg.display())),
-			_ => {
-				file = Some(PathBuf::from(arg));
-				continue;
 			}
 		};
 		if given {

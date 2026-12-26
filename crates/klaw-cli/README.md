@@ -16,6 +16,8 @@ Save a trace from a test with `klaw_trace::write_json("failure.klaw-trace.json",
 | `klaw trace view <file.json> [--out <report.html>] [--open]` | Writes one HTML page that works offline, and prints its path. |
 | `klaw trace validate <file.json>` | Checks that the file is a whole trace whose parts agree, and says where it is not. |
 
+After `--`, an argument that starts with `-` is a file: `klaw trace diff -- -trace.json`.
+
 `view` writes to `--out`, replacing any file there. Without it, `view trace.json` writes `trace.html` beside the trace, and `view trace.json --open` a new temporary file. `--open` shows the page with `open`, `xdg-open`, or `start`. Without a desktop environment, `xdg-open` may run the browser itself, and `klaw` then waits until it closes.
 
 `summary --json` prints one object of the trace's own `model`, `outcome`, `rule`, `violation_kind`, `bound`, `levels`, `missing`, `reached`, `matching`, `elapsed_ms`, `stats`, and `path`, each where it has one, with a one-line `verdict`, the `initial` state, the `events`, and the `witnesses` as `{ name, initial, events }`. The last `path.cycle` events repeat forever.
