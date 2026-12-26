@@ -156,6 +156,13 @@ fn long_trace_formats_its_ends() {
 	assert_eq!(boxed.to_string(), text);
 }
 
+/// A capture-free predicate needs no storage, so any allocation would come from the name.
+#[test]
+fn a_literal_property_name_needs_no_allocation() {
+	let (bytes, _property) = peak(|| klaw::Property::<Log>::eventually("Logged", |log| !log.0.is_empty()));
+	assert_eq!(bytes, 0);
+}
+
 /// An error is a tag and a pointer however large the machine, so no caller's `Result` grows.
 #[test]
 fn errors_stay_small() {

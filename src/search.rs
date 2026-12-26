@@ -156,6 +156,7 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 	pub(crate) fn check<K: Matching<C::Key>>(
 		self,
 		observe: Option<impl Fn(&Offer<'_, M>, usize, Option<&At>)>,
+		names: Names<'_>,
 		progress: &mut Hook<'_>,
 	) -> Result<Stats, Error<Trace<M>>> {
 		let goal = observe.as_ref().map(|observe| {
@@ -167,7 +168,7 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 		// The visited set is a temporary, so it and the frontier are freed before a replay
 		// allocates its own.
 		let first = std::panic::catch_unwind(AssertUnwindSafe(|| {
-			self.search(goal, &mut Visited::<C::Key, K>::default(), &mut (), progress)
+			self.search(goal, names, &mut Visited::<C::Key, K>::default(), &mut (), progress)
 		}));
 		let first = first.unwrap_or_else(|payload| {
 			if progress.panicked() {
@@ -178,6 +179,7 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 			// to where it does. A search that now passes the panic is not deterministic.
 			self.search(
 				goal,
+				names,
 				&mut Visited::<C::Key, K>::default(),
 				&mut Vec::new(),
 				&mut Hook::default(),
@@ -196,6 +198,7 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 		let mut nodes = Vec::new();
 		let replay = self.until(limit).search(
 			Some(|_: &Offer<'_, M>, _, _, _: Option<&At>| false),
+			names,
 			&mut Visited::<C::Key, K>::default(),
 			&mut nodes,
 			&mut Hook::default(),
@@ -258,6 +261,7 @@ where
 		self,
 		workers: Parallel,
 		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>, Option<&At>) + Sync,
+		names: Names<'_>,
 		steps: impl Fn(bool) -> bool,
 	) -> Result<Stats, Error<Trace<M>>>
 	where
@@ -287,7 +291,7 @@ where
 		// The first search finished every level before the one it stopped in, so each state a step
 		// out of them reaches is within the bounds and keeps the invariant.
 		let unchecked = |depth| depth >= stop.level && steps(true);
-		let replay = run.record::<K>(workers, &goal, unchecked, &mut nodes);
+		let replay = run.record::<K>(workers, &goal, names, unchecked, &mut nodes);
 		if let Search::Done(stats) = replay {
 			if stop.observing {
 				return Ok(stats);
@@ -372,14 +376,14 @@ pub(crate) trait Tree {
 
 	/// Panic again with `payload`, which the model panicked with evaluating `at`, naming the
 	/// events to there if kept.
-	fn blame<M: Machine>(&self, init: &M, at: &At, payload: panic::Payload) -> !;
+	fn blame<M: Machine>(&self, init: &M, at: &At, names: Names<'_>, payload: panic::Payload) -> !;
 }
 
 /// Nothing, for a search that builds no trace unless it stops.
 impl Tree for () {
 	fn add(&mut self, _: u32, _: u32) {}
 
-	fn blame<M: Machine>(&self, _: &M, _: &At, payload: panic::Payload) -> ! {
+	fn blame<M: Machine>(&self, _: &M, _: &At, _: Names<'_>, payload: panic::Payload) -> ! {
 		std::panic::resume_unwind(payload)
 	}
 }
@@ -390,7 +394,7 @@ impl Tree for Vec<Node> {
 		self.push(Node { parent, event });
 	}
 
-	fn blame<M: Machine>(&self, init: &M, at: &At, payload: panic::Payload) -> ! {
+	fn blame<M: Machine>(&self, init: &M, at: &At, names: Names<'_>, payload: panic::Payload) -> ! {
 		// Replaying steps the model already took; one that now panics is not deterministic, so
 		// only the first panic is resumed.
 		let replayed = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -401,7 +405,7 @@ impl Tree for Vec<Node> {
 				offered.swap_remove(position as usize)
 			});
 			let event = event.as_ref().map(|event| event as &dyn fmt::Debug);
-			panic::context(at.what.get(), &events, event)
+			panic::context(at.what.get().describe(names), &events, event)
 		}));
 		match replayed {
 			Ok(context) => panic::repanic(payload, context),
@@ -471,6 +475,21 @@ impl At {
 	}
 }
 
+/// Resolve registration indices only when explaining a panic. These lookups stay on the
+/// searching thread even when workers share the search.
+#[derive(Clone, Copy)]
+pub(crate) struct Names<'a> {
+	pub(crate) goal: &'a dyn Fn(usize) -> &'a str,
+	pub(crate) property: &'a dyn Fn(usize) -> &'a str,
+}
+
+impl Names<'_> {
+	pub(crate) const NONE: Self = Self {
+		goal: &|_| unreachable!("no registered goals"),
+		property: &|_| unreachable!("no properties"),
+	};
+}
+
 /// The model's code a search runs.
 #[derive(Clone, Copy)]
 pub(crate) enum What {
@@ -479,14 +498,14 @@ pub(crate) enum What {
 	Matching,
 	Canonical,
 	Quotient,
-	/// The property of this name.
-	Property(&'static str),
+	/// The property at this index.
+	Property(usize),
 	Events,
 	Step,
 	Transition,
 	Fairness,
-	/// The goal of this name, or else the one a `find*` seeks.
-	Goal(Option<&'static str>),
+	/// The goal at this index, or else the one a `find*` seeks.
+	Goal(Option<usize>),
 	Quiet,
 	Progress,
 }
@@ -500,25 +519,24 @@ impl What {
 			(false, _) => Self::Matching,
 		}
 	}
-}
 
-impl fmt::Display for What {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.write_str(match self {
+	fn describe(self, names: Names<'_>) -> String {
+		match self {
 			Self::Invariant => "`invariant`",
 			Self::Matching => panic::MATCHING,
 			Self::Canonical => "the canonical key",
 			Self::Quotient => "the quotient key",
-			Self::Property(name) => return write!(f, "property {name:?}"),
+			Self::Property(i) => return format!("property {:?}", (names.property)(i)),
 			Self::Events => "`events`",
 			Self::Step => "`step`",
 			Self::Transition => "`transition`",
 			Self::Fairness => "`fairness`",
-			Self::Goal(Some(name)) => return write!(f, "goal {name:?}"),
+			Self::Goal(Some(i)) => return format!("goal {:?}", (names.goal)(i)),
 			Self::Goal(None) => "a goal",
 			Self::Quiet => "`quiet`",
 			Self::Progress => "`on_progress`",
-		})
+		}
+		.to_owned()
 	}
 }
 
@@ -532,11 +550,12 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	pub(crate) fn search<K: Matching<C::Key>>(
 		self,
 		goal: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
+		names: Names<'_>,
 		record: &mut impl Record<M, C::Key, K>,
 		tree: &mut impl Tree,
 		progress: &mut Hook<'_>,
 	) -> Search<M, D::Hit> {
-		self.blame(tree, |tree, at| match self.start(record, tree, at) {
+		self.blame(tree, names, |tree, at| match self.start(record, tree, at) {
 			Ok(level) => self.explore(level, goal, record, tree, at, progress),
 			Err(search) => search,
 		})
@@ -544,7 +563,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 
 	/// Run `search`, which records in an [`At`] what it evaluates, naming the events to there if
 	/// it panics and `tree` keeps them.
-	pub(crate) fn blame<T, W: Tree>(self, tree: &mut W, search: impl FnOnce(&mut W, &At) -> T) -> T {
+	pub(crate) fn blame<T, W: Tree>(self, tree: &mut W, names: Names<'_>, search: impl FnOnce(&mut W, &At) -> T) -> T {
 		let at = At {
 			what: Cell::new(What::Invariant),
 			index: Cell::new(0),
@@ -553,7 +572,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		// The search is abandoned once the model panics, so nothing half-updated is observed.
 		match std::panic::catch_unwind(AssertUnwindSafe(|| search(tree, &at))) {
 			Ok(result) => result,
-			Err(payload) => tree.blame(self.init, &at, payload),
+			Err(payload) => tree.blame(self.init, &at, names, payload),
 		}
 	}
 

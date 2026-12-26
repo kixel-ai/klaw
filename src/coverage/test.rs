@@ -151,7 +151,11 @@ fn searches_once_until_a_witness_is_read() {
 	};
 	assert_eq!(calls.take(), once);
 	assert_eq!(uncovered.missing, ["quiet"]);
-	let reached: Vec<_> = uncovered.reached.iter().map(|goal| (goal.name, goal.depth)).collect();
+	let reached: Vec<_> = uncovered
+		.reached
+		.iter()
+		.map(|goal| (goal.name.as_ref(), goal.depth))
+		.collect();
 	assert_eq!(reached, [("ten", 10), ("reset", 21)]);
 }
 

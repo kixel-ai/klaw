@@ -31,7 +31,7 @@ impl Draw {
 			let successor = Successor {
 				key: self.below(2) as usize,
 				verdict: self.verdict(),
-				goals: vec![("goal", self.odd())],
+				goals: vec![self.odd()],
 				observed: (!self.odd()).then(|| Observed {
 					// Two classes that `Debug` alike.
 					classes: vec![(usize::from(self.odd()), false, "Class".to_owned())],
@@ -44,7 +44,7 @@ impl Draw {
 			invariant: self.verdict(),
 			quiet: quiet.then(|| self.verdict()),
 			enabled: (!quiet).then_some(0),
-			goals: vec![("goal", self.odd()), ("other", self.odd())],
+			goals: vec![self.odd(), self.odd()],
 			marks: vec![u32::from(self.odd()), u32::from(self.odd())],
 			refused: usize::from(self.odd()),
 			successors,
@@ -79,8 +79,8 @@ fn every_difference_is_explained() {
 	let names = Names {
 		at: ["[a]", "[b]"],
 		properties: vec!["state", "step"],
+		goals: vec!["goal", "other"],
 		counts: true,
-		asks: true,
 		key: &key,
 	};
 	let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
@@ -150,8 +150,8 @@ fn classes_of_one_name_are_numbered() {
 	let names = Names {
 		at: ["[a]", "[b]"],
 		properties: vec!["P"],
+		goals: vec![],
 		counts: false,
-		asks: false,
 		key: &|_| "[]".to_owned(),
 	};
 	let steps = "steps like \"go\" into key 0 (first reached after []), breaking no rule, fairness";

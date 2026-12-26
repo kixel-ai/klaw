@@ -1,4 +1,6 @@
 //! A serial preflight. The real search still chooses representatives, counts and traces.
+
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -9,7 +11,6 @@ use crate::hash::Engine;
 use crate::liveness::Scope;
 use crate::matching::{Matching, Wide};
 use crate::panic::{MATCHING, blame, context};
-use crate::search::What;
 use crate::step::Taken;
 
 /// Run `f`, the model's `what`, naming the events to here, and `event` if stepping, if it panics.
@@ -32,7 +33,8 @@ fn same<T: PartialEq + fmt::Debug>(first: &T, again: &T, what: impl FnOnce() -> 
 }
 
 type Verdict = Result<(), &'static str>;
-type Answers = Vec<(&'static str, bool)>;
+/// One answer per goal, in registration order, or empty when no goal was asked.
+type Answers = Vec<bool>;
 
 /// How many states, and keys, an audit compares each new one with to find equal ones that `Hash`
 /// tells apart, which the tables a search or this audit keeps find only if they happen to probe
@@ -128,11 +130,11 @@ struct Names<'n> {
 	/// The events to each state compared.
 	at: [&'n str; 2],
 	/// Each property's.
-	properties: Vec<&'static str>,
+	properties: Vec<&'n str>,
+	/// The goals' names.
+	goals: Vec<&'n str>,
 	/// Whether to say how many steps are alike, or only whether any is.
 	counts: bool,
-	/// Whether goals are asked, of each step sound enough.
-	asks: bool,
 	/// The events first leading to the key of a number.
 	key: &'n dyn Fn(usize) -> String,
 }
@@ -156,7 +158,8 @@ impl Names<'_> {
 			return format!("quiet: {first} vs {second}");
 		}
 		if first.goals != second.goals {
-			return differing(first.goals.iter().zip(&second.goals), |((name, a), (_, b))| {
+			let answers = self.goals.iter().zip(first.goals.iter().zip(&second.goals));
+			return differing(answers, |(name, (a, b))| {
 				(a != b).then(|| format!("goal {name:?}: {a} vs {b}"))
 			});
 		}
@@ -208,10 +211,10 @@ impl Names<'_> {
 			Ok(()) => out += ", breaking no rule",
 			Err(rule) => out += &format!(", breaking {rule:?}"),
 		}
-		if self.asks && goals.is_empty() {
+		if !self.goals.is_empty() && goals.is_empty() {
 			out += ", too broken to ask a goal";
 		}
-		for (name, holds) in goals {
+		for (name, holds) in self.goals.iter().zip(goals) {
 			out += &format!(", goal {name:?} {holds}");
 		}
 		match observed {
@@ -243,7 +246,7 @@ fn differing<T>(items: impl Iterator<Item = T>, explain: impl Fn(T) -> Option<St
 /// What [`Checker::live`] or [`Checker::properties`] asks of a model beyond what every search does.
 pub(crate) trait Temporal<M: Machine> {
 	/// Each property's name, in the order it is marked and judged.
-	fn names(&self) -> Vec<&'static str>;
+	fn names(&self) -> Vec<&str>;
 
 	/// Audit `state`, which keeps the invariant, reached by the events `here` names, returning
 	/// what each property marks it.
@@ -279,19 +282,19 @@ impl<'p, M: Machine, F: Scope<M>> Promises<'p, M, F> {
 }
 
 impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
-	fn names(&self) -> Vec<&'static str> {
-		self.properties.iter().map(|property| property.name).collect()
+	fn names(&self) -> Vec<&str> {
+		self.properties.iter().map(|property| property.name.as_ref()).collect()
 	}
 
 	fn state(&self, state: &M, here: &dyn Fn() -> String) -> Vec<u32> {
 		let mark = |property: &Property<'_, M, F>| {
-			let what = What::Property(property.name);
-			let mark = || guard(what, here, None, || property.mark(state));
+			let name = &property.name;
+			let mark = || guard(format_args!("property {name:?}"), here, None, || property.mark(state));
 			let (first, again) = (mark(), mark());
 			// What it marks is klaw's own encoding of what its predicates say.
 			assert!(
 				first == again,
-				"{what} after {} is not deterministic: its predicates answer differently when asked again",
+				"property {name:?} after {} is not deterministic: its predicates answer differently when asked again",
 				here()
 			);
 			first
@@ -343,10 +346,16 @@ impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
 		classes.sort_unstable();
 		classes.dedup();
 		let holds = |property: &Property<'_, M, F>| {
-			let what = What::Property(property.name);
-			let holds = || guard(what, here, Some(event), || property.holds(state, next));
+			let name = &property.name;
+			let holds = || {
+				guard(format_args!("property {name:?}"), here, Some(event), || {
+					property.holds(state, next)
+				})
+			};
 			let first = holds();
-			same(&first, &holds(), || format!("{what} for {event:?} after {}", here()));
+			same(&first, &holds(), || {
+				format!("property {name:?} for {event:?} after {}", here())
+			});
 			first
 		};
 		let holds = self.properties.iter().map(holds).collect();
@@ -444,7 +453,7 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 	pub(crate) fn validate<P: Fn(&Offer<'_, M>) -> bool + ?Sized>(
 		&self,
 		rules: bool,
-		goals: &[(&'static str, Box<P>)],
+		goals: &[(Cow<'static, str>, Box<P>)],
 		mut live: Option<&mut dyn Temporal<M>>,
 	) {
 		let limit = match self.audit {
@@ -459,14 +468,18 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 		}
 		// What each goal answers of `offer`, at the events `here` names and by `event` if a step.
 		let ask = |offer: &Offer<'_, M>, here: &dyn Fn() -> String, event: Option<&M::Event>| -> Answers {
-			let ask = |(name, holds): &(&'static str, Box<P>)| {
+			let ask = |(name, holds): &(Cow<'static, str>, Box<P>)| {
 				// Only a check names its goals.
-				let what = What::Goal(rules.then_some(*name));
-				(*name, guard(what, here, event.map(|event| event as _), || holds(offer)))
+				let event = event.map(|event| event as &dyn fmt::Debug);
+				if rules {
+					guard(format_args!("goal {name:?}"), here, event, || holds(offer))
+				} else {
+					guard("a goal", here, event, || holds(offer))
+				}
 			};
 			// Every goal is asked before any is again, as one may read what another sets.
 			let [first, again]: [Answers; 2] = std::array::from_fn(|_| goals.iter().map(ask).collect());
-			for ((name, first), (_, again)) in first.iter().zip(&again) {
+			for ((name, _), (first, again)) in goals.iter().zip(first.iter().zip(&again)) {
 				same(first, again, || match event {
 					Some(event) => format!("goal {name:?} for {event:?} after {}", here()),
 					None => format!("goal {name:?} after {}", here()),
@@ -669,7 +682,7 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				};
 				// A bisimulation lets one state stutter where another refuses, so long as no rule
 				// breaks and no goal holds of it, but not where another steps within the key.
-				let idle = stutter && verdict.is_ok() && !answers.iter().any(|(_, holds)| *holds);
+				let idle = stutter && verdict.is_ok() && !answers.contains(&true);
 				if C::REDUCED && !(C::BISIMILAR && idle) {
 					let successor = Successor {
 						key: id,
@@ -731,8 +744,8 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 					let names = Names {
 						at: [&at[0], &at[1]],
 						properties: live.as_ref().map_or_else(Vec::new, |live| live.names()),
+						goals: goals.iter().map(|(name, _)| name.as_ref()).collect(),
 						counts: !C::BISIMILAR,
-						asks: !goals.is_empty(),
 						key: &|key| {
 							let (at, by) = &firsts[key];
 							path(&links, *at, by.as_ref())

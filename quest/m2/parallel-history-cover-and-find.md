@@ -59,7 +59,3 @@ Today these suites must either stay single-threaded (giving up 4–8x wall-clock
 ## Required
 
 - [Unify Checker and Histories single-thread and parallel builders with Sync goals](/quest/m2/unify-checker-and-histories-builders.md) - folds `history::Threaded<H>` into `Histories<'a, H, D, S>` with `+ Sync` goals
-
-## Related
-
-- [Accept owned and borrowed names on coverage goals and Property](/quest/m2/dynamic-goal-and-property-names.md) - shared goal-name type between `Checker` and `Histories`

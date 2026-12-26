@@ -607,7 +607,7 @@ fn main() {
 			let verdict = run(case).verdict;
 			let (rule, calls) = match (&verdict, search) {
 				(Verdict::Found(calls), Search::Find(rule)) => (rule, calls),
-				(Verdict::Broken(rule, calls), Search::Check) => (*rule, calls),
+				(Verdict::Broken(rule, calls), Search::Check) => (rule.as_ref(), calls),
 				_ => panic!("{case}: unexpected {verdict:?}"),
 			};
 			// A fresh replay breaks the rule, at the shortest length the enumeration found any

@@ -277,6 +277,7 @@ pub use tasks::{TaskId, TaskState, TaskStep, Tasks};
 pub use trace::{Replay, Trace, TraceStep};
 pub use walk::{NotQuiet, Refusal, Walk, WalkError, walk};
 
+use std::borrow::Cow;
 use std::fmt;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
@@ -285,7 +286,7 @@ use std::ops::ControlFlow;
 use coverage::{Goals, Local, Offer, Shared, quiet, state, step};
 use matching::{Canonical, Visited, matching};
 use progress::Hook;
-use search::{At, Audit, Bounds, Check, Find, Mode, Run, SPREAD};
+use search::{At, Audit, Bounds, Check, Find, Mode, Names, Run, SPREAD};
 
 /// A pure state machine, a value advanced one event at a time, with the environment offering its
 /// events, so the checker can enumerate every step.
@@ -932,9 +933,10 @@ impl<M: Machine, C: Canonical<M>> Checker<'_, M, Full, C> {
 	fn safety(
 		&self,
 		observe: Option<impl Fn(&Offer<'_, M>, usize, Option<&At>)>,
+		names: Names<'_>,
 		progress: &mut Hook<'_>,
 	) -> Result<Stats, Error<Trace<M>>> {
-		matching!(self.fingerprint, K => self.run(Check).check::<K>(observe, progress))
+		matching!(self.fingerprint, K => self.run(Check).check::<K>(observe, names, progress))
 	}
 
 	/// A shortest path to a state `goal` holds in; `None` once every reachable state is visited
@@ -972,13 +974,13 @@ impl<M: Machine, C: Canonical<M>> Checker<'_, M, Full, C> {
 
 	fn seek(mut self, goal: impl Fn(&Offer<'_, M>) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
 		self.goalless();
-		self.validate(false, &[("find", Box::new(&goal))], None);
+		self.validate(false, &[(Cow::Borrowed("find"), Box::new(&goal))], None);
 		let mut nodes = Vec::new();
 		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Find);
 		let goal = Some(|offer: &Offer<'_, M>, _, _, _: Option<&At>| goal(offer));
 		let found = matching!(self.fingerprint, K => {
-			run.search(goal, &mut Visited::<C::Key, K>::default(), &mut nodes, &mut progress)
+			run.search(goal, Names::NONE, &mut Visited::<C::Key, K>::default(), &mut nodes, &mut progress)
 		});
 		run.witness(&nodes, found)
 	}
@@ -1004,9 +1006,10 @@ where
 	fn safety(
 		&self,
 		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>, Option<&At>) + Sync,
+		names: Names<'_>,
 		steps: impl Fn(bool) -> bool,
 	) -> Result<Stats, Error<Trace<M>>> {
-		matching!(self.fingerprint, K => self.run(Check).check_parallel::<K>(self.searches, observe, steps))
+		matching!(self.fingerprint, K => self.run(Check).check_parallel::<K>(self.searches, observe, names, steps))
 	}
 
 	/// As [`find`](Checker::find) on one thread, on the [threads](Checker::threads) set.
@@ -1033,11 +1036,12 @@ where
 
 	fn seek(self, goal: impl Fn(&Offer<'_, M>) -> bool + Sync) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
 		self.goalless();
-		self.validate(false, &[("find", Box::new(&goal))], None);
+		self.validate(false, &[(Cow::Borrowed("find"), Box::new(&goal))], None);
 		let mut nodes = Vec::new();
 		let run = self.run(Find);
 		let goal = |offer: &Offer<'_, M>, _, _, _: Option<&At>| goal(offer);
-		let found = matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, |_| false, &mut nodes));
+		let found =
+			matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, Names::NONE, |_| false, &mut nodes));
 		run.witness(&nodes, found)
 	}
 }

@@ -228,9 +228,9 @@ impl Oracle {
 		}
 		let breaks = match (judge(model, &broken.events), want.1) {
 			(Ok((observation, _)), true) => {
-				model.quiet(&observation) == Err(broken.rule) && self.terminals.contains(&broken.events)
+				model.quiet(&observation) == Err(broken.rule.as_ref()) && self.terminals.contains(&broken.events)
 			}
-			(Ok((_, invariant)), false) => invariant == Err(broken.rule),
+			(Ok((_, invariant)), false) => invariant == Err(broken.rule.as_ref()),
 			(Err(Disabled), _) => false,
 		};
 		if !breaks || !self.accepted.contains_key(&broken.events) {
@@ -484,7 +484,7 @@ fn graph_check<P: Probe>(model: P, depth: usize, variant: Variant) -> (Result<St
 		Ok(report) => Ok(report.stats),
 		Err(error) => {
 			let violation = error.violation().expect("unbounded without goals");
-			Err(broken(violation.rule, violation.trace().events.clone()))
+			Err(broken(violation.rule.clone(), violation.trace().events.clone()))
 		}
 	};
 	(result, log)
@@ -610,19 +610,19 @@ fn verdicts_match_every_small_history() {
 						Ok(report) => {
 							tally(&mut seen, "covered".to_string());
 							assert_eq!(&report.stats, stats, "{}", context());
-							let got = report.witnesses().iter().map(|w| (w.name, Some(&w.path)));
+							let got = report.witnesses().iter().map(|w| (w.name.as_ref(), Some(&w.path)));
 							assert!(got.eq(want), "{:?} {}", report.witnesses(), context());
 						}
 						Err(Error::Uncovered(e)) => {
 							tally(&mut seen, "uncovered".to_string());
 							assert_eq!(&e.stats, stats, "{}", context());
-							let reached = e.reached.iter().map(|goal| (goal.name, goal.depth));
+							let reached = e.reached.iter().map(|goal| (goal.name.as_ref(), goal.depth));
 							let want_reached = want
 								.iter()
 								.filter_map(|(name, path)| Some((*name, path.as_ref()?.len())));
 							assert!(reached.eq(want_reached), "{e:?} {}", context());
 							let missing = want.iter().filter(|(_, path)| path.is_none()).map(|(name, _)| *name);
-							assert!(e.missing.iter().copied().eq(missing), "{e:?} {}", context());
+							assert!(e.missing.iter().map(AsRef::as_ref).eq(missing), "{e:?} {}", context());
 						}
 						other => panic!("{other:?}"),
 					}
@@ -1203,7 +1203,7 @@ fn quiet_terminal_histories() {
 		let got = got.map_err(bare);
 		assert_eq!(oracle.expect_check(&model, &got), Ok(()), "case {index}");
 		assert_eq!(
-			summary(&got).map_err(|broken| (broken.rule, broken.events.clone())),
+			summary(&got).map_err(|broken| (broken.rule.as_ref(), broken.events.clone())),
 			want,
 			"case {index}"
 		);
@@ -1246,7 +1246,7 @@ fn covered_terminal_histories() {
 					panic!("{missing:?}")
 				};
 				assert_eq!(report.missing, ["missing"]);
-				assert_eq!((report.reached[0].name, report.reached[0].depth), ("end", 1));
+				assert_eq!((report.reached[0].name.as_ref(), report.reached[0].depth), ("end", 1));
 			}
 			Err(rule) => {
 				let broken = broken(rule, terminal);
@@ -1329,6 +1329,31 @@ fn error_accessors_distinguish_broken_rules_from_uncovered_goals() {
 	assert_eq!(uncovered.rule(), None);
 	assert!(uncovered.violation().is_none());
 	assert!(uncovered.into_violation().is_none());
+}
+
+#[test]
+fn coverage_keeps_owned_goal_names() {
+	let search = || {
+		let mut search = history(Ends::default()).up_to(3).audit();
+		for i in 0..=2 {
+			search = search.cover(format!("peer-{i}"), move |_, path| path == &[i]);
+		}
+		search.cover_quiet(format!("done-{}", 2), |_, path| path == &[1, 2])
+	};
+	let report = search().check().unwrap();
+	let names = report.witnesses().iter().map(|w| w.name.as_ref());
+	assert!(names.eq(["peer-0", "peer-1", "peer-2", "done-2"]));
+	assert_eq!(report.witness("done-2"), Some(&[1, 2][..]));
+
+	let error = search()
+		.cover_quiet(format!("peer-{}", 3), |_, _| false)
+		.check()
+		.unwrap_err();
+	let uncovered = error.into_uncovered().unwrap();
+	assert_eq!(uncovered.missing, ["peer-3"]);
+	let reached = uncovered.reached.iter().map(|goal| (goal.name.as_ref(), goal.depth));
+	let witnesses = report.witnesses().iter().map(|w| (w.name.as_ref(), w.path.len()));
+	assert!(reached.eq(witnesses));
 }
 
 /// Every error a history search has reads the same through `unwrap` as through `Display`.
@@ -1425,7 +1450,8 @@ fn vacuous_quiet_rule_is_visible() {
 	let Err(Error::Uncovered(uncovered)) = forever().cover_quiet("done", |_, _| true).check() else {
 		panic!("a history cut off at the depth is not quiet");
 	};
-	assert_eq!((uncovered.missing, uncovered.stats.quiet), (vec!["done"], 0));
+	assert_eq!(uncovered.missing, ["done"]);
+	assert_eq!(uncovered.stats.quiet, 0);
 	assert_eq!(forever().find_quiet(|_, _| true), Ok(None));
 	// The history at the depth still witnesses the goal.
 	assert_eq!(forever().find(|_, sent| *sent == 3), Ok(Some(vec![0; 3])));

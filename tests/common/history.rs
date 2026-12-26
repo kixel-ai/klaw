@@ -1,6 +1,7 @@
 //! History models drawn from a seed, logging what a search asks of them.
 #![allow(dead_code, reason = "each suite that shares this uses its own part of it")]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -10,14 +11,15 @@ use klaw::{Disabled, History, ReplayCx, Stats, Violation, ViolationKind, history
 /// can build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Broken {
-	pub rule: &'static str,
+	pub rule: Cow<'static, str>,
 	pub kind: ViolationKind,
 	pub events: Vec<u8>,
 }
 
 /// A broken rule, whose kind the tests' rules name.
-pub fn broken(rule: &'static str, events: Vec<u8>) -> Broken {
-	let kind = match rule {
+pub fn broken(rule: impl Into<Cow<'static, str>>, events: Vec<u8>) -> Broken {
+	let rule = rule.into();
+	let kind = match rule.as_ref() {
 		"Mid" | "Later" | "First" => ViolationKind::StepRule,
 		"Bad" | "Odd" | "Never" => ViolationKind::Invariant,
 		"Deadlock" | "Stuck" | "Empty" | "Unfinished" => ViolationKind::Quiet,
@@ -31,9 +33,9 @@ pub fn bare(violation: Violation<Vec<u8>>) -> Broken {
 	assert!(violation.stats.is_some());
 	assert!(!violation.is_lasso());
 	Broken {
-		rule: violation.rule,
 		kind: violation.kind,
 		events: violation.trace().clone(),
+		rule: violation.rule,
 	}
 }
 

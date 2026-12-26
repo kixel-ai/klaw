@@ -65,7 +65,7 @@ fn matches_oracle_together(init: &Walk, props: &[Prop], expected: Option<(usize,
 		};
 		let violation = violation(result);
 		assert_eq!(
-			(violation.rule, violation.trace().events.len()),
+			(violation.rule.as_ref(), violation.trace().events.len()),
 			(NAMES[i], stem),
 			"{props:?} on {:?}",
 			init.spec.steps

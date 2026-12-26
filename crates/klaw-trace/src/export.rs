@@ -311,7 +311,7 @@ impl<'a, R: Source + ?Sized> Exporter<'a, R> {
 			for goal in document.reached {
 				json.open('{')?;
 				json.key("name")?;
-				json.string(goal.name)?;
+				json.string(goal.name.as_ref())?;
 				json.key("depth")?;
 				json.literal(goal.depth)?;
 				json.close('}')?;

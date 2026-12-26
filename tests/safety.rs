@@ -632,7 +632,7 @@ fn canonical_reports_what_a_full_search_does() {
 		for exact in [false, true] {
 			let reduced = checker(Relay::new(bug)).canonical(Relay::canonical);
 			let reduced = violation(if exact { reduced } else { reduced.fingerprint() }.check());
-			assert_eq!((reduced.rule, full.rule), (rule, rule));
+			assert_eq!((reduced.rule.as_ref(), full.rule.as_ref()), (rule, rule));
 			assert_eq!(reduced.trace().events.len(), full.trace().events.len());
 			let last = replays(reduced.trace());
 			match bug {

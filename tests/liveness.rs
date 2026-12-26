@@ -499,11 +499,34 @@ fn coverage_uses_the_live_graph_after_checking_properties() {
 	let Err(Error::Uncovered(e)) = missing().live(&[reached()]) else {
 		panic!()
 	};
-	assert_eq!((e.reached[0].name, e.reached[0].depth), ("two", 2));
+	assert_eq!((e.reached[0].name.as_ref(), e.reached[0].depth), ("two", 2));
 	assert_eq!(
 		e.to_string(),
 		"uncovered goals [\"never\"] after 3 distinct (depth 2, 0 quiet); reached: \"two\" (depth 2)"
 	);
+}
+
+#[test]
+fn liveness_keeps_owned_property_names() {
+	let init = walk(2, &[(0, 1, W), (1, 0, W)]);
+	let properties: Vec<_> = (0..4)
+		.map(|i| Property::eventually(format!("peer-{i}"), move |s: &Walk| s.at == i))
+		.collect();
+	let search = || checker(init.clone());
+	let results = [
+		search().live(&properties),
+		search().parallel().live(&properties),
+		search().quotient(|s| s.at).audit().live(&properties),
+	];
+	drop(properties);
+	for result in results {
+		let err = result.unwrap_err();
+		assert_eq!(err.rule(), Some("peer-2"));
+		assert!(err.to_string().starts_with("peer-2 broken by a lasso"));
+		let violation = err.into_violation().unwrap();
+		assert_eq!(violation.rule, "peer-2");
+		validate(&init, Prop::Eventually(1 << 2), &violation);
+	}
 }
 
 #[test]

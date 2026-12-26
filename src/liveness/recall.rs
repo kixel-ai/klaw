@@ -11,7 +11,7 @@ use crate::hash::Engine;
 use crate::matching::{Canonical, Exact, Matching, Numbered, Visited, Wide};
 use crate::parallel::record::Ledger;
 use crate::progress::Hook;
-use crate::search::{At, Bounds, Find, Record, Run, Search};
+use crate::search::{At, Bounds, Find, Names, Record, Run, Search};
 use crate::{Machine, Parallel};
 
 /// Matching by keys, `Q`s, each naming one state of the graph.
@@ -135,6 +135,7 @@ impl<Q: Hash> Recall<Q> for Wide {
 		};
 		let done = run.search(
 			Some(|_: &Offer<'_, M>, _, _, _: Option<&At>| false),
+			Names::NONE,
 			&mut again,
 			&mut (),
 			&mut Hook::default(),
@@ -354,7 +355,7 @@ impl<Q: Clone + Hash + Send> Share<Q> for Wide {
 			workers,
 			&|_, _, _, _| false,
 			|_| false,
-			&mut Vec::new(),
+			(&mut Vec::new(), Names::NONE),
 			&Stamps,
 			|_, stamps| {
 				look(stamps);

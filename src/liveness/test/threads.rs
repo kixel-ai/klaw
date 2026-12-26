@@ -11,6 +11,7 @@ use super::super::recall::{Digest, Share};
 use super::super::threads;
 use super::*;
 use crate::matching::{Exact, LiveCanonical, Wide};
+use crate::search::Names;
 use crate::tests::{SHARDS, shards, spread};
 use crate::{Bounds, Checker, Full, Identity, Quotient, Report};
 
@@ -488,6 +489,7 @@ where
 	let one = record::<_, _, _, K>(
 		run,
 		properties,
+		Names::NONE,
 		Some(|_: &Offer<'_, Maze>, _, _, _: Option<&At>| false),
 		&mut Hook::default(),
 	)
@@ -495,7 +497,7 @@ where
 	.expect("no rule");
 	for &threads in threads {
 		let workers = spread(checker(init.clone()), threads).searches;
-		let many = threads::record::<_, _, _, K>(run, workers, properties, &|_, _, _, _| false, || false);
+		let many = threads::record::<_, _, _, K>(run, workers, properties, Names::NONE, &|_, _, _, _| false, || false);
 		let many = many.map_err(|_| ()).expect("no rule").expect("no panic");
 		assert_eq!(many.stats, one.stats);
 		let ways = |nodes: &[Node]| nodes.iter().map(|node| (node.parent, node.event)).collect::<Vec<_>>();
@@ -627,6 +629,7 @@ fn analyzes_as_one_thread_does(shard: usize) {
 			let one = record::<_, _, _, Exact>(
 				run,
 				&properties,
+				Names::NONE,
 				Some(|_: &Offer<'_, Maze>, _, _, _: Option<&At>| false),
 				&mut Hook::default(),
 			)
@@ -684,7 +687,7 @@ fn analyzes_as_one_thread_does(shard: usize) {
 			if mine {
 				assert_eq!(live(4), expected, "{shape:?} {:?}", init.spec);
 			}
-			later += usize::from(!expected.starts_with("pass") && !expected.contains(together[0].name));
+			later += usize::from(!expected.starts_with("pass") && !expected.contains(together[0].name.as_ref()));
 		}
 	}
 	if cfg!(miri) {

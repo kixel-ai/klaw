@@ -1,5 +1,6 @@
 //! Why a search gave no pass, and the path that shows it.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::trace::write_steps;
@@ -62,7 +63,7 @@ pub(crate) struct Breach {
 impl Breach {
 	pub(crate) fn violation<P>(self, path: P, stats: Option<Stats>) -> Violation<P> {
 		Violation {
-			rule: self.rule,
+			rule: Cow::Borrowed(self.rule),
 			kind: self.kind,
 			path: Counterexample::Trace(path),
 			stats,
@@ -75,7 +76,7 @@ impl Breach {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Violation<P> {
 	/// The rule's or [property's](Property) name.
-	pub rule: &'static str,
+	pub rule: Cow<'static, str>,
 	/// What kind of rule or property it is.
 	pub kind: ViolationKind,
 	/// The path that breaks it.
@@ -233,8 +234,8 @@ impl<P> Error<P> {
 
 	/// The broken rule's or [property's](Property) name, or `None` if the search exceeded a
 	/// bound or missed goals.
-	pub fn rule(&self) -> Option<&'static str> {
-		self.violation().map(|violation| violation.rule)
+	pub fn rule(&self) -> Option<&str> {
+		self.violation().map(|violation| violation.rule.as_ref())
 	}
 }
 

@@ -26,7 +26,7 @@ use crate::hash::Engine;
 use crate::matching::LiveCanonical;
 use crate::parallel::record::{Ledger, Scribe, Watch, order};
 use crate::progress::Hook;
-use crate::search::{At, Check, Node, Run, What};
+use crate::search::{At, Check, Names, Node, Run, What};
 use crate::step::Taken;
 use crate::{Error, Machine, Parallel, Stats, Trace};
 
@@ -37,6 +37,7 @@ pub(super) fn search<M, F, C, K>(
 	run: Run<'_, M, C, Check>,
 	workers: Parallel,
 	properties: &[Property<'_, M, F>],
+	names: Names<'_>,
 	goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 	steps: impl Fn() -> bool,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>>
@@ -48,8 +49,8 @@ where
 	C::Key: Send,
 	K: Share<C::Key>,
 {
-	let Some(recorded) = record::<M, F, C, K>(run, workers, properties, goal, steps)? else {
-		return super::search::<M, F, C, K>(run, properties, Some(goal), Hook::default());
+	let Some(recorded) = record::<M, F, C, K>(run, workers, properties, names, goal, steps)? else {
+		return super::search::<M, F, C, K>(run, properties, names, Some(goal), Hook::default());
 	};
 	let Recorded {
 		stats,
@@ -78,6 +79,7 @@ pub(super) fn record<M, F, C, K>(
 	run: Run<'_, M, C, Check>,
 	workers: Parallel,
 	properties: &[Property<'_, M, F>],
+	names: Names<'_>,
 	goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 	steps: impl Fn() -> bool,
 ) -> Result<Option<Recorded<F::Class, (K::Shared, Digest)>>, Error<Trace<M>>>
@@ -110,7 +112,7 @@ where
 		workers,
 		goal,
 		|_| steps(),
-		&mut nodes,
+		(&mut nodes, names),
 		&ledger,
 		|placed: &[u32], stamps| {
 			placed.iter().for_each(|&number| numbers.push(number));
@@ -437,8 +439,8 @@ struct Watcher<'l, M: Machine, F: Scope<M>> {
 
 impl<M: Machine, F: Scope<M>> Watch<M> for Watcher<'_, M, F> {
 	fn expand(&mut self, state: &M, at: &At) {
-		for property in self.properties {
-			at.what.set(What::Property(property.name));
+		for (index, property) in self.properties.iter().enumerate() {
+			at.what.set(What::Property(index));
 			property.mark(state);
 		}
 	}
@@ -458,8 +460,8 @@ impl<M: Machine, F: Scope<M>> Watch<M> for Watcher<'_, M, F> {
 				}
 			}
 		}
-		for property in self.properties {
-			at.what.set(What::Property(property.name));
+		for (index, property) in self.properties.iter().enumerate() {
+			at.what.set(What::Property(index));
 			property.holds(state, next);
 		}
 	}

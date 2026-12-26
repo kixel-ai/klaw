@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
@@ -22,7 +23,7 @@ impl Fair for Net {
 enum Verdict {
 	Pass(Stats),
 	Violation {
-		rule: &'static str,
+		rule: Cow<'static, str>,
 		kind: ViolationKind,
 		stem: Vec<usize>,
 		cycle: Option<Vec<usize>>,
@@ -43,11 +44,11 @@ impl Verdict {
 		match result {
 			Ok(stats) => Self::Pass(stats),
 			Err(Error::Violation(violation)) => Self::Violation {
-				rule: violation.rule,
 				kind: violation.kind,
 				stem: violation.trace().events.clone(),
 				cycle: violation.cycle().map(<[usize]>::to_vec),
 				stats: violation.stats,
+				rule: violation.rule,
 			},
 			Err(Error::Exceeded(exceeded)) => Self::exceeded(*exceeded),
 			Err(Error::Uncovered(_)) => unreachable!("no goals"),

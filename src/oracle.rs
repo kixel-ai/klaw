@@ -2,6 +2,7 @@
 //! breadth-first walk of each graph's edge list orders its nodes, and the verdict, broken rule,
 //! trace, first excluded step, and counts each search mode must report follow from that order alone.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -536,7 +537,7 @@ const NEVER: [&str; 3] = ["never", "never quiet", "never step"];
 /// What a search reported.
 enum Got {
 	Pass(Stats),
-	Broken(&'static str, Trace<Walk>),
+	Broken(Cow<'static, str>, Trace<Walk>),
 	Found(Trace<Walk>),
 	Unreachable,
 	Exceeded(Box<Exceeded<Trace<Walk>>>),
@@ -620,7 +621,7 @@ fn compare(graph: &Graph, expected: &Expected, got: Got, threaded: bool) {
 			assert_eq!(*got, stats);
 		}
 		(Expected::Broken { rule, events }, Got::Broken(got, trace)) => {
-			assert_eq!((got, &graph.taken(&trace.events)), (rule, events));
+			assert_eq!((got.as_ref(), &graph.taken(&trace.events)), (*rule, events));
 			walk(graph, trace);
 		}
 		(Expected::Found(events), Got::Found(trace)) => {
@@ -996,8 +997,8 @@ fn coverage_matches_offer_order(shard: usize) {
 						assert_eq!(report.witnesses().len(), expected.len());
 						for (got, (name, path)) in report.witnesses().iter().zip(&expected) {
 							assert_eq!(
-								(&got.name, Some(&graph.taken(&got.path.events))),
-								(name, path.as_ref()),
+								(got.name.as_ref(), Some(&graph.taken(&got.path.events))),
+								(*name, path.as_ref()),
 								"{:?}",
 								graph.edges
 							);
@@ -1010,7 +1011,7 @@ fn coverage_matches_offer_order(shard: usize) {
 					Err(Error::Uncovered(e)) => {
 						assert!(!missing.is_empty(), "{:?}", graph.edges);
 						assert_eq!(e.missing, missing);
-						let reached = e.reached.iter().map(|goal| (goal.name, goal.depth));
+						let reached = e.reached.iter().map(|goal| (goal.name.as_ref(), goal.depth));
 						let want = (expected.iter()).filter_map(|(name, path)| Some((*name, path.as_ref()?.len())));
 						assert!(reached.eq(want), "{e:?} {:?}", graph.edges);
 						uncovered += 1;

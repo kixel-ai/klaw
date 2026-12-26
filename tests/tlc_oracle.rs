@@ -261,7 +261,7 @@ impl Graph {
 				.map_or(last, |cycle| *self.walk(last, cycle).last().unwrap())
 		);
 		let Some(taken) = violation.cycle() else {
-			assert!(match violation.rule {
+			assert!(match violation.rule.as_ref() {
 				INVARIANT => has(self.broken, last),
 				ACTION => self.banned.contains(&(stem[stem.len() - 2], last)),
 				DEADLOCK => self.deadlock && self.edges.iter().all(|edge| edge.from != last),
@@ -285,7 +285,7 @@ impl Graph {
 			assert!(taken || !owed, "class {class} is starved");
 		}
 		let path = [&stem[..], &cycle[1..]].concat();
-		assert!(match violation.rule {
+		assert!(match violation.rule.as_ref() {
 			"Eventually" => path.iter().all(|&node| !has(self.p, node)),
 			"Settles" => cycle.iter().any(|&node| !has(self.p, node)),
 			"LeadsTo" => {
@@ -365,8 +365,8 @@ fn klaw<'g>(graph: &'g Graph, result: Result<Report<'_, At<'g>>, Error<Trace<At<
 		Err(Error::Violation(violation)) => {
 			graph.validate(&violation);
 			Verdict::Broken {
-				rule: violation.rule.into(),
 				steps: (!violation.is_lasso()).then(|| violation.trace().events.len()),
+				rule: violation.rule.into_owned(),
 			}
 		}
 		Err(error) => panic!("no verdict: {error}"),

@@ -1,5 +1,6 @@
 //! The results klaw returns, read as one document and its paths.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::iter::Chain;
 use std::slice;
@@ -77,14 +78,14 @@ impl<'a, H: History, R: ?Sized> Observed<'a, H, R> {
 /// What a result says besides its steps.
 pub struct Document<'a, P> {
 	pub(crate) outcome: &'static str,
-	pub(crate) rule: Option<(&'static str, ViolationKind)>,
+	pub(crate) rule: Option<(&'a str, ViolationKind)>,
 	pub(crate) bound: Option<Bound>,
 	pub(crate) stats: Option<Stats>,
 	pub(crate) levels: &'a [usize],
-	pub(crate) missing: &'a [&'static str],
+	pub(crate) missing: &'a [Cow<'static, str>],
 	pub(crate) reached: &'a [Reached],
 	pub(crate) path: Option<Path<'a, P>>,
-	pub(crate) witnesses: Vec<(&'static str, &'a P)>,
+	pub(crate) witnesses: Vec<(&'a str, &'a P)>,
 }
 
 /// The path a result gives, of a `kind` it is also named by.
@@ -389,7 +390,7 @@ impl<P: Steps> Verdict for Violation<P> {
 			},
 		};
 		Document {
-			rule: Some((self.rule, self.kind)),
+			rule: Some((self.rule.as_ref(), self.kind)),
 			stats: self.stats,
 			path: Some(path),
 			..Document::new("violation")
@@ -449,7 +450,7 @@ impl<M: Machine + fmt::Debug> Verdict for Report<'_, M> {
 	fn read(&self) -> Document<'_, Trace<M>> {
 		Document {
 			stats: Some(self.stats),
-			witnesses: self.witnesses().iter().map(|w| (w.name, &w.path)).collect(),
+			witnesses: self.witnesses().iter().map(|w| (w.name.as_ref(), &w.path)).collect(),
 			..Document::new("passed")
 		}
 	}
@@ -461,7 +462,7 @@ impl<E: fmt::Debug> Verdict for history::Report<E> {
 	fn read(&self) -> Document<'_, Vec<E>> {
 		Document {
 			stats: Some(self.stats),
-			witnesses: self.witnesses().iter().map(|w| (w.name, &w.path)).collect(),
+			witnesses: self.witnesses().iter().map(|w| (w.name.as_ref(), &w.path)).collect(),
 			..Document::new("passed")
 		}
 	}

@@ -563,6 +563,30 @@ fn passes_and_witnesses() {
 	);
 }
 
+#[test]
+fn dynamic_names_are_exported_and_validated() {
+	let name = |i| format!("peer-\"{i}\"\n雪");
+	let search = || klaw::checker(Counter::new(Fault::None)).cover(name(TOP), |c| c.n == TOP);
+	let result = search().check();
+	let document = read(&to_json(&result));
+	let witnesses = document.get("witnesses").and_then(Json::array).unwrap();
+	assert_eq!(text(&witnesses[0], "name"), name(TOP));
+
+	let missing = search().cover_quiet(name(TOP + 1), |_| false).check();
+	let document = read(&to_json(&missing));
+	assert_eq!(
+		document.get("missing").and_then(Json::array).unwrap(),
+		[Json::String(name(TOP + 1))]
+	);
+	let reached = document.get("reached").and_then(Json::array).unwrap();
+	assert_eq!(text(&reached[0], "name"), name(TOP));
+
+	let property = Property::recoverable(name(TOP), |c: &Counter| c.n == TOP);
+	let result = klaw::checker(Counter::new(Fault::Trap)).properties(&[property]);
+	let document = read(&to_json(&result));
+	assert_eq!(text(&document, "rule"), name(TOP));
+}
+
 /// A search that checks no rules may pass through states a check stops at.
 #[test]
 fn a_graph_follows_its_path_past_a_broken_rule() {
@@ -1133,13 +1157,12 @@ fn histories_and_tasks() {
 
 	let fixed = Handoff { notify: true };
 	let search = klaw::history(Handoff { notify: true }).max_depth(6);
-	let result = search.cover("done", |_, seen| seen.tasks.all_done()).check();
+	let result = search.cover("done".to_owned(), |_, seen| seen.tasks.all_done()).check();
 	let witness = result.as_ref().unwrap().witness("done").unwrap();
 	let document = read(&to_json(&Observed::new(&fixed, &result)));
-	same_steps(
-		&document.get("witnesses").and_then(Json::array).unwrap()[0],
-		&observed(&fixed, witness),
-	);
+	let witnesses = document.get("witnesses").and_then(Json::array).unwrap();
+	assert_eq!(text(&witnesses[0], "name"), "done");
+	same_steps(&witnesses[0], &observed(&fixed, witness));
 
 	let result = klaw::history(Handoff { notify: true })
 		.max_depth(9)

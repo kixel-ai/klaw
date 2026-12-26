@@ -143,7 +143,10 @@ fn find_ignores_a_step_s_broken_rule() {
 	let Err(Error::Violation(violation)) = checker(count(Act::Rule)).check() else {
 		panic!("expected the rule broken");
 	};
-	assert_eq!((violation.rule, &violation.trace().events[..]), ("Rule", &[true][..]));
+	assert_eq!(
+		(violation.rule.as_ref(), &violation.trace().events[..]),
+		("Rule", &[true][..])
+	);
 	let run = || checker(count(Act::Rule));
 	for found in [
 		run().find(|c| c.n == 3),

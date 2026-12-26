@@ -28,6 +28,10 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- Coverage goals and `Property` constructors accept both string literals and owned names such as `format!("peer-{i}")`.
+  `Witness::name`, `Reached::name`, entries in `Uncovered::missing`, and `Violation::rule` are now `Cow<'static, str>`.
+  Match on `violation.rule.as_ref()` or use `Error::rule()`, which borrows the name from the error. `Reached` remains
+  `Clone` and loses `Copy`. Machine and history rules still return static strings.
 - The README opens with a runnable model and its counterexample, and compares klaw with other tools. The crate docs are
   split into sections, and say which types are only builder markers and how the two `Report` types differ.
 - `Checker::audit` and `audit_limit` say how two states sharing a `canonical` or `quotient` key differ, such as by which

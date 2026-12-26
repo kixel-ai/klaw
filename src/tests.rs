@@ -17,7 +17,7 @@ pub(crate) use support::violation;
 use super::*;
 use crate::coverage::Offer;
 use crate::matching::{Exact, Matching, Wide};
-use crate::search::Search;
+use crate::search::{Names, Search};
 
 /// A walk from 0 to 1 or 2, then from 2 back to 0 or, if `exit`, on to 3, which breaks the
 /// invariant. 1 and 2 feed `Hash` the same input, so only exact matching tells them apart.
@@ -201,10 +201,11 @@ fn steps_a_state_once_past_a_deeper_failure_for_its_quietness() {
 		};
 		let violation = violation(checker(init.clone()).check());
 		let nodes: Vec<u8> = violation.replay().steps().iter().map(|step| step.state.at).collect();
-		assert_eq!((violation.rule, nodes), (rule, vec![1, 3]));
+		assert_eq!((violation.rule.as_ref(), nodes), (rule, vec![1, 3]));
 
 		let search = checker(init).run(Check).search(
 			Some(|_: &Offer<'_, _>, _, _, _: Option<&At>| false),
+			Names::NONE,
 			&mut Visited::<Net, Wide>::default(),
 			&mut (),
 			&mut Hook::default(),
@@ -231,7 +232,7 @@ fn outcome(result: Result<Stats, Error<Trace<Net>>>) -> String {
 	match result {
 		Ok(stats) => format!("pass {stats:?}"),
 		Err(Error::Violation(violation)) => {
-			let kind = match violation.rule {
+			let kind = match violation.rule.as_ref() {
 				"invariant" => ViolationKind::Invariant,
 				"step" => ViolationKind::StepRule,
 				"transition" => ViolationKind::Transition,
@@ -266,6 +267,7 @@ fn direct<K: Matching<Net>>(init: &Net, bounds: Bounds) -> String {
 	};
 	let done = run.search(
 		Some(|_: &Offer<'_, _>, _, _, _: Option<&At>| false),
+		Names::NONE,
 		&mut Visited::<Net, K>::default(),
 		&mut nodes,
 		&mut Hook::default(),
@@ -566,8 +568,8 @@ fn canonical_threads_report_what_one_thread_does() {
 				let expected = violation(one(bug).check());
 				let got = violation(many(bug, threads).check());
 				assert_eq!(
-					(got.rule, events(got.trace())),
-					(expected.rule, events(expected.trace()))
+					(got.rule.as_ref(), events(got.trace())),
+					(expected.rule.as_ref(), events(expected.trace()))
 				);
 			}
 		}

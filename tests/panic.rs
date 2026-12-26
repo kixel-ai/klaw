@@ -247,20 +247,20 @@ fn checker_names_which_goal_or_property_panicked() {
 	let covered = || {
 		checker(Counter(0, Fault::Goal))
 			.cover("first", |c| c.0 == 1)
-			.cover("middle", boom)
+			.cover("middle".to_owned(), boom)
 			.cover("last", |c| c.0 == 3)
 	};
 	let shared = || {
 		checker(Counter(0, Fault::Goal))
 			.threads(two)
 			.cover("first", |c| c.0 == 1)
-			.cover("middle", boom)
+			.cover("middle".to_owned(), boom)
 			.cover("last", |c| c.0 == 3)
 	};
 	let calm = || Property::eventually("three", |c: &Counter| c.0 == 3);
 	let ends = || Property::steps_settle("ends", |_: &Counter, _: &Counter| true);
-	let state = || [calm(), Property::settles("middle", boom), ends()];
-	let step = || [ends(), Property::steps_settle("middle", still), calm()];
+	let state = || [calm(), Property::settles("middle".to_owned(), boom), ends()];
+	let step = || [ends(), Property::steps_settle("middle".to_owned(), still), calm()];
 	let goal = "klaw: goal \"middle\" panicked after events [Two]: boom";
 	let marked = "klaw: property \"middle\" panicked after events [Two]: boom";
 	let stepped = "klaw: property \"middle\" panicked on One after events [Two]: boom";
@@ -412,7 +412,7 @@ fn history_names_the_shortest_panicking_history() {
 		expected
 	);
 	let expected = "klaw: goal \"bb\" panicked after events [B, B]: goal boom";
-	let covered = || drop(history(Pair(Fault::Goal)).up_to(2).cover("bb", goal).check());
+	let covered = || drop(history(Pair(Fault::Goal)).up_to(2).cover("bb".to_owned(), goal).check());
 	assert_eq!(message(covered), expected);
 }
 

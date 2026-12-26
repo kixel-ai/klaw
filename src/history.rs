@@ -2,15 +2,16 @@
 //! by default once from scratch (a terminal one twice where that is asked about), in a
 //! breadth-first tree with no state matching.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::{ControlFlow, Range};
 use std::panic::resume_unwind;
 
-use crate::coverage::{Goals, require};
+use crate::coverage::Goals;
 use crate::error::Breach;
 use crate::panic::{Payload, blame, context};
 use crate::progress::Hook;
-use crate::search::{Check, Find, Mode, What};
+use crate::search::{Check, Find, Mode};
 use crate::{Bound, Counterexample, Disabled, Error, Exceeded, Progress, Stats, Violation, ViolationKind, Witness};
 
 /// A model whose state is the events it accepted, checked by replaying each candidate history
@@ -419,7 +420,11 @@ impl<'a, H: History + 'a, D> Histories<'a, H, D> {
 	/// # Panics
 	///
 	/// If the name is already registered.
-	pub fn cover(mut self, name: &'static str, pred: impl Fn(&H, &H::Observation) -> bool + 'a) -> Self {
+	pub fn cover(
+		mut self,
+		name: impl Into<Cow<'static, str>>,
+		pred: impl Fn(&H, &H::Observation) -> bool + 'a,
+	) -> Self {
 		self.goals.add(name, Box::new(any(pred)));
 		self
 	}
@@ -427,7 +432,11 @@ impl<'a, H: History + 'a, D> Histories<'a, H, D> {
 	/// As [`cover`](Histories::cover), for a terminal history: one with no accepted extension, so
 	/// its [quiet rule](History::quiet) is checked. A history at an [`up_to`](Histories::up_to)
 	/// depth is never terminal, so cutting one off there does not meet the goal.
-	pub fn cover_quiet(mut self, name: &'static str, pred: impl Fn(&H, &H::Observation) -> bool + 'a) -> Self {
+	pub fn cover_quiet(
+		mut self,
+		name: impl Into<Cow<'static, str>>,
+		pred: impl Fn(&H, &H::Observation) -> bool + 'a,
+	) -> Self {
 		self.goals.add(name, Box::new(quiet(pred)));
 		self
 	}
@@ -494,10 +503,10 @@ impl<H: History> Histories<'_, H> {
 			Vec::new()
 		}) {
 			Outcome::Complete(stats, hits) => {
-				let names = self.goals.names();
 				let depths = hits.iter().map(|hit| hit.as_ref().map(Vec::len));
-				require(stats, names.iter().copied().zip(depths)).map_err(Error::Uncovered)?;
-				let witnesses = (names.into_iter().zip(hits.into_iter().flatten()))
+				self.goals.require(stats, depths)?;
+				let names = self.goals.0.into_iter().map(|(name, _)| name);
+				let witnesses = (names.zip(hits.into_iter().flatten()))
 					.map(|(name, path)| Witness { name, path })
 					.collect();
 				Ok(Report { stats, witnesses })
@@ -540,7 +549,7 @@ impl<H: History> Histories<'_, H> {
 			audit: self.audit,
 			mode: Find,
 			settles,
-			goals: &[("find", goal)],
+			goals: &[(Cow::Borrowed("find"), goal)],
 		};
 		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
 			Vec::new()
@@ -624,7 +633,7 @@ struct Evaluator<'a, H, D, G> {
 	mode: D,
 	/// Whether to replay a terminal history again, for its quiet rule or for quiet goals.
 	settles: bool,
-	goals: &'a [(&'static str, G)],
+	goals: &'a [(Cow<'static, str>, G)],
 }
 
 impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_, H, D, G> {
@@ -642,7 +651,7 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 				(self.audit || hit.is_none())
 					&& blame(
 						|| goal(self.model, observation, terminal),
-						|| context(What::Goal(Some(name)), &path, None),
+						|| context(format_args!("goal {name:?}"), &path, None),
 					)
 			})
 			.map(|(index, _)| index)
@@ -650,10 +659,10 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 	}
 
 	/// The names of goals two evaluations disagree on.
-	fn differ(&self, a: &[usize], b: &[usize]) -> Vec<&'static str> {
+	fn differ(&self, a: &[usize], b: &[usize]) -> Vec<&str> {
 		(self.goals.iter().enumerate())
 			.filter(|(index, _)| a.contains(index) != b.contains(index))
-			.map(|(_, (name, _))| *name)
+			.map(|(_, (name, _))| name.as_ref())
 			.collect()
 	}
 

@@ -195,7 +195,8 @@ fn rules_name_their_kind_and_counts() {
 	] {
 		let init = grid(3, Some((rule, at)));
 		let one = checker(init.clone()).check().unwrap_err().into_violation().unwrap();
-		assert_eq!((one.kind, one.rule), (kind, &*format!("{rule:?}")));
+		let expected = format!("{rule:?}");
+		assert_eq!((one.kind, one.rule.as_ref()), (kind, expected.as_str()));
 		assert_eq!(one.trace().events.len(), usize::from(at.0 + at.1));
 		let stats = one.stats.expect("a search counts");
 		if rule == Rule::Quiet {
@@ -217,7 +218,7 @@ fn rules_name_their_kind_and_counts() {
 			Err(error) => error,
 		};
 		let walked = error.violation().unwrap();
-		assert_eq!((walked.kind, walked.rule, walked.stats), (kind, one.rule, None));
+		assert_eq!((walked.kind, &walked.rule, walked.stats), (kind, &one.rule, None));
 	}
 }
 

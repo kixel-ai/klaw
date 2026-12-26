@@ -46,4 +46,3 @@ Non-goals: implementing parallel worker evaluation of `Histories` coverage goals
 ## Related
 
 - [Support cover and find on multi-threaded Histories](/quest/m2/parallel-history-cover-and-find.md) - builds parallel `cover*` and `find*` directly on `Histories<'a, H, DepthPolicy, Parallel>` and removes the remaining `Histories::threads()` goal guard
-- [Accept owned and borrowed names on coverage goals and Property](/quest/m2/dynamic-goal-and-property-names.md) - touches `Goals` name storage in `src/coverage.rs` and `src/history.rs`

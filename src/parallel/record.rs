@@ -45,7 +45,7 @@ use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Mint, Note, SHARDS, Visited, part};
 use crate::progress::Hook;
-use crate::search::{At, End, Level, Mode, Node, Record, ReplayLimit, Run, Search};
+use crate::search::{At, End, Level, Mode, Names, Node, Record, ReplayLimit, Run, Search};
 use crate::step::Taken;
 use crate::{Machine, Parallel, Stats, ViolationKind};
 
@@ -204,6 +204,7 @@ where
 		self,
 		workers: Parallel,
 		goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
+		names: Names<'_>,
 		unchecked: impl Fn(usize) -> bool,
 		nodes: &mut Vec<Node>,
 	) -> Search<M, D::Hit>
@@ -212,7 +213,7 @@ where
 		K::Small: Send,
 		K::Shard: Send,
 	{
-		self.record_in::<K, _>(workers, goal, unchecked, nodes, &(), |_, _| {})
+		self.record_in::<K, _>(workers, goal, unchecked, (nodes, names), &(), |_, _| {})
 			.0
 	}
 
@@ -225,7 +226,7 @@ where
 		workers: Parallel,
 		goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 		unchecked: impl Fn(usize) -> bool,
-		nodes: &mut Vec<Node>,
+		(nodes, names): (&mut Vec<Node>, Names<'_>),
 		ledger: &'l L,
 		mut placed: impl FnMut(&[K::Note], &[L::Stamp]),
 	) -> (
@@ -239,7 +240,7 @@ where
 		L: Ledger<M, K::Probe, K::Note>,
 	{
 		let mut visited = Visited::<C::Key, K>::default();
-		let level = match self.blame(nodes, |nodes, at| self.start(&mut visited, nodes, at)) {
+		let level = match self.blame(nodes, names, |nodes, at| self.start(&mut visited, nodes, at)) {
 			Ok(level) => level,
 			Err(search) => return (search, None),
 		};
@@ -252,7 +253,7 @@ where
 			Ok(ended) => return ended,
 			Err(resume) => *resume,
 		};
-		let search = self.blame(nodes, |nodes, at| {
+		let search = self.blame(nodes, names, |nodes, at| {
 			self.explore(level, Some(goal), &mut record, nodes, at, &mut Hook::default())
 		});
 		// One thread asks a check's goal nothing once it is reached, so may pass where it panicked.

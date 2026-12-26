@@ -1,5 +1,6 @@
 //! Named goals share the rule search. Only a complete pass can establish absence.
 
+use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::fmt;
 use std::sync::OnceLock;
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::progress::Hook;
-use crate::search::{At, End, Node, ReplayLimit, What, path};
+use crate::search::{At, End, Names, Node, ReplayLimit, What, path};
 use crate::step::Taken;
 
 /// A shortest path to a named goal.
@@ -15,17 +16,17 @@ use crate::step::Taken;
 #[non_exhaustive]
 pub struct Witness<W> {
 	/// The registered name.
-	pub name: &'static str,
+	pub name: Cow<'static, str>,
 	/// The first shortest trace or event sequence in offer order.
 	pub path: W,
 }
 
 /// A goal reached by a search that missed others.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Reached {
 	/// The registered name.
-	pub name: &'static str,
+	pub name: Cow<'static, str>,
 	/// The events in its shortest witness.
 	pub depth: usize,
 }
@@ -37,7 +38,7 @@ pub struct Uncovered {
 	/// Counts from the complete search.
 	pub stats: Stats,
 	/// All missing goal names in registration order.
-	pub missing: Vec<&'static str>,
+	pub missing: Vec<Cow<'static, str>>,
 	/// The goals reached, in registration order.
 	pub reached: Vec<Reached>,
 }
@@ -115,13 +116,17 @@ pub struct Report<'a, M: Machine> {
 	/// Counts from the complete search, excluding witness replay.
 	pub stats: Stats,
 	/// The goals' names in registration order.
-	goals: Vec<&'static str>,
+	goals: Vec<Cow<'static, str>>,
 	/// Their witnesses in the same order.
 	witnesses: LazyCell<Witnesses<M>, Box<dyn FnOnce() -> Witnesses<M> + 'a>>,
 }
 
 impl<'a, M: Machine + 'a> Report<'a, M> {
-	pub(crate) fn new(stats: Stats, goals: Vec<&'static str>, replay: impl FnOnce() -> Vec<Trace<M>> + 'a) -> Self {
+	pub(crate) fn new(
+		stats: Stats,
+		goals: Vec<Cow<'static, str>>,
+		replay: impl FnOnce() -> Vec<Trace<M>> + 'a,
+	) -> Self {
 		let names = goals.clone();
 		// Without goals, free what a replay would need now.
 		let witnesses: Box<dyn FnOnce() -> Witnesses<M> + 'a> = if goals.is_empty() {
@@ -232,7 +237,7 @@ pub(crate) type Shared<'a, M> = dyn Fn(&Offer<'_, M>) -> bool + Sync + 'a;
 
 /// Named predicates in registration order, and the positions of those [added](Goals::add_step) as
 /// asked only of steps.
-pub(crate) struct Goals<P: ?Sized>(pub(crate) Vec<(&'static str, Box<P>)>, Vec<usize>);
+pub(crate) struct Goals<P: ?Sized>(pub(crate) Vec<(Cow<'static, str>, Box<P>)>, Vec<usize>);
 
 impl<P: ?Sized> Default for Goals<P> {
 	fn default() -> Self {
@@ -241,7 +246,8 @@ impl<P: ?Sized> Default for Goals<P> {
 }
 
 impl<P: ?Sized> Goals<P> {
-	pub(crate) fn add(&mut self, name: &'static str, pred: Box<P>) {
+	pub(crate) fn add(&mut self, name: impl Into<Cow<'static, str>>, pred: Box<P>) {
+		let name = name.into();
 		assert!(
 			!self.0.iter().any(|(n, _)| *n == name),
 			"duplicate coverage goal {name:?}"
@@ -251,7 +257,7 @@ impl<P: ?Sized> Goals<P> {
 
 	/// As [`add`](Goals::add), for a goal only a step can reach, so a search on several threads
 	/// can tell when no step need be offered.
-	fn add_step(&mut self, name: &'static str, pred: Box<P>) {
+	fn add_step(&mut self, name: impl Into<Cow<'static, str>>, pred: Box<P>) {
 		self.add(name, pred);
 		self.1.push(self.0.len() - 1);
 	}
@@ -260,8 +266,8 @@ impl<P: ?Sized> Goals<P> {
 		self.0.is_empty()
 	}
 
-	pub(crate) fn names(&self) -> Vec<&'static str> {
-		self.0.iter().map(|(name, _)| *name).collect()
+	pub(crate) fn names(&self) -> Vec<Cow<'static, str>> {
+		self.0.iter().map(|(name, _)| name.clone()).collect()
 	}
 }
 
@@ -276,23 +282,24 @@ impl<P: ?Sized> Goals<P> {
 	where
 		P: Fn(&Offer<'_, M>) -> bool,
 	{
-		for (goal, reached) in self.0.iter().zip(depths) {
-			if reached.get().is_none() && ask(goal, offer, at) {
+		for (i, ((_, goal), reached)) in self.0.iter().zip(depths).enumerate() {
+			if reached.get().is_none() && ask(i, goal, offer, at) {
 				reached.set(depth).expect("unreached");
 			}
 		}
 	}
 }
 
-/// Whether the goal `name` holds of `offer`, noting in `at`, which only a search on one thread has,
+/// Whether the goal at `index` holds of `offer`, noting in `at`, which only a search on one thread has,
 /// that it is asked.
 pub(crate) fn ask<M: Machine, P: Fn(&Offer<'_, M>) -> bool + ?Sized>(
-	(name, holds): &(&'static str, Box<P>),
+	index: usize,
+	holds: &P,
 	offer: &Offer<'_, M>,
 	at: Option<&At>,
 ) -> bool {
 	if let Some(at) = at {
-		at.what.set(What::Goal(Some(name)));
+		at.what.set(What::Goal(Some(index)));
 	}
 	holds(offer)
 }
@@ -301,27 +308,31 @@ pub(crate) fn ask<M: Machine, P: Fn(&Offer<'_, M>) -> bool + ?Sized>(
 /// whole level before expanding a deeper state, so the first depth set is the least.
 type Depths = Vec<OnceLock<usize>>;
 
-/// Each goal's depth, or the error naming those never reached.
-pub(crate) fn require(
-	stats: Stats,
-	goals: impl IntoIterator<Item = (&'static str, Option<usize>)>,
-) -> Result<Vec<usize>, Box<Uncovered>> {
-	let mut missing = Vec::new();
-	let mut reached = Vec::new();
-	for (name, depth) in goals {
-		match depth {
-			Some(depth) => reached.push(Reached { name, depth }),
-			None => missing.push(name),
+impl<P: ?Sized> Goals<P> {
+	/// Collect depths in registration order. Only a failed check needs names for the error.
+	pub(crate) fn require<T>(
+		&self,
+		stats: Stats,
+		depths: impl ExactSizeIterator<Item = Option<usize>> + Clone,
+	) -> Result<Vec<usize>, Error<T>> {
+		assert_eq!(depths.len(), self.0.len());
+		if let Some(all) = depths.clone().collect() {
+			return Ok(all);
 		}
-	}
-	if missing.is_empty() {
-		Ok(reached.into_iter().map(|goal| goal.depth).collect())
-	} else {
-		Err(Box::new(Uncovered {
+		let mut missing = Vec::new();
+		let mut reached = Vec::new();
+		for ((name, _), depth) in self.0.iter().zip(depths) {
+			let name = name.clone();
+			match depth {
+				Some(depth) => reached.push(Reached { name, depth }),
+				None => missing.push(name),
+			}
+		}
+		Err(Error::Uncovered(Box::new(Uncovered {
 			stats,
 			missing,
 			reached,
-		}))
+		})))
 	}
 }
 
@@ -340,14 +351,14 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Full, C> {
 	/// # Panics
 	///
 	/// If the name is already registered.
-	pub fn cover(mut self, name: &'static str, pred: impl Fn(&M) -> bool + 'a) -> Self {
+	pub fn cover(mut self, name: impl Into<Cow<'static, str>>, pred: impl Fn(&M) -> bool + 'a) -> Self {
 		self.goals.add(name, Box::new(state(pred)));
 		self
 	}
 
 	/// As [`cover`](Checker::cover), for a state where no event is enabled. The goal passes only
 	/// where [`quiet`](Machine::quiet) accepts such a state.
-	pub fn cover_quiet(mut self, name: &'static str, pred: impl Fn(&M) -> bool + 'a) -> Self {
+	pub fn cover_quiet(mut self, name: impl Into<Cow<'static, str>>, pred: impl Fn(&M) -> bool + 'a) -> Self {
 		self.goals.add(name, Box::new(quiet(pred)));
 		self
 	}
@@ -355,7 +366,11 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Full, C> {
 	/// As [`cover`](Checker::cover), for an enabled step, given the state it leaves, its event,
 	/// and the state it reaches. Its witness ends with that event. Steps into already visited
 	/// states count, so a model need not record in its state that a step was taken.
-	pub fn cover_step(mut self, name: &'static str, pred: impl Fn(&M, &M::Event, &M) -> bool + 'a) -> Self {
+	pub fn cover_step(
+		mut self,
+		name: impl Into<Cow<'static, str>>,
+		pred: impl Fn(&M, &M::Event, &M) -> bool + 'a,
+	) -> Self {
 		self.goals.add(name, Box::new(step(pred)));
 		self
 	}
@@ -382,19 +397,23 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Parallel, C> {
 	/// # Panics
 	///
 	/// If the name is already registered.
-	pub fn cover(mut self, name: &'static str, pred: impl Fn(&M) -> bool + Sync + 'a) -> Self {
+	pub fn cover(mut self, name: impl Into<Cow<'static, str>>, pred: impl Fn(&M) -> bool + Sync + 'a) -> Self {
 		self.shared.add(name, Box::new(state(pred)));
 		self
 	}
 
 	/// As [`cover_quiet`](Checker::cover_quiet) on one thread, with a goal the threads can share.
-	pub fn cover_quiet(mut self, name: &'static str, pred: impl Fn(&M) -> bool + Sync + 'a) -> Self {
+	pub fn cover_quiet(mut self, name: impl Into<Cow<'static, str>>, pred: impl Fn(&M) -> bool + Sync + 'a) -> Self {
 		self.shared.add(name, Box::new(quiet(pred)));
 		self
 	}
 
 	/// As [`cover_step`](Checker::cover_step) on one thread, with a goal the threads can share.
-	pub fn cover_step(mut self, name: &'static str, pred: impl Fn(&M, &M::Event, &M) -> bool + Sync + 'a) -> Self {
+	pub fn cover_step(
+		mut self,
+		name: impl Into<Cow<'static, str>>,
+		pred: impl Fn(&M, &M::Event, &M) -> bool + Sync + 'a,
+	) -> Self {
 		self.shared.add_step(name, Box::new(step(pred)));
 		self
 	}
@@ -423,8 +442,18 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 		let mut progress = std::mem::take(&mut self.progress);
 		let depths = self.goals.unreached();
 		let observe = |offer: &Offer<'_, M>, depth, at: Option<&At>| self.goals.observe(&depths, offer, depth, at);
-		let stats = self.safety((!self.goals.is_empty()).then_some(observe), &mut progress)?;
-		report(stats, self.goals.names(), depths, move |depths| self.witnesses(depths))
+		let stats = self.safety(
+			(!self.goals.is_empty()).then_some(observe),
+			Names {
+				goal: &|i| &self.goals.0[i].0,
+				..Names::NONE
+			},
+			&mut progress,
+		)?;
+		let depths = self
+			.goals
+			.require(stats, depths.iter().map(|depth| depth.get().copied()))?;
+		Ok(Report::new(stats, self.goals.names(), move || self.witnesses(&depths)))
 	}
 }
 
@@ -437,6 +466,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 		matching!(self.fingerprint, K => {
 			run.search(
 				Some(|offer: &Offer<'_, M>, depth, index, at: Option<&At>| first.observe(offer, depth, index, at)),
+				Names { goal: &|i| &self.goals.0[i].0, ..Names::NONE },
 				&mut Visited::<C::Key, K>::default(),
 				&mut nodes,
 				&mut Hook::default(),
@@ -486,11 +516,12 @@ impl<'g, P: ?Sized> First<'g, P> {
 	{
 		let index = u64::from(index);
 		let mut last = true;
-		for ((goal, expected), first) in self.goals.0.iter().zip(self.depths).zip(&self.indices) {
+		let goals = self.goals.0.iter().zip(self.depths).zip(&self.indices);
+		for (i, (((_, goal), expected), first)) in goals.enumerate() {
 			if first.load(Ordering::Relaxed) <= index {
 				continue;
 			}
-			if *expected == depth && ask(goal, offer, at) {
+			if *expected == depth && ask(i, goal, offer, at) {
 				first.fetch_min(index, Ordering::Relaxed);
 			} else {
 				last = false;
@@ -542,19 +573,6 @@ impl<'g, P: ?Sized> First<'g, P> {
 	}
 }
 
-/// What a complete search reports, `replay` finding the witnesses of the goals `names` given the
-/// events in each.
-fn report<'a, M: Machine + 'a>(
-	stats: Stats,
-	names: Vec<&'static str>,
-	depths: Depths,
-	replay: impl FnOnce(&[usize]) -> Vec<Trace<M>> + 'a,
-) -> Result<Report<'a, M>, Error<Trace<M>>> {
-	let depths = depths.into_iter().map(OnceLock::into_inner);
-	let depths = require(stats, names.iter().copied().zip(depths)).map_err(Error::Uncovered)?;
-	Ok(Report::new(stats, names, move || replay(&depths)))
-}
-
 /// Where the goals of a check on several threads are first reached, found by two passes.
 ///
 /// One thread asks no goal again once it is reached, so a goal that panics on a later state
@@ -580,9 +598,9 @@ impl<'g, P: ?Sized> Seen<'g, P> {
 	/// Where the goals were reached in a complete search that covered `stats`, always given
 	/// indices, or `Err` if some were not.
 	pub(crate) fn finish<T>(self, stats: Stats) -> Result<Reaches, Error<T>> {
-		let depths = self.depths.into_iter().map(OnceLock::into_inner);
-		let names = self.goals.names();
-		let depths = require(stats, names.into_iter().zip(depths)).map_err(Error::Uncovered)?;
+		let depths = self
+			.goals
+			.require(stats, self.depths.iter().map(|depth| depth.get().copied()))?;
 		Ok(Reaches {
 			depths,
 			indices: self.indices,
@@ -612,12 +630,13 @@ impl<'g, P: ?Sized> Seen<'g, P> {
 	where
 		P: Fn(&Offer<'_, M>) -> bool,
 	{
-		for ((goal, reached), first) in self.goals.0.iter().zip(&self.depths).zip(&self.indices) {
+		let goals = self.goals.0.iter().zip(&self.depths).zip(&self.indices);
+		for (i, (((_, goal), reached), first)) in goals.enumerate() {
 			let open = match index {
 				None => reached.get().is_none_or(|&reached| reached == depth),
 				Some(index) => u64::from(index) < first.load(Ordering::Relaxed),
 			};
-			if open && ask(goal, offer, at) {
+			if open && ask(i, goal, offer, at) {
 				// Another thread may have set it, in this level, so to this depth.
 				let _ = reached.set(depth);
 				if let Some(index) = index {
@@ -650,9 +669,14 @@ where
 		let seen = Seen::new(goals);
 		let stats = self.safety(
 			|offer, depth, index, at| seen.observe(offer, depth, index, at),
+			Names {
+				goal: &|i| &goals.0[i].0,
+				..Names::NONE
+			},
 			|again| seen.steps(again),
 		)?;
-		report(stats, goals.names(), seen.depths, move |depths| self.witnesses(depths))
+		let depths = seen.finish(stats)?.depths;
+		Ok(Report::new(stats, goals.names(), move || self.witnesses(&depths)))
 	}
 
 	/// As [`witnesses`](Checker::witnesses) on one thread.
@@ -661,7 +685,11 @@ where
 		let mut nodes = Vec::new();
 		let run = self.run(Find).until(first.limit());
 		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| first.observe(offer, depth, index, at);
-		matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, |_| false, &mut nodes));
+		let names = Names {
+			goal: &|i| &self.shared.0[i].0,
+			..Names::NONE
+		};
+		matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, names, |_| false, &mut nodes));
 		first.traces(&self.init, &nodes)
 	}
 }

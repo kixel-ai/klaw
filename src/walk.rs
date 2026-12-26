@@ -1,5 +1,6 @@
 //! Walking a [`Machine`] through events a test chooses, under every rule a check runs.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::error::Breach;
@@ -345,7 +346,10 @@ impl<M: Machine> WalkError<M> {
 
 	/// The broken rule's name, or `None` if no rule was broken.
 	pub fn rule(&self) -> Option<&'static str> {
-		self.violation().map(|violation| violation.rule)
+		self.violation().map(|violation| match &violation.rule {
+			Cow::Borrowed(rule) => *rule,
+			Cow::Owned(_) => unreachable!("walk checks only Machine rules"),
+		})
 	}
 }
 

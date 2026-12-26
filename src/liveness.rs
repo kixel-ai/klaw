@@ -36,6 +36,7 @@
 //! that misses a deadline, `past` a state whose past breaks a rule, and `recall` the states a
 //! counterexample passes, to replay it.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
@@ -52,11 +53,11 @@ use recover::Reverse;
 use store::Index;
 
 use crate::audit::Promises;
-use crate::coverage::{First, Offer, Reaches, Seen, ask, require};
+use crate::coverage::{First, Offer, Reaches, Seen, ask};
 use crate::hash::Engine;
 use crate::matching::{LiveCanonical, matching};
 use crate::progress::Hook;
-use crate::search::{At, Check, End, Node, Record, Run, What, path, trace};
+use crate::search::{At, Check, End, Names, Node, Record, Run, What, path, trace};
 use crate::step::Taken;
 use crate::{
 	Bound, Checker, Counterexample, Error, Exceeded, Machine, Parallel, Report, SearchPhase, Stats, Trace, Violation,
@@ -269,7 +270,7 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + Sync + 'a>;
 /// let _ = klaw::Property::<u8>::settles("Asked", |_| asked.replace(true));
 /// ```
 pub struct Property<'a, M, F = Liveness> {
-	pub(crate) name: &'static str,
+	pub(crate) name: Cow<'static, str>,
 	kind: Kind<'a, M>,
 	scope: PhantomData<F>,
 }
@@ -323,19 +324,19 @@ impl<'a, M> From<Property<'a, M, Graph>> for Property<'a, M> {
 
 impl<'a, M> Property<'a, M> {
 	/// `<>P`: every behavior reaches a state `p` holds in.
-	pub fn eventually(name: &'static str, p: impl Fn(&M) -> bool + Sync + 'a) -> Self {
+	pub fn eventually(name: impl Into<Cow<'static, str>>, p: impl Fn(&M) -> bool + Sync + 'a) -> Self {
 		Self::new(name, Kind::Eventually(Box::new(p), None))
 	}
 
 	/// `<>[]P`: every behavior reaches a point from which `p` holds in every state.
-	pub fn settles(name: &'static str, p: impl Fn(&M) -> bool + Sync + 'a) -> Self {
+	pub fn settles(name: impl Into<Cow<'static, str>>, p: impl Fn(&M) -> bool + Sync + 'a) -> Self {
 		Self::new(name, Kind::Settles(Box::new(p)))
 	}
 
 	/// `[](P => <>Q)`: every behavior through a state `p` holds in reaches one `q` holds in.
 	/// With `p` always true it says `q` keeps coming back (`[]<>Q`): no livelock away from it.
 	pub fn leads_to(
-		name: &'static str,
+		name: impl Into<Cow<'static, str>>,
 		p: impl Fn(&M) -> bool + Sync + 'a,
 		q: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
@@ -348,15 +349,15 @@ impl<'a, M> Property<'a, M> {
 	/// A step back into the same state is a stutter that `a` never sees, whatever outputs it
 	/// emits, as in TLA+, where outputs are part of the state. A machine whose outputs must
 	/// settle too records what it emits in its state.
-	pub fn steps_settle(name: &'static str, a: impl Fn(&M, &M) -> bool + Sync + 'a) -> Self {
+	pub fn steps_settle(name: impl Into<Cow<'static, str>>, a: impl Fn(&M, &M) -> bool + Sync + 'a) -> Self {
 		Self::new(name, Kind::StepsSettle(Box::new(a)))
 	}
 }
 
 impl<'a, M, F> Property<'a, M, F> {
-	fn new(name: &'static str, kind: Kind<'a, M>) -> Self {
+	fn new(name: impl Into<Cow<'static, str>>, kind: Kind<'a, M>) -> Self {
 		Self {
-			name,
+			name: name.into(),
 			kind,
 			scope: PhantomData,
 		}
@@ -368,14 +369,14 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// It promises that a way back remains, not that any behavior takes it, as
 	/// [`leads_to`](Property::leads_to) does under fairness. The counterexample is a shortest
 	/// trace to a state with no way to the target.
-	pub fn recoverable(name: &'static str, target: impl Fn(&M) -> bool + Sync + 'a) -> Self {
+	pub fn recoverable(name: impl Into<Cow<'static, str>>, target: impl Fn(&M) -> bool + Sync + 'a) -> Self {
 		Self::can_reach(name, |_| true, target)
 	}
 
 	/// `AG(P => EF Q)`: from every reachable state `from` holds in, some path reaches a state
 	/// `target` holds in, as [`recoverable`](Property::recoverable) says of every state.
 	pub fn can_reach(
-		name: &'static str,
+		name: impl Into<Cow<'static, str>>,
 		from: impl Fn(&M) -> bool + Sync + 'a,
 		target: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
@@ -386,14 +387,18 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// zero, `target` holds in every state.
 	///
 	/// A step back into the same state is a stutter, which no shortest path takes.
-	pub fn recoverable_within(name: &'static str, steps: usize, target: impl Fn(&M) -> bool + Sync + 'a) -> Self {
+	pub fn recoverable_within(
+		name: impl Into<Cow<'static, str>>,
+		steps: usize,
+		target: impl Fn(&M) -> bool + Sync + 'a,
+	) -> Self {
 		Self::can_reach_within(name, steps, |_| true, target)
 	}
 
 	/// [`can_reach`](Property::can_reach) in at most `steps` steps from every state `from` holds
 	/// in, counted as [`recoverable_within`](Property::recoverable_within) does.
 	pub fn can_reach_within(
-		name: &'static str,
+		name: impl Into<Cow<'static, str>>,
 		steps: usize,
 		from: impl Fn(&M) -> bool + Sync + 'a,
 		target: impl Fn(&M) -> bool + Sync + 'a,
@@ -451,7 +456,11 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// let violation = klaw::checker(Queue(4)).properties(&drains(3)).unwrap_err().into_violation().unwrap();
 	/// assert_eq!(violation.trace().events, [1, 1, 1]);
 	/// ```
-	pub fn eventually_within(name: &'static str, steps: usize, target: impl Fn(&M) -> bool + Sync + 'a) -> Self {
+	pub fn eventually_within(
+		name: impl Into<Cow<'static, str>>,
+		steps: usize,
+		target: impl Fn(&M) -> bool + Sync + 'a,
+	) -> Self {
 		Self::new(name, Kind::Eventually(Box::new(target), Some(steps)))
 	}
 
@@ -463,7 +472,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// Check `leads_to` beside it in [`live`](Checker::live) to rule out a behavior that stops
 	/// stepping short of the target.
 	pub fn leads_to_within(
-		name: &'static str,
+		name: impl Into<Cow<'static, str>>,
 		steps: usize,
 		from: impl Fn(&M) -> bool + Sync + 'a,
 		target: impl Fn(&M) -> bool + Sync + 'a,
@@ -472,7 +481,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	}
 
 	fn reaches(
-		name: &'static str,
+		name: impl Into<Cow<'static, str>>,
 		steps: Option<usize>,
 		from: impl Fn(&M) -> bool + Sync + 'a,
 		target: impl Fn(&M) -> bool + Sync + 'a,
@@ -545,7 +554,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// assert_eq!(error.into_violation().unwrap().trace().events.len(), 1);
 	/// ```
 	pub fn once(
-		name: &'static str,
+		name: impl Into<Cow<'static, str>>,
 		when: impl Fn(&M) -> bool + Sync + 'a,
 		earlier: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
@@ -555,7 +564,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// `[](P => H Q)`: wherever `when` holds, `always_so_far` holds in that state and held in every
 	/// one before it, on every path there, checked as [`once`](Property::once) is.
 	pub fn historically(
-		name: &'static str,
+		name: impl Into<Cow<'static, str>>,
 		when: impl Fn(&M) -> bool + Sync + 'a,
 		always_so_far: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
@@ -569,7 +578,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// `kept` need not hold where `since_when` does, and where it fails, `since_when` holding again
 	/// makes up for it.
 	pub fn since(
-		name: &'static str,
+		name: impl Into<Cow<'static, str>>,
 		when: impl Fn(&M) -> bool + Sync + 'a,
 		kept: impl Fn(&M) -> bool + Sync + 'a,
 		since_when: impl Fn(&M) -> bool + Sync + 'a,
@@ -793,7 +802,18 @@ where
 			false
 		};
 		let run = self.run(Check);
-		let (stats, nodes) = matching!(self.fingerprint, K => threads::search::<_, _, _, K>(run, self.searches, properties, &goal, || seen.steps(true)))?;
+		let names = Names {
+			goal: &|i| &self.shared.0[i].0,
+			property: &|i| &properties[i].name,
+		};
+		let (stats, nodes) = matching!(self.fingerprint, K => threads::search::<_, _, _, K>(
+			run,
+			self.searches,
+			properties,
+			names,
+			&goal,
+			|| seen.steps(true)
+		))?;
 		let Reaches { depths, indices } = seen.finish(stats)?;
 		let (init, goals) = (self.init, self.shared);
 		Ok(Report::new(stats, goals.names(), move || {
@@ -951,22 +971,27 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
 		let progress = std::mem::take(&mut self.progress);
 		let goals = &self.goals.0;
+		let names = Names {
+			goal: &|i| &goals[i].0,
+			property: &|i| &properties[i].name,
+		};
 		// Each goal's first hit, and the events to it.
 		let mut hits: Vec<Option<(usize, End<M>)>> = goals.iter().map(|_| None).collect();
-		let observe = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| {
-			for (goal, hit) in goals.iter().zip(&mut hits) {
-				if hit.is_none() && ask(goal, offer, at) {
-					*hit = Some((depth, offer.end(index)));
+		let observe = |offer: &Offer<'_, M>, depth, state_index, at: Option<&At>| {
+			for (i, ((_, goal), hit)) in goals.iter().zip(&mut hits).enumerate() {
+				if hit.is_none() && ask(i, goal, offer, at) {
+					*hit = Some((depth, offer.end(state_index)));
 				}
 			}
 			false
 		};
-		let (stats, nodes) = matching!(self.fingerprint, K => search::<M, F, C, K>(self.run(Check), properties, (!goals.is_empty()).then_some(observe), progress))?;
-		let names = self.goals.names();
+		let (stats, nodes) = matching!(self.fingerprint, K => search::<M, F, C, K>(
+			self.run(Check), properties, names, (!goals.is_empty()).then_some(observe), progress
+		))?;
 		let depths = hits.iter().map(|hit| hit.as_ref().map(|(depth, _)| *depth));
-		require(stats, names.iter().copied().zip(depths)).map_err(Error::Uncovered)?;
+		self.goals.require(stats, depths)?;
 		let init = self.init;
-		Ok(Report::new(stats, names, move || {
+		Ok(Report::new(stats, self.goals.names(), move || {
 			let ends = hits.into_iter().flatten();
 			ends.map(|(_, end)| trace(&init, &nodes, end)).collect()
 		}))
@@ -976,6 +1001,7 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
+	names: Names<'_>,
 	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 	mut progress: Hook<'_>,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
@@ -985,7 +1011,7 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 		graph,
 		classes,
 		visited,
-	} = record::<M, F, C, K>(run, properties, observe, &mut progress)?;
+	} = record::<M, F, C, K>(run, properties, names, observe, &mut progress)?;
 	if progress.tell(stats, SearchPhase::Analyze) {
 		// Every state was visited, so the last is the deepest.
 		let (events, _) = path(run.init, &nodes, nodes.len() as u32 - 1);
@@ -1024,12 +1050,13 @@ struct Recorded<C, V> {
 fn record<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
+	names: Names<'_>,
 	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 	progress: &mut Hook<'_>,
 ) -> Result<Recorded<F::Class, Index<K::Key, K::Tag>>, Error<Trace<M>>> {
 	let mut recorder = Recorder::<M, F, C::Key, K>::new(properties);
 	let mut nodes = Vec::new();
-	let done = run.search(observe, &mut recorder, &mut nodes, progress);
+	let done = run.search(observe, names, &mut recorder, &mut nodes, progress);
 	let stats = run.verdict(&nodes, done)?;
 	let Recorder {
 		index: visited,
@@ -1242,8 +1269,8 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 
 	fn expand(&mut self, state: &M, at: &At) {
 		self.graph.state();
-		for (property, marks) in self.properties.iter().zip(&mut self.graph.marks) {
-			at.what.set(What::Property(property.name));
+		for (index, (property, marks)) in self.properties.iter().zip(&mut self.graph.marks).enumerate() {
+			at.what.set(What::Property(index));
 			marks.push(property.mark(state));
 		}
 	}
@@ -1284,7 +1311,7 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 		self.graph.edge(to, &self.taken);
 		for &i in &self.judges {
 			let property = &self.properties[i];
-			at.what.set(What::Property(property.name));
+			at.what.set(What::Property(i));
 			let holds = property.holds(state, next).expect("a step predicate");
 			self.graph.steps[i].push(u32::from(holds));
 		}
@@ -1398,7 +1425,7 @@ impl Replay {
 			},
 		};
 		Violation {
-			rule: property.name,
+			rule: property.name.clone(),
 			kind: match property.query() {
 				Query::Lasso(_) => ViolationKind::Liveness,
 				Query::Missed(..) => ViolationKind::Deadline,

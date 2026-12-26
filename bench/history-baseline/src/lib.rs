@@ -1,6 +1,7 @@
 //! The workloads: MoQ's history models, as written and keeping `step`'s verdict, searched by klaw's
 //! graph checker, and as history models searched by its history checker.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -261,7 +262,7 @@ pub enum Verdict {
 	/// A shortest history `find` reached, its calls formatted.
 	Found(Vec<String>),
 	/// A rule `check` found broken, and the calls reaching it.
-	Broken(&'static str, Vec<String>),
+	Broken(Cow<'static, str>, Vec<String>),
 }
 
 /// A search's verdict and the work its model did.
@@ -283,7 +284,8 @@ pub fn search<M: Model>(root: M, search: Search, exact: bool) -> Verdict {
 		Search::Check => match checker.check() {
 			Ok(report) => Verdict::Pass(report.stats),
 			Err(klaw::Error::Violation(violation)) if !violation.is_lasso() => {
-				Verdict::Broken(violation.rule, calls(&violation.trace().events))
+				let events = calls(&violation.trace().events);
+				Verdict::Broken(violation.rule, events)
 			}
 			Err(err) => panic!("unexpected verdict: {err:?}"),
 		},
@@ -302,7 +304,10 @@ pub fn search_history<H: Replayed>(root: H, depth: usize, search: Search) -> Ver
 	match search {
 		Search::Check => match histories.check() {
 			Ok(report) => Verdict::Pass(report.stats),
-			Err(klaw::Error::Violation(violation)) => Verdict::Broken(violation.rule, calls(violation.trace())),
+			Err(klaw::Error::Violation(violation)) => {
+				let events = calls(violation.trace());
+				Verdict::Broken(violation.rule, events)
+			}
 			Err(error) => panic!("{error}"),
 		},
 		Search::Find(rule) => match histories.find(|model, observation| model.invariant(observation) == Err(rule)) {

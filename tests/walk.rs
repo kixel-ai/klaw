@@ -333,7 +333,7 @@ fn agrees_with_the_checker() {
 	for seed in 0..GRAPHS {
 		let graph = Graph::new(seed);
 		let verdict = match checker(At::new(graph.clone())).check() {
-			Ok(_) => "passed",
+			Ok(_) => "passed".into(),
 			Err(Error::Violation(violation)) => {
 				let events = &violation.trace().events;
 				let mut walk = walk_of(&graph);
