@@ -363,12 +363,13 @@ globalThis.KlawTrace = (() => {
 			const offset = (rank - (count - 1) / 2) * 18;
 			const fan = hasReverse && y[to] > y[from] ? rank * 18 : offset;
 			if (from === to) {
-				const size = 26 + fan;
-				const lift = 16 + Math.abs(fan) * 0.7;
+				const loop = rank * 18;
+				const size = 26 + loop;
+				const lift = 16 + loop * 0.7;
 				return [
 					`M${x[from] + 8} ${y[from] - 9}c${size} -${lift} ${size} ${lift + 18} 2 19`,
-					x[from] + 30 + fan,
-					y[from] + 4 + fan,
+					x[from] + 30 + loop,
+					y[from] + 4 + rank * 14,
 					"kt-start",
 				];
 			}
