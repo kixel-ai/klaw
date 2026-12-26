@@ -1,0 +1,35 @@
+# The live models of klaw.kixel.me, which `site/build.py` builds for the browser. A workspace of its own, so that
+# nothing here reaches the klaw crate or its lockfile.
+[package]
+name = "klaw-playground"
+description = "Runs klaw in the browser on the models klaw.kixel.me shows"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kixel-ai/klaw"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+klaw = { path = "../.." }
+klaw-trace = { path = "../../crates/klaw-trace" }
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "deny"
+
+[workspace]
+
+# The tests search up to 296,373 states.
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+# "s" searches about a quarter faster, but does not fit the budget in `site/build.py`.
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"

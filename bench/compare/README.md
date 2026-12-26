@@ -39,7 +39,8 @@ Both repositories are licensed under MIT or Apache-2.0, as klaw is. The port kee
 state. A session's step now returns the next session, and the world asks klaw for a copy to change
 only once an action is enabled, so a refused one clones no world. It also gained the fairness and
 liveness property the harness used to declare, and lost its Kani attributes and the replay helper
-nothing here uses. `just ci` runs its tests: all four TLA+ configs' state counts, and three injected
+nothing here uses. The site's [live models](../../site/wasm/src/models/moq.rs) include it by path,
+so its modules name their files and markers say which parts to show. `just ci` runs its tests: all four TLA+ configs' state counts, and three injected
 regressions that must each break a rule.
 
 ## Methodology

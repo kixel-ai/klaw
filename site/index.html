@@ -16,7 +16,9 @@
 	<meta property="og:image:alt" content="The klaw crab under a pixel night sky. Prove it holds. Or see it break.">
 	<meta name="twitter:card" content="summary_large_image">
 	<link rel="preload" href="fonts/SpaceGrotesk.woff2" as="font" type="font/woff2" crossorigin>
+	<link rel="stylesheet" href="viewer.css">
 	<link rel="stylesheet" href="style.css">
+	<script src="viewer.js" defer></script>
 	<script src="site.js" defer></script>
 </head>
 <body>
@@ -55,24 +57,64 @@
 		<section class="wrap" id="how">
 			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>How it works</p>
 			<h2>Write the rules. klaw tries every order.</h2>
-			<p class="intro-text">Can a canceled job still complete? Write what each event does and the rule to keep. klaw searches breadth-first, merging the states it has already seen.</p>
-			<div class="demo">
-				<figure class="code">
-					<figcaption><a href="https://github.com/kixel-ai/klaw/blob/main/examples/job_cancel.rs">examples/job_cancel.rs <svg aria-hidden="true"><use href="#external"/></svg></a></figcaption>
-					<pre tabindex="0" aria-label="Rust model of a cancelable job"><code><!-- build:code --></code></pre>
-				</figure>
-				<div class="search">
-					<div class="controls" hidden>
-						<div role="group" aria-label="Version of the job">
-							<button type="button" data-show="broken" aria-pressed="true">Broken</button>
-							<button type="button" data-show="fixed" aria-pressed="false">Fixed</button>
-						</div>
-						<button class="replay" type="button">Replay</button>
+			<div class="lab" hidden>
+				<p class="intro-text">Pick a design with one line wrong, and see the shortest way it fails. Then fix the line and see every order pass. This is klaw itself, searching in this tab.</p>
+				<div class="pills" role="group" aria-label="Model"></div>
+				<p class="about"></p>
+				<div class="settings">
+					<div class="variant" role="group" aria-label="The marked line">
+						<button type="button" data-variant="buggy">Buggy</button>
+						<button type="button" data-variant="fixed">Fixed</button>
 					</div>
-<!-- build:runs -->
+					<div class="knobs"></div>
+					<button class="primary go" type="button">Run</button>
 				</div>
+				<div class="hud">
+					<dl>
+						<div><dt class="unit">Distinct states</dt><dd data-stat="distinct">0</dd></div>
+						<div><dt>Transitions</dt><dd data-stat="generated">0</dd></div>
+						<div><dt class="rate">States/sec</dt><dd data-stat="rate">0</dd></div>
+						<div><dt>Depth</dt><dd data-stat="depth">0</dd></div>
+					</dl>
+					<div class="frontier"><p>New at each depth</p><div class="bars" role="img"></div></div>
+				</div>
+				<p class="status" role="status"></p>
+				<div class="stage">
+					<figure class="code">
+						<figcaption><a class="source"></a><p class="why"></p></figcaption>
+						<pre tabindex="0"><code></code></pre>
+					</figure>
+					<div class="viewer"></div>
+				</div>
+				<div class="log" hidden>
+					<table aria-label="Your last runs">
+						<thead><tr><th scope="col">Your last runs</th><th scope="col">Verdict</th><th scope="col">Visited</th><th scope="col">Time</th></tr></thead>
+						<tbody></tbody>
+					</table>
+				</div>
+				<p class="method">Each verdict covers every order of the events these small models offer, not larger clusters or events left out. A failing search stops at the first broken rule. A passing one also proves that the cases you care about are reachable, and shows how. Searches here stop after 5 seconds, or 60 for the largest, and nothing leaves your browser.</p>
 			</div>
-			<p class="method">This covers every order of these four events for one job, not more jobs, events left out of the model, or Rust thread timing. klaw also checks deadlocks (<code>quiet</code>), that the cases you care about are reachable (<code>cover</code>, <code>cover_step</code>), liveness under fairness (<code>live</code>), that recovery stays possible (<code>properties</code>), and async futures (<code>klaw::history</code> with <code>klaw::Tasks</code>). It matches states exactly, so no hash collision can hide one.</p>
+<!-- build:models -->
+			<div class="static">
+				<p class="intro-text">Can a canceled job still complete? Write what each event does and the rule to keep. klaw searches breadth-first, merging the states it has already seen.</p>
+				<div class="demo">
+					<figure class="code">
+						<figcaption><a href="https://github.com/kixel-ai/klaw/blob/main/examples/job_cancel.rs">examples/job_cancel.rs <svg aria-hidden="true"><use href="#external"/></svg></a></figcaption>
+						<pre tabindex="0" aria-label="Rust model of a cancelable job"><code><!-- build:code --></code></pre>
+					</figure>
+					<div class="search">
+						<div class="controls" hidden>
+							<div role="group" aria-label="Version of the job">
+								<button type="button" data-show="broken" aria-pressed="true">Broken</button>
+								<button type="button" data-show="fixed" aria-pressed="false">Fixed</button>
+							</div>
+							<button class="replay" type="button">Replay</button>
+						</div>
+<!-- build:runs -->
+					</div>
+				</div>
+				<p class="method">This covers every order of these four events for one job, not more jobs, events left out of the model, or Rust thread timing. klaw also checks deadlocks (<code>quiet</code>), that the cases you care about are reachable (<code>cover</code>, <code>cover_step</code>), liveness under fairness (<code>live</code>), that recovery stays possible (<code>properties</code>), and async futures (<code>klaw::history</code> with <code>klaw::Tasks</code>). It matches states exactly, so no hash collision can hide one.</p>
+			</div>
 		</section>
 		<section class="wrap" id="why">
 			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>Why klaw</p>

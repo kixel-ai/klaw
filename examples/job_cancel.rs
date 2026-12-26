@@ -1,7 +1,8 @@
 //! Check a job that can complete after it was canceled, then the same job with the fix.
 //!
-//! The "How it works" section of <https://klaw.kixel.me> shows the code between the `site:start`
-//! and `site:end` markers, and draws the states it reaches from `tests/site_graph.rs`.
+//! Without JavaScript, <https://klaw.kixel.me> shows the code between the `site:start` and
+//! `site:end` markers, with the line below `site:fix` marked, and draws the states it reaches from
+//! `tests/site_graph.rs`.
 //!
 //! Run with `cargo run --example job_cancel`.
 
@@ -40,6 +41,7 @@ impl<const FIXED: bool> Job<FIXED> {
 			Complete if job.running => {
 				job.running = false;
 				// The fix skips this for a canceled job.
+				// site:fix
 				if !FIXED || !job.canceled {
 					job.completed = true;
 				}

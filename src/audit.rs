@@ -250,6 +250,8 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 	) {
 		let limit = match self.audit {
 			Audit::Off => return,
+			// A build may leave the audit out, as `site/wasm` does to stay small, but never skips one.
+			_ if cfg!(klaw_without_audit) => panic!("this build of klaw leaves out the audit"),
 			Audit::Full => None,
 			Audit::Limit(n) => Some(n),
 		};

@@ -33,6 +33,8 @@
             # bench/state-matching/run.py is Python.
             python3
             ruff
+            # `wasm-opt`, for site/build.py.
+            binaryen
           ];
         };
     };

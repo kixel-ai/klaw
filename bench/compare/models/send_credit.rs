@@ -19,6 +19,8 @@
 //! session instead of changing this one, so a refusal has nothing to undo. `../README.md` names the
 //! commit and lists the changes.
 
+// By path, so that `site/wasm` can include this file by its own.
+#[path = "send_credit/world.rs"]
 pub mod world;
 
 use klaw::Disabled;
@@ -324,6 +326,7 @@ impl<const S: usize, const G: usize> Session<S, G> {
 		}
 	}
 
+	// site:start make_room
 	/// `Lines::make_room`: each open in line not owed a reset resets the lowest-ranked
 	/// stream it preempts. Whether anything changed.
 	fn make_room(&mut self, out: &mut Vec<Output>) -> bool {
@@ -352,6 +355,7 @@ impl<const S: usize, const G: usize> Session<S, G> {
 				return changed;
 			};
 			owed[s] = false;
+			// site:fix
 			if matches!(self.shape.mutant, Some(Mutant::NoPreemption)) {
 				continue;
 			}
@@ -367,6 +371,7 @@ impl<const S: usize, const G: usize> Session<S, G> {
 			}
 		}
 	}
+	// site:end
 
 	/// `Line::join`: `s`'s waiting open takes the next place in line.
 	fn join(&mut self, s: usize, k: u8) {
@@ -377,6 +382,7 @@ impl<const S: usize, const G: usize> Session<S, G> {
 		self.arrivals += 1;
 	}
 
+	// site:start leave
 	/// `Line::leave`: `s` leaves the line, waking whoever is now first if `s` was, and the
 	/// line owes no more resets than opens.
 	fn leave(&mut self, s: usize, out: &mut Vec<Output>) {
@@ -387,12 +393,14 @@ impl<const S: usize, const G: usize> Session<S, G> {
 			self.resets = placed;
 		}
 		if was_head
+			// site:fix
 			&& !matches!(self.shape.mutant, Some(Mutant::NoLeaveWake))
 			&& let Some(head) = self.head()
 		{
 			out.push(Output::Wake(head));
 		}
 	}
+	// site:end
 
 	/// `s`'s waiting group `k` takes credit: its stream opens and is listed, and its send
 	/// group takes a turn.

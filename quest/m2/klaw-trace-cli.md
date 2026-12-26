@@ -4,7 +4,7 @@
 
 Provide a thin, zero-extra-dependency companion CLI crate (`crates/klaw-cli/`, binary `klaw`) built on `klaw-trace` so local developers and coding agents can diff, summarize, validate, and render standalone offline HTML viewers for `klaw.trace.v1` JSON files without opening a browser or waiting on playground work.
 
-Non-goals: adding third-party CLI parser or HTTP framework dependencies to `Cargo.lock`; reimplementing JSON parsing, diffing, or HTML rendering outside `crates/klaw-trace/`; blocking the web playground (runs in parallel with [Build live WASM playground and trace explorer on klaw.kixel.me](/quest/m2/wasm-interactive-demos.md)).
+Non-goals: adding third-party CLI parser or HTTP framework dependencies to `Cargo.lock`; reimplementing JSON parsing, diffing, or HTML rendering outside `crates/klaw-trace/`.
 
 ## Plan
 
@@ -31,7 +31,3 @@ Settled design choices:
 - Run `just ci`.
 
 Public API: adds companion workspace binary crate `crates/klaw-cli` (`klaw` executable). Wire: consumes `klaw.trace.v1`.
-
-## Related
-
-- [Build live WASM playground and trace explorer on klaw.kixel.me](/quest/m2/wasm-interactive-demos.md) - shares the exact same `klaw.trace.v1` format and viewer assets

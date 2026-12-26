@@ -26,6 +26,7 @@
 	-webkit-font-smoothing: antialiased;
 }
 * { box-sizing: border-box }
+[hidden] { display: none !important }
 ::selection { background: #ffae71; color: var(--bg) }
 body, h1, h2, p { margin: 0 }
 button, a { color: inherit; font: inherit; cursor: pointer; transition: color .18s, background-color .18s, border-color .18s }
@@ -135,13 +136,11 @@ pre code { display: block; width: max-content; min-width: 100%; font: inherit }
 .search { align-self: start }
 .controls, .controls div { display: flex; align-items: center; gap: .5rem }
 .controls { justify-content: space-between; margin-bottom: 1rem }
-.controls[hidden] { display: none }
 .controls button { border: 1px solid var(--line); border-radius: .5rem; padding: .4rem .95rem; font-size: .95rem; font-weight: 600; color: var(--dim) }
 .controls button:hover { border-color: currentColor; color: var(--text) }
 .controls [data-show=broken][aria-pressed=true] { border-color: var(--red); color: var(--red) }
 .controls [data-show=fixed][aria-pressed=true] { border-color: var(--mint); color: var(--mint) }
 .graph { display: block; width: 100%; height: auto; font: 500 11px Space, system-ui, sans-serif }
-.graph[hidden] { display: none }
 .graph text { fill: var(--fill); text-anchor: middle }
 .node rect { --fill: #12172c; --stroke: #59607f; --width: 1.5; fill: var(--fill); stroke: var(--stroke); stroke-width: var(--width) }
 .node text { --fill: var(--text); font: 500 10.5px var(--mono) }
@@ -161,6 +160,59 @@ pre code { display: block; width: max-content; min-width: 100%; font: inherit }
 .trace li { display: block; padding-left: 3ch; text-indent: -3ch }
 .trace span { color: var(--dim); margin-left: .5ch }
 .trace .bad span { color: var(--red) }
+
+/* The live models. The code and its trace take more of a wide screen than the text around them. */
+.pills { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 2.2rem }
+.pills button { border: 1px solid var(--line); border-radius: 2rem; padding: .5rem 1.15rem; background: #0c1021; color: var(--dim); font-weight: 600 }
+.pills button:hover { border-color: currentColor; color: var(--text) }
+.pills [aria-pressed=true] { border-color: var(--orange); background: #ff86441c; color: var(--text) }
+.about { max-width: 56rem; margin-top: 1.2rem; font-size: 1.05rem }
+.settings { display: flex; flex-wrap: wrap; align-items: end; gap: .9rem 1.2rem; margin-top: 1.5rem }
+.variant { display: flex; border: 1px solid var(--line); border-radius: .6rem; padding: .2rem; background: #0c1021 }
+.variant button { border-radius: .42rem; padding: .42rem 1.15rem; color: var(--dim); font-weight: 700 }
+.variant button:hover { color: var(--text) }
+.variant [data-variant=buggy][aria-pressed=true] { background: var(--red); color: #1a0a12 }
+.variant [data-variant=fixed][aria-pressed=true] { background: var(--mint); color: #071a16 }
+.knobs { display: flex; flex-wrap: wrap; gap: .9rem 1.2rem }
+.knobs span { display: block; margin-bottom: .2rem; color: var(--dim); font-size: .82rem }
+.knobs select { height: 2.75rem; border: 1px solid var(--line); border-radius: .6rem; padding: 0 .7rem; background: #0c1021; color: var(--text); font: inherit; font-size: .95rem; cursor: pointer }
+.knobs select:hover { border-color: var(--dim) }
+.go { min-width: 6.2rem; height: 2.75rem; justify-content: center; margin-left: auto; padding-block: 0; border: 1px solid #ffa059 }
+.running .go { background: none; border-color: var(--red); color: var(--red) }
+.hud { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); margin-top: 1.3rem; border: 1px solid var(--line); border-radius: .8rem; background: #0c1021 }
+.hud dl { display: grid; grid-template-columns: repeat(4, auto); gap: .5rem 1.5rem; margin: 0; padding: 1rem 1.3rem }
+.hud dt, .frontier p { color: var(--dim); font-size: .82rem }
+.hud dt::first-letter { text-transform: uppercase }
+.hud dd { margin: 0; font: 700 1.45rem/1.3 var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -.03em }
+.running dd { color: var(--mint) }
+.frontier { display: flex; flex-direction: column; border-left: 1px solid var(--line); padding: 1rem 1.3rem }
+.bars { display: flex; flex: 1; align-items: end; gap: 2px; min-height: 2rem; margin-top: .3rem; border-bottom: 1px solid var(--line) }
+/* As tall as the whole plot, to hover, with the bar drawn from the bottom. */
+.bars i { flex: 1; max-width: 1.5rem; height: 100%; background: linear-gradient(var(--mint), var(--mint)) bottom / 100% max(2px, calc(var(--height) * 100%)) no-repeat }
+.bars i:hover { background-color: #ffffff12 }
+.status { min-height: 1.55em; margin: .7rem 0; font-size: .95rem }
+.status.bad { color: var(--red) }
+.stage { --wide: min(94vw, 92rem); width: var(--wide); margin-left: calc(50% - var(--wide) / 2); display: grid; grid-template-columns: minmax(0, 27rem) minmax(0, 1fr); gap: 1.5rem }
+.stage pre { max-height: clamp(28rem, 76vh, 50rem); overflow: auto; font-size: .74rem }
+.stage figcaption p { margin-top: .3rem; font: 600 .9rem/1.45 Space, system-ui, sans-serif }
+[data-variant=buggy] .why { color: var(--red) }
+[data-variant=fixed] .why { color: var(--mint) }
+.code[data-variant=buggy] .fix { background: #ff6b7d2b; box-shadow: inset 3px 0 var(--red) }
+.code[data-variant=fixed] .fix { background: #5cebc626; box-shadow: inset 3px 0 var(--mint) }
+.viewer { min-width: 0; transition: opacity .2s }
+/* The last trace is of other settings, so dim it, unless the search ends at once. */
+.running .viewer { opacity: .35; transition-delay: .15s }
+.foreign .stage { grid-template-columns: minmax(0, 1fr) }
+.foreign :is(.code, .hud) { display: none }
+.log { margin-top: 1.8rem; overflow-x: auto }
+.log table { font-size: .88rem }
+.log :is(th, td) { padding: .5rem 0 .5rem 1.5rem; white-space: nowrap }
+.log th:first-child { min-width: 13rem; padding-left: 0; font-weight: 500; white-space: normal }
+.log thead { font-size: .82rem }
+.log tbody tr:nth-child(n) { color: var(--text) }
+.log .violation td:nth-child(2) { color: var(--red) }
+.log .passed td:nth-child(2) { color: var(--mint) }
+.log :is(.exceeded, .uncovered) td:nth-child(2) { color: var(--orange) }
 .method code { font: .92em var(--mono); color: var(--text) }
 #benchmarks { display: grid; grid-template-columns: 1fr 42%; column-gap: 9%; align-items: center }
 table { width: 100%; border-collapse: collapse; text-align: right; font-size: 1.1rem }
@@ -177,6 +229,10 @@ tbody tr:first-child { color: var(--mint) }
 footer { gap: 2rem; padding-block: 2rem; color: var(--dim) }
 footer .brand { margin-right: auto }
 footer img { max-width: 5.5rem }
+@media (max-width: 1250px) {
+	.stage { grid-template-columns: minmax(0, 1fr) }
+	.stage pre { max-height: 22rem }
+}
 /* Keep the graph beside the code only where all of it fits. */
 @media (min-width: 901px) and (min-height: 850px) {
 	.search { position: sticky; top: 1.5rem }
@@ -200,6 +256,9 @@ footer img { max-width: 5.5rem }
 	.actions { margin-top: 1.55rem }
 	#benchmarks { display: block }
 	.demo { grid-template-columns: minmax(0, 1fr); gap: 2rem }
+	.stage { width: auto; margin-left: 0 }
+	.hud { grid-template-columns: minmax(0, 1fr) }
+	.frontier { min-height: 6.5rem; border-left: none; border-top: 1px solid var(--line) }
 	.search { width: 100%; max-width: 30rem; margin-inline: auto }
 	table { margin-top: 1.5rem }
 	section { padding-block: 4rem }
@@ -227,6 +286,13 @@ footer img { max-width: 5.5rem }
 	h2 { font-size: clamp(2rem, 8.6vw, 2.6rem) }
 	pre { font-size: .72rem }
 	.controls button { min-height: 2.75rem }
+	.pills { gap: .45rem }
+	.pills button { min-height: 2.75rem; padding-inline: .95rem; font-size: .92rem }
+	.variant { width: 100% }
+	.variant button { flex: 1; min-height: 2.5rem }
+	.knobs, .knobs label, .knobs select, .go { width: 100% }
+	.hud dl { grid-template-columns: 1fr 1fr }
+	.stage pre { font-size: .7rem }
 	table { font-size: clamp(.8rem, 3.7vw, 1rem) }
 	thead { font-size: .85rem }
 	footer { gap: 1.1rem; font-size: .9rem }

@@ -1,6 +1,6 @@
 """Stage the public files for klaw.kixel.me: the vector logo in assets/klaw.svg, a benchmark chart, the code and
-state graphs of examples/job_cancel.rs, which tests/site_graph.rs exports, and the plain-text docs
-agents read, and klaw-trace's viewer."""
+state graphs of examples/job_cancel.rs, which tests/site_graph.rs exports, the live models of site/wasm and
+klaw-trace's viewer that shows them, and the plain-text docs agents read."""
 
 import json
 import os
@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 from html import escape
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -20,7 +21,7 @@ if out.exists():
 out.mkdir(parents=True)
 
 # Only publish the assets we ship, even when the checkout has local files.
-for name in ("site.js", "style.css", "night.png", "og.png", "robots.txt", "sitemap.xml"):
+for name in ("site.js", "worker.js", "style.css", "night.png", "og.png", "robots.txt", "sitemap.xml"):
 	shutil.copyfile(site / name, out / name)
 for name in ("viewer.js", "viewer.css"):
 	shutil.copyfile(root / "crates/klaw-trace/assets" / name, out / name)
@@ -29,7 +30,6 @@ for family in ("JetBrainsMono", "SpaceGrotesk"):
 	for suffix in (".woff2", "-OFL.txt"):
 		name = Path("fonts") / (family + suffix)
 		shutil.copyfile(site / name, out / name)
-
 
 
 def crate_docs():
@@ -80,18 +80,32 @@ ET.ElementTree(icon).write(out / "crab.svg", encoding="utf-8")
 example = root / "examples/job_cancel.rs"
 TOKEN = re.compile(
 	r"""(?P<comment>//.*)|(?P<string>"[^"]*")|(?P<type>\b[A-Z]\w*)"""
-	r"""|(?P<keyword>\b(?:bool|const|false|fn|for|if|impl|let|match|mut|pub|return|self|static|str|struct|true|type)\b)"""
+	r"""|(?P<keyword>\b(?:as|async|await|bool|const|else|enum|false|fn|for|if|impl|in|let|loop|match|move|mut|pub"""
+	r"""|ref|return|self|static|str|struct|true|type|u8|use|usize|where|while)\b)"""
 )
 
 
-def code():
-	"""The example's marked code as highlighted lines, with the line that fixes the bug marked."""
-	parts = re.split(r"^// site:(start|end)\n", example.read_text(), flags=re.M)
-	if parts[1::2] != ["start", "end"]:
-		raise ValueError(f"Expected one site:start and then one site:end marker in {example}")
-	lines = parts[2].rstrip().split("\n")
-	if sum("if !FIXED" in line for line in lines) != 1:
-		raise ValueError(f"Expected one `if !FIXED` line between the markers in {example}")
+def snippets(path):
+	"""The marked parts of a Rust file by name, as highlighted lines. A part takes the file's name if its marker has none."""
+	parts = re.split(r"^\t*// site:(start|end)(?: (\w+))?\n", path.read_text(), flags=re.M)
+	markers, names = parts[1::3], parts[2::6]
+	if not markers or markers != ["start", "end"] * (len(markers) // 2) or any(parts[5::6]):
+		raise ValueError(f"Expected each site:start marker to have one site:end after it in {path}")
+	if re.search(r"^\s*// site:\w+$", "".join(parts[::6]), re.M):
+		raise ValueError(f"Expected no other marker outside of those in {path}")
+	return {name or path.stem: code(text, path) for name, text in zip(names, parts[3::6])}
+
+
+def code(text, path):
+	"""A marked part of a Rust file as highlighted lines, with the line below site:fix marked."""
+	lines = textwrap.dedent(text).rstrip().split("\n")
+	fixes = [i for i, line in enumerate(lines) if line.strip() == "// site:fix"]
+	if len(fixes) != 1 or "site:" in "".join(lines).replace("// site:fix", "", 1):
+		raise ValueError(f"Expected one site:fix marker in each marked part of {path}")
+	fix = fixes[0]
+	del lines[fix]
+	if not re.search("fixed|mutant", lines[fix], re.I):
+		raise ValueError(f"Expected the line below site:fix to say what is fixed in {path}: {lines[fix].strip()}")
 
 	def highlight(line):
 		html, end = "", 0
@@ -103,7 +117,7 @@ def code():
 
 	# Each line is a block, so the newline stays inside it to keep copied code on separate lines.
 	return "".join(
-		f'<span class="line{" fix" if "if !FIXED" in line else ""}">{highlight(line)}\n</span>' for line in lines
+		f'<span class="line{" fix" if i == fix else ""}">{highlight(line)}\n</span>' for i, line in enumerate(lines)
 	)
 
 
@@ -225,8 +239,55 @@ def runs():
 	return html
 
 
+# A maintainer's budget for what a visitor downloads to play.
+MAX_WASM = 500 * 1024
+# What rustc emits for the target, and so what every browser that runs its output has.
+WASM_FEATURES = "bulk-memory multivalue mutable-globals nontrapping-float-to-int reference-types sign-ext".split()
+
+
+def playground():
+	"""Build site/wasm for the browser into the staged site."""
+	target = Path(os.environ.get("CARGO_TARGET_DIR", root / ".tmp/target-site")).resolve()
+	# Panic messages name source files, so keep this host's paths out of what we publish.
+	home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+	sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
+	paths = {home: "/cargo", root: "/klaw", sysroot: "/rust"}
+	flags = [f"--remap-path-prefix={path}={name}" for path, name in paths.items()]
+	# Only the models' native tests audit them, and the audit's code is a sixth of the module.
+	flags += ["--cfg", "klaw_without_audit"]
+	command = ["cargo", "rustc", "--locked", "--release", "--manifest-path", str(site / "wasm/Cargo.toml")]
+	# Only the cdylib: with the rlib beside it, Cargo skips link-time optimization.
+	command += ["--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--target-dir", str(target)]
+	subprocess.run(command, cwd=root, check=True, env={**os.environ, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)})
+	built, staged = target / "wasm32-unknown-unknown/release/klaw_playground.wasm", out / "klaw_playground.wasm"
+	if shutil.which("wasm-opt"):
+		features = [f"--enable-{feature}" for feature in WASM_FEATURES]
+		subprocess.run(["wasm-opt", "-Oz", "--converge", *features, str(built), "-o", str(staged)], check=True)
+	else:
+		print("wasm-opt is not on PATH, so the module is larger than it need be: `nix develop` has it")
+		shutil.copyfile(built, staged)
+	wasm = staged.read_bytes()
+	if len(wasm) >= MAX_WASM:
+		raise ValueError(f"{staged.name} is {len(wasm):,} bytes, not under {MAX_WASM:,}")
+	for path in (root, Path.home()):
+		if str(path).encode() in wasm:
+			raise ValueError(f"{staged.name} names {path}, a path of this host")
+	print(f"{staged.name}: {len(wasm):,} bytes")
+
+
+def models():
+	"""The marked code of each live model, for the page's script to show."""
+	files = sorted(path for path in (site / "wasm/src/models").glob("*.rs") if path.name != "mod.rs")
+	return "\n".join(
+		f'<template data-code="{name}" data-file="{path.relative_to(root)}">{html}</template>'
+		for path in [*files, root / "bench/compare/models/send_credit.rs"]
+		for name, html in snippets(path).items()
+	)
+
+
+playground()
 page = (site / "index.html").read_text()
-for name, html in (("code", code()), ("runs", runs())):
+for name, html in (("code", snippets(example)[example.stem]), ("runs", runs()), ("models", models())):
 	placeholder = f"<!-- build:{name} -->"
 	if page.count(placeholder) != 1:
 		raise ValueError(f"Expected one {placeholder} in site/index.html")

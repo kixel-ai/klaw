@@ -32,7 +32,9 @@ updates:
           - "*"
 
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      - "/site/wasm"
     schedule:
       interval: "weekly"
     cooldown:

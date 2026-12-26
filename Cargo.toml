@@ -29,7 +29,13 @@ targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [workspace]
 members = ["crates/klaw-trace"]
+# The site's WASM build, with a lockfile of its own.
+exclude = ["site/wasm"]
 resolver = "3"
+
+[workspace.lints.rust]
+# Set by `site/build.py` alone, and no part of klaw's API.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(klaw_without_audit)"] }
 
 [workspace.lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.

@@ -453,7 +453,7 @@ globalThis.KlawTrace = (() => {
 		svg("svg", { fill: "none", class: "kt-icon", viewBox: "0 0 24 24", "aria-hidden": "true" }, svg("path", { d: ICONS[name] }));
 
 	/// Ask for a file, by picking or dropping one.
-	function loader(root, show) {
+	function loader(root, show, opened) {
 		const problem = el("p", { class: "kt-problem", role: "alert" });
 		const read = async (file) => {
 			try {
@@ -464,6 +464,7 @@ globalThis.KlawTrace = (() => {
 				} catch (cause) {
 					throw new Error(`it is not a whole ${FORMAT} document`, { cause });
 				}
+				opened?.(trace, file.name);
 			} catch (error) {
 				problem.textContent = `Cannot show ${file.name}: ${error.message}`;
 			}
@@ -480,12 +481,13 @@ globalThis.KlawTrace = (() => {
 			if (event.type === "drop" && event.dataTransfer.files[0]) read(event.dataTransfer.files[0]);
 		};
 		for (const type of ["dragover", "dragleave", "drop"]) root.addEventListener(type, drop);
-		return [el("label", { class: "kt-load" }, "Open a trace…", input), problem];
+		return [el("label", { class: "kt-load" }, "Load .klaw-trace.json", input), problem];
 	}
 
 	/// Show `trace`, a parsed klaw.trace.v1 document, in `container`, or ask for one if it is
-	/// missing. Returns `{ seek(step), destroy() }`.
-	function mount(container, trace, { keys } = {}) {
+	/// missing. Returns `{ seek(step), destroy() }`. `keys` is the element whose keys step through
+	/// it, by default its own, and `opened(trace, name)` hears of each file the reader opens.
+	function mount(container, trace, { keys, opened } = {}) {
 		if (trace != null && trace.format !== FORMAT) throw new Error(`expected a ${FORMAT} document`);
 		const root = el("div", { class: "klaw-trace", tabindex: -1 });
 		container.replaceChildren(root);
@@ -501,7 +503,7 @@ globalThis.KlawTrace = (() => {
 			built.start();
 			problem.textContent = "";
 		};
-		const [load, problem] = loader(root, show);
+		const [load, problem] = loader(root, show, opened);
 		const loading = [el("div", { class: "kt-foot" }, load, el("span", {}, "or drop a file here. It stays in your browser.")), problem];
 		root.append(...loading);
 
@@ -564,19 +566,21 @@ globalThis.KlawTrace = (() => {
 			current = stepper(trace, path, meaning, tone);
 			body.replaceChildren(...current.parts);
 			current.seek(0);
+			choices.forEach((choice, i) => choice.setAttribute("aria-pressed", String(paths[i] === path)));
 		};
+		const choices = paths[0].main
+			? []
+			: paths.map((path) =>
+					el(
+						"button",
+						{ type: "button", onclick: () => choose(path) },
+						`${path.name} `,
+						el("span", {}, plural(path.steps.length - 1, "step")),
+					),
+				);
 		const picker =
-			!paths[0].main &&
-			el(
-				"label",
-				{ class: "kt-picker" },
-				"Witness ",
-				el(
-					"select",
-					{ onchange: (event) => choose(paths[event.target.value]) },
-					paths.map(({ name, steps }, i) => el("option", { value: i }, `${name} (${plural(steps.length - 1, "step")})`)),
-				),
-			);
+			choices.length > 0 &&
+			el("div", { class: "kt-picker", role: "group", "aria-label": "Witnesses" }, el("span", {}, "Reached:"), choices);
 		choose(paths[0]);
 		return {
 			parts: [head, picker, body].filter(Boolean),
@@ -677,8 +681,8 @@ globalThis.KlawTrace = (() => {
 
 		const detail = el("div", { class: "kt-pane kt-state", "aria-live": "polite" });
 		const views = [];
-		if (steps.some((step) => step.flow)) views.push(["Sequence", ...sequence(trace, steps, jump)]);
 		if (steps.some((step) => step.tasks?.length)) views.push(["Tasks", ...timeline(steps, jump)]);
+		if (steps.some((step) => step.flow)) views.push(["Sequence", ...sequence(trace, steps, jump)]);
 		if (trace.graph) views.push(["Graph", ...graph(trace, steps, main, jump)]);
 		let shown = 0;
 		const tabs = views.map(([name], i) =>

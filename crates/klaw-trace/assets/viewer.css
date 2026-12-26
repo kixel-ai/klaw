@@ -20,6 +20,8 @@
 	--kt-panel: #0f1427;
 	--kt-raised: #1a2039;
 	color-scheme: dark;
+	/* It lays itself out by its own width, wherever a page puts it. */
+	container: klaw-trace / inline-size;
 	max-width: 100rem;
 	margin-inline: auto;
 	color: var(--kt-text);
@@ -32,7 +34,7 @@
 .klaw-trace [hidden] { display: none }
 .klaw-trace p { margin: 0; color: inherit; font-size: inherit }
 .klaw-trace code, .klaw-trace pre { font: 500 .85rem/1.5 var(--kt-mono); overflow-wrap: anywhere; white-space: pre-wrap; tab-size: 2 }
-.klaw-trace button, .klaw-trace select, .klaw-trace .kt-load {
+.klaw-trace button, .klaw-trace .kt-load {
 	margin: 0;
 	border: 1px solid var(--kt-line);
 	border-radius: .5rem;
@@ -41,9 +43,9 @@
 	font: inherit;
 	cursor: pointer;
 }
-.klaw-trace button:hover:enabled, .klaw-trace select:hover, .klaw-trace .kt-load:hover { border-color: var(--kt-dim); color: var(--kt-text) }
+.klaw-trace button:hover:enabled, .klaw-trace .kt-load:hover { border-color: var(--kt-dim); color: var(--kt-text) }
 .klaw-trace button:disabled { opacity: .4; cursor: default }
-.klaw-trace :is(button, select, input, summary, [role=button]):focus-visible, .klaw-trace .kt-load:focus-within {
+.klaw-trace :is(button, input, summary, [role=button]):focus-visible, .klaw-trace .kt-load:focus-within {
 	outline: 2px solid var(--kt-mint);
 	outline-offset: 2px;
 }
@@ -63,8 +65,10 @@
 .klaw-trace .kt-title { font-size: 1.35rem; line-height: 1.25; letter-spacing: -.02em; overflow-wrap: anywhere }
 .klaw-trace .kt-model { color: var(--kt-dim); font: 500 .9rem var(--kt-mono) }
 .klaw-trace .kt-facts { margin-left: auto; color: var(--kt-dim); font-size: .85rem; font-variant-numeric: tabular-nums }
-.klaw-trace .kt-picker { display: block; margin-bottom: .9rem; color: var(--kt-dim) }
-.klaw-trace .kt-picker select { max-width: 100%; padding: .35rem .6rem }
+.klaw-trace .kt-picker { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-bottom: .9rem; color: var(--kt-dim); font-size: .88rem }
+.klaw-trace .kt-picker button { padding: .3rem .8rem; border-radius: 1.1rem; font-weight: 600; text-align: left }
+.klaw-trace .kt-picker button span { color: var(--kt-dim); font-weight: 500 }
+.klaw-trace .kt-picker [aria-pressed=true] { border-color: var(--kt-mint); background: var(--kt-raised) }
 
 .klaw-trace .kt-controls { display: flex; align-items: center; gap: .4rem; margin-bottom: .8rem }
 .klaw-trace .kt-controls button { display: grid; place-items: center; flex: none; width: 2.4rem; height: 2.4rem; padding: 0 }
@@ -170,13 +174,13 @@
 .klaw-trace .kt-problem:empty { display: none }
 .klaw-trace .kt-empty { border: 1px solid var(--kt-line); border-radius: .75rem; background: var(--kt-panel); padding: 1.6rem; color: var(--kt-dim); text-align: center }
 
-@media (max-width: 1100px) {
+@container klaw-trace (max-width: 62rem) {
 	.klaw-trace .kt-panes { grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr); height: auto }
 	.klaw-trace .kt-steps { max-height: 26rem }
 	.klaw-trace .kt-state { height: 26rem }
 	.klaw-trace .kt-visual { grid-column: 1 / -1; height: 26rem }
 }
-@media (max-width: 640px) {
+@container klaw-trace (max-width: 38rem) {
 	.klaw-trace .kt-panes { grid-template-columns: minmax(0, 1fr) }
 	.klaw-trace .kt-steps { max-height: 11rem }
 	.klaw-trace .kt-state { height: 22rem }

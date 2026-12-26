@@ -126,13 +126,14 @@ if [[ -z ${CARGO_NET_OFFLINE:-} ]]; then cargo fetch --locked; fi
 python3 bench/check.py
 """
 
+# The live models, which are a workspace of their own, then the site that shows them.
 [tests.site]
 tier = "gate"
 cpu_features = true
 paths = [
     "site/",
-    "crates/klaw-trace/assets/",
-    "crates/klaw-trace/Cargo.toml",
+    "crates/klaw-trace/",
+    "bench/compare/models/",
     "assets/klaw.svg",
     "assets/charts/vs-tlc-dark.svg",
     "justfile",
@@ -147,7 +148,13 @@ paths = [
     "llms.txt",
 ]
 caches = ["mbx"]
-run = "CARGO_TARGET_DIR=.tmp/target-site just site"
+run = """
+export CARGO_TARGET_DIR=$PWD/.tmp/target-site
+cargo test --manifest-path site/wasm/Cargo.toml --locked
+cargo clippy --manifest-path site/wasm/Cargo.toml --locked --all-targets -- -D warnings
+cargo clippy --manifest-path site/wasm/Cargo.toml --locked --target wasm32-unknown-unknown -- -D warnings
+just site
+"""
 
 # Reads every quest and root file it links.
 [tests.quest-check]
