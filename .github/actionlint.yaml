@@ -1,2 +1,2 @@
 self-hosted-runner:
-  labels: [public]
+  labels: [public, public-linux-arm64]
