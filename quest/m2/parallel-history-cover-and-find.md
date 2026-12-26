@@ -2,7 +2,7 @@
 
 ## Goal
 
-Enable `.cover()`, `.cover_quiet()`, `.find()`, and `.find_quiet()` on `history::Threaded` (created by `Histories::threads` / `Histories::parallel`) so slow replay-backed `History` models can run single-pass witness coverage and goal search across multiple threads with byte-for-byte identical deterministic results to single-threaded `Histories`.
+Enable `.cover()`, `.cover_quiet()`, `.find()`, and `.find_quiet()` on multi-threaded `Histories<'a, H, DepthPolicy, Parallel>` (created by `Histories::threads` / `Histories::parallel`) so slow replay-backed `History` models can run single-pass witness coverage and goal search across multiple threads with byte-for-byte identical deterministic results to single-threaded `Histories`, allowing `.cover*()` before or after `.parallel()` / `.threads(n)` without panicking.
 
 Non-goals: adding multi-threaded `.on_progress()` callbacks (can stay single-threaded or be handled separately) or changing `History` trait bounds.
 
@@ -24,15 +24,13 @@ Today these suites must either stay single-threaded (giving up 4–8x wall-clock
 
 ### Concrete design
 
-1. **Extend `history::Threaded` with `Sync` goals (`src/history/threads.rs:22-160`, `src/history.rs:298-545`)**
-   - Parameterize `Threaded` with registered `Sync` goals per `## Waiting` (recommended: `pub struct Threaded<'a, H>` holding `goals: Goals<SyncGoal<'a, H>>`, mirroring `Histories<'a, H>` and `Checker<'a, M, Parallel, C>` in `src/search.rs:355-380`).
-   - Add builder methods on `Threaded`:
-     - `pub fn cover(mut self, name: ..., pred: impl Fn(&H, &H::Observation) -> bool + Sync + 'a) -> Self`
-     - `pub fn cover_quiet(mut self, name: ..., pred: impl Fn(&H, &H::Observation) -> bool + Sync + 'a) -> Self`
-   - Add terminal search methods on `Threaded` (where `H: History + Sync, H::Event: Send + Sync`):
-     - `pub fn find(self, goal: impl Fn(&H, &H::Observation) -> bool + Sync) -> Found<H::Event>`
-     - `pub fn find_quiet(self, goal: impl Fn(&H, &H::Observation) -> bool + Sync) -> Found<H::Event>`
-   - Keep the panic in `Histories::threads()` if non-`Sync` goals were already registered before `.threads()` (explaining clearly to register `.cover*()` *after* `.threads()` / `.parallel()`, matching `Checker::threads()`), and update the `compile_fail` doctests in `src/history/threads.rs:94-121`, `llms.txt`, and `skills/klaw/SKILL.md`.
+1. **Enable `cover*` and `find*` on `Histories<'a, H, D, Parallel>` (`src/history/threads.rs`, `src/history.rs:298-545`)**
+   - Building on [Unify Checker and Histories single-thread and parallel builders with Sync goals](/quest/m2/unify-checker-and-histories-builders.md) (which folds `history::Threaded` into `Histories<'a, H, D = DepthPolicy, S = Full>` and already stores `+ Sync` goals on `Histories`):
+     - Move `cover` and `cover_quiet` from `Histories<'a, H, D, Full>` onto `impl<'a, H: History + 'a, D, S> Histories<'a, H, D, S>` and drop the registered-goals panic in `Histories::threads()` (so `.cover*()` and `.parallel()` / `.threads(n)` compose in any order, updating `tests/history.rs:1525`'s `threads_refuse_registered_goals` into an order-independence parity test).
+     - Add terminal search methods on `impl<H> Histories<'_, H, DepthPolicy, Parallel>` (where `H: History + Sync, H::Event: Send + Sync`):
+       - `pub fn find(self, goal: impl Fn(&H, &H::Observation) -> bool + Sync) -> Found<H::Event>`
+       - `pub fn find_quiet(self, goal: impl Fn(&H, &H::Observation) -> bool + Sync) -> Found<H::Event>`
+     - Update the `compile_fail` doctests in `src/history/threads.rs:94-121`, `llms.txt`, and `skills/klaw/SKILL.md`.
 
 2. **Exact single-thread parity in `spread`, `extend`, and `search` (`src/history/threads.rs:190-302`, `src/history.rs:580-780`)**
    - **Wire real goal evaluation into workers (`extend`, `src/history/threads.rs:251-278`)**: today `extend` passes an empty `&[]` `hits` slice to `evaluator.evaluate(...)` and `evaluator.settle_quiet(...)`, and stores only `.0` of `settle_quiet`, so workers currently never evaluate goals.
@@ -54,13 +52,14 @@ Today these suites must either stay single-threaded (giving up 4–8x wall-clock
   - Goal-panic parity test: goal `g` holds on a level's first history while `g`'s predicate panics on a later history in the same level — assert `.threads(4).cover(...).check()` passes just like 1-thread `Histories`, while a panic on an unreached goal still unwinds identically.
   - Both `max_depth` and `up_to` depth policies, `quiet` states, and `Disabled` refusals.
 
-## Waiting
+### Settled decisions
 
-- Maintainer: How should `history::Threaded` carry registered `.cover*()` closures?
-  - Add lifetime `'a` to `history::Threaded<'a, H>` (matching `Histories<'a, H>` and `Checker<'a, M, Parallel, C>`, Recommended) - lets `.cover()` / `.cover_quiet()` borrow local test state ergonomically just like single-threaded `Histories`; breaks only callers that explicitly spell `klaw::history::Threaded<H>` without an elided lifetime (documented in `CHANGELOG.md`, PR title marked `!`).
-  - Keep `Threaded<H>` without a lifetime and require `Fn(&H, &H::Observation) -> bool + Sync + 'static` on `Threaded::cover*()` - avoids a signature change on `Threaded<H>`, at the cost of forcing `move` / owned clones for every closure borrowing test parameters.
-  - Keep `Threaded<H>` unchanged and return a separate `ThreadedGoals<'a, H>` type from `Threaded::cover*()` - preserves `Threaded<H>`, at the cost of a second public parallel-history builder type.
+- ✅ Build multi-threaded history `cover*` and `find*` directly on `Histories<'a, H, D = DepthPolicy, S = Full>` (with `S = Parallel` and unified `+ Sync` goals from [Unify Checker and Histories single-thread and parallel builders with Sync goals](/quest/m2/unify-checker-and-histories-builders.md)), eliminating the `Threaded<'a, H>` vs. `ThreadedGoals<'a, H>` split and allowing `.cover*()` before or after `.parallel()` / `.threads(n)` without panicking (rejected: adding a lifetime to a separate `Threaded<'a, H>` or introducing a third `ThreadedGoals<'a, H>` builder type).
+
+## Required
+
+- [Unify Checker and Histories single-thread and parallel builders with Sync goals](/quest/m2/unify-checker-and-histories-builders.md) - folds `history::Threaded<H>` into `Histories<'a, H, D, S>` with `+ Sync` goals
 
 ## Related
 
-- [Accept owned and borrowed names on coverage goals and Property](/quest/m2/dynamic-goal-and-property-names.md) - shared goal-name type between `Checker` and `Histories`/`Threaded`
+- [Accept owned and borrowed names on coverage goals and Property](/quest/m2/dynamic-goal-and-property-names.md) - shared goal-name type between `Checker` and `Histories`
