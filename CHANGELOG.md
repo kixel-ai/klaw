@@ -18,6 +18,11 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - `wasm32-unknown-unknown` is a checked target, listed on docs.rs. Without WASM threads, `.parallel()` runs on one
   thread and `.threads(n)` panics at once for more, rather than when a level grows wide enough to spread.
 
+### Changed
+
+- The README opens with a runnable model and its counterexample, and compares klaw with other tools. The crate docs are
+  split into sections, and say which types are only builder markers and how the two `Report` types differ.
+
 ## [0.7.0] - 2026-12-25
 
 One breaking release that makes the sound choice the default: states match exactly, a history says what its depth

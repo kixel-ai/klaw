@@ -3,89 +3,10 @@
 //! A [`Machine`] is a value advanced one event at a time by [`Machine::step`], which acts
 //! through a [`Step`] and never blocks, sleeps, or reads a clock, closed by an abstract
 //! environment that lists [every event it may offer](Machine::events). A [`checker`] from an
-//! initial state then searches every state reachable from it. [`Checker::check`] checks the
-//! machine's [invariant](Machine::invariant), the rules each step [requires](Step::require) or its
-//! [step rule](Machine::transition) names, and its [quiet-state rule](Machine::quiet), and returns
-//! the shortest trace to the first rule broken. As in TLC, a state where no event is enabled is a
-//! deadlock unless the machine says what such a state may look like. [`Checker::find`] returns the
-//! shortest trace to a state a goal holds in instead, a witness that the search reaches the
-//! behavior a rule is about, and [`Checker::cover`] registers named goals that `check` requires
-//! while it checks the rules, whose shortest witnesses its [`Report`] replays if asked.
-//! [`cover_quiet`](Checker::cover_quiet) and [`cover_step`](Checker::cover_step) do so for a state
-//! where no event is enabled and for a step, as [`find_quiet`](Checker::find_quiet) and
-//! [`find_step`](Checker::find_step) do.
-//! [`Checker::live`] checks the rules too, then temporal
-//! [properties](Property) of whole behaviors, such as "every behavior eventually settles", under
-//! the weak and strong fairness a [`Fair`] machine promises its events, and returns a lasso,
-//! a stem and a cycle repeated forever, for the first one broken.
-//! [`Checker::properties`] needs no fairness: it checks what the state graph alone answers, such
-//! as that some path always leads [back to a good state](Property::recoverable), possibly
-//! [within a number of steps](Property::recoverable_within), and returns a shortest trace to the
-//! first state with none, or that every path meets
-//! [a deadline counted in steps](Property::eventually_within), and returns a shortest trace that
-//! misses it. It also checks what came before a state, such as that a connection closes only
-//! after it [once](Property::once) drained, that something held
-//! [in every state so far](Property::historically), or that it held
-//! [since another did](Property::since), with no witness of the past in the machine to multiply
-//! its states. `live` checks all of these too, in the same search.
+//! initial state then searches every state reachable from it, and returns a shortest trace to the
+//! first rule broken.
 //!
-//! [`walk()`] takes a machine through events a test chooses instead, under the same rules, such as
-//! to keep a counterexample as a regression test or to assert that a state refuses an event.
-//!
-//! A model whose state is the events it accepted, such as production code replayed from
-//! scratch that cannot be cloned or hashed, implements [`History`] instead, and
-//! [`history()`] checks every such history up to a depth, exactly, with no state matching.
-//! [`Histories::max_depth`] fails if any history goes on past it, and [`Histories::up_to`] leaves
-//! longer ones out. A history that no event extends is a deadlock unless [`History::quiet`] accepts it, and
-//! [`Histories::cover`] requires named witnesses as [`Checker::cover`] does. Pair [`history()`] with
-//! [`Tasks`] to poll and cancel real Rust futures with coalescing wakers and no async runtime.
-//!
-//! The checker needs only `Clone + Eq + Hash` state, so the state production keeps, with
-//! `Vec`, `BTreeMap`, and `u64` fields, checks as it is, stepped by the methods production calls. The environment bounds the
-//! search: offer events that keep the reachable states finite, such as a cap on
-//! arrivals, or the search never ends. [`max_states`](Checker::max_states) and
-//! [`max_depth`](Checker::max_depth) stop a search that outgrows what it was meant to cover
-//! with a trace into the excess and the states admitted at each depth, rather than letting it exhaust memory.
-//! [`parallel`](Checker::parallel) and [`threads`](Checker::threads) run `check`, `find`,
-//! `live`, and `properties` on several threads for the same verdict and trace, given a `Send + Sync` machine, and
-//! [`Histories::threads`] runs a history `check` on several where each replay takes milliseconds.
-//! [`canonical`](Checker::canonical) matches states by a key, visiting one state of each set
-//! sharing it, so a machine with interchangeable parts checks one arrangement of each.
-//! [`quotient`](Checker::quotient) matches by a key that drops what no behavior reads, such as
-//! how far a clock is past its last deadline, and [`live`](Checker::live) and
-//! [`properties`](Checker::properties) take it too.
-//!
-//! It keeps a clone of every visited state, or its key, and tells them apart by `Eq`, so it never
-//! mistakes a new state for a visited one, even where `Hash` skips a field `Eq` compares.
-//! It expands states level by level, so the first trace it finds to a broken rule is a shortest
-//! one. A check that stops searches again to where it stopped, keeping each
-//! state's parent and which of its events led there, and replays the trace from the initial
-//! state, as TLC re-explores.
-//!
-//! A model too large for that asks for [`fingerprint`](Checker::fingerprint) matching: like TLC,
-//! the checker then keeps a fingerprint of each visited state, here 128 bits, which on moq's
-//! largest model took 1.8 to 2.7 times less memory in about the same time.
-//! "Every reachable state" then holds up to collisions, because the checker expands
-//! only the first state with a given fingerprint. For `n` states the chance of any collision
-//! is about `n² / 2¹²⁹`, about 10⁻²³ at 100 M states, where TLC's 64 bits give about 1 in
-//! 3,700. Fingerprints use a fixed-key 128-bit hash, four rounds of AES a block where the CPU
-//! has instructions for it, so a run is reproducible. It is not cryptographic: the estimate
-//! assumes states that nobody chose to collide, and a `Hash` that feeds it all of each.
-//!
-//! **Under `fingerprint`, `Hash` must feed the hasher every field that `Eq` compares**, as the
-//! estimate assumes. States that differ only in a field it skips share a fingerprint however
-//! wide, so all but the first go unchecked. In either mode `Eq` must compare every field that
-//! steps or rules read: neither can tell apart states the machine calls equal.
-//!
-//! [`audit`](Checker::audit) checks the model's side of the bargain before the
-//! search: it repeats `events`, `step`, rules, goals, fairness and properties, and panics where
-//! they disagree, where unequal states share a fingerprint, where it finds equal states that
-//! `Hash` tells apart, or where states sharing a
-//! [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key behave differently. It keeps every concrete state, so run it on a
-//! small instance while developing the model, or cap it with [`audit_limit`](Checker::audit_limit).
-//! [`Histories::audit`] instead repeats `events` and `replay`
-//! during the search and panics where acceptance or a rule or goal result differs. Neither can prove
-//! purity.
+//! ## Quick start
 //!
 //! ```
 //! use klaw::{Checker, Disabled, Machine, Step};
@@ -152,7 +73,148 @@
 //! # }
 //! ```
 //!
-//! # WebAssembly
+//! [`examples/`](https://github.com/kixel-ai/klaw/tree/main/examples) has a runnable model of each
+//! mode below.
+//!
+//! ## Choosing a mode
+//!
+//! | To check | Implement | Run |
+//! | :--- | :--- | :--- |
+//! | Rules and deadlocks in every reachable state | [`Machine`] | [`checker`] and [`Checker::check`] |
+//! | That something eventually happens, under fairness | [`Machine`] and [`Fair`] | [`checker`] and [`Checker::live`] |
+//! | Recovery, step deadlines, or what came before, with no fairness | [`Machine`] | [`checker`] and [`Checker::properties`] |
+//! | Code that cannot be cloned, compared, or hashed | [`History`] | [`history()`] and [`Histories::check`] |
+//! | Real futures, polled and canceled in every order | [`History`] over [`Tasks`] | [`history()`] and [`Histories::check`] |
+//! | One schedule a test chooses | [`Machine`] | [`walk()`] |
+//!
+//! The checker needs only `Clone + Eq + Hash` state, so the state production keeps, with
+//! `Vec`, `BTreeMap`, and `u64` fields, checks as it is, stepped by the methods production calls.
+//!
+//! [`walk()`] takes a machine through chosen events under the same rules, such as to keep a
+//! counterexample as a regression test or to assert that a state refuses an event.
+//!
+//! A model whose state is the events it accepted, such as production code replayed from
+//! scratch that cannot be cloned or hashed, implements [`History`] instead, and
+//! [`history()`] checks every such history up to a depth, exactly, with no state matching.
+//! [`Histories::max_depth`] fails if any history goes on past it, and [`Histories::up_to`] leaves
+//! longer ones out. A history that no event extends is a deadlock unless [`History::quiet`] accepts
+//! it, and [`Histories::cover`] requires named witnesses as [`Checker::cover`] does. Pair
+//! [`history()`] with [`Tasks`] to poll and cancel real Rust futures with coalescing wakers and no
+//! async runtime.
+//!
+//! ### Core types and markers
+//!
+//! A model names the traits [`Machine`], [`Fair`], and [`History`], and the types they take:
+//! [`Step`], [`Disabled`], [`Fairness`], and [`ReplayCx`]. A test runs a [`checker`] or
+//! [`history()`], passing any [`Property`], and reads the [`Report`] or [`Error`] that comes back,
+//! or steps a [`walk()`], which returns the state reached or a [`WalkError`].
+//!
+//! The rest of a builder's type is markers, which the builder's methods choose and which decide
+//! what compiles next. Name them only to store a builder or return one from a function:
+//!
+//! - [`Checker`]`<'a, M, S, C>`: `S` is [`Full`] on one thread or [`Parallel`] on several, and `C`
+//!   is [`Identity`], [`Symmetry`] after [`canonical`](Checker::canonical), or [`Quotient`] after
+//!   [`quotient`](Checker::quotient).
+//! - [`Property`]`<'a, M, F>`: `F` is [`Graph`] for one [`properties`](Checker::properties) can
+//!   check without fairness, or [`Liveness`] for any [`live`](Checker::live) checks. The
+//!   constructors that work with either infer it from the call.
+//! - [`Histories`]`<'a, H, D>`: `D` is [`history::Unset`] until a depth is set, then
+//!   [`history::DepthPolicy`].
+//!
+//! Two types are called `Report`. [`klaw::Report`](Report) is what a [`Checker`] returns: each
+//! [`witness`](Report::witness) is a [`Trace`] of the machine, replayed when first asked for.
+//! [`klaw::history::Report`](history::Report) is what [`Histories::check`] returns: each
+//! [`witness`](history::Report::witness) is the history's events, with no state to replay.
+//!
+//! ## Rules, witnesses, and properties
+//!
+//! [`Checker::check`] checks the machine's [invariant](Machine::invariant), the rules each step
+//! [requires](Step::require) or its [step rule](Machine::transition) names, and its
+//! [quiet-state rule](Machine::quiet), and returns the shortest trace to the first rule broken. As
+//! in TLC, a state where no event is enabled is a deadlock unless the machine says what such a
+//! state may look like.
+//!
+//! [`Checker::find`] returns the shortest trace to a state a goal holds in instead, a witness that
+//! the search reaches the behavior a rule is about, and [`Checker::cover`] registers named goals
+//! that `check` requires while it checks the rules, whose shortest witnesses its [`Report`] replays
+//! if asked. [`cover_quiet`](Checker::cover_quiet) and [`cover_step`](Checker::cover_step) do so for
+//! a state where no event is enabled and for a step, as [`find_quiet`](Checker::find_quiet) and
+//! [`find_step`](Checker::find_step) do.
+//!
+//! [`Checker::live`] checks the rules too, then temporal [properties](Property) of whole behaviors,
+//! such as "every behavior eventually settles", under the weak and strong fairness a [`Fair`]
+//! machine promises its events, and returns a lasso, a stem and a cycle repeated forever, for the
+//! first one broken.
+//!
+//! [`Checker::properties`] needs no fairness, and checks the rules and what the state graph alone
+//! answers:
+//!
+//! - That some path always leads [back to a good state](Property::recoverable), possibly
+//!   [within a number of steps](Property::recoverable_within). It returns a shortest trace to the
+//!   first state with none.
+//! - That every path meets [a deadline counted in steps](Property::eventually_within). It returns a
+//!   shortest trace that misses it.
+//! - What came before a state, with no witness of the past in the machine to multiply its states:
+//!   that a connection closes only after it [once](Property::once) drained, that something held
+//!   [in every state so far](Property::historically), or that it held
+//!   [since another did](Property::since).
+//!
+//! `live` checks all of these too, in the same search.
+//!
+//! ## Scaling and reduction
+//!
+//! The environment bounds the search: offer events that keep the reachable states finite, such as a
+//! cap on arrivals, or the search never ends. [`max_states`](Checker::max_states) and
+//! [`max_depth`](Checker::max_depth) stop a search that outgrows what it was meant to cover with a
+//! trace into the excess and the states admitted at each depth, rather than letting it exhaust
+//! memory.
+//!
+//! - **Threads.** [`parallel`](Checker::parallel) and [`threads`](Checker::threads) run `check`,
+//!   `find`, `live`, and `properties` on several threads for the same verdict and trace, given a
+//!   `Send + Sync` machine, and [`Histories::threads`] runs a history `check` on several where each
+//!   replay takes milliseconds.
+//! - **Symmetry.** [`canonical`](Checker::canonical) matches states by a key, visiting one state of
+//!   each set sharing it, so a machine with interchangeable parts checks one arrangement of each.
+//! - **Quotients.** [`quotient`](Checker::quotient) matches by a key that drops what no behavior
+//!   reads, such as how far a clock is past its last deadline, and [`live`](Checker::live) and
+//!   [`properties`](Checker::properties) take it too.
+//! - **Fingerprints.** [`fingerprint`](Checker::fingerprint) keeps 128 bits of each visited state
+//!   rather than a clone, which on moq's largest model took 1.8 to 2.7 times less memory in about
+//!   the same time.
+//!
+//! ## Soundness and auditing
+//!
+//! By default the checker keeps a clone of every visited state, or its key, and tells them apart by
+//! `Eq`, so it never mistakes a new state for a visited one, even where `Hash` skips a field `Eq` compares.
+//! It expands states level by level, so the first trace it finds to a broken rule is a shortest
+//! one. A check that stops searches again to where it stopped, keeping each
+//! state's parent and which of its events led there, and replays the trace from the initial
+//! state, as TLC re-explores.
+//!
+//! Under [`fingerprint`](Checker::fingerprint), as in TLC, "every reachable state" holds up to
+//! collisions, because the checker expands only the first state with a given fingerprint. For `n`
+//! states the chance of any collision
+//! is about `n² / 2¹²⁹`, about 10⁻²³ at 100 M states, where TLC's 64 bits give about 1 in
+//! 3,700. Fingerprints use a fixed-key 128-bit hash, four rounds of AES a block where the CPU
+//! has instructions for it, so a run is reproducible. It is not cryptographic: the estimate
+//! assumes states that nobody chose to collide, and a `Hash` that feeds it all of each.
+//!
+//! **Under `fingerprint`, `Hash` must feed the hasher every field that `Eq` compares**, as the
+//! estimate assumes. States that differ only in a field it skips share a fingerprint however
+//! wide, so all but the first go unchecked. In either mode `Eq` must compare every field that
+//! steps or rules read: neither can tell apart states the machine calls equal.
+//!
+//! [`audit`](Checker::audit) checks the model's side of the bargain before the
+//! search: it repeats `events`, `step`, rules, goals, fairness and properties, and panics where
+//! they disagree, where unequal states share a fingerprint, where it finds equal states that
+//! `Hash` tells apart, or where states sharing a
+//! [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key behave differently. It keeps every concrete state, so run it on a
+//! small instance while developing the model, or cap it with [`audit_limit`](Checker::audit_limit).
+//! [`Histories::audit`] instead repeats `events` and `replay`
+//! during the search and panics where acceptance or a rule or goal result differs. Neither can prove
+//! purity.
+//!
+//! ## WebAssembly
 //!
 //! klaw builds for `wasm32-unknown-unknown` and visits states in the same order there, for the
 //! same verdicts and traces. What differs:

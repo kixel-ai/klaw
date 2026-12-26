@@ -8,6 +8,110 @@
   <a href="https://crates.io/crates/klaw">crates.io</a>
 </p>
 
+## Quick start
+
+```sh
+cargo add --dev klaw
+```
+
+klaw has no feature flags and needs Rust 1.88 or later. Describe each event, and the rule that must hold in every state:
+
+```rust
+use klaw::{Disabled, Machine, Step};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Job {
+    running: bool,
+    canceled: bool,
+    completed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    Start,
+    Cancel,
+    Complete,
+}
+
+impl Machine for Job {
+    type Event = Event;
+
+    // Every event that may happen; `step` refuses the ones that can't.
+    fn events(&self, out: &mut Vec<Event>) {
+        out.extend([Event::Start, Event::Cancel, Event::Complete]);
+    }
+
+    fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+        let ended = self.canceled || self.completed;
+        match event {
+            Event::Start if !self.running && !ended => cx.mutate().running = true,
+            Event::Cancel if !ended => cx.mutate().canceled = true,
+            // The bug: this should also check `!self.canceled`.
+            Event::Complete if self.running && !self.completed => cx.mutate().completed = true,
+            _ => return Err(Disabled),
+        }
+        Ok(())
+    }
+
+    fn invariant(&self) -> Result<(), &'static str> {
+        if self.canceled && self.completed { Err("CompletedAfterCancel") } else { Ok(()) }
+    }
+
+    // A state with no events left is a deadlock unless this accepts it.
+    fn quiet(&self) -> Result<(), &'static str> {
+        if self.canceled || self.completed { Ok(()) } else { Err("Deadlock") }
+    }
+}
+
+fn main() {
+    let error = klaw::checker(Job::default()).check().unwrap_err();
+    assert_eq!(error.to_string(), "\
+CompletedAfterCancel broken after 3 steps:
+0: Job { running: false, canceled: false, completed: false }
+1: Start
+   Job { running: true, canceled: false, completed: false }
+2: Cancel
+   Job { running: true, canceled: true, completed: false }
+3: Complete
+   Job { running: true, canceled: true, completed: true }
+");
+}
+```
+
+klaw tries every order of the events and prints a shortest one that breaks the rule, as the string above shows.
+This repository’s tests run the snippet, so that is its exact output.
+
+[Watch the search run](https://klaw.kixel.me/#how) on a fuller version of this job, or start from an example:
+[a job and its fix](examples/job_cancel.rs) ·
+[recovery, deadlines, and the past](examples/graph_properties.rs) ·
+[liveness and fairness](examples/liveness_fairness.rs) ·
+[threads, symmetry, and fingerprints](examples/parallel_symmetry.rs) ·
+[bounded histories](examples/history.rs) ·
+[async tasks](examples/async_tasks.rs)
+
+## What klaw checks
+
+| To check | Use |
+| :--- | :--- |
+| Rules and deadlocks in every reachable state of a [`Machine`](examples/job_cancel.rs) | `klaw::checker(init).check()`, with `invariant`, `transition`, and `quiet` |
+| That a state or step is reachable, so a rule was put to the test | `.cover(name, goal)`, `.cover_quiet(name, goal)`, `.cover_step(name, goal)` |
+| [Recovery, step deadlines, and the past](examples/graph_properties.rs), with no fairness to declare | `.properties(&[..])` with `Property::recoverable`, `eventually_within`, `once`, `historically`, or `since` |
+| [Liveness](examples/liveness_fairness.rs) under the weak and strong fairness a `Fair` machine promises, whose classes may overlap | `.live(&[Property::eventually(name, goal)])` |
+| Code that can't be cloned, by [replaying its events](examples/history.rs) | `klaw::history(model).max_depth(d)` or `.up_to(d)` |
+| [Real futures](examples/async_tasks.rs) for lost wakeups, stale wakers, and cancel safety | `klaw::history` with `klaw::Tasks` |
+| One schedule, such as a counterexample kept as a regression test | `klaw::walk(init).run(events)` |
+| The model itself: determinism, `Eq` and `Hash`, and reduction keys | `.audit()`, or `.audit_limit(n)` on a large model |
+
+| To search | Use |
+| :--- | :--- |
+| [Fewer states](examples/parallel_symmetry.rs), by symmetry or dropping what nothing reads | `.canonical(key)`, `.quotient(key)` |
+| On several threads, for the same verdict and trace | `.parallel()` for every core, or `.threads(n)` |
+| In less memory, matching states by a 128-bit hash | `.fingerprint()` |
+| Within a bound, failing rather than passing if the model outgrows it | `.max_states(n)`, `.max_depth(d)` |
+
+States are matched exactly by default, so no hash collision can hide one.
+If your code panics, such as on a `debug_assert!`, klaw names the shortest events that reach it.
+
 ## Agent prompt
 
 ```text
@@ -80,26 +184,23 @@ connection to check that the reader accounts for every group it’s owed.
 [ranges]: https://github.com/moq-dev/moq/blob/c0dfa0d0d4f64f553494a65218b3a376cc679d05/rs/moq-net/src/lite/bounds_tests.rs
 [session]: https://github.com/moq-dev/moq/blob/c0dfa0d0d4f64f553494a65218b3a376cc679d05/rs/moq-net/src/lite/accounting_model.rs
 
+## How klaw compares
+
+klaw visits every state its model can reach, so it suits protocols and state machines whose bounded state space fits in memory.
+It covers only the events your model offers. Stateright and TLC are its closest alternatives. The rest answer different questions, and work well alongside it.
+
+| Tool | What it’s for | What klaw does differently |
+| :--- | :--- | :--- |
+| [Stateright](https://github.com/stateright/stateright) | Explicit-state checking of Rust models, with an actor framework, linearizability testers, and a web explorer | Matches states by exact `Eq` by default, where Stateright keeps a 64-bit hash. Checks liveness under weak and strong fairness, including on cycles, plus recovery and past-time properties. Runs code that isn’t `Clone` and real futures, audits the model, and has one dependency, `hashbrown`. [Benchmarks](bench/compare/README.md) |
+| [TLA+ and TLC](https://github.com/tlaplus/tlaplus), [Quint](https://github.com/quint-co/quint) | Specifying and checking a design in its own language, before or apart from the code | Calls the Rust you ship from `cargo test`, so no separate spec can drift from it. On MoQ’s SendCreditStreams it took about 1/250 of TLC’s time and 1% of its memory. [Benchmarks](bench/compare/README.md) |
+| [proptest](https://github.com/proptest-rs/proptest), fuzzing | Sampling random inputs, including spaces far too large to enumerate | Tries every event order in the model rather than a sample, so a pass covers all of them. Finds a shortest trace without shrinking, and checks deadlocks and liveness |
+| [loom](https://github.com/tokio-rs/loom), [shuttle](https://github.com/awslabs/shuttle), [turmoil](https://github.com/tokio-rs/turmoil) | Running real code under controlled schedules: loom for atomics and memory ordering, shuttle for threads, turmoil for simulated networks | Complements them. Explores every order of a model’s events, or of a future’s polls and cancellations, with no replacement for your runtime or atomic types. It doesn’t check thread interleavings or memory ordering |
+| [Kani](https://github.com/model-checking/kani), [Miri](https://github.com/rust-lang/miri), [Verus](https://github.com/verus-lang/verus) | Kani checks all values of symbolic inputs with a solver, Miri finds undefined behavior in the runs it interprets, and Verus proves annotated code for unbounded inputs | Runs compiled Rust over ordinary collections, with no solver or proof annotations, and checks protocols and liveness. Its cost grows with the number of states, and it covers only the values you enumerate |
+
 ## For agents
 
 Point your agent at [SKILL.md](skills/klaw/SKILL.md) for the full modeling workflow.
 [llms.txt](https://klaw.kixel.me/llms.txt) is a one-page API reference with templates to copy.
-
-| To check | Use |
-| :--- | :--- |
-| Every reachable state of a [`Machine`](examples/job_cancel.rs) | `klaw::checker(init).check()` |
-| That a state or step is reachable | `.cover(name, goal)`, `.cover_step(name, goal)` |
-| Liveness under the weak and strong fairness a `Fair` machine promises | `.live(&[Property::eventually(name, goal)])` |
-| Recoverability, step deadlines, and what came before, with no fairness | `.properties(&[Property::recoverable(name, goal)])` |
-| One schedule, such as a counterexample kept as a regression test | `klaw::walk(init).run(events)` |
-| Fewer states, by symmetry or dropping what nothing reads | `.canonical(key)`, `.quotient(key)` |
-| Code that can't be cloned, by [replaying its events](examples/history.rs) | `klaw::history(model).max_depth(d)` or `.up_to(d)` |
-| [Real futures](examples/async_tasks.rs) for lost wakeups, stale wakers, and cancel safety | `klaw::history` with `klaw::Tasks` |
-
-States are matched exactly, so no hash collision can hide one. `.fingerprint()` trades that for memory on a large model.
-`.parallel()` runs `.check()`, `.live()`, and `.properties()` on every core, with the same verdict and trace.
-
-klaw is complementary to runtime schedulers like `loom`, `shuttle`, and `turmoil`: it exhaustively checks your model's event and poll/cancel interleavings rather than replacing your async runtime.
 
 ---
 

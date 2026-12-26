@@ -7,7 +7,7 @@ Each `step` replays the history plus one call through the real producers to see 
 accept it, and each `invariant` replays the history again to check the rules. This benchmark
 separates the cost of that second replay from the cost of storing and matching histories in
 klaw's graph search, records what every search must find, and measures klaw's
-[history search](/src/history.rs) against both. It matches nothing and replays each candidate
+[history search](../../src/history.rs) against both. It matches nothing and replays each candidate
 once here because neither model has terminal histories below the depth bound.
 
 ## Workloads
@@ -29,7 +29,7 @@ two, each with 128-bit `.fingerprint()` and with exact matching, the default:
   history, so `invariant` replays nothing. The root's verdict comes from one replay as it is
   built. The full accepted history alone is its identity (`Eq` and `Hash`), since the verdict
   follows from it.
-- **history**: [`klaw::history`](/src/history.rs) to the same depth, over a `History` model whose
+- **history**: [`klaw::history`](../../src/history.rs) to the same depth, over a `History` model whose
   `replay` takes the last call as `step` does and whose `invariant` checks the rules on that
   replay's observation. It keeps each history it will extend as a parent and a call, so there is
   no matching to choose.
@@ -198,7 +198,7 @@ the retained variant's 930.
 
 ## On several threads
 
-[`Histories::threads`](/src/history/threads.rs) runs a history `check` on several threads. It
+[`Histories::threads`](../../src/history/threads.rs) runs a history `check` on several threads. It
 landed for [seconds-long checks](#a-seconds-long-check), not the ones here. An earlier attempt, [kixel-ai/klaw#17](https://github.com/kixel-ai/klaw/pull/17)
 built a threaded search, `Histories::threads`, and measured it here. It extended each level's
 histories on several threads, each replaying on its own, and combined their verdicts in the
@@ -304,7 +304,7 @@ MoQ's [expiry sweeps](https://github.com/moq-dev/moq/blob/8844d4db4a/rs/moq-net/
 replay each history through whole simulated sessions and relays: 420 histories and 526 refusals
 to depth 5, at about 6 ms a replay rather than the microseconds above. [expiry.py](expiry.py)
 timed the cold and warm sweep at MoQ `8844d4db4a`, in its own test profile with the system
-allocator, with `check` on one thread and [`Histories::threads`](/src/history/threads.rs) on
+allocator, with `check` on one thread and [`Histories::threads`](../../src/history/threads.rs) on
 several. The late check is the cold sweep made to break a rule at the last history it accepts.
 Every run of each check returned the same result, `Stats` or broken history included, on any
 count of threads.
