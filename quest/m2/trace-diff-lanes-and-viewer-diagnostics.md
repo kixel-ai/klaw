@@ -7,7 +7,7 @@ Make both terminal/Markdown trace diffs (`klaw_trace::format_diff`) and the offl
 2. Render `trace.levels` (depth growth) for `exceeded` traces and `trace.missing` / `trace.reached` for `uncovered` traces in `viewer.js`.
 3. Fix `viewer.js` SVG layout bugs in `sequence()` (rightmost self-loop label clipping and narrow dropped-arrow overlap), `timeline()` (fixed left gutter overflowing on wide task labels), and 0-step `play` button state.
 
-Non-goals: changing the `klaw.trace.v1` JSON schema, or duplicating the graph/validator/tuple/set-diff fixes tracked in `/quest/m0/trace-graph-and-viewer-integrity.md`.
+Non-goals: changing the `klaw.trace.v1` JSON schema, or duplicating the graph/validator/tuple/set-diff fixes already landed in `klaw-trace`.
 
 ## Plan
 
