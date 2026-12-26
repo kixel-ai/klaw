@@ -43,7 +43,7 @@ Existing past-time operators in `src/liveness/past.rs:13-41` (`Once`, `Historica
    - For `Property::until`, add a dedicated `Form::Until` in `src/liveness/lasso.rs:14` (do **not** reuse `Form::LeadsTo`'s `mark == 1` check, which would fail whenever bit 2 `kept` is set!):
      - Safety check: run the `weak_until` search above.
      - Liveness check (`Form::Until`): `starts = { s | (mark(s) & 0b011) == 0b001 }` (`from && !until`) and `stays = { s | (mark(s) & 0b010) == 0 }` (`!until`), using the fair-component lasso search (and respecting any liveness assumptions if combined with conditional assumptions).
-     - Report the finite `weak_until` safety failure before any liveness lasso failure (matching `klaw`'s safety-before-liveness precedence).
+     - Report the finite `weak_until` safety failure before any liveness lasso failure (matching `klaw`'s safety-before-liveness precedence). When assumptions are attached, first require the bad endpoint to reach an assumption-filtered fair component, using the same fair-component search as the liveness branch. A finite safety failure with no fair continuation satisfying every attached assumption is outside the assumed behaviors and must not be reported.
      - Add `ViolationKind::Until` (`#[non_exhaustive]` in `src/error.rs:34`, updating `KINDS` and `kind_str` in `crates/klaw-trace/src/export.rs:535,549`, `KINDS` in `crates/klaw-trace/assets/viewer.js:415`, and the kind table in `crates/klaw-trace/README.md:66`) for `Property::weak_until` and the safety failure branch of `Property::until`.
    - Ensure full support across `Checker::properties()`, `Checker::live()`, `.parallel()`, `.quotient()`, `.fingerprint()`, and `Checker::audit()` (`src/audit.rs:160-200`).
 
@@ -58,7 +58,7 @@ Existing past-time operators in `src/liveness/past.rs:13-41` (`Once`, `Historica
 
 ### Settled decisions
 
-- Decided 2026-12-26 (afk, `/quest-afk`): ✅ When `Property::until` is violated by both a finite `weak_until` safety failure (`!kept` before `until`) and a fair lasso staying in `!until` forever, report the finite `weak_until` failure first — matches `klaw`'s safety-before-liveness precedence and gives the shortest finite trace where `kept` actually broke (rejected: comparing stem lengths).
+- Decided 2026-12-26 (afk, `/quest-afk`): ✅ When `Property::until` is violated by both an assumption-admissible finite `weak_until` safety failure (`!kept` before `until`) and a fair lasso staying in `!until` forever, report the finite `weak_until` failure first — matches `klaw`'s safety-before-liveness precedence and gives the shortest finite trace where `kept` actually broke. With assumptions attached, a safety endpoint must first reach a fair component satisfying every assumption, so a fault-only prefix with no admissible continuation is ignored (rejected: comparing stem lengths or reporting an inadmissible finite prefix).
 - Decided 2026-12-26 (afk, `/quest-afk`): ✅ Add `ViolationKind::Until` (`#[non_exhaustive]` in `src/error.rs:34`, updating `klaw-trace` `KINDS`/`kind_str`/`viewer.js`/`README.md`) for `Property::weak_until` and the safety failure branch of `Property::until` — keeps `ViolationKind::Past` truthful to past-time properties (rejected: reusing `ViolationKind::Past`).
 
 ## Related

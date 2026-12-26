@@ -25,7 +25,7 @@ Shadow state embedded inside `M` has two major drawbacks:
 1. **Named refinement API (`src/search.rs`, `src/lib.rs`)**
    - Add a builder method on `Checker` (for both `Exact` and `Parallel`, and any `C: Canonical<M>`):
      - `pub fn refines<Spec, F>(self, name: &'static str, spec_init: Spec, view: F) -> Self` (or `impl Into<Cow<'static, str>>` once dynamic names land) where `Spec: Machine`, `F: Fn(&M) -> Spec + 'a` (plus `Sync` on `Parallel` and `Spec: Sync` when needed), checking `view(&init) == spec_init`.
-     - The explicit `name` parameter matches `Property` and `.cover*()`, so composing multiple `.refines(...)` specs (e.g., `"Delivery"` and `"Accounting"`) always identifies which specification broke in `Violation.rule`, `Display`, and `klaw-trace`.
+     - The explicit `name` parameter matches `Property` and `.cover*()`, so composing multiple `.refines(...)` specs (e.g., `"Delivery"` and `"Accounting"`) identifies which specification broke for initialization, step-simulation, and non-quiet abstract-state failures. Abstract invariant and quiet-rule failures retain the failing `Spec` rule in `Violation.rule`, as described below.
    - Store the refinement checker(s) as type-erased boxed closure hooks on `Checker` (keeping `Checker`'s public type parameters unchanged and imposing zero overhead when `.refines(...)` is unused).
    - Report refinement failures using a new `ViolationKind::Refinement` variant (`#[non_exhaustive]` in `src/error.rs:34`, updating `KINDS` and `kind_str` in `crates/klaw-trace/src/export.rs:535,549`, `KINDS` in `crates/klaw-trace/assets/viewer.js:415`, and the kind table in `crates/klaw-trace/README.md:66`).
    - Each hook checks four obligations:
@@ -52,7 +52,7 @@ Shadow state embedded inside `M` has two major drawbacks:
 ### Verification
 
 - Add unit and integration tests in a new `tests/refinement.rs` suite:
-  - **Valid stuttering refinement**: multi-step concrete protocol (e.g., buffered queue with internal retries/stutters) refining a tiny abstract `Spec: Machine` — verify `check()`, `live()`, `properties()`, `.parallel()`, and `.quotient()` all pass, and verify composing two named `.refines(...)` specs reports the exact failing spec's `name`.
+  - **Valid stuttering refinement**: multi-step concrete protocol (e.g., buffered queue with internal retries/stutters) refining a tiny abstract `Spec: Machine` — verify `check()`, `live()`, `properties()`, `.parallel()`, and `.quotient()` all pass, and verify composing two named `.refines(...)` specs reports the exact failing spec's `name` for initialization, step-simulation, and non-quiet abstract-state failures while preserving `spec_rule` for abstract invariant and quiet-rule failures.
   - **Symmetric refinement under `.canonical()`**: two interchangeable workers keyed by sorted status (`[Busy, Idle]` / `[Idle, Busy]`) projecting to per-worker abstract state — verify `.canonical(sorted).refines("Workers", ...).audit().check()` passes even though `view(s1) != view(s2)`.
   - **All five failure modes caught with shortest concrete traces**:
     1. Initial-state mismatch (`view(&init) != spec_init`).
