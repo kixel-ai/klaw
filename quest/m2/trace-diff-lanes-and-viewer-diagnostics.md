@@ -51,7 +51,3 @@ Non-goals: changing the `klaw.trace.v1` JSON schema, or duplicating the graph/va
 - Maintainer: In `format_diff`, should `step.tasks` print only tasks that appeared or changed since the previous step (plus all initial tasks on step 0), or every task on every step?
   - Initial tasks on step 0, then only changed/new/orphaned tasks on later steps (Recommended) - matches `format_diff`'s diff-first design and keeps pools with 5+ tasks scannable in terminals and PR comments.
   - Print every task's state on every step - gives a self-contained snapshot per line, at the cost of noisy repetition on every step.
-
-## Related
-
-- [Fix klaw-trace graph exploration, schema validation, and viewer rendering bugs](/quest/m0/trace-graph-and-viewer-integrity.md) - fixes empty `flow: []`, empty/sparse `graph.nodes`, parallel edge overlap, witness attribution, and 1-tuple/set-diff rendering in `viewer.js` and `text.rs`

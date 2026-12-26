@@ -65,14 +65,14 @@ A document is one JSON object. A member marked `?` is left out where it does not
 | `outcome` | `"passed"`, `"violation"`, `"exceeded"`, or `"uncovered"` |
 | `rule`?, `violation_kind`? | Of a violation: the broken rule's name, and `"invariant"`, `"step_rule"`, `"transition"`, `"quiet"`, `"liveness"`, `"recoverability"`, `"deadline"`, or `"past"` |
 | `bound`?, `levels`? | Of an exceeded search: `{ kind, limit? }`, where `kind` is `"states"`, `"depth"`, `"histories"`, or `"stopped"`, which has no limit, and the states admitted at each depth |
-| `missing`?, `reached`? | Of an uncovered search: the goals' names, and `{ name, depth }` for each goal reached |
+| `missing`?, `reached`? | Of an uncovered search: the goals' names, and `{ name, depth }` for each goal reached. Names are unique across both members. |
 | `matching`?, `elapsed_ms`? | How states were told apart, and how long the search took |
 | `stats`? | `{ distinct, generated, depth, queue, refused, quiet }`, as `klaw::Stats` |
 | `path` | `{ kind, stem?, cycle?, cycle_entry_step? }`: see below |
 | `steps` | The steps of the path, or `[]` |
-| `witnesses`? | `{ name, steps }` for each goal a passing search reached |
+| `witnesses`? | `{ name, steps }` for each goal a passing search reached. Names are unique. |
 | `actors`? | The names that steps' `flow` joins, in order |
-| `graph`? | `{ nodes: [{ debug, depth }], edges: [{ from, to, event }], path }`, where `path` is the node at each of `steps` |
+| `graph`? | `{ nodes: [{ debug, depth }], edges: [{ from, to, event }], path }`, where `path` is the node at each of `steps`. It has at least the initial node, and its depths include every level from 0 through the deepest node. |
 
 A path's `kind` is `"trace"`, `"lasso"`, `"witness"` for a path that breaks nothing, or `"none"`. It takes `stem` steps, and then a lasso repeats `cycle` more forever, from the state at step `cycle_entry_step`. A cycle of 0 steps stays in that state.
 

@@ -195,12 +195,22 @@ impl<'a> Document<'a> {
 			root.counts("levels", Json::u64)?;
 		}
 		if outcome == "uncovered" {
-			if root.strings("missing")?.is_empty() {
+			let missing = root.strings("missing")?;
+			if missing.is_empty() {
 				return root.err("missing", "an uncovered search missed some goal");
+			}
+			let mut goals = HashSet::new();
+			for goal in &missing {
+				if !goals.insert(*goal) {
+					return root.err("missing", "a goal is named twice");
+				}
 			}
 			for (at, goal) in root.items("reached")? {
 				let goal = Object::new(at, goal, &["name", "depth"], &[])?;
-				goal.str("name")?;
+				let name = goal.str("name")?;
+				if !goals.insert(name) {
+					return goal.err("name", "a goal is already missing or reached");
+				}
 				goal.u64("depth")?;
 			}
 		}
@@ -252,9 +262,12 @@ impl<'a> Document<'a> {
 			if outcome != "passed" || kind != "none" {
 				return root.err("witnesses", "given, though not every goal was reached");
 			}
+			let mut names = HashSet::new();
 			for (at, witness) in root.items("witnesses")? {
 				let witness = Object::new(at, witness, &["name", "steps"], &[])?;
-				witness.str("name")?;
+				if !names.insert(witness.str("name")?) {
+					return witness.err("name", "a witness is named twice");
+				}
 				let events = witness.items("steps")?.len().checked_sub(1);
 				let Some(events) = events else {
 					return witness.err("steps", "missing the initial state");
@@ -381,14 +394,22 @@ fn read_change(at: String, change: &Json) -> Checked<Change> {
 fn graph_matches(graph: &Json, root: &Object<'_>) -> Checked {
 	let graph = Object::new("graph".to_owned(), graph, &["nodes", "edges", "path"], &[])?;
 	let nodes = graph.items("nodes")?.len();
+	if nodes == 0 {
+		return graph.err("nodes", "needs an initial state");
+	}
+	let mut depths = HashSet::new();
 	for (at, node) in graph.items("nodes")? {
 		let node = Object::new(at, node, &["debug", "depth"], &[])?;
 		node.str("debug")?;
 		let depth = node.uint("depth")?;
+		depths.insert(depth);
 		// A level needs a state above it, so this also bounds the levels a viewer draws.
 		if depth >= nodes {
 			return node.err("depth", "deeper than there are states");
 		}
+	}
+	if let Some(missing) = (0..=depths.iter().copied().max().unwrap_or(0)).find(|depth| !depths.contains(depth)) {
+		return graph.err("nodes", format!("missing depth {missing}"));
 	}
 	let mut edges = HashSet::new();
 	for (at, edge) in graph.items("edges")? {

@@ -6,7 +6,7 @@ Fix two concrete `klaw-trace` export gaps hit on real protocols:
 1. Implement `klaw_trace::Source` (`Verdict`) for `klaw::Walk<M>` and `Box<Exceeded<P>>` (and clarify or truthfully support `find*` results per `## Waiting`) so `crates/klaw-trace/src/source.rs:13` matches what compiles without ever misreporting an unreached `find` as `"Every rule holds"`.
 2. Add reduced-key graph export (`Exporter::with_graph_by`) so `.quotient(key)` and `.canonical(key)` models export their reduced state graph and close quotient lasso cycles instead of exploding over concrete states and silently omitting `"graph"`.
 
-Non-goals: duplicating graph depth-poisoning or duplicate-edge fixes tracked in [Fix klaw-trace graph exploration, schema validation, and viewer rendering bugs](/quest/m0/trace-graph-and-viewer-integrity.md).
+Non-goals: duplicating graph depth-poisoning or duplicate-edge fixes tracked in Fix klaw-trace graph exploration, schema validation, and viewer rendering bugs.
 
 ## Plan
 
@@ -48,7 +48,3 @@ Non-goals: duplicating graph depth-poisoning or duplicate-edge fixes tracked in 
 ## Required
 
 - [Complete Trace, TraceStep, Error, WalkError, Walk, and Progress traits and accessors](/quest/m2/result-and-trace-ergonomics.md) - provides `Walk::as_trace` for zero-clone `Source` export of `klaw::Walk<M>`
-
-## Related
-
-- [Fix klaw-trace graph exploration, schema validation, and viewer rendering bugs](/quest/m0/trace-graph-and-viewer-integrity.md) - fixes broken-step depth poisoning and duplicate edges in `crates/klaw-trace/src/graph.rs`
