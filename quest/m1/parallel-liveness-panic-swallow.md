@@ -29,7 +29,3 @@ Ensure panics inside `Scribe::step` (such as `TOLD_APART` or broken/nondetermini
 3. Add regression tests in `src/liveness/test/threads.rs`:
    - A machine whose `PartialEq`/`Hash` or `quotient` closure panics (or triggers `TOLD_APART`) only on its first parallel `Writer::step` call and succeeds thereafter; assert that `parallel().properties(&[...])` and `parallel().live(&[...])` propagate the panic instead of silently falling back.
    - Verify existing parallel liveness tests (`asks_nothing_of_a_state_left_out`, `a_stutter_is_told_by_its_key`, `a_goal_reached_first_hides_its_later_panic`) continue to pass, including a case where `Writer::step` panics on a step into an invariant-breaking state and the violation is still reported cleanly.
-
-## Related
-
-- `/quest/m0/audit-reduced-key-gaps.md` - congruence checks in `src/audit.rs`

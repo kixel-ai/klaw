@@ -299,8 +299,8 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 			keys.insert(initial, (0, initial_hash, 0, None));
 		}
 		let mut representatives = HashMap::<usize, (usize, Behavior)>::new();
-		// Each state's hash and index.
-		let mut seen = HashMap::from([(self.init.clone(), (init_hash, 0))]);
+		// Each state's hash, index, and key's number.
+		let mut seen = HashMap::from([(self.init.clone(), (init_hash, 0, 0))]);
 		let mut links = Vec::new();
 		let mut queue = VecDeque::from([(self.init.clone(), 0, 0, 0)]);
 		while let Some((state, index, group, depth)) = queue.pop_front() {
@@ -379,15 +379,14 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 					);
 				}
 				// Even past the frontier, no state may equal one seen but for its hash.
-				let known = seen.get(&next);
+				let known = seen.get(&next).copied();
 				let prior = match known {
-					Some((prior, at)) => (*prior != hash).then(|| path(&links, *at, None)),
+					Some((prior, at, _)) => (prior != hash).then(|| path(&links, at, None)),
 					None => sampled.conflict(&next, hash).map(str::to_owned),
 				};
 				if let Some(prior) = prior {
 					panic!("equal states of unequal `Hash` after {prior} and {}", reached());
 				}
-				let known = known.is_some();
 				// These bound every concrete state, since one key may cover infinitely many;
 				// `max_states` instead counts keys, so it never cuts a class short.
 				let past = self.bounds.depth.is_some_and(|d| depth >= d) || limit == Some(seen.len());
@@ -413,13 +412,21 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 							reached()
 						);
 					}
+					if let Some((_, at, prior)) = known {
+						assert!(
+							id == prior,
+							"{kind} returned keys that tell equal states apart after {} and {}",
+							path(&links, at, None),
+							reached()
+						);
+					}
 					let within = kept && !past && (admitted.contains(&id) || !full(admitted.len()));
 					if within {
 						admitted.insert(id);
 					}
 					(id, within)
 				} else {
-					(links.len() + 1, known || !(past || full(seen.len())))
+					(links.len() + 1, known.is_some() || !(past || full(seen.len())))
 				};
 				// A key's states are compared by every step they take, even past the frontier,
 				// which another of them may be nearer. Identity matching compares none, so it
@@ -438,12 +445,12 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 					let alike = successors.entry((id, verdict, answers, taken)).or_insert(0);
 					*alike = if C::BISIMILAR { 1 } else { *alike + 1 };
 				}
-				if known || !within {
+				if known.is_some() || !within {
 					continue;
 				}
 				sampled.keep(&next, hash, reached);
 				links.push((index, event));
-				seen.insert(next.clone(), (hash, links.len()));
+				seen.insert(next.clone(), (hash, links.len(), id));
 				queue.push_back((next, links.len(), id, depth + 1));
 				if let Some(fingerprint) = fingerprint {
 					fingerprints.entry(fingerprint).or_insert((target, links.len()));

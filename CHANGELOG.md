@@ -29,6 +29,11 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - The README opens with a runnable model and its counterexample, and compares klaw with other tools. The crate docs are
   split into sections, and say which types are only builder markers and how the two `Report` types differ.
 
+### Fixed
+
+- `Checker::audit` and `audit_limit` panic where a `canonical` or `quotient` key tells equal states apart, however each is
+  reached. They caught it only on a step from a state back into an equal one.
+
 ## [0.7.0] - 2026-12-25
 
 One breaking release that makes the sound choice the default: states match exactly, a history says what its depth

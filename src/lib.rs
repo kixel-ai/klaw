@@ -207,8 +207,8 @@
 //! [`audit`](Checker::audit) checks the model's side of the bargain before the
 //! search: it repeats `events`, `step`, rules, goals, fairness and properties, and panics where
 //! they disagree, where unequal states share a fingerprint, where it finds equal states that
-//! `Hash` tells apart, or where states sharing a
-//! [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key behave differently. It keeps every concrete state, so run it on a
+//! `Hash` or a [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key tells
+//! apart, or where states sharing a key behave differently. It keeps every concrete state, so run it on a
 //! small instance while developing the model, or cap it with [`audit_limit`](Checker::audit_limit).
 //! [`Histories::audit`] instead repeats `events` and `replay`
 //! during the search and panics where acceptance or a rule or goal result differs. Neither can prove
@@ -459,8 +459,8 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	/// # Panics
 	///
 	/// On inconsistent events, steps, rules or goals, differing behavior among states sharing a
-	/// key, or, under [`fingerprint`](Checker::fingerprint), unequal states sharing one. On equal
-	/// states, or keys, that feed `Hash` different input, comparing each only with those a step
+	/// key, equal states with unequal keys, or, under [`fingerprint`](Checker::fingerprint),
+	/// unequal states sharing one. On equal states, or keys, that feed `Hash` different input, comparing each only with those a step
 	/// apart and the first 256. Under
 	/// [`live`](Checker::live) or [`properties`](Checker::properties), also on inconsistent property
 	/// predicates, and under `live` on inconsistent fairness or a class promised both weak and strong fairness. Events and [emitted](Step::emit) outputs

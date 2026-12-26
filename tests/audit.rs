@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 
 use klaw::{Disabled, Fair, Fairness, History, Machine, Property, ReplayCx, Step, checker, history};
 
@@ -993,6 +994,177 @@ fn equal_keys_must_hash_alike() {
 	rejects("canonical returned equal keys of unequal `Hash`", || {
 		drop(run().canonical(|t| key(t.at, u8::from(flip()))).audit().check());
 	});
+}
+
+/// A key may not tell equal states apart, even those that no single step connects.
+#[test]
+fn equal_states_must_share_a_key() {
+	let holds = || [Property::settles("holds", |_: &Tagged| true)];
+	let tagged = |t: &Tagged| (t.at, t.tag);
+	for fingerprint in [false, true] {
+		let run = || {
+			let run = checker(Tagged::new(Tag::Apart, true));
+			if fingerprint { run.fingerprint() } else { run }
+		};
+		let canonical = "canonical returned keys that tell equal states apart after [1] and [2, 1]";
+		rejects(canonical, || drop(run().canonical(tagged).audit().check()));
+		rejects(canonical, || drop(run().canonical(tagged).audit().find(|_| false)));
+		let quotient = "quotient returned keys that tell equal states apart after [1] and [2, 1]";
+		rejects(quotient, || drop(run().quotient(tagged).audit().check()));
+		rejects(quotient, || drop(run().quotient(tagged).audit().live(&holds())));
+		// Even where the last step leads past the frontier.
+		for depth in [1, 2] {
+			rejects(canonical, || {
+				drop(run().canonical(tagged).max_depth(depth).audit().check())
+			});
+			rejects(quotient, || {
+				drop(run().quotient(tagged).max_depth(depth).audit().check())
+			});
+		}
+		rejects(canonical, || drop(run().canonical(tagged).audit_limit(3).check()));
+		rejects(quotient, || drop(run().quotient(tagged).audit_limit(3).check()));
+		// The audit never takes the second step to 1.
+		run().canonical(tagged).max_depth(0).audit().check().unwrap_err();
+		run().quotient(tagged).audit_limit(2).check().unwrap();
+
+		run().canonical(|t| t.at).audit().check().unwrap();
+		run().quotient(|t| t.at).audit().check().unwrap();
+		run().quotient(|t| t.at).audit().live(&holds()).unwrap();
+	}
+}
+
+const NODES: usize = 5;
+
+/// Each node's edges, by event: the node each leads to and how it tags that.
+type Graph = [[Option<(usize, u8)>; 2]; NODES];
+
+/// A random graph whose every edge tags the node it leads to, which `Eq` skips.
+#[derive(Clone, Debug)]
+struct Edges {
+	at: usize,
+	tag: u8,
+	graph: Rc<Graph>,
+}
+
+impl Edges {
+	fn new(seed: u64) -> Self {
+		let edge = |node: usize, event: usize| {
+			let mut hasher = DefaultHasher::new();
+			(seed, node, event).hash(&mut hasher);
+			let draw = hasher.finish();
+			// One node in six is no node, so no edge, and one tag in four differs.
+			let to = (draw % (NODES as u64 + 1)) as usize;
+			(to < NODES).then_some((to, u8::from((draw >> 32).is_multiple_of(4))))
+		};
+		let graph = std::array::from_fn(|node| std::array::from_fn(|event| edge(node, event)));
+		Self {
+			at: 0,
+			tag: 0,
+			graph: Rc::new(graph),
+		}
+	}
+
+	/// The nodes reached, nearest first, each with its distance.
+	fn reached(&self) -> Vec<(usize, usize)> {
+		let mut reached = vec![(0, 0)];
+		let mut next = 0;
+		while let Some(&(node, depth)) = reached.get(next) {
+			next += 1;
+			for (to, _) in self.graph[node].into_iter().flatten() {
+				if reached.iter().all(|(node, _)| *node != to) {
+					reached.push((to, depth + 1));
+				}
+			}
+		}
+		reached
+	}
+
+	/// Whether two edges, or the start and an edge, from and to `kept` nodes tag one node apart.
+	fn torn(&self, kept: &[(usize, usize)]) -> bool {
+		let holds = |node| kept.iter().any(|(kept, _)| *kept == node);
+		let edges = kept.iter().flat_map(|(node, _)| self.graph[*node]).flatten();
+		let tags: HashSet<_> = edges.filter(|(to, _)| holds(*to)).chain([(0, 0)]).collect();
+		(0..NODES).any(|node| tags.contains(&(node, 0)) && tags.contains(&(node, 1)))
+	}
+}
+
+impl PartialEq for Edges {
+	fn eq(&self, other: &Self) -> bool {
+		self.at == other.at
+	}
+}
+
+impl Eq for Edges {}
+
+impl Hash for Edges {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.at.hash(state);
+	}
+}
+
+impl Machine for Edges {
+	type Event = usize;
+
+	fn events(&self, out: &mut Vec<usize>) {
+		out.extend([0, 1]);
+	}
+
+	fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let (to, tag) = self.graph[self.at][event].ok_or(Disabled)?;
+		let next = cx.mutate();
+		(next.at, next.tag) = (to, tag);
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+/// An audit refuses a key that reads the tag exactly where the graph it covers tags a node twice,
+/// and never one that skips it.
+#[test]
+fn torn_keys_match_the_graph() {
+	let mut verdicts = [0; 2];
+	for seed in 0..300 {
+		let edges = Edges::new(seed);
+		let reached = edges.reached();
+		let mut agree = |torn: bool, context: &str, run: &dyn Fn(bool)| {
+			verdicts[usize::from(torn)] += 1;
+			run(false);
+			let told = catch_unwind(AssertUnwindSafe(|| run(true)));
+			assert_eq!(told.is_err(), torn, "seed {seed} {context}: {edges:?}");
+			if let Err(panic) = told {
+				let message = panic.downcast_ref::<String>().unwrap();
+				// A step back into the state it left has a message of its own.
+				assert!(
+					message.contains("keys that tell equal states apart")
+						|| message.contains("led back to an equal state of an unequal"),
+					"seed {seed} {context}: {message}"
+				);
+			}
+		};
+		let key = |tagged: bool| move |e: &Edges| (e.at, if tagged { e.tag } else { 0 });
+		let run = || checker(edges.clone());
+		agree(edges.torn(&reached), "canonical", &|tagged| {
+			drop(run().canonical(key(tagged)).audit().check());
+		});
+		agree(edges.torn(&reached), "quotient", &|tagged| {
+			drop(run().quotient(key(tagged)).audit().check());
+		});
+		for bound in 1..NODES {
+			let near: Vec<_> = reached.iter().copied().filter(|(_, depth)| *depth <= bound).collect();
+			agree(edges.torn(&near), "max_depth", &|tagged| {
+				drop(run().canonical(key(tagged)).max_depth(bound).audit().check());
+			});
+			let first = &reached[..bound.min(reached.len())];
+			agree(edges.torn(first), "audit_limit", &|tagged| {
+				drop(run().quotient(key(tagged)).audit_limit(bound).check());
+			});
+		}
+	}
+	// Both verdicts are common, so neither passes vacuously.
+	assert!(verdicts.iter().all(|count| *count > 300), "{verdicts:?}");
 }
 
 /// Equal to any other of the same `at`, whose tag every hasher but the standard library's reads.
