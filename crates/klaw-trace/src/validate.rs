@@ -10,6 +10,9 @@ use crate::json::Json;
 use crate::tasks::STATES;
 use crate::{FORMAT, Invalid};
 
+/// The counts of a search, in the order they are written.
+pub(crate) const STATS: [&str; 6] = ["distinct", "generated", "depth", "queue", "refused", "quiet"];
+
 /// Read `json`, or say what is wrong with it: a missing, unknown, or mistyped member, or parts
 /// that disagree, such as a step whose `diff` does not lead to its `fields`.
 pub(crate) fn read(json: &str) -> Result<Json, Invalid> {
@@ -93,6 +96,10 @@ impl<'a> Object<'a> {
 		self.get(name, "a count", Json::uint)
 	}
 
+	fn u64(&self, name: &str) -> Checked<u64> {
+		self.get(name, "a count", Json::u64)
+	}
+
 	fn bool(&self, name: &str) -> Checked<bool> {
 		self.get(name, "a bool", |value| match value {
 			Json::Bool(value) => Some(*value),
@@ -125,9 +132,9 @@ impl<'a> Object<'a> {
 			.collect()
 	}
 
-	fn uints(&self, name: &str) -> Checked<Vec<usize>> {
+	fn counts<T>(&self, name: &str, read: impl Fn(&'a Json) -> Option<T>) -> Checked<Vec<T>> {
 		self.items(name)?
-			.map(|(at, item)| item.uint().ok_or_else(|| Invalid::new(at, "expected a count")))
+			.map(|(at, item)| read(item).ok_or_else(|| Invalid::new(at, "expected a count")))
 			.collect()
 	}
 }
@@ -175,18 +182,17 @@ impl<'a> Document<'a> {
 		for name in ["model", "rule", "matching"] {
 			root.maybe(name, "a string", Json::str)?;
 		}
-		root.maybe("elapsed_ms", "a count", Json::uint)?;
+		root.maybe("elapsed_ms", "a count", Json::u64)?;
 		if let Some(stats) = document.get("stats") {
-			let names = ["distinct", "generated", "depth", "queue", "refused", "quiet"];
-			let stats = Object::new("stats".to_owned(), stats, &names, &[])?;
-			names.iter().try_for_each(|name| stats.uint(name).map(drop))?;
+			let stats = Object::new("stats".to_owned(), stats, &STATS, &[])?;
+			STATS.iter().try_for_each(|name| stats.u64(name).map(drop))?;
 		}
 		if let Some(bound) = document.get("bound") {
 			let bound = Object::new("bound".to_owned(), bound, &["kind"], &["limit"])?;
 			let kind = bound.one_of("kind", &["states", "depth", "histories", "stopped"])?;
 			bound.needs("limit", kind != "stopped", "`kind` has a limit")?;
-			bound.maybe("limit", "a count", Json::uint)?;
-			root.uints("levels")?;
+			bound.maybe("limit", "a count", Json::u64)?;
+			root.counts("levels", Json::u64)?;
 		}
 		if outcome == "uncovered" {
 			if root.strings("missing")?.is_empty() {
@@ -195,7 +201,7 @@ impl<'a> Document<'a> {
 			for (at, goal) in root.items("reached")? {
 				let goal = Object::new(at, goal, &["name", "depth"], &[])?;
 				goal.str("name")?;
-				goal.uint("depth")?;
+				goal.u64("depth")?;
 			}
 		}
 
@@ -327,7 +333,7 @@ impl<'a> Document<'a> {
 			let mut ids = HashSet::new();
 			for (at, task) in step.items("tasks")? {
 				let task = Object::new(at, task, &["id", "role", "state", "orphaned"], &[])?;
-				if !ids.insert(task.uint("id")?) {
+				if !ids.insert(task.u64("id")?) {
 					return task.err("id", "another task has it");
 				}
 				let role = task.one_of("role", &["foreground", "background"])?;
@@ -393,7 +399,7 @@ fn graph_matches(graph: &Json, root: &Object<'_>) -> Checked {
 		}
 		edges.insert((ends.0, edge.str("event")?, ends.1));
 	}
-	let path = graph.uints("path")?;
+	let path = graph.counts("path", Json::uint)?;
 	let steps = root.items("steps")?;
 	if steps.len() != path.len() {
 		return graph.err("path", "expected one node for each step");

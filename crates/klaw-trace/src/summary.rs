@@ -5,7 +5,7 @@ use std::fmt;
 use crate::Invalid;
 use crate::json::{Emitter, Json};
 use crate::text::{safe, verdict};
-use crate::validate::read;
+use crate::validate::{STATS, read};
 
 /// The members a summary copies from its document, in order.
 const COPIED: [&str; 11] = [
@@ -89,31 +89,31 @@ impl fmt::Display for Summary {
 		}
 		if let Some(bound) = document.get("bound") {
 			write!(f, "bound: {}", text(bound, "kind"))?;
-			if let Some(limit) = bound.get("limit").and_then(Json::uint) {
+			if let Some(limit) = bound.get("limit").and_then(Json::u64) {
 				write!(f, " {limit}")?;
 			}
 			writeln!(f)?;
 			let levels: Vec<_> = items(document, "levels")
 				.iter()
-				.filter_map(Json::uint)
+				.filter_map(Json::u64)
 				.map(|level| level.to_string())
 				.collect();
 			writeln!(f, "levels: {}", levels.join(" "))?;
 		}
 		for goal in items(document, "reached") {
-			let depth = goal.get("depth").and_then(Json::uint).unwrap_or(0);
+			let depth = goal.get("depth").and_then(Json::u64).unwrap_or(0);
 			writeln!(f, "reached: {} at depth {depth}", safe(text(goal, "name")))?;
 		}
 		if let Some(matching) = document.get("matching").and_then(Json::str) {
 			writeln!(f, "matching: {}", safe(matching))?;
 		}
-		if let Some(elapsed) = document.get("elapsed_ms").and_then(Json::uint) {
+		if let Some(elapsed) = document.get("elapsed_ms").and_then(Json::u64) {
 			writeln!(f, "elapsed: {elapsed} ms")?;
 		}
-		if let Some(stats) = document.get("stats").and_then(Json::object) {
-			let stats: Vec<_> = stats
+		if let Some(stats) = document.get("stats") {
+			let stats: Vec<_> = STATS
 				.iter()
-				.filter_map(|(name, count)| Some(format!("{} {name}", count.uint()?)))
+				.filter_map(|name| Some(format!("{} {name}", stats.get(name)?.u64()?)))
 				.collect();
 			writeln!(f, "stats: {}", stats.join(", "))?;
 		}

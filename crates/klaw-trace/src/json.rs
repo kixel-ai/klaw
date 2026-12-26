@@ -41,8 +41,8 @@ impl PartialEq for Json {
 }
 
 /// An object's members by name.
-pub(crate) fn index(fields: &[(String, Json)]) -> HashMap<&str, &Json> {
-	fields.iter().map(|(name, value)| (name.as_str(), value)).collect()
+pub(crate) fn index<'a>(fields: impl IntoIterator<Item = &'a (String, Json)>) -> HashMap<&'a str, &'a Json> {
+	fields.into_iter().map(|(name, value)| (name.as_str(), value)).collect()
 }
 
 impl Json {
@@ -74,7 +74,16 @@ impl Json {
 		}
 	}
 
+	/// A count of what the document itself holds, such as its steps. Any other is a [`u64`](Json::u64),
+	/// as it may come from a host with a wider `usize`.
 	pub(crate) fn uint(&self) -> Option<usize> {
+		match self {
+			Self::Number(text) => text.parse().ok(),
+			_ => None,
+		}
+	}
+
+	pub(crate) fn u64(&self) -> Option<u64> {
 		match self {
 			Self::Number(text) => text.parse().ok(),
 			_ => None,

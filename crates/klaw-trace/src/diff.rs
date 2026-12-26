@@ -89,13 +89,13 @@ fn compare(path: String, before: &Json, after: &Json, out: &mut Vec<Change>) {
 	}
 }
 
-fn compare_fields(
-	before: &[(String, Json)],
-	after: &[(String, Json)],
+fn compare_fields<'a>(
+	before: impl IntoIterator<Item = &'a (String, Json)> + Clone,
+	after: impl IntoIterator<Item = &'a (String, Json)> + Clone,
 	path: impl Fn(&str) -> String,
 	out: &mut Vec<Change>,
 ) {
-	let (a, b) = (index(before), index(after));
+	let (a, b) = (index(before.clone()), index(after.clone()));
 	for (name, before) in before {
 		match b.get(name.as_str()) {
 			Some(after) => compare(path(name), before, after, out),
@@ -209,7 +209,14 @@ pub(crate) fn apply(state: &mut Json, change: &Change) -> Result<(), &'static st
 			let (name, fields) = named(at, segment).ok_or(MISSING)?;
 			let position = fields.iter().position(|(key, _)| key == name);
 			match (&change.after, position) {
-				(Some(after), None) => fields.push((name.to_owned(), after.clone())),
+				(Some(after), None) => {
+					// A struct's `..` stays last. A map may have a key of that text.
+					let rest = match segment {
+						Segment::Field(_) => fields.iter().position(|(key, _)| key == "$rest"),
+						_ => None,
+					};
+					fields.insert(rest.unwrap_or(fields.len()), (name.to_owned(), after.clone()));
+				}
 				(Some(_), Some(_)) => return Err("the previous state already has the field"),
 				(None, None) => return Err(MISSING),
 				(None, Some(position)) => {
@@ -238,13 +245,13 @@ fn descend<'a>(value: &'a mut Json, segment: &Segment) -> Option<&'a mut Json> {
 /// The members a field or entry is one of, and its name there.
 fn named<'a, 's>(value: &'a mut Json, segment: &'s Segment) -> Option<(&'s str, &'a mut Fields)> {
 	let Json::Object(fields) = value else { return None };
-	match (segment, fields.first().map(|(key, _)| key.as_str())?) {
-		(Segment::Field(name), "$type") => Some((name, fields)),
-		(Segment::Entry(key), "$entries") => match fields.first_mut() {
-			Some((_, Json::Object(entries))) => Some((key, entries)),
+	match segment {
+		Segment::Field(name) => fields.iter().any(|(key, _)| key == "$type").then_some((name, fields)),
+		Segment::Entry(name) => fields.iter_mut().find_map(|(key, value)| match value {
+			Json::Object(entries) if key == "$entries" => Some((name.as_str(), entries)),
 			_ => None,
-		},
-		_ => None,
+		}),
+		Segment::Item(_) => None,
 	}
 }
 

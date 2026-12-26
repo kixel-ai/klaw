@@ -56,7 +56,7 @@ assert!(page.starts_with("<!doctype html>"));
 
 ## klaw.trace.v1
 
-A document is one JSON object. A member marked `?` is left out where it does not apply, and no other member may appear.
+A document is one JSON object. A member marked `?` is left out where it does not apply, and no other member may appear. As in any JSON, an object's members may come in any order, so tools that sort them are fine. Counts take up to 64 bits.
 
 | Member | Value |
 | :--- | :--- |

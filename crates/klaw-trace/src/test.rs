@@ -157,6 +157,28 @@ impl Value {
 	}
 }
 
+/// `value` as JSON tools may write it back, with every object's members in reverse, or sorted.
+pub(crate) fn reordered(value: &Json) -> [Json; 2] {
+	fn walk(value: &Json, order: fn(&mut json::Fields)) -> Json {
+		match value {
+			Json::Array(items) => Json::Array(items.iter().map(|item| walk(item, order)).collect()),
+			Json::Object(fields) => {
+				let mut fields = fields
+					.iter()
+					.map(|(name, value)| (name.clone(), walk(value, order)))
+					.collect();
+				order(&mut fields);
+				Json::Object(fields)
+			}
+			value => value.clone(),
+		}
+	}
+	[
+		walk(value, |fields| fields.reverse()),
+		walk(value, |fields| fields.sort_by(|(a, _), (b, _)| a.cmp(b))),
+	]
+}
+
 /// What klaw says one step did.
 struct Expected {
 	event: Option<String>,
@@ -195,14 +217,22 @@ fn count(value: &Json, name: &str) -> usize {
 		.unwrap_or_else(|| panic!("no {name}"))
 }
 
-/// Read a document that must be valid, rendering it every way.
+/// Read a document that must be valid, rendering it every way, whatever order its members are in.
 fn read(json: &str) -> Json {
-	validate(json).unwrap_or_else(|error| panic!("{error}\n{json}"));
-	for format in [Format::Ansi, Format::Markdown, Format::Compact] {
-		assert!(!format_diff(json, format).unwrap().is_empty());
+	let document = Json::parse(json).unwrap();
+	let summary = Summary::new(json)
+		.unwrap_or_else(|error| panic!("{error}\n{json}"))
+		.to_string();
+	let [reversed, sorted] = reordered(&document).map(|document| written(&document));
+	for json in [json, &reversed, &sorted] {
+		validate(json).unwrap_or_else(|error| panic!("{error}\n{json}"));
+		for format in [Format::Ansi, Format::Markdown, Format::Compact] {
+			assert!(!format_diff(json, format).unwrap().is_empty());
+		}
+		render_html(json).unwrap();
+		assert_eq!(Summary::new(json).unwrap().to_string(), summary);
 	}
-	render_html(json).unwrap();
-	Json::parse(json).unwrap()
+	document
 }
 
 /// Check steps against what klaw replays, and each one's changes by making them.
@@ -868,6 +898,109 @@ fn parts_that_disagree_are_refused() {
 		assert!(json.contains(from), "{from} in {json}");
 		let error = validate(&json.replacen(from, to, 1)).unwrap_err();
 		assert_eq!(error.at, at, "{error}");
+	}
+}
+
+/// Prints only some fields, and different ones as it goes.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Partial(u8);
+
+impl fmt::Debug for Partial {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let n = self.0;
+		let mut partial = f.debug_struct("Partial");
+		partial.field("wide", &(n, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11));
+		if n != 1 {
+			partial.field("point", &BTreeMap::from([("z", Lamp { on: true, switched: 7 })]));
+		}
+		if n > 0 {
+			partial.field("added", &std::time::Duration::from_millis(n.into()));
+		}
+		partial.finish_non_exhaustive()
+	}
+}
+
+impl Machine for Partial {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+
+	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0 += 1;
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		if self.0 < 3 { Ok(()) } else { Err("Small") }
+	}
+}
+
+#[test]
+fn members_come_in_any_order() {
+	let json = to_json(&klaw::checker(Partial(0)).check());
+	let document = read(&json);
+	let printed = |lamp: &str| {
+		format!(
+			"Small broken after 3 steps (4 distinct)\n\
+			 0: Partial {{ wide: (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), point: {{\"z\": Lamp {{ on: true, switched: 7 }}}}, .. }}\n\
+			 1: () | wide.0: 0 → 1 | point: -{{\"z\": {lamp}}} | added: +1ms\n\
+			 2: () | wide.0: 1 → 2 | added: 1ms → 2ms | point: +{{\"z\": {lamp}}}\n\
+			 3: () | wide.0: 2 → 3 | added: 2ms → 3ms\n"
+		)
+	};
+	let compact = |json: &str| format_diff(json, Format::Compact).unwrap();
+	assert_eq!(compact(&json), printed("Lamp { on: true, switched: 7 }"));
+	let [reversed, sorted] = reordered(&document);
+	// A struct's fields print in the order given.
+	assert_eq!(compact(&written(&reversed)), printed("Lamp { switched: 7, on: true }"));
+	assert_eq!(compact(&written(&sorted)), printed("Lamp { on: true, switched: 7 }"));
+}
+
+/// A 32-bit reader, such as a browser, takes the counts of a 64-bit search.
+#[test]
+fn counts_may_be_wider_than_a_pointer() {
+	let documents = |n: &str| {
+		let stats = format!(r#"{{"distinct":{n},"generated":{n},"depth":{n},"queue":{n},"refused":{n},"quiet":{n}}}"#);
+		let step = format!(
+			r#"{{"index":0,"segment":"stem","event":null,"state":null,"diff":[],"outputs":[],
+			"tasks":[{{"id":{n},"role":"background","state":"parked","orphaned":false}}]}}"#
+		);
+		[
+			format!(
+				r#"{{"format":"klaw.trace.v1","outcome":"exceeded","bound":{{"kind":"states","limit":{n}}},
+				"levels":[1,{n}],"elapsed_ms":{n},"stats":{stats},"path":{{"kind":"trace","stem":0}},"steps":[{step}]}}"#
+			),
+			format!(
+				r#"{{"format":"klaw.trace.v1","outcome":"uncovered","missing":["a"],"reached":[{{"name":"b","depth":{n}}}],
+				"path":{{"kind":"none"}},"steps":[]}}"#
+			),
+		]
+	};
+	for n in [5_000_000_000, u64::MAX] {
+		let [exceeded, uncovered] = documents(&n.to_string());
+		read(&exceeded);
+		read(&uncovered);
+		let verdict = format!("No verdict: exceeded the bound of {n} (states)");
+		assert_eq!(
+			format_diff(&exceeded, Format::Compact).unwrap(),
+			format!("{verdict} ({n} distinct)\n0: the empty history\n")
+		);
+		assert!(render_html(&exceeded).unwrap().contains(&format!("<title>{verdict}")));
+		assert_eq!(
+			Summary::new(&exceeded).unwrap().to_string(),
+			format!(
+				"verdict: {verdict}\nbound: states {n}\nlevels: 1 {n}\nelapsed: {n} ms\n\
+				 stats: {n} distinct, {n} generated, {n} depth, {n} queue, {n} refused, {n} quiet\n\
+				 events:\n  0: the empty history\n"
+			)
+		);
+		let summary = Summary::new(&uncovered).unwrap().to_string();
+		assert!(summary.contains(&format!("reached: b at depth {n}\n")), "{summary}");
+	}
+	for json in documents("18446744073709551616") {
+		assert_eq!(validate(&json).unwrap_err().reason, "expected a count");
 	}
 }
 

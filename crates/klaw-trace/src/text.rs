@@ -214,7 +214,7 @@ pub(crate) fn verdict(document: &Json) -> String {
 				.and_then(|bound| bound.get("kind"))
 				.and_then(Json::str)
 				.unwrap_or_default();
-			match bound.and_then(|bound| bound.get("limit")).and_then(Json::uint) {
+			match bound.and_then(|bound| bound.get("limit")).and_then(Json::u64) {
 				Some(limit) => format!("No verdict: exceeded the bound of {limit} ({kind})"),
 				None => "No verdict: the caller stopped the search".to_owned(),
 			}
@@ -247,7 +247,7 @@ pub(crate) fn format_diff(json: &str, format: Format) -> Result<String, Invalid>
 	if let Some(states) = document
 		.get("stats")
 		.and_then(|stats| stats.get("distinct"))
-		.and_then(Json::uint)
+		.and_then(Json::u64)
 	{
 		printer.put(Tone::Dim, &format!(" ({states} distinct)"));
 	}

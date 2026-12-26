@@ -24,6 +24,16 @@ fn documents_survive_a_round_trip() {
 }
 
 #[test]
+fn counts_are_whole_and_unsigned() {
+	let count = |text| Json::parse(text).unwrap().u64();
+	assert_eq!(count("0"), Some(0));
+	assert_eq!(count("18446744073709551615"), Some(u64::MAX));
+	for text in ["18446744073709551616", "-1", "1.5", "\"1\"", "null"] {
+		assert_eq!(count(text), None, "{text}");
+	}
+}
+
+#[test]
 fn malformed_documents_are_refused() {
 	for text in [
 		"",

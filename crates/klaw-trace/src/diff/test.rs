@@ -1,6 +1,6 @@
 use super::*;
-use crate::debug::parse;
-use crate::test::{Random, Value, garbage};
+use crate::debug::{check, parse, render};
+use crate::test::{Random, Value, garbage, reordered};
 
 /// The changes between two states' `Debug` texts, as `path op before after`.
 fn changes(before: &str, after: &str) -> Vec<String> {
@@ -66,9 +66,49 @@ fn changes_lead_to_the_next_state() {
 		let changes = diff(&before, &after);
 		assert_eq!(changes.is_empty(), before == after, "{before:?} -> {after:?}");
 		assert_eq!(forward(&before, &changes), after, "{before:?} -> {after:?}");
+		for before in reordered(&before) {
+			assert_eq!(forward(&before, &changes), after, "{before:?} -> {after:?}");
+		}
 		within += usize::from(changes.iter().any(|change| change.path.contains(['.', '['])));
 	}
 	assert!(within > 10_000, "only {within} deep within a state");
+}
+
+#[test]
+fn fields_are_added_before_the_rest() {
+	let texts = [
+		"S { a: 1, .. }",
+		"S { a: 1, b: T { .. }, .. }",
+		"S { b: T { c: 3, .. }, .. }",
+		"S { b: T { c: 3, .. }, d: (4, 5), e: 6, .. }",
+		"S { .. }",
+		"S { a: 1, .. }",
+	];
+	let mut state = parse(texts[0]);
+	let mut seen = Vec::new();
+	for next in &texts[1..] {
+		for change in diff(&state, &parse(next)) {
+			apply(&mut state, &change).unwrap();
+			check(&state).unwrap();
+			assert_eq!(parse(&render(&state)), state);
+			seen.push(render(&state));
+		}
+		assert_eq!(render(&state), *next);
+	}
+	assert_eq!(
+		seen,
+		[
+			"S { a: 1, b: T { .. }, .. }",
+			"S { b: T { .. }, .. }",
+			"S { b: T { c: 3, .. }, .. }",
+			"S { b: T { c: 3, .. }, d: (4, 5), .. }",
+			"S { b: T { c: 3, .. }, d: (4, 5), e: 6, .. }",
+			"S { d: (4, 5), e: 6, .. }",
+			"S { e: 6, .. }",
+			"S { .. }",
+			"S { a: 1, .. }",
+		]
+	);
 }
 
 #[test]

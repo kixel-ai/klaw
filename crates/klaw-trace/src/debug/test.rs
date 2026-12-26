@@ -3,7 +3,7 @@ use std::fmt;
 use std::time::Duration;
 
 use super::*;
-use crate::test::{Random, Value, garbage};
+use crate::test::{Random, Value, garbage, reordered};
 
 /// Read `value`'s `Debug` text, checking that nothing of it is lost.
 fn read(value: impl fmt::Debug) -> Json {
@@ -11,7 +11,16 @@ fn read(value: impl fmt::Debug) -> Json {
 	let tree = parse(&text);
 	assert_eq!(render(&tree), text);
 	check(&tree).unwrap();
+	in_any_order(&tree);
 	tree
+}
+
+/// Check that the order of `tree`'s members is only the order its fields print in.
+fn in_any_order(tree: &Json) {
+	for reordered in reordered(tree) {
+		check(&reordered).unwrap();
+		assert_eq!(parse(&render(&reordered)), *tree, "{reordered:?}");
+	}
 }
 
 fn json(text: &str) -> Json {
@@ -117,6 +126,44 @@ fn collections() {
 		read(((1,), true)),
 		json(r#"{"$type":"()","0":{"$type":"()","0":1},"1":true}"#)
 	);
+}
+
+#[test]
+fn members_are_known_by_name() {
+	for (text, printed) in [
+		(r#"{"$rest":true,"$type":"S","a":1}"#, "S { a: 1, .. }"),
+		(r#"{"$type":"S","$rest":true,"a":1}"#, "S { a: 1, .. }"),
+		(r#"{"$rest":true,"$type":"S"}"#, "S { .. }"),
+		(r#"{"a":{"$entries":{}},"$type":"S"}"#, "S { a: {} }"),
+		(r#"{"a":"text","$type":"S"}"#, r#"S { a: "text" }"#),
+		(r#"{"0":1,"$type":"()"}"#, "(1,)"),
+		(
+			r#"{"$type":"T","0":0,"1":1,"10":10,"2":2,"3":3,"4":4,"5":5,"6":6,"7":7,"8":8,"9":9}"#,
+			"T(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)",
+		),
+	] {
+		let tree = json(text);
+		check(&tree).unwrap();
+		assert_eq!(render(&tree), printed);
+		assert_eq!(parse(printed), tree);
+	}
+	for text in [
+		"{}",
+		r#"{"a":1}"#,
+		r#"{"$rest":true}"#,
+		r#"{"$type":1}"#,
+		r#"{"$raw":1}"#,
+		r#"{"$entries":[]}"#,
+		r#"{"$rest":false,"$type":"S"}"#,
+		r#"{"$raw":"x","$type":"S"}"#,
+		r#"{"$entries":{},"$type":"S"}"#,
+		r#"{"$entries":{},"$raw":"x"}"#,
+		r#"{"":1,"$type":"S"}"#,
+		r#"{"a.b":1,"$type":"S"}"#,
+		r#"{"a":{"b":1},"$type":"S"}"#,
+	] {
+		assert!(check(&json(text)).is_err(), "{text}");
+	}
 }
 
 #[test]
@@ -236,6 +283,7 @@ fn any_text_survives() {
 		let tree = parse(&text);
 		assert_eq!(render(&tree), text);
 		check(&tree).unwrap();
+		in_any_order(&tree);
 		trees += usize::from(tree != raw(&text));
 	}
 	assert!(trees > 5_000, "only {trees} parsed");

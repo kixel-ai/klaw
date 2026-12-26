@@ -342,21 +342,23 @@ fn write(value: &Json, out: &mut String) {
 			joined(items.iter().map(|item| (None, item)), out);
 			out.push(']');
 		}
-		Json::Object(fields) => match fields.as_slice() {
-			[(_, Json::Object(entries)), ..] => {
+		Json::Object(fields) => match (fields.as_slice(), value.get("$type")) {
+			([(key, Json::Object(entries))], _) if key == "$entries" => {
 				out.push('{');
 				joined(entries.iter().map(|(key, value)| (Some(key.as_str()), value)), out);
 				out.push('}');
 			}
-			[(key, Json::String(text)), ..] if key == "$raw" => out.push_str(text),
-			[(_, Json::String(name)), ..] => {
-				let fields = members(value);
+			([(key, Json::String(text))], _) if key == "$raw" => out.push_str(text),
+			(_, Some(Json::String(name))) => {
+				let mut fields: Vec<_> = members(value).collect();
 				let rest = value.get("$rest").is_some();
 				let anonymous = name == "()";
 				if !anonymous {
 					out.push_str(name);
 				}
-				if fields.first().is_some_and(|(name, _)| name == "0") || anonymous {
+				if fields.iter().any(|(name, _)| name == "0") || anonymous {
+					// By number, as a JSON tool may have sorted them as text, `"10"` before `"2"`.
+					fields.sort_by_key(|(name, _)| (name.len(), name));
 					out.push('(');
 					joined(fields.iter().map(|(_, value)| (None, value)), out);
 					out.push_str(if anonymous && fields.len() == 1 { ",)" } else { ")" });
@@ -374,14 +376,13 @@ fn write(value: &Json, out: &mut String) {
 	}
 }
 
-/// The fields of a struct or tuple, without its `$type` and `$rest`.
-pub(crate) fn members(value: &Json) -> &[(String, Json)] {
-	let fields = value.object().map_or(&[][..], Vec::as_slice);
-	let fields = fields.split_first().map_or(&[][..], |(_, fields)| fields);
-	match fields.split_last() {
-		Some(((name, _), fields)) if name == "$rest" => fields,
-		_ => fields,
-	}
+/// The fields of a struct or tuple, without its `$type` and `$rest`, wherever those are.
+pub(crate) fn members(value: &Json) -> impl Iterator<Item = &(String, Json)> + Clone {
+	value
+		.object()
+		.into_iter()
+		.flatten()
+		.filter(|(name, _)| name != "$type" && name != "$rest")
 }
 
 /// Whether `value` is a tree this module could have read.
@@ -398,20 +399,18 @@ pub(crate) fn check(value: &Json) -> Result<(), &'static str> {
 				}
 				entries.iter().try_for_each(|(_, value)| check(value))
 			}
-			[(key, Json::String(_)), ..] if key == "$type" => {
+			_ if value.get("$type").and_then(Json::str).is_some() => {
 				if value.get("$rest").is_some_and(|rest| *rest != Json::Bool(true)) {
 					return Err("`$rest` is always true");
 				}
-				let fields = members(value);
-				if fields
-					.iter()
-					.any(|(name, _)| name.contains(['$', '.', '[', ']']) || name.is_empty())
-				{
-					return Err("a field name is no Rust identifier or number");
-				}
-				fields.iter().try_for_each(|(_, value)| check(value))
+				members(value).try_for_each(|(name, value)| {
+					if name.contains(['$', '.', '[', ']']) || name.is_empty() {
+						return Err("a field name is no Rust identifier or number");
+					}
+					check(value)
+				})
 			}
-			_ => Err("an object must start with `$type`, or be only `$entries` or `$raw`"),
+			_ => Err("an object must name its `$type`, or be only `$entries` or `$raw`"),
 		},
 	}
 }
