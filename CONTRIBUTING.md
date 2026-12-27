@@ -29,11 +29,14 @@ The admin bypass of `main`'s rulesets is for emergencies.
 # Releases
 
 `release.yml` publishes `klaw` to crates.io on each push to `main` that changes `Cargo.toml` (or manual dispatch on `main`), whenever it holds a version crates.io lacks.
-Packaging runs in an unprivileged job before publishing so build scripts never run beside the OIDC token.
+The unprivileged `package` job runs `cargo-semver-checks` against crates.io. Before 1.0, a breaking change requires a minor version bump.
+The `publish` job stages and hashes the `.crate` before uploading it. Both Cargo commands use `--no-verify` so build scripts never run beside the OIDC token.
 crates.io trusts only `.github/workflows/release.yml` in the `crates-io` environment, which only `main` may deploy to.
 
 Record notable changes in `CHANGELOG.md`. A release's PR bumps `Cargo.toml` and dates that version's `## [X.Y.Z]` section, and a new minor version also updates `llms.txt` and each `eval/cold-start/tasks/*/starter/Cargo.toml`; packaging fails before anything is published if the section is missing or empty.
 `site/wasm/` is a workspace of its own, so a change to klaw's version or dependencies also needs `cargo update --manifest-path site/wasm/Cargo.toml --workspace`; the `site` test fails without it.
 A fix that leaves `Cargo.toml` alone starts no release, so dispatch `release.yml` on `main` once it lands.
-After publishing, the `github-release` job tags the published commit `vX.Y.Z` and cuts a GitHub Release from that section, doing nothing if the tag exists.
-If only that job fails, use **Re-run failed jobs** on the same run, which keeps its published commit and version. A new run finds the version on crates.io and skips the job.
+
+After publishing, `attest` checks the downloaded `.crate` against the staged SHA-256, the crates.io index checksum and the clean release commit, then signs a SLSA v1 build provenance attestation.
+In parallel, `github-release` tags the published commit `vX.Y.Z` and cuts a GitHub Release from that section, doing nothing if the tag exists.
+If either job fails, use **Re-run failed jobs** on the same run to retry it independently without repeating `cargo publish`. A new run finds the version on crates.io and skips both jobs.
