@@ -28,18 +28,13 @@ rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [workspace]
-members = [".", "crates/klaw-cli", "crates/klaw-trace"]
 # The site's WASM build, with a lockfile of its own.
 exclude = ["site/wasm"]
-resolver = "3"
-
-[workspace.lints.clippy]
-# Every suppression says why, so the next lint audit can judge it.
-allow_attributes_without_reason = "warn"
 
 [dependencies]
 # `inline-more` keeps the visited-set lookup, taken once a step, inlined however rustc divides the crate.
 hashbrown = { version = "0.17.2", default-features = false, features = ["inline-more"] }
 
-[lints]
-workspace = true
+[lints.clippy]
+# Every suppression says why, so the next lint audit can judge it.
+allow_attributes_without_reason = "warn"

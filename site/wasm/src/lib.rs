@@ -1,7 +1,7 @@
 //! The live models of <https://klaw.kixel.me>, run by klaw itself in a Web Worker.
 //!
 //! [`run`] takes a request such as `model=moq&variant=buggy`, searches that model
-//! with the worker’s clock, and returns the result as `klaw.trace.v1`.
+//! with the worker’s clock, and returns the JSON that `site/site.js` renders.
 //! [`catalog::json`] lists the models and what a request may choose. On WASM, the `abi` module
 //! exports both to `site/worker.js`; elsewhere this is a plain library, so the tests run natively.
 
@@ -11,8 +11,9 @@ pub mod buffer;
 pub mod catalog;
 mod driver;
 mod models;
+mod trace;
 
-/// Search the model that `request` names, returning the result as `klaw.trace.v1`, or what is
+/// Search the model that `request` names, returning the playground JSON, or what is
 /// wrong with the request.
 pub fn run(request: &str, now_ms: impl Fn() -> f64) -> Result<String, String> {
 	let request = catalog::Request::parse(request)?;

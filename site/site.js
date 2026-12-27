@@ -83,26 +83,6 @@ function make(tag, className, ...children) {
 	return node;
 }
 
-// The Rust Debug values in klaw.trace.v1, including tuple variants such as Some(Late).
-function valueText(value) {
-	if (value === undefined) return "∅";
-	if (value === null || typeof value !== "object") return JSON.stringify(value);
-	if (Array.isArray(value)) return `[${value.map(valueText).join(", ")}]`;
-	if ("$raw" in value) return value.$raw;
-	const { $type, $rest, $entries, ...fields } = value;
-	if ($type === "()" || "0" in fields) {
-		const tuple = Object.values(fields).map(valueText);
-		const comma = $type === "()" && tuple.length === 1 ? "," : "";
-		return `${$type === "()" ? "" : $type}(${tuple.join(", ")}${comma})`;
-	}
-	const items = Object.entries($entries ?? fields).map(([key, item]) =>
-		item === null ? key : `${key}: ${valueText(item)}`
-	);
-	if ($rest) items.push("..");
-	if ($entries) return `{${items.join(", ")}}`;
-	return items.length ? `${$type} { ${items.join(", ")} }` : $type;
-}
-
 function stepsList(steps, rule) {
 	const list = make("ol", "steps");
 	list.start = 0;
@@ -115,9 +95,7 @@ function stepsList(steps, rule) {
 		const details = make("div", "details", event);
 		const changes = make("div", "changes");
 		for (const { path, before, after } of step.diff) {
-			// Tasks are shown by id below, in spawn order.
-			if (step.tasks && /^tasks\[\d+\]$/.test(path)) continue;
-			changes.append(make("span", "", `${path}: ${valueText(before)} → ${valueText(after)}`));
+			changes.append(make("span", "", `${path}: ${before ?? "∅"} → ${after ?? "∅"}`));
 		}
 		if (changes.childElementCount) details.append(changes);
 		for (const task of step.tasks ?? []) {

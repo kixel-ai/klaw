@@ -3,7 +3,6 @@
 use std::ops::ControlFlow;
 
 use klaw::Progress;
-use klaw_trace::{Exporter, Source};
 
 /// The playground gives each search five seconds.
 const BUDGET_MS: f64 = 5_000.0;
@@ -35,11 +34,7 @@ impl<'a> Driver<'a> {
 		}
 	}
 
-	pub(crate) fn finish<'r, R: Source>(&self, result: &'r R, title: &str) -> Exporter<'r, R> {
-		let elapsed = (self.now_ms)() - self.started_ms;
-		Exporter::new(result)
-			.model_name(title)
-			.matching("exact")
-			.elapsed_ms(elapsed.round() as u64)
+	pub(crate) fn elapsed_ms(&self) -> u64 {
+		((self.now_ms)() - self.started_ms).round() as u64
 	}
 }

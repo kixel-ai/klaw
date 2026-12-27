@@ -2,41 +2,46 @@
 
 use std::cell::Cell;
 
-use klaw_trace::{Format, format_diff, validate};
-
 use super::*;
 
-/// Check the complete trace, then read the verdict as a CLI user would.
 #[track_caller]
-fn trace(model: &str, variant: &str, expected: &str) -> String {
-	let request = format!("model={model}&variant={variant}");
-	let json = run(&request, || 0.0).unwrap();
-	validate(&json).unwrap();
-	let text = format_diff(&json, Format::Compact).unwrap();
-	let verdict = text.lines().next().unwrap();
-	assert!(verdict.contains(expected), "{request}: {verdict}");
+fn violation(model: &str, rule: &str, stem: usize, distinct: usize) -> String {
+	let json = run(&format!("model={model}&variant=buggy"), || 0.0).unwrap();
+	let header = format!(
+		r#"{{"elapsed_ms":0,"stats":{{"distinct":{distinct}}},"outcome":"violation","rule":"{rule}","path":{{"stem":{stem}}},"steps":["#
+	);
+	assert!(json.starts_with(&header), "{model}: {json}");
+	assert_eq!(json.matches(r#""index":"#).count(), stem + 1);
+	assert!(json.contains(r#""index":0,"event":null,"outputs":[],"diff":[]"#));
 	json
 }
 
 #[track_caller]
 fn passes(model: &str, distinct: usize, witnesses: &[&str]) {
-	let json = trace(model, "fixed", &format!(": Every rule holds ({distinct} distinct)"));
+	let json = run(&format!("model={model}&variant=fixed"), || 0.0).unwrap();
+	let header = format!(r#"{{"elapsed_ms":0,"stats":{{"distinct":{distinct}}},"outcome":"passed","witnesses":["#);
+	assert!(json.starts_with(&header), "{model}: {json}");
 	assert_eq!(json.matches(r#""name":"#).count(), witnesses.len());
 	for name in witnesses {
-		assert!(json.contains(&format!(r#""name":"{name}""#)), "{model}: {name}");
+		let start = format!(r#""name":"{name}","steps":[{{"index":0,"event":null"#);
+		assert!(json.contains(&start), "{model}: {name}");
 	}
 }
 
 #[test]
 fn moq_mints_credit() {
-	trace("moq", "buggy", ": WithinCredit broken after 6 steps");
+	let json = violation("moq", "WithinCredit", 6, 99);
+	assert!(json.contains(r#"{"path":"groups[0].stop.0","before":"InTime","after":"Late"}"#));
+	assert!(json.contains(r#"{"path":"credit","before":"1","after":"2"}"#));
 	passes("moq", 208, &["every group arrives", "a late STOP_SENDING"]);
 }
 
 #[test]
 fn ring_overwrites_a_slot() {
-	let json = trace("ring", "buggy", ": SlotOverwritten broken after 6 steps");
+	let json = violation("ring", "SlotOverwritten", 6, 55);
 	assert!(json.contains(r#""outputs":["push Item(0, 0)"]"#));
+	assert!(json.contains(r#""event":"WriteSlot(1)","outputs":["push Item(1, 0)"]"#));
+	assert!(json.contains(r#"{"path":"slots[0].0.0","before":"0","after":"1"}"#));
 	passes(
 		"ring",
 		704,
@@ -51,9 +56,13 @@ fn ring_overwrites_a_slot() {
 
 #[test]
 fn semaphore_loses_a_wakeup() {
-	let json = trace("semaphore", "buggy", ": LostWakeup broken after 5 steps");
-	let last = json.rsplit_once(r#""tasks":["#).unwrap().1;
-	assert!(last.contains(r#""state":"parked","orphaned":false"#));
+	let json = violation("semaphore", "LostWakeup", 5, 404);
+	assert!(json.contains(r#"{"path":"waiting[1]","before":null,"after":"1"}"#));
+	assert!(json.contains(r#"{"path":"waiting[1]","before":"1","after":null}"#));
+	assert_eq!(json.matches(r#""tasks":["#).count(), 6);
+	let last = json.rsplit_once(r#""event":"cancel task 1""#).unwrap().1;
+	assert!(last.contains(r#"{"id":1,"state":"cancelled","orphaned":false}"#));
+	assert!(last.contains(r#"{"id":2,"state":"parked","orphaned":false}"#));
 	passes(
 		"semaphore",
 		985,
@@ -73,10 +82,39 @@ fn the_clock_stops_a_search() {
 			if at < 2 { 123.0 } else { 5123.0 }
 		})
 		.unwrap();
-		validate(&json).unwrap();
-		assert!(json.contains(r#""bound":{"kind":"stopped"}"#), "{request}");
+		assert!(
+			json.ends_with(r#""outcome":"exceeded","bound":{"kind":"stopped"}}"#),
+			"{request}"
+		);
 		assert!(json.contains(r#""elapsed_ms":5000"#));
 	}
+}
+
+#[test]
+fn missing_goals_are_json_strings() {
+	#[derive(Clone, PartialEq, Eq, Hash)]
+	struct Idle;
+	impl klaw::Machine for Idle {
+		type Event = ();
+
+		fn events(&self, _: &mut Vec<()>) {}
+
+		fn step(&self, (): (), _: &mut klaw::Step<'_, Self>) -> Result<(), klaw::Disabled> {
+			Err(klaw::Disabled)
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+	let result = klaw::checker(Idle)
+		.cover("a\"b\\c", |_| false)
+		.cover("∅\n\0", |_| false)
+		.check();
+	assert_eq!(
+		trace::machine(7, &result, |_, _, _| unreachable!()),
+		r#"{"elapsed_ms":7,"stats":{"distinct":1},"outcome":"uncovered","missing":["a\"b\\c","∅\u000a\u0000"]}"#
+	);
 }
 
 #[test]

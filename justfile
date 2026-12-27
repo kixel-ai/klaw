@@ -51,4 +51,4 @@ deploy-redirect:
 fix:
     quest fmt
     cargo shear --fix
-    cargo sort --workspace --no-format
+    cargo sort --no-format

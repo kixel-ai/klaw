@@ -15,7 +15,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 klaw = { path = "../.." }
-klaw-trace = { path = "../../crates/klaw-trace" }
 
 [lints.clippy]
 allow_attributes_without_reason = "warn"

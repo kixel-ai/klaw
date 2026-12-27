@@ -4,6 +4,7 @@ use klaw::{Disabled, Machine, Step};
 
 use crate::catalog::Model;
 use crate::driver::{Driver, MAX_STATES};
+use crate::trace::{self, Diff};
 
 pub(crate) const MODEL: Model = Model {
 	id: "ring",
@@ -69,6 +70,25 @@ impl Ring {
 
 	fn drained(&self) -> bool {
 		self.producers.iter().all(|producer| producer.pushed == ITEMS) && self.head == self.tail
+	}
+
+	fn diff(&self, next: &Self, diff: &mut Diff) {
+		diff.field("tail", self.tail, next.tail);
+		diff.field("head", self.head, next.head);
+		for (i, (a, b)) in self.slots.iter().zip(&next.slots).enumerate() {
+			// Overwriting Some(Item(..)) changes the producer or its count inside the slot.
+			if let (Some(from), Some(to)) = (a, b) {
+				diff.field(format_args!("slots[{i}].0.0"), from.0, to.0);
+				diff.field(format_args!("slots[{i}].0.1"), from.1, to.1);
+			} else {
+				diff.field(format_args!("slots[{i}]"), a, b);
+			}
+		}
+		for (i, (a, b)) in self.producers.iter().zip(&next.producers).enumerate() {
+			diff.field(format_args!("producers[{i}].at"), a.at, b.at);
+			diff.field(format_args!("producers[{i}].pushed"), a.pushed, b.pushed);
+		}
+		diff.field("popping", self.popping, next.popping);
 	}
 }
 
@@ -184,5 +204,5 @@ fn run(fixed: bool, driver: &Driver<'_>) -> String {
 		search = search.audit();
 	}
 	let result = search.check();
-	driver.finish(&result, MODEL.title).to_json()
+	trace::machine(driver.elapsed_ms(), &result, Ring::diff)
 }

@@ -4,6 +4,7 @@ use klaw::{Disabled, Machine, Step};
 
 use crate::catalog::Model;
 use crate::driver::{Driver, MAX_STATES};
+use crate::trace::{self, Diff};
 
 pub(crate) const MODEL: Model = Model {
 	id: "moq",
@@ -63,6 +64,17 @@ impl Session {
 
 	fn delivered(&self) -> bool {
 		self.groups.iter().all(|group| group.phase == Phase::Delivered)
+	}
+
+	fn diff(&self, next: &Self, diff: &mut Diff) {
+		diff.field("credit", self.credit, next.credit);
+		for (i, (a, b)) in self.groups.iter().zip(&next.groups).enumerate() {
+			diff.field(format_args!("groups[{i}].phase"), a.phase, b.phase);
+			match (a.stop, b.stop) {
+				(Some(from), Some(to)) => diff.field(format_args!("groups[{i}].stop.0"), from, to),
+				_ => diff.field(format_args!("groups[{i}].stop"), a.stop, b.stop),
+			}
+		}
 	}
 }
 
@@ -159,5 +171,5 @@ fn run(fixed: bool, driver: &Driver<'_>) -> String {
 		search = search.audit();
 	}
 	let result = search.check();
-	driver.finish(&result, MODEL.title).to_json()
+	trace::machine(driver.elapsed_ms(), &result, Session::diff)
 }

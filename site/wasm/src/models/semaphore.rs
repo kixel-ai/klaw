@@ -9,10 +9,10 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use klaw::{Disabled, History, ReplayCx, TaskId, Tasks};
-use klaw_trace::{Observed, tasks};
 
 use crate::catalog::Model;
 use crate::driver::{Driver, MAX_HISTORIES};
+use crate::trace::{self, Diff};
 
 pub(crate) const MODEL: Model = Model {
 	id: "semaphore",
@@ -161,15 +161,14 @@ struct Seen {
 	forwarded: bool,
 }
 
-/// The tasks have a picture of their own.
-impl std::fmt::Debug for Seen {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		let states: Vec<_> = self.tasks.ids().filter_map(|id| self.tasks.state(id)).collect();
-		f.debug_struct("Seen")
-			.field("tasks", &states)
-			.field("permits", &self.permits)
-			.field("waiting", &self.waiting)
-			.finish()
+impl Seen {
+	fn diff(&self, next: &Self) -> Diff {
+		let mut diff = Diff::default();
+		diff.field("permits", self.permits, next.permits);
+		for i in 0..self.waiting.len().max(next.waiting.len()) {
+			diff.item(format_args!("waiting[{i}]"), self.waiting.get(i), next.waiting.get(i));
+		}
+		diff
 	}
 }
 
@@ -247,9 +246,27 @@ fn run(fixed: bool, driver: &Driver<'_>) -> String {
 		search = search.audit();
 	}
 	let result = search.check();
-	let seen = Observed::new(&model, &result);
-	driver
-		.finish(&seen, MODEL.title)
-		.with_tasks(|seen| tasks::snapshot(&seen.tasks))
-		.to_json()
+	let report = result.as_ref().map(|report| (report.stats, report.witnesses()));
+	trace::json(driver.elapsed_ms(), report, |events| {
+		// History checks keep just the events. Replay each prefix to see the queue and tasks.
+		let observe = |prefix: &[Turn]| {
+			model
+				.replay(prefix, &mut ReplayCx::default())
+				.expect("a recorded history replays")
+		};
+		let mut before = observe(&[]);
+		let mut steps = vec![trace::step(0, None, &[], Diff::default(), Some(&before.tasks))];
+		for (i, event) in events.iter().enumerate() {
+			let after = observe(&events[..=i]);
+			steps.push(trace::step(
+				i + 1,
+				Some(event),
+				&[],
+				before.diff(&after),
+				Some(&after.tasks),
+			));
+			before = after;
+		}
+		steps
+	})
 }

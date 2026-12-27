@@ -60,7 +60,7 @@ pub extern "C" fn list_models() -> u64 {
 	give(catalog::json())
 }
 
-/// Run a request, taking its bytes, and return a `klaw.trace.v1` document.
+/// Run a request, taking its bytes, and return the playground JSON.
 ///
 /// # Safety
 ///

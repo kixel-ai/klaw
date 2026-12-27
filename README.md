@@ -209,9 +209,6 @@ It covers only the events your model offers. Stateright and TLC are its closest 
 Point your agent at [SKILL.md](skills/klaw/SKILL.md) for the full modeling workflow.
 [llms.txt](https://klaw.kixel.me/llms.txt) is a one-page API reference with templates to copy.
 
-[klaw-trace](https://github.com/kixel-ai/klaw/tree/main/crates/klaw-trace) exports a trace as JSON, a diff of each step, or an interactive page.
-[klaw-cli](https://github.com/kixel-ai/klaw/tree/main/crates/klaw-cli) prints and renders those files from the command line.
-
 ---
 
 <a href="https://klaw.kixel.me/"><img src="https://klaw.kixel.me/klaw.svg" alt="klaw" width="120"></a>
