@@ -341,7 +341,7 @@ pub fn random(mut seed: u64) -> impl FnMut(u64) -> u64 {
 
 pub const GRAPHS: usize = 10_000;
 
-/// Keep the same seeded stream in the Rust and native parity suites.
+/// Generate a reproducible sequence of graphs and temporal properties.
 pub fn graphs() -> impl Iterator<Item = (Walk, Prop)> {
 	let mut next = random(0x9e37_79b9_7f4a_7c15);
 	(0..GRAPHS).map(move |_| {

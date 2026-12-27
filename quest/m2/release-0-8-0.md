@@ -31,7 +31,6 @@ Follow the `Releases` checklist in `CONTRIBUTING.md`:
 
 ## Required
 
-- [/quest/m1/remove-rattle-port.md](/quest/m1/remove-rattle-port.md) - drop the Rattle port before tagging 0.8.0
 - [/quest/m1/remove-trace-and-cli-crates.md](/quest/m1/remove-trace-and-cli-crates.md) - remove unpublished trace/CLI crates before tagging 0.8.0
 - [/quest/m1/prune-benches-and-decouple-site-ci.md](/quest/m1/prune-benches-and-decouple-site-ci.md) - clean up obsolete benches and site CI gate before 0.8.0
 - [/quest/m1/support-parallel-on-progress.md](/quest/m1/support-parallel-on-progress.md) - remove the on_progress + parallel panic trap before 0.8.0

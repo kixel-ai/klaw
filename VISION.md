@@ -7,12 +7,12 @@ AI writes Rust faster than humans can review it; unit tests only check the order
 - **Kill drifting specs for Rust.** Dogfood first on `moq-dev`/`kixel-ai` protocols and work cold-start on any gnarly Rust crate — QUIC, HTTP/2, relays, async drivers, storage — wiring `klaw` into shipped code to prove safety, deadlocks, recoverability, and fair liveness across millions of interleavings, or return a shortest safety trace or a replayable shortest-stem lasso.
 - **Anti-slop verification by construction.** When agents write models, the real threat is vacuous passes, hidden mutations, hash collisions, silent depth cuts, and broken reductions. Make lying models fail loud: exact `Eq` default, refusal-before-acting, explicit depth claims, reachability witnesses, auditing, and brute-force + TLC oracles.
 - **Meet Rust where it lives.** Pull protocols toward pure sans-IO state machines (`Machine` + `Fair`) where reductions and `WF`/`SF` liveness shine. Where code isn't `Clone` or hides in `Future`/`Waker` state, bounded histories and std-only `Tasks` catch ordering, stale-waker, and cancel-safety bugs with no runtime swap.
-- **Bridge bounded checking to unbounded proofs.** Lean (`kixel-ai/rind`) and Rattle (`kixel-ai/rattle2`) prove component contracts for all inputs; `klaw` proves multi-actor interleavings and fair liveness where provers stall. Keep `klaw` standalone with a minimal `#![never_panics]` pure-Rattle safety + `Fair` liveness core (`rattle/klaw/`, memory/panic-freedom proved, semantics checked by nightly parity) so `.rt` protocols check natively without a DSL and lock witnesses into unbounded suites.
+- **Bridge bounded checking to unbounded proofs.** Lean (`kixel-ai/rind`) and Rattle (`kixel-ai/rattle2`) prove component contracts for all inputs. `klaw` checks multi-actor interleavings and fair liveness where provers stall.
 - **10× CPU/RAM engines and agent-first UX.** Push CPU BFS, liveness, and dev-build speed to hardware limits, keep `klaw.kixel.me` instant in WASM, keep trace JSON/CLI diffs lean (`publish = false` until external usage earns crates.io semver), and prove cold-start agent usability via `eval/cold-start/`.
 
 ## Anti-goals
 
-- **No spec DSL.** No TLA+/Quint/Spock language or codegen DSL; models stay plain Rust (or Rattle in `rattle/klaw/`) calling shipped code.
+- **No spec DSL.** Models call shipped code directly in plain Rust without a TLA+/Quint/Spock language or codegen DSL.
 - **No GPU checker.** GPU kernels require fixed-layout languages and abandon real Rust. Steal CPU/memory tricks; leave the GPU.
 - **No unsound shortcuts.** No POR whose independence can't be proved on arbitrary Rust, no lossy-by-default hashing, no silent truncation.
 - **No temporal-logic kitchen sink.** Skip full LTL/Büchi, MDPs, SMT, AnTT temporal mechanization, and speculative refinement/assumption layers unless real models deform without them.

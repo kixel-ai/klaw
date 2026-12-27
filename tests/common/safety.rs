@@ -269,8 +269,7 @@ pub enum Shape {
 	Idling,
 }
 
-/// Preserve the draw order across the Rust and Rattle suites, including the
-/// choice of which goal to run on several threads in the Rust suite.
+/// Use the same seed for each shape so the graphs, bounds and threaded goals line up.
 pub fn graphs(shape: Shape) -> impl Iterator<Item = (usize, Arc<Graph>, usize, Limits)> {
 	let mut seed = 0x6a09_e667_f3bc_c908u64;
 	let mut next = move |bound: u64| {

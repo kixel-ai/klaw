@@ -179,13 +179,6 @@ paths = ["src/", "tests/tlc_oracle.rs", "tests/common/tlc.rs", "justfile", "flak
 caches = ["mbx"]
 run = "just tlc-oracle"
 
-[tests.rattle]
-tier = "nightly"
-platforms = ["linux/x86_64"]
-paths = ["rattle/", "snek.toml", "tests/", "src/", "justfile", "Cargo.toml", "Cargo.lock", ".cargo/"]
-caches = ["mbx"]
-run = "just rattle-parity"
-
 # The cold-start agent eval's reference solutions and grader against this checkout. No agent runs.
 [tests.eval-check]
 tier = "nightly"

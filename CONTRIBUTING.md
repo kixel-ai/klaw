@@ -22,8 +22,6 @@ CI runs no checks on pull requests; `queue.yml` runs `just ci --fail-fast` on ea
 `just ci` runs `quest.toml`'s gate tests, reusing a test's cached pass when the files it reads are unchanged; `just ci --no-cache` reruns them all.
 Passes are also shared through Kixel Quest's remote task cache, which only `main` and its protected queue candidate publish to.
 `just tlc-oracle` compares klaw's verdicts with TLC's on random graphs. It is in the nightly tier, as it fetches a JVM, so run it after changing what a search or property means.
-`just rattle-parity` proves the standalone pure-Rattle checker, proves a downstream consumer, and compares safety, fair lassos, replay, and walks against Rust on x86-64 Linux.
-Changes to search, rule, bound, or property semantics in `src/` must be mirrored in `rattle/klaw/` and checked with this recipe.
 Dependabot runs nothing locally, so run `just ci` on its PR's head before landing it.
 It opens no Rust toolchain bumps: update `rust-toolchain.toml` and `rust-overlay` (`nix flake update quest/rust-overlay`) in one PR.
 The admin bypass of `main`'s rulesets is for emergencies.

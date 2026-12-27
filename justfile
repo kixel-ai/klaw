@@ -31,22 +31,6 @@ tlc-oracle:
     fi
     "${oracle[@]}"
 
-# Prove the standalone pure-Rattle checker and compare it with Rust on the same graphs.
-rattle-parity:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if command -v snek >/dev/null; then
-        snek_bin=(snek)
-    else
-        snek_bin=(nix shell github:kixel-ai/rattle2/1709c117fae31a8f712789c4afc199338a66ea87#snek -c snek)
-    fi
-    "${snek_bin[@]}" toolchain
-    "${snek_bin[@]}" prove klaw
-    "${snek_bin[@]}" prove --tests klaw
-    "${snek_bin[@]}" prove --executable klaw_parity
-    cargo test --locked --test rattle_parity -- --ignored --nocapture
-    bash rattle/test_external.sh "${snek_bin[@]}"
-
 # Check the cold-start agent eval's reference solutions against this checkout; see eval/cold-start/README.md.
 eval-check:
     python3 eval/cold-start/run.py --verify-reference

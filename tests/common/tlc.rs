@@ -1,4 +1,4 @@
-//! The graph model, seeded cases and counterexample checks shared by the TLC and Rattle suites.
+//! The graph model, seeded cases and counterexample checks used by the TLC suite.
 use klaw::{Disabled, Fair, Fairness, Machine, Property, Step, Trace, Violation};
 use std::hash::{Hash, Hasher};
 
