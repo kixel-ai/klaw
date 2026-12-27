@@ -3,19 +3,50 @@
 Notable changes to klaw, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor version may break the API.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-27
+
+Searches report their progress and stop on demand, a multi-threaded history search does all that one thread does, and a
+violation says more about what broke. Three breaking changes make goals, names, and threaded searches uniform.
+
+### Migrating from 0.7.0
+
+Most models need no change. Where one stops compiling:
+
+- **A `.cover*()` goal must be `Sync`**, even on one thread. Capture an atomic or a `Mutex` where it captured a `Cell` or
+  `RefCell`.
+- **`history::Threaded<H>` is gone.** Write `Histories<'a, H, DepthPolicy, Parallel>`, with `'static` where its goals borrow
+  nothing, from `klaw::history::DepthPolicy` and `klaw::Parallel`.
+- **Goal and rule names are `Cow<'static, str>`**, not `&'static str`: `Witness::name`, `Reached::name`, `Violation::rule`, and
+  the entries of `Uncovered::missing`. Comparing one to a string literal still works; match on `violation.rule.as_ref()`.
+- **`Error::rule()` borrows from the error.** Call `.to_owned()` on a name that must outlive it.
+- **`Reached` is no longer `Copy`.** Borrow or `clone()` it.
+
+```rust
+// 0.7
+let peak = Cell::new(0);
+klaw::checker(init).cover("busy", |pool| {
+    peak.set(peak.get().max(pool.held));
+    pool.held > 1
+});
+
+// 0.8
+let peak = AtomicU8::new(0);
+klaw::checker(init).cover("busy", |pool| {
+    peak.fetch_max(pool.held, Ordering::Relaxed);
+    pool.held > 1
+});
+```
 
 ### Added
 
-- `Checker::audit_merges` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at
+- `Checker::on_progress` and `Histories::on_progress`, which report counts, levels, and a `SearchPhase` as a search runs,
+  on any number of threads. The callback runs on the calling thread, at level boundaries and between worker chunks.
+  Breaking during exploration stops the search with `Error::Exceeded` by `Bound::Stopped`.
+- `Checker::audit_merges`, which checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at
   every distinct one-step merge from a representative under `canonical` or `quotient`. A finite reduced
   graph suffices even for unbounded histories. Keep history in `Eq` so the audit sees it, and use
   `audit` on a small finite instance to catch differences deeper along merged paths.
-- Multi-threaded `Histories` searches now support `.cover*()` and `.find*()` with deterministic results matching a single-threaded search.
-
-- `Checker::on_progress` and `Histories::on_progress` work before or after `.parallel()` or `.threads(n)`.
-  The calling thread reports counts, levels, and `SearchPhase` at level boundaries and between worker chunks.
-  Breaking during exploration stops the search with `Error::Exceeded` by `Bound::Stopped`.
+- `.cover*()` and `.find*()` on a multi-threaded `Histories`, with one thread's results.
 - `Histories::max_histories(n)` bounds a history search by count, ending by `Bound::Histories`.
 - `Violation::kind`, a `ViolationKind`, says what kind of rule or property is broken, and `Violation::stats` what the
   search covered, the same on any number of threads.
@@ -26,8 +57,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   Rust blocks, like those of `README.md` and `skills/klaw/SKILL.md`, now run as doctests.
 - `wasm32-unknown-unknown` is a checked target, listed on docs.rs. Without WASM threads, `.parallel()` runs on one
   thread and `.threads(n)` panics at once for more, rather than when a level grows wide enough to spread.
-- `Trace`, `TraceStep`, `WalkError`, and `Progress` have the expected comparison and cloning traits, `Walk::as_trace`
-  borrows a walk's path, and result errors expose accessors for their payloads and search statistics.
+- `Trace`, `TraceStep`, and `WalkError` have the expected comparison and cloning traits, `Walk::as_trace` borrows a
+  walk's path, and result errors expose accessors for their payloads and search statistics.
 
 ### Changed
 
@@ -38,7 +69,7 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - **Breaking:** `history::Threaded<H>` is gone. `Histories::parallel` and `threads` return `Histories<'a, H, D, Parallel>`,
   by a new `S` parameter that defaults to `Full`, so the depth, `audit`, and `max_histories` may be set before or after
   them.
-- Coverage goals and `Property` constructors accept both string literals and owned names such as `format!("peer-{i}")`.
+- **Breaking:** coverage goals and `Property` constructors accept both string literals and owned names such as `format!("peer-{i}")`.
   `Witness::name`, `Reached::name`, entries in `Uncovered::missing`, and `Violation::rule` are now `Cow<'static, str>`.
   Match on `violation.rule.as_ref()` or use `Error::rule()`, which borrows the name from the error. `Reached` remains
   `Clone` and loses `Copy`. Machine and history rules still return static strings.

@@ -2,12 +2,13 @@
 
 > An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
 
-This file is for klaw 0.7. Every Rust block here is compiled and run by klaw's own tests.
+This file is for klaw 0.8. Every Rust block here is compiled and run by klaw's own tests.
 
 - Install: `cargo add --dev klaw`
 - Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
 - MSRV: Rust 1.88. klaw is built with edition 2024; your crate can use any edition.
 - Gone since 0.6: the `Explore` trait, `Machine::Output`, `.exact()`, and `step(&mut self, ...)`.
+- Gone since 0.7: `history::Threaded`. `history(..).threads(n)` returns a `Histories` too.
 
 ## Docs
 
@@ -233,7 +234,7 @@ Start with `checker(init)` or `history(model)`, and end with one of `check`, `fi
 | Two `.cover*()` goals with one name | Compiles, then **panics** |
 | `Err(Disabled)` from `step` after `cx.mutate()`, `cx.replace(..)`, `cx.emit(..)`, or a broken `cx.require(..)` or `cx.rule(..)` | Compiles, then **panics**, with or without `.audit()` |
 
-After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at each distinct one-step merge from one representative per key. A finite reduced graph suffices. Keep history in `Eq` and omit it only from the key so the audit sees different histories. Pair it with `.audit()` on a small finite instance for differences that appear only by continuing from a merged state. On a klaw release predating this builder, including published 0.7.0, use `.audit_limit(n)` instead.
+After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at each distinct one-step merge from one representative per key. A finite reduced graph suffices. Keep history in `Eq` and omit it only from the key so the audit sees different histories. Pair it with `.audit()` on a small finite instance for differences that appear only by continuing from a merged state.
 
 ## Results
 
