@@ -414,7 +414,7 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 #[must_use = "a checker searches only when run"]
 pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
 	pub(crate) goals: Goals<Goal<'a, M>>,
-	/// Called as a search on one thread runs.
+	/// Called on the thread running the search.
 	pub(crate) progress: Hook<'a>,
 	pub(crate) init: M,
 	audit: Audit,
@@ -794,7 +794,8 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// unless [`canonical`](Checker::canonical), [`live`](Checker::live) and
 	/// [`properties`](Checker::properties).
 	///
-	/// The search expands each level of states on every thread at once, then the next. It
+	/// The search expands each level of states on every thread at once, then the next.
+	/// Unless [`on_progress`](Checker::on_progress) stops it, the search
 	/// visits the same states and reports the same verdict, trace, and counts as one thread
 	/// does, except that a passing search's [`Stats::queue`] counts the largest level, and that
 	/// under a [`quotient`](Checker::quotient) its [`Stats::generated`] and [`Stats::refused`]
@@ -836,15 +837,8 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	///
 	/// # Panics
 	///
-	/// If [`on_progress`](Checker::on_progress) registered a callback, which only a search on one
-	/// thread calls.
-	///
 	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
 	pub fn threads(self, n: NonZeroUsize) -> Checker<'a, M, Parallel, C> {
-		assert!(
-			!self.progress.is_set(),
-			"a search on several threads does not call `.on_progress()`: search on one thread"
-		);
 		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 		assert!(
 			n.get() == 1,
@@ -877,8 +871,12 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	}
 }
 
-impl<'a, M: Machine, C> Checker<'a, M, Full, C> {
-	/// Call `f` as the search runs: before it expands each level of states, and each 4096 states.
+impl<'a, M: Machine, S, C> Checker<'a, M, S, C> {
+	/// Call `f` on the calling thread before expanding each level and every 4096 states on one
+	/// thread. Parallel searches call it at level boundaries and between worker chunks, so the
+	/// cadence and the stopping point can vary with the thread count. The callback needs neither
+	/// `Send` nor `Sync` and can be set before or after [`threads`](Checker::threads).
+	///
 	/// Once `f` breaks it is not called again, and the search ends with [`Error::Exceeded`] by
 	/// [`Bound::Stopped`], unless it has already found a broken rule, which it reports once it is
 	/// done with the level. klaw reads no clock, so bound a search's time here:
@@ -914,7 +912,7 @@ impl<'a, M: Machine, C> Checker<'a, M, Full, C> {
 	/// assert_eq!(exceeded.bound, klaw::Bound::Stopped);
 	/// ```
 	///
-	/// A search on one thread alone calls it, also before each later [`SearchPhase`]. An
+	/// The search also calls it before each later [`SearchPhase`]. An
 	/// [audit](Checker::audit), which runs first, does not, nor does a [`Report`] replaying its
 	/// witnesses. The later of two callbacks wins.
 	pub fn on_progress(mut self, f: impl FnMut(&Progress<'_>) -> ControlFlow<()> + 'a) -> Self {
@@ -1002,8 +1000,9 @@ where
 		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>, Option<&At>) + Sync,
 		names: Names<'_>,
 		steps: impl Fn(bool) -> bool,
+		progress: &mut Hook<'_>,
 	) -> Result<Stats, Error<Trace<M>>> {
-		matching!(self.fingerprint, K => self.run(Check).check_parallel::<K>(self.searches, observe, names, steps))
+		matching!(self.fingerprint, K => self.run(Check).check_parallel::<K>(self.searches, observe, names, steps, progress))
 	}
 
 	/// As [`find`](Checker::find) on one thread, on the [threads](Checker::threads) set.
@@ -1028,14 +1027,17 @@ where
 		self.seek(step(goal))
 	}
 
-	fn seek(self, goal: impl Fn(&Offer<'_, M>) -> bool + Sync) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
+	fn seek(
+		mut self,
+		goal: impl Fn(&Offer<'_, M>) -> bool + Sync,
+	) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
 		self.goalless();
 		self.validate(false, &[(Cow::Borrowed("find"), Box::new(&goal))], None);
 		let mut nodes = Vec::new();
+		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Find);
 		let goal = |offer: &Offer<'_, M>, _, _, _: Option<&At>| goal(offer);
-		let found =
-			matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, Names::NONE, |_| false, &mut nodes));
+		let found = matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, Names::NONE, |_| false, &mut nodes, &mut progress));
 		run.witness(&nodes, found)
 	}
 }

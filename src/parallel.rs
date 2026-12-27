@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, SHARDS, Visited, part};
+use crate::progress::Hook;
 use crate::search::{Check, Mode, Run};
 use crate::step::Taken;
 use crate::{Machine, Parallel, Stats, ViolationKind};
@@ -41,9 +42,10 @@ pub(crate) enum Pass {
 
 /// Where a pass stopped.
 pub(crate) struct Stop {
-	/// The level being expanded when a rule broke, a step reached past a bound,
-	/// or a thread panicked; 0 for the initial state.
-	pub(crate) level: usize,
+	/// Counts through the last completed batch, at the depth where the pass stopped.
+	pub(crate) stats: Stats,
+	/// When interrupted by the caller, replay only to the first state of this level.
+	pub(crate) interrupted: Option<u32>,
 	/// The first panic of a thread, which one thread need not reach: it may stop first at a
 	/// state of the level that comes earlier in its order.
 	pub(crate) panic: Option<Panic>,
@@ -54,7 +56,8 @@ pub(crate) struct Stop {
 impl Stop {
 	fn initial(panic: Option<Panic>) -> Self {
 		Self {
-			level: 0,
+			stats: Stats::START,
+			interrupted: None,
 			panic,
 			observing: false,
 		}
@@ -80,6 +83,7 @@ where
 		workers: Parallel,
 		goal: &(impl Fn(&Offer<'_, M>, usize) + Sync),
 		steps: impl Fn() -> bool,
+		progress: &mut Hook<'_>,
 	) -> Pass
 	where
 		K: Matching<C::Key>,
@@ -88,7 +92,10 @@ where
 	{
 		let Parallel { threads, spread } = workers;
 		if self.bounds.full(0).is_some() {
-			return Pass::Stopped(Stop::initial(None));
+			return Pass::Stopped(Stop {
+				stats: NONE,
+				..Stop::initial(None)
+			});
 		}
 		let engine = Engine::detect();
 		let mut visited = Visited::<C::Key, K>::default();
@@ -123,6 +130,7 @@ where
 			unclaimed: Padded(AtomicUsize::new(1)),
 			admitted: Padded(AtomicUsize::new(1)),
 			reached: Padded::default(),
+			counts: progress.is_set().then(|| Mutex::new(NONE)),
 			crew: Crew::new(threads),
 			panic: Mutex::new(None),
 		};
@@ -130,6 +138,8 @@ where
 		lock(&shared.stations[0].frontier[0]).push(self.init.clone());
 
 		let mut stats = Stats::START;
+		let mut levels = Vec::new();
+		let mut interrupted = None;
 		let done = thread::scope(|scope| {
 			// Release the other threads however this one leaves, or the scope would wait forever.
 			let halt = Halt(&shared.crew);
@@ -139,6 +149,15 @@ where
 			let mut parts = 1;
 			let mut len = 1;
 			loop {
+				let before = stats.distinct;
+				let first = before - len;
+				if progress.is_set() {
+					levels.push(len);
+					if progress.explore(stats, &levels) {
+						interrupted = Some(u32::try_from(first).expect("more than 2^32 states"));
+						return false;
+					}
+				}
 				let active = spread.active(len, threads);
 				if active != parts {
 					shared.deal(parts, active);
@@ -148,11 +167,26 @@ where
 					let (shared, index) = (&shared, handles.len() + 1);
 					handles.push(scope.spawn(move || Worker::new(shared, index).run()));
 				}
-				shared.start(stats.depth, len, active, steps());
+				let offer = steps();
 				own.busy = spread.learns(len, threads).then_some(Duration::ZERO);
-				own.level();
-				if shared.crew.stopped() {
-					return false;
+				loop {
+					shared.start(stats.depth, len, active, offer);
+					own.level();
+					if shared.crew.stopped() {
+						return false;
+					}
+					let Some(counts) = &shared.counts else { break };
+					stats.add_steps(std::mem::replace(&mut *lock(counts), NONE));
+					if shared.unclaimed.load(Ordering::Relaxed) == 0 {
+						break;
+					}
+					let reached = shared.reached.load(Ordering::Relaxed);
+					stats.distinct = before + reached;
+					stats.queue = stats.queue.max(reached);
+					if progress.explore(stats, &levels) {
+						interrupted = Some(u32::try_from(first).expect("more than 2^32 states"));
+						return false;
+					}
 				}
 				if let Some(busy) = own.busy {
 					spread.learn(len, active, busy);
@@ -161,7 +195,7 @@ where
 				if len == 0 {
 					break;
 				}
-				stats.distinct += len;
+				stats.distinct = before + len;
 				stats.depth += 1;
 				stats.queue = stats.queue.max(len);
 				shared.unclaimed.store(len, Ordering::Relaxed);
@@ -172,9 +206,7 @@ where
 				Err(panic) => std::panic::resume_unwind(panic),
 			});
 			for steps in others.chain([own.stats]) {
-				stats.generated += steps.generated;
-				stats.refused += steps.refused;
-				stats.quiet += steps.quiet;
+				stats.add_steps(steps);
 			}
 			true
 		});
@@ -184,7 +216,8 @@ where
 		let panic = shared.panic.into_inner().unwrap_or_else(PoisonError::into_inner);
 		let (panic, observing) = panic.unzip();
 		Pass::Stopped(Stop {
-			level: stats.depth,
+			stats,
+			interrupted,
 			panic,
 			observing: observing.unwrap_or(false),
 		})
@@ -340,7 +373,9 @@ struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, G> {
 	admitted: Padded<AtomicUsize>,
 	/// The states of the next level, counted by each thread as it finishes.
 	reached: Padded<AtomicUsize>,
-	/// Takes a level a turn, halted by the thread that stops the pass or once every level is done.
+	/// With a callback, workers publish counts and wait after one claim apiece.
+	counts: Option<Mutex<Stats>>,
+	/// Takes a level or a batch a turn, halted when the pass ends.
 	crew: Crew,
 	/// The first panic of a thread, and whether the goal is what panicked.
 	panic: Mutex<Option<(Panic, bool)>>,
@@ -432,6 +467,14 @@ const NONE: Stats = Stats {
 	queue: 0,
 	..Stats::START
 };
+
+impl Stats {
+	fn add_steps(&mut self, steps: Self) {
+		self.generated += steps.generated;
+		self.refused += steps.refused;
+		self.quiet += steps.quiet;
+	}
+}
 
 /// One thread, with what it reuses from state to state and level to level.
 struct Worker<'s, 'a, M: Machine, C: Canonical<M>, K: Matching<C::Key>, G> {
@@ -539,7 +582,9 @@ where
 		};
 		let start = self.busy.map(|_| Instant::now());
 		self.sweep(turn)?;
-		self.busy = start.map(|start| start.elapsed());
+		if let (Some(busy), Some(start)) = (&mut self.busy, start) {
+			*busy += start.elapsed();
+		}
 		self.finish(turn);
 		Ok(())
 	}
@@ -569,6 +614,9 @@ where
 					self.step::<false>(&state, None, turn)?;
 					self.reuse(state);
 				}
+			}
+			if shared.counts.is_some() {
+				break;
 			}
 		}
 		for i in 0..active {
@@ -765,11 +813,18 @@ where
 	fn finish(&mut self, turn: &mut Turn<'_, C::Key, K>) {
 		let shared = self.shared;
 		let reached = self.next.len();
-		std::mem::swap(
-			&mut *lock(&self.station().frontier[(turn.depth + 1) % 2]),
-			&mut self.next,
-		);
-		debug_assert!(self.next.is_empty(), "a state left unclaimed");
+		{
+			let mut next = lock(&self.station().frontier[(turn.depth + 1) % 2]);
+			if next.is_empty() {
+				std::mem::swap(&mut *next, &mut self.next);
+			} else {
+				debug_assert!(shared.counts.is_some(), "a state left unclaimed");
+				next.append(&mut self.next);
+			}
+		}
+		if let Some(counts) = &shared.counts {
+			lock(counts).add_steps(std::mem::replace(&mut self.stats, NONE));
+		}
 		shared.reached.fetch_add(reached, Ordering::Relaxed);
 		shared.crew.finish(self.index, turn.active);
 	}

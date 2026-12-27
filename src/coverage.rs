@@ -633,9 +633,10 @@ where
 	/// deterministic, or `Hash` skips a field that `Eq` compares under
 	/// [`fingerprint`](Checker::fingerprint). Unlike on one thread, it does
 	/// not check that the second search stops for the same reason as the first.
-	pub fn check(self) -> Result<Report<'a, M>, Error<Trace<M>>> {
+	pub fn check(mut self) -> Result<Report<'a, M>, Error<Trace<M>>> {
 		let goals = &self.goals;
 		self.validate(true, &goals.0, None);
+		let mut progress = std::mem::take(&mut self.progress);
 		let seen = Seen::new(goals);
 		let stats = self.safety(
 			|offer, depth, index, at| seen.observe(offer, depth, index, at),
@@ -644,6 +645,7 @@ where
 				..Names::NONE
 			},
 			|again| seen.steps(again),
+			&mut progress,
 		)?;
 		let depths = seen.finish(stats)?.depths;
 		Ok(Report::new(stats, goals.names(), move || self.witnesses(&depths)))
@@ -659,7 +661,7 @@ where
 			goal: &|i| &self.goals.0[i].0,
 			..Names::NONE
 		};
-		matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, names, |_| false, &mut nodes));
+		matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, names, |_| false, &mut nodes, &mut Hook::default()));
 		first.traces(&self.init, &nodes)
 	}
 }

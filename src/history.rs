@@ -306,7 +306,7 @@ pub struct Histories<'a, H: History, D = DepthPolicy, S = Full> {
 	audit: bool,
 	/// The most histories admitted.
 	histories: Option<usize>,
-	/// Called as a search on one thread runs.
+	/// Called on the thread running the search.
 	progress: Hook<'a>,
 	depth: D,
 	searches: S,
@@ -412,24 +412,25 @@ impl<'a, H: History + 'a, D, S> Histories<'a, H, D, S> {
 			..self
 		}
 	}
-}
 
-impl<'a, H: History + 'a, D> Histories<'a, H, D> {
-	/// Call `f` as the search runs, always in [`Explore`](crate::SearchPhase::Explore): before it
-	/// extends each level of histories, and each 256 it replays. Once `f` breaks it
+	/// Call `f` on the calling thread, always in [`Explore`](crate::SearchPhase::Explore), before
+	/// extending each level of histories and every 256 replays on one thread. Parallel searches
+	/// poll at level boundaries and between worker chunks, so the cadence and stopping point
+	/// can vary with the thread count. The callback needs neither `Send` nor `Sync` and can be set
+	/// before or after [`threads`](Histories::threads).
+	///
+	/// Once `f` breaks it
 	/// is not called again, and the search ends with [`Error::Exceeded`] by [`Bound::Stopped`],
 	/// unless it has already found a broken rule, which it reports once it is done with the level.
 	///
-	/// A search on one thread alone calls it. The later of two callbacks wins.
+	/// The later of two callbacks wins.
 	pub fn on_progress(self, f: impl FnMut(&Progress<'_>) -> ControlFlow<()> + 'a) -> Self {
 		Self {
 			progress: Hook::new(f),
 			..self
 		}
 	}
-}
 
-impl<'a, H: History + 'a, D, S> Histories<'a, H, D, S> {
 	/// Require an accepted history `pred` holds of, given the model and what the history's
 	/// replay observed. It is asked at most once of each history, except a worker may replay a
 	/// child after ignoring a goal panic that an earlier history made irrelevant. It must be
@@ -879,6 +880,9 @@ struct Level<'a, E> {
 	nodes: &'a [Node<E>],
 	/// Their indices, as in [`Node`].
 	parents: Range<usize>,
+	/// Slot of the first parent to extend, and replays left before the next poll.
+	slot: usize,
+	budget: usize,
 	offers: &'a [E],
 	/// Where each parent's offers end.
 	ends: &'a [usize],
@@ -998,17 +1002,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 		let mut pending = None;
 		next_offers.clear();
 		next_ends.clear();
-		let mut extended = ahead(&Level {
-			nodes: &nodes,
-			parents: level.clone(),
-			offers: &current_offers,
-			ends: &current_ends,
-			keep,
-			past,
-			room: histories.map_or(usize::MAX, |n| n - stats.distinct),
-			hits: &hits,
-		})
-		.into_iter();
+		let mut extended = Vec::new().into_iter();
 		// Extending a parent replays each child, and settling a terminal one replays it, which may be
 		// all a level does.
 		let count = |stats: &Stats| stats.generated + stats.refused + stats.quiet;
@@ -1017,7 +1011,41 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 		let mut due = progress.now(count(&stats));
 		for parent in level.clone() {
 			write_path(&nodes, parent, &mut path);
-			let parent_events = offered(&current_offers, &current_ends, parent - level.start);
+			let slot = parent - level.start;
+			let parent_events = offered(&current_offers, &current_ends, slot);
+			// Poll before dispatch, then drain the whole batch in order. The budget covers
+			// all its offers and possible quiet replays, so no poll skips a completed rule.
+			if extended.len() == 0 && (slot == 0 || progress.is_set() && pending.is_none()) {
+				let replayed = count(&stats);
+				if replayed == due {
+					let extending = Stats {
+						depth: length - 1,
+						..stats
+					};
+					if progress.explore(extending, &levels) {
+						return stopped(extending, levels, path);
+					}
+					due = progress.due(replayed, POLL);
+				}
+				extended = ahead(&Level {
+					nodes: &nodes,
+					parents: level.clone(),
+					slot,
+					budget: due - replayed,
+					offers: &current_offers,
+					ends: &current_ends,
+					keep,
+					past,
+					room: histories.map_or(usize::MAX, |n| n - stats.distinct),
+					hits: &hits,
+				})
+				.into_iter();
+				// Completed worker batches are drained in parent order before polling again.
+				if extended.len() != 0 {
+					due = usize::MAX;
+				}
+			}
+			let last_in_batch = extended.len() == 1;
 			let Extended {
 				children,
 				quiet: settled,
@@ -1162,6 +1190,9 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 						return Outcome::Hit(hit, stats, path);
 					}
 				}
+			}
+			if last_in_batch {
+				due = progress.now(count(&stats));
 			}
 		}
 		if let Some((hit, events)) = pending {

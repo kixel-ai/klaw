@@ -791,12 +791,13 @@ where
 		self.temporal(properties)
 	}
 
-	fn temporal<F>(self, properties: &[Property<'_, M, F>]) -> Result<Report<'a, M>, Error<Trace<M>>>
+	fn temporal<F>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<'a, M>, Error<Trace<M>>>
 	where
 		F: Scope<M> + Sync,
 		F::Class: Send,
 	{
 		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
+		let progress = std::mem::take(&mut self.progress);
 		let seen = Seen::new(&self.goals);
 		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| {
 			seen.observe(offer, depth, Some(index), at);
@@ -813,7 +814,8 @@ where
 			properties,
 			names,
 			&goal,
-			|| seen.steps(true)
+			|| seen.steps(true),
+			progress
 		))?;
 		let Reaches { depths, indices } = seen.finish(stats)?;
 		let (init, goals) = (self.init, self.goals);
@@ -1013,19 +1015,7 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 		classes,
 		visited,
 	} = record::<M, F, C, K>(run, properties, names, observe, &mut progress)?;
-	if progress.tell(stats, SearchPhase::Analyze) {
-		// Every state was visited, so the last is the deepest.
-		let (events, _) = path(run.init, &nodes, nodes.len() as u32 - 1);
-		return Err(Error::Exceeded(Box::new(Exceeded {
-			bound: Bound::Stopped,
-			stats,
-			levels: progress.into_levels(),
-			trace: Trace {
-				init: run.init.clone(),
-				events,
-			},
-		})));
-	}
+	analyze(run.init, &nodes, stats, &mut progress)?;
 	// The analysis reads the graph alone, so free the tables before it allocates.
 	let kept = K::keep(visited);
 	broken::<M, F, C, K>(run, properties, &nodes, stats, graph, &classes, 1, |states| {
@@ -1035,6 +1025,24 @@ fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 		K::recall(kept, run.init, run.bounds, run.canonical, states.into_iter())
 	})?;
 	Ok((stats, nodes))
+}
+
+/// Give the caller a chance to stop before analyzing the complete graph.
+fn analyze<M: Machine>(init: &M, nodes: &[Node], stats: Stats, progress: &mut Hook<'_>) -> Result<(), Error<Trace<M>>> {
+	if progress.tell(stats, SearchPhase::Analyze) {
+		// Every state was visited, so the last is the deepest.
+		let (events, _) = path(init, nodes, nodes.len() as u32 - 1);
+		return Err(Error::Exceeded(Box::new(Exceeded {
+			bound: Bound::Stopped,
+			stats,
+			levels: std::mem::take(progress).into_levels(),
+			trace: Trace {
+				init: init.clone(),
+				events,
+			},
+		})));
+	}
+	Ok(())
 }
 
 /// What a search that visited every state, breaking no rule, recorded.

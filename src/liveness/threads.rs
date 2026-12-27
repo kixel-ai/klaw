@@ -28,7 +28,7 @@ use crate::parallel::record::{Ledger, Scribe, Watch, order};
 use crate::progress::Hook;
 use crate::search::{At, Check, Names, Node, Run, What};
 use crate::step::Taken;
-use crate::{Error, Machine, Parallel, Stats, Trace};
+use crate::{Error, Machine, Parallel, SearchPhase, Stats, Trace};
 
 /// As [`search`](super::search), on up to the threads of `workers`, except that `goal` is asked of
 /// any states and steps of a level, in any order, and of steps only in levels before which `steps`
@@ -40,6 +40,7 @@ pub(super) fn search<M, F, C, K>(
 	names: Names<'_>,
 	goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 	steps: impl Fn() -> bool,
+	mut progress: Hook<'_>,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>>
 where
 	M: Machine + Send + Sync,
@@ -49,8 +50,9 @@ where
 	C::Key: Send,
 	K: Share<C::Key>,
 {
-	let Some(recorded) = record::<M, F, C, K>(run, workers, properties, names, goal, steps)? else {
-		return super::search::<M, F, C, K>(run, properties, names, Some(goal), Hook::default());
+	let Some(recorded) = record::<M, F, C, K>(run, workers, properties, names, goal, steps, &mut progress)? else {
+		progress.restart();
+		return super::search::<M, F, C, K>(run, properties, names, Some(goal), progress);
 	};
 	let Recorded {
 		stats,
@@ -59,6 +61,7 @@ where
 		classes,
 		visited: (kept, digest),
 	} = recorded;
+	super::analyze(run.init, &nodes, stats, &mut progress)?;
 	broken::<M, F, C, K>(
 		run,
 		properties,
@@ -67,7 +70,12 @@ where
 		graph,
 		&classes,
 		workers.threads.get(),
-		|states| K::recall_shared(kept, digest, run, workers, states),
+		|states| {
+			if K::SEARCHES {
+				progress.tell(stats, SearchPhase::Replay);
+			}
+			K::recall_shared(kept, digest, run, workers, states)
+		},
 	)?;
 	Ok((stats, nodes))
 }
@@ -82,6 +90,7 @@ pub(super) fn record<M, F, C, K>(
 	names: Names<'_>,
 	goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 	steps: impl Fn() -> bool,
+	progress: &mut Hook<'_>,
 ) -> Result<Option<Recorded<F::Class, (K::Shared, Digest)>>, Error<Trace<M>>>
 where
 	M: Machine + Send + Sync,
@@ -112,7 +121,7 @@ where
 		workers,
 		goal,
 		|_| steps(),
-		(&mut nodes, names),
+		(&mut nodes, names, progress),
 		&ledger,
 		|placed: &[u32], stamps| {
 			placed.iter().for_each(|&number| numbers.push(number));

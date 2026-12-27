@@ -497,7 +497,15 @@ where
 	.expect("no rule");
 	for &threads in threads {
 		let workers = spread(checker(init.clone()), threads).searches;
-		let many = threads::record::<_, _, _, K>(run, workers, properties, Names::NONE, &|_, _, _, _| false, || false);
+		let many = threads::record::<_, _, _, K>(
+			run,
+			workers,
+			properties,
+			Names::NONE,
+			&|_, _, _, _| false,
+			|| false,
+			&mut crate::Hook::default(),
+		);
 		let many = many.map_err(|_| ()).expect("no rule").expect("no panic");
 		assert_eq!(many.stats, one.stats);
 		let ways = |nodes: &[Node]| nodes.iter().map(|node| (node.parent, node.event)).collect::<Vec<_>>();

@@ -7,10 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use super::{
-	DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, Report, Scratch, Verdict, any, broken,
-	distinct, offered, quiet, search, write_path,
+	DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, Report, Scratch, Verdict, any,
+	broken, distinct, offered, quiet, search, write_path,
 };
-use crate::progress::Hook;
 use crate::search::{Check, Find, Mode};
 use crate::{Error, Parallel};
 
@@ -42,7 +41,7 @@ impl<'a, H: History, D, S> Histories<'a, H, D, S> {
 	///
 	/// An accepted history's coverage goals and a find goal are evaluated in the workers. The
 	/// parent and offer order remains the same as a one-thread search, so reports and witnesses
-	/// are byte-for-byte identical.
+	/// are byte-for-byte identical unless [`on_progress`](Histories::on_progress) stops the search.
 	///
 	/// An observation stays on the thread that replayed it. Replays must not rely on the
 	/// caller's thread-local state, such as an entered async runtime. The threads get Rust's
@@ -80,14 +79,8 @@ impl<'a, H: History, D, S> Histories<'a, H, D, S> {
 	///
 	/// # Panics
 	///
-	/// If [`on_progress`](Histories::on_progress) registered a callback, which it would not call.
-	///
 	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
 	pub fn threads(self, n: NonZeroUsize) -> Histories<'a, H, D, Parallel> {
-		assert!(
-			!self.progress.is_set(),
-			"a history check on several threads does not call `.on_progress()`: check on one thread"
-		);
 		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 		assert!(
 			n.get() == 1,
@@ -125,7 +118,7 @@ where
 	///
 	/// As [`Histories::check`], for the history one thread would panic at. A panic from a history
 	/// one thread would not evaluate changes nothing, though its message is still printed.
-	pub fn check(self) -> Result<Report<H::Event>, Error<Vec<H::Event>>> {
+	pub fn check(mut self) -> Result<Report<H::Event>, Error<Vec<H::Event>>> {
 		let evaluator = Evaluator {
 			model: &self.model,
 			audit: self.audit,
@@ -134,7 +127,7 @@ where
 			goals: &self.goals.0,
 		};
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
-		match search(&evaluator, self.depth.0, self.histories, &mut Hook::default(), ahead) {
+		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead) {
 			Outcome::Complete(stats, hits) => {
 				let depths = hits.iter().map(|hit| hit.as_ref().map(Vec::len));
 				self.goals.require(stats, depths)?;
@@ -160,7 +153,7 @@ where
 		self.seek(true, quiet(goal))
 	}
 
-	fn seek(self, settles: bool, goal: impl Fn(&H, &H::Observation, bool) -> bool + Sync) -> Found<H::Event> {
+	fn seek(mut self, settles: bool, goal: impl Fn(&H, &H::Observation, bool) -> bool + Sync) -> Found<H::Event> {
 		assert!(
 			self.goals.is_empty(),
 			"`.find*()` does not check registered `.cover*()` goals: run it on a search without \
@@ -175,7 +168,7 @@ where
 			goals: &goals,
 		};
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
-		match search(&evaluator, self.depth.0, self.histories, &mut Hook::default(), ahead) {
+		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead) {
 			Outcome::Complete(..) => Ok(None),
 			Outcome::Hit((), _, events) => Ok(Some(events)),
 			Outcome::Exceeded(exceeded) => Err(exceeded),
@@ -196,7 +189,20 @@ where
 	D: Mode + Sync,
 	G: Fn(&H, &H::Observation, bool) -> bool + Sync,
 {
-	let parents = level.parents.len();
+	// Reserve one replay for every offer and one per parent in case it is terminal.
+	// A single parent over budget stays with the caller, which can poll between children.
+	let start = level.slot;
+	let before = if start == 0 { 0 } else { level.ends[start - 1] };
+	let budget = level.budget.max(POLL.saturating_mul(threads.get()));
+	let parents = if budget >= level.offers.len() + level.parents.len() {
+		level.parents.len() - start
+	} else {
+		let mut end = start;
+		while end < level.parents.len() && level.ends[end] - before + end - start < budget {
+			end += 1;
+		}
+		end - start
+	};
 	let workers = (parents / spread).clamp(1, threads.get());
 	if workers == 1 {
 		return Vec::new();
@@ -220,7 +226,7 @@ where
 			}
 			let run: Vec<_> = (first..(first + grain).min(parents))
 				.map(|slot| {
-					let extended = extend(evaluator, level, slot, &mut path, &mut scratch);
+					let extended = extend(evaluator, level, start + slot, &mut path, &mut scratch);
 					let children = accepted.fetch_add(extended.accepted(), Ordering::Relaxed) + extended.accepted();
 					if extended.stops(evaluator.mode) || !level.past && children > level.room {
 						stop.store(true, Ordering::Relaxed);

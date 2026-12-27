@@ -265,17 +265,31 @@ where
 		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>, Option<&At>) + Sync,
 		names: Names<'_>,
 		steps: impl Fn(bool) -> bool,
+		progress: &mut Hook<'_>,
 	) -> Result<Stats, Error<Trace<M>>>
 	where
 		K: Matching<C::Key>,
 		K::Small: Send,
 		K::Shard: Send,
 	{
-		let stop = match self.pass::<K>(workers, &|offer, depth| observe(offer, depth, None, None), || {
-			steps(false)
-		}) {
+		let stop = match self.pass::<K>(
+			workers,
+			&|offer, depth| observe(offer, depth, None, None),
+			|| steps(false),
+			progress,
+		) {
 			Pass::Done(stats) => return Ok(stats),
 			Pass::Stopped(stop) => stop,
+		};
+		// A speculative goal panic may still lead to fresh exploration. Only replay of
+		// a settled verdict is immune to cancellation.
+		let mut silent = Hook::default();
+		let progress = if stop.observing {
+			progress.restart();
+			progress
+		} else {
+			progress.tell(stop.stats, SearchPhase::Replay);
+			&mut silent
 		};
 		// Observe again, as one thread may reach an observer's panic before the verdict.
 		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| {
@@ -288,12 +302,21 @@ where
 		let run = match stop.observing {
 			// One thread may not have observed there, and so go on.
 			true => self,
-			false => self.until(ReplayLimit::Verdict(stop.level + 1)),
+			false => self.until(
+				stop.interrupted
+					.map_or(ReplayLimit::Verdict(stop.stats.depth + 1), ReplayLimit::Stopped),
+			),
 		};
 		// The first search finished every level before the one it stopped in, so each state a step
 		// out of them reaches is within the bounds and keeps the invariant.
-		let unchecked = |depth| depth >= stop.level && steps(true);
-		let replay = run.record::<K>(workers, &goal, names, unchecked, &mut nodes);
+		let unchecked = |depth| depth >= stop.stats.depth && steps(true);
+		let mut replay = run.record::<K>(workers, &goal, names, unchecked, &mut nodes, progress);
+		if stop.interrupted.is_some()
+			&& let Search::Exceeded(Bound::Stopped, stats, _, _) = &mut replay
+		{
+			// The replay only reconstructs a shortest path into the interrupted level.
+			*stats = stop.stats;
+		}
 		if let Search::Done(stats) = replay {
 			if stop.observing {
 				return Ok(stats);

@@ -355,7 +355,7 @@ impl<Q: Clone + Hash + Send> Share<Q> for Wide {
 			workers,
 			&|_, _, _, _| false,
 			|_| false,
-			(&mut Vec::new(), Names::NONE),
+			(&mut Vec::new(), Names::NONE, &mut Hook::default()),
 			&Stamps,
 			|_, stamps| {
 				look(stamps);

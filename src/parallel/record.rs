@@ -47,7 +47,7 @@ use crate::matching::{Canonical, Matching, Mint, Note, SHARDS, Visited, part};
 use crate::progress::Hook;
 use crate::search::{At, End, Level, Mode, Names, Node, Record, ReplayLimit, Run, Search};
 use crate::step::Taken;
-use crate::{Machine, Parallel, Stats, ViolationKind};
+use crate::{Bound, Machine, Parallel, Stats, ViolationKind};
 
 /// What a search on several threads keeps of its states and steps beyond each state's way in.
 pub(crate) trait Ledger<M: Machine, P, N>: Sync {
@@ -207,13 +207,14 @@ where
 		names: Names<'_>,
 		unchecked: impl Fn(usize) -> bool,
 		nodes: &mut Vec<Node>,
+		progress: &mut Hook<'_>,
 	) -> Search<M, D::Hit>
 	where
 		K: Matching<C::Key>,
 		K::Small: Send,
 		K::Shard: Send,
 	{
-		self.record_in::<K, _>(workers, goal, unchecked, (nodes, names), &(), |_, _| {})
+		self.record_in::<K, _>(workers, goal, unchecked, (nodes, names, progress), &(), |_, _| {})
 			.0
 	}
 
@@ -226,7 +227,7 @@ where
 		workers: Parallel,
 		goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
 		unchecked: impl Fn(usize) -> bool,
-		(nodes, names): (&mut Vec<Node>, Names<'_>),
+		(nodes, names, progress): (&mut Vec<Node>, Names<'_>, &mut Hook<'_>),
 		ledger: &'l L,
 		mut placed: impl FnMut(&[K::Note], &[L::Stamp]),
 	) -> (
@@ -249,12 +250,22 @@ where
 			mut record,
 			panic,
 			observing,
-		} = match self.levels(workers, goal, unchecked, nodes, ledger, &mut placed, level, visited) {
+		} = match self.levels(
+			workers,
+			goal,
+			unchecked,
+			nodes,
+			ledger,
+			&mut placed,
+			level,
+			visited,
+			progress,
+		) {
 			Ok(ended) => return ended,
 			Err(resume) => *resume,
 		};
 		let search = self.blame(nodes, names, |nodes, at| {
-			self.explore(level, Some(goal), &mut record, nodes, at, &mut Hook::default())
+			self.explore(level, Some(goal), &mut record, nodes, at, progress)
 		});
 		// One thread asks a check's goal nothing once it is reached, so may pass where it panicked.
 		if let Search::Done(_) = search
@@ -279,6 +290,7 @@ where
 		placed: &mut impl FnMut(&[K::Note], &[L::Stamp]),
 		start: Level<M>,
 		visited: Visited<C::Key, K>,
+		progress: &mut Hook<'_>,
 	) -> Result<
 		(
 			Search<M, D::Hit>,
@@ -305,6 +317,7 @@ where
 			engine: Engine::detect(),
 			goal,
 			ledger,
+			poll: progress.is_set(),
 			crew: Crew::new(threads),
 			plan: RwLock::new(Plan {
 				turn: Turn::Expand,
@@ -342,6 +355,12 @@ where
 			let mut parts = 1;
 			let search = loop {
 				let depth = stats.depth;
+				let first = shared.read().first;
+				if self.bounds.replay == Some(ReplayLimit::Stopped(first))
+					|| progress.is_set() && progress.explore(stats, &levels)
+				{
+					break Search::Exceeded(Bound::Stopped, stats, levels, shared.read().end(order(first, LAST)));
+				}
 				let plan = {
 					let plan = &mut *shared.plan.write().unwrap_or_else(PoisonError::into_inner);
 					plan.turn = Turn::Expand;
@@ -367,7 +386,30 @@ where
 				shared.reset();
 
 				own.busy = spread.learns(len, threads).then_some(Duration::ZERO);
-				own.turns(active);
+				let mut stopped = None;
+				loop {
+					own.turns(active);
+					let expanded = shared.claimed.load(Ordering::Relaxed);
+					if expanded >= len || shared.panicked() {
+						break;
+					}
+					// Completed claims form a prefix. Keep the workers' findings for placement
+					// and count only admitted states (new ones await their invariant).
+					if progress.is_set() {
+						let mut current = stats;
+						for post in &shared.posts[..active] {
+							current.add_steps(lock(&post.found).stats);
+							current.distinct += lock(&post.part).reached.len();
+						}
+						if progress.explore(current, &levels)
+							&& shared.hit.load(Ordering::Relaxed) == u64::MAX
+							&& shared.broken.load(Ordering::Relaxed) == u64::MAX
+						{
+							stopped = Some((current, expanded));
+							break;
+						}
+					}
+				}
 				if let Some(busy) = own.busy {
 					spread.learn(len, active, busy);
 				}
@@ -423,6 +465,9 @@ where
 					[hit, broken, found.past]
 				});
 				let limit = stops.flatten().min().unwrap_or(u64::MAX);
+				// A progress stop has no verdict to settle or offer. Keep only the claims
+				// already completed before the callback, so a wide level cannot run on.
+				let limit = stopped.map_or(limit, |(_, expanded)| limit.min(order(first + expanded as u32, 0)));
 				let settles = L::Scribe::SETTLES && passed.is_none();
 				let broken = least(found.iter().filter_map(|found| found.broken));
 				// The first stop of a check, whose counts it reports; a find reports none.
@@ -461,9 +506,7 @@ where
 					shared.found(active)
 				});
 				for found in counted.as_ref().unwrap_or(&found) {
-					stats.generated += found.stats.generated;
-					stats.refused += found.stats.refused;
-					stats.quiet += found.stats.quiet;
+					stats.add_steps(found.stats);
 					stats.queue = stats.queue.max(found.widest);
 				}
 				if let Some(Stop { at, hit, .. }) = hit {
@@ -483,6 +526,10 @@ where
 						},
 					};
 					break Search::Hit(hit, stats, end);
+				}
+				if let Some((current, expanded)) = stopped {
+					let end = plan.end(order(first + expanded as u32, LAST));
+					break Search::Exceeded(Bound::Stopped, current, levels, end);
 				}
 				if let Some(at) = found.iter().filter_map(|found| found.past).min() {
 					let bound = self.bounds.passed(stats.distinct + plan.room.min(new), depth);
@@ -749,6 +796,8 @@ where
 	engine: Engine,
 	goal: &'a G,
 	ledger: &'l L,
+	/// End each expansion turn after one claim per worker for the caller to poll.
+	poll: bool,
 	crew: Crew,
 	plan: RwLock<Plan<M>>,
 	/// One for each thread, the calling one's first.
@@ -1044,9 +1093,14 @@ where
 			let plan = &*shared.read();
 			match plan.turn {
 				Turn::Expand => {
+					if shared.poll {
+						self.found = std::mem::take(&mut *lock(&shared.posts[self.index].found));
+					}
 					let start = self.busy.map(|_| Instant::now());
 					self.expand(plan);
-					self.busy = start.map(|start| start.elapsed());
+					if let (Some(busy), Some(start)) = (&mut self.busy, start) {
+						*busy += start.elapsed();
+					}
 				}
 				Turn::Deal => self.deal(plan),
 				Turn::Place => self.place(plan),
@@ -1089,6 +1143,9 @@ where
 					return;
 				}
 				self.step(plan, at, state, held.as_deref_mut());
+			}
+			if shared.poll {
+				break;
 			}
 		}
 		for i in 0..plan.active {

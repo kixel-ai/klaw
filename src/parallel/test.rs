@@ -87,11 +87,11 @@ where
 		canonical,
 		mode: Check,
 	};
-	match run.pass::<K>(workers(threads), &|_, _| {}, || true) {
+	match run.pass::<K>(workers(threads), &|_, _| {}, || true, &mut crate::Hook::default()) {
 		Pass::Done(stats) => Ok(stats),
 		Pass::Stopped(stop) => {
 			assert!(stop.panic.is_none(), "a thread panicked");
-			Err(stop.level)
+			Err(stop.stats.depth)
 		}
 	}
 }
@@ -159,7 +159,7 @@ fn threads_stay_for_the_whole_pass() {
 		canonical: &Identity,
 		mode: Check,
 	};
-	let pass = run.pass::<Wide>(workers(4), &goal, || false);
+	let pass = run.pass::<Wide>(workers(4), &goal, || false, &mut crate::Hook::default());
 	assert!(matches!(pass, Pass::Done(_)));
 	assert!(levels.into_inner() > 4);
 	assert!(seen.into_inner().unwrap().len() <= 4);

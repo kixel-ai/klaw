@@ -227,9 +227,7 @@ Start with `checker(init)` or `history(model)`, and end with one of `check`, `fi
 | `history(..)` with `.up_to(d)` or `.max_depth(d)` and `.threads(n)` or `.parallel()`, then `check` | Works, for a `Sync` model with `Send + Sync` events |
 | `history(..).threads(n)` or `.parallel()`, then `cover*` or `find*` | Works, for a `Sync` model with `Send + Sync` events and `Sync` goals |
 | `history(..).cover*()`, then `.parallel()` or `.threads(n)` | Works, with byte-for-byte deterministic results matching one thread |
-| `.on_progress(f)`, on `checker` or `history` | Works on one thread; `f` returns `ControlFlow`, and breaking stops the search, such as at a deadline |
-| `.on_progress(f)`, then `.parallel()` or `.threads(n)` | Compiles, then **panics** |
-| `.parallel()` or `.threads(n)`, then `.on_progress(f)` | Does not compile (`E0599`) |
+| `.on_progress(f)` on `checker` or `history`, before or after `.parallel()` or `.threads(n)` | Works on any thread count. The calling thread polls `f` at level boundaries and between worker chunks. Return `ControlFlow::Break(())` to stop exploration at a deadline. Cadence and stopping point can vary with thread count. |
 | `.cover*()`, then `find*` | Compiles, then **panics**; end with `check` |
 | `.live(&[])` or `.properties(&[])` | Compiles, then **panics**; use `check` |
 | Two `.cover*()` goals with one name | Compiles, then **panics** |

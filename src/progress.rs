@@ -57,6 +57,12 @@ impl<'a> Hook<'a> {
 		self.callback.is_some()
 	}
 
+	/// Restart progress bookkeeping for a fresh fallback search.
+	pub(crate) fn restart(&mut self) {
+		self.levels.clear();
+		self.calling = false;
+	}
+
 	/// When to call back next, `count` states or histories in, to do so at once: past every one
 	/// if there is nothing to call.
 	pub(crate) fn now(&self, count: usize) -> usize {

@@ -2,9 +2,12 @@
 
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use klaw::{
-	Bound, Checker, Disabled, Error, Fair, Fairness, History, Machine, Property, ReplayCx, SearchPhase, Step,
+	Bound, Checker, Disabled, Error, Fair, Fairness, History, Machine, Progress, Property, ReplayCx, SearchPhase, Step,
 	ViolationKind, checker, history, walk,
 };
 
@@ -393,21 +396,271 @@ fn a_callback_borrows_a_local() {
 }
 
 #[test]
-#[should_panic(expected = "a search on several threads does not call `.on_progress()`")]
-fn threads_refuse_a_callback() {
-	let _ = checker(grid(3, None))
-		.on_progress(|_| ControlFlow::Continue(()))
-		.parallel();
+fn checker_threads_accept_a_callback_in_either_builder_order() {
+	let caller = Rc::new(thread::current().id());
+	for before in [true, false] {
+		for kind in ["check", "find", "live", "properties"] {
+			let mut phases = Vec::new();
+			let poll = |p: &Progress<'_>| {
+				assert_eq!(*caller, thread::current().id());
+				assert_eq!(p.levels.len(), p.stats.depth + 1);
+				phases.push(p.phase);
+				ControlFlow::Continue(())
+			};
+			let search = checker(grid(3, None));
+			let search = if before {
+				search.on_progress(poll).parallel()
+			} else {
+				search.parallel().on_progress(poll)
+			};
+			match kind {
+				"check" => assert_eq!(search.check().unwrap().stats.distinct, 16),
+				"find" => assert!(search.find(|_| false).unwrap().is_none()),
+				"live" => {
+					let broken = Property::settles("P", |g: &Grid| g.at == (0, 0));
+					assert_eq!(search.fingerprint().live(&[broken]).unwrap_err().rule(), Some("P"));
+					assert_eq!(phases.pop(), Some(SearchPhase::Replay));
+					assert_eq!(phases.pop(), Some(SearchPhase::Analyze));
+				}
+				_ => {
+					let holds = Property::recoverable("P", |_: &Grid| true);
+					assert_eq!(search.properties(&[holds]).unwrap().stats.distinct, 16);
+					assert_eq!(phases.pop(), Some(SearchPhase::Analyze));
+				}
+			}
+			assert!(!phases.is_empty() && phases.iter().all(|&phase| phase == SearchPhase::Explore));
+		}
+	}
 }
 
 #[test]
-#[should_panic(expected = "a history check on several threads does not call `.on_progress()`")]
-fn history_threads_refuse_a_callback() {
-	let any = Any { ends: 1, broken: None };
-	let _ = history(any)
-		.on_progress(|_| ControlFlow::Continue(()))
-		.up_to(1)
-		.parallel();
+fn history_threads_accept_a_callback_in_either_builder_order() {
+	let caller = Rc::new(thread::current().id());
+	for before in [true, false] {
+		for find in [true, false] {
+			let mut called = false;
+			let poll = |p: &Progress<'_>| {
+				assert_eq!(*caller, thread::current().id());
+				assert_eq!(p.phase, SearchPhase::Explore);
+				called = true;
+				ControlFlow::Continue(())
+			};
+			let any = || Any { ends: 4, broken: None };
+			let search = if before {
+				history(any()).on_progress(poll).up_to(4).parallel()
+			} else {
+				history(any()).parallel().up_to(4).on_progress(poll)
+			};
+			let one = history(any()).up_to(4);
+			if find {
+				let goal = |_: &Any, events: &Vec<u8>| events == &[2, 1, 3, 2];
+				assert_eq!(search.find(goal), one.find(goal));
+			} else {
+				assert_eq!(search.check(), one.check());
+			}
+			assert!(called);
+		}
+	}
+}
+
+#[test]
+fn parallel_break_respects_the_phase_and_pending_verdict() {
+	let mut phases = Vec::new();
+	let broken = checker(grid(3, Some((Rule::Step, (2, 1)))))
+		.threads(threads(3))
+		.on_progress(|p| {
+			phases.push(p.phase);
+			if p.phase == SearchPhase::Replay {
+				ControlFlow::Break(())
+			} else {
+				ControlFlow::Continue(())
+			}
+		})
+		.check()
+		.unwrap_err();
+	assert_eq!(phases.last(), Some(&SearchPhase::Replay));
+	assert_eq!(broken.rule(), Some("Step"));
+
+	let search = checker(grid(3, None)).parallel().on_progress(|p| {
+		if p.phase == SearchPhase::Analyze {
+			ControlFlow::Break(())
+		} else {
+			ControlFlow::Continue(())
+		}
+	});
+	let Err(Error::Exceeded(stop)) = search.properties(&[Property::recoverable("P", |_: &Grid| false)]) else {
+		panic!("analysis should have been stopped");
+	};
+	assert_eq!(stop.bound, Bound::Stopped);
+	assert_eq!(stop.levels, [1, 2, 3, 4, 3, 2, 1]);
+	assert_eq!(stop.trace.replay().finish().at, (3, 3));
+
+	// At depth two, the first parent's first step breaks the rule. A later stop cannot hide it.
+	let search = checker(grid(3, Some((Rule::Step, (3, 0))))).threads(threads(1));
+	let mut broke = false;
+	let broken = search
+		.on_progress(|p| {
+			assert!(!broke);
+			broke = p.stats.depth == 2 && p.stats.generated > 6;
+			if broke {
+				ControlFlow::Break(())
+			} else {
+				ControlFlow::Continue(())
+			}
+		})
+		.live(&[Property::settles("P", |_: &Grid| true)])
+		.unwrap_err();
+	assert!(broke);
+	assert_eq!(broken.rule(), Some("Step"));
+}
+
+#[test]
+fn parallel_progress_replays_a_violation_with_a_fresh_hook() {
+	let mut phases = Vec::new();
+	let error = checker(grid(3, Some((Rule::Invariant, (2, 0)))))
+		.threads(threads(4))
+		.on_progress(|progress| {
+			phases.push(progress.phase);
+			ControlFlow::Continue(())
+		})
+		.check()
+		.unwrap_err();
+	assert_eq!(error.rule(), Some("Invariant"));
+	assert!(phases.contains(&SearchPhase::Replay));
+}
+
+#[test]
+fn parallel_progress_survives_a_goal_panic() {
+	let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		checker(grid(3, None))
+			.threads(threads(4))
+			.on_progress(|_| ControlFlow::Continue(()))
+			.cover("panic", |state| {
+				assert_ne!(state.at, (1, 0), "goal panic");
+				false
+			})
+			.check()
+	}))
+	.expect_err("the coverage goal should panic");
+	let message = panic
+		.downcast_ref::<String>()
+		.expect("klaw should add the goal context to the panic")
+		.as_str();
+	assert!(message.contains("goal panic"), "{message}");
+}
+
+#[test]
+fn parallel_checker_stops_workers_inside_a_wide_level() {
+	// Count actual work, including any replay, independently of the progress counters.
+	#[derive(Clone, Debug)]
+	struct Fan<'a>(usize, &'a AtomicUsize);
+	impl PartialEq for Fan<'_> {
+		fn eq(&self, other: &Self) -> bool {
+			self.0 == other.0
+		}
+	}
+	impl Eq for Fan<'_> {}
+	impl std::hash::Hash for Fan<'_> {
+		fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+			std::hash::Hash::hash(&self.0, state);
+		}
+	}
+	const WIDTH: usize = 20_000;
+	impl Machine for Fan<'_> {
+		type Event = usize;
+		fn events(&self, out: &mut Vec<usize>) {
+			if self.0 == 0 {
+				out.extend(1..=WIDTH);
+			} else {
+				self.1.fetch_add(1, Ordering::Relaxed);
+			}
+		}
+		fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().0 = event;
+			Ok(())
+		}
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+	let caller = Rc::new(thread::current().id());
+	for n in [1, 4] {
+		for kind in ["check", "find", "properties"] {
+			let expanded = AtomicUsize::new(0);
+			let mut broke = false;
+			let search = checker(Fan(0, &expanded)).threads(threads(n)).on_progress(|p| {
+				assert_eq!(*caller, thread::current().id());
+				assert!(!broke);
+				broke = p.stats.quiet > 0;
+				if broke {
+					assert_eq!(p.stats.quiet, expanded.load(Ordering::Relaxed));
+					ControlFlow::Break(())
+				} else {
+					ControlFlow::Continue(())
+				}
+			});
+			let stop = match kind {
+				"find" => search.find(|_| false).unwrap_err(),
+				_ => {
+					let result = if kind == "check" {
+						search.check()
+					} else {
+						search.properties(&[Property::recoverable("P", |_: &Fan<'_>| true)])
+					};
+					let Err(Error::Exceeded(stop)) = result else {
+						panic!("expected a stop")
+					};
+					stop
+				}
+			};
+			assert!(broke && expanded.load(Ordering::Relaxed) < WIDTH);
+			assert_eq!(stop.stats.quiet, expanded.load(Ordering::Relaxed));
+			assert_eq!((stop.bound, stop.stats.depth), (Bound::Stopped, 1));
+			assert_eq!(stop.levels, [1, WIDTH]);
+			assert_eq!(stop.trace.events.len(), 1);
+			assert_ne!(stop.trace.replay().finish().0, 0);
+		}
+	}
+}
+
+#[test]
+fn parallel_history_drains_only_the_replayed_prefix() {
+	struct Count(AtomicUsize);
+	impl History for &Count {
+		type Event = u8;
+		type Observation = ();
+		fn events(&self, _: &[u8], _: &(), out: &mut Vec<u8>) {
+			out.extend(0..4);
+		}
+		fn replay(&self, events: &[u8], _: &mut ReplayCx) -> Result<(), Disabled> {
+			if events.len() == 6 {
+				self.0.fetch_add(1, Ordering::Relaxed);
+			}
+			Ok(())
+		}
+	}
+	let count = Count(AtomicUsize::new(0));
+	let mut broke = false;
+	let search = history(&count)
+		.on_progress(|p| {
+			assert!(!broke);
+			broke = p.stats.depth == 5 && count.0.load(Ordering::Relaxed) > 0;
+			if broke {
+				ControlFlow::Break(())
+			} else {
+				ControlFlow::Continue(())
+			}
+		})
+		.up_to(6)
+		.threads(threads(4));
+	let Err(Error::Exceeded(stop)) = search.check() else {
+		panic!("expected a stop")
+	};
+	assert!(broke);
+	let actual = count.0.load(Ordering::Relaxed);
+	assert!(actual < 4_usize.pow(6));
+	assert_eq!(stop.stats.distinct, stop.levels.iter().sum::<usize>() + actual);
+	assert_eq!((stop.bound, stop.trace.len()), (Bound::Stopped, 5));
 }
 
 /// The callback's own panic is not blamed on the model by searching again, which an unbounded one
