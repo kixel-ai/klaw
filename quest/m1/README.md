@@ -1,5 +1,5 @@
-# After m0
+# m1 — Prune bloat and harden core
 
 ## Goal
 
-The work that follows m0.
+Keep `klaw` a small, single-crate Rust model checker by pruning speculative surfaces and closing the parallel `on_progress` API trap ahead of `0.8.0`.

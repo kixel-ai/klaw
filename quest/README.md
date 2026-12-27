@@ -7,5 +7,5 @@ Keep `klaw` a fast, sound, zero-config exhaustive model checker for pure Rust st
 ## Plan
 
 - **m0** holds urgent fixes, soundness bugs, and release blockers.
-- **m1** holds engine scaling and other improvements that change no model.
-- **m2** holds features building on `0.7.0`.
+- **m1** trims speculative surfaces (`rattle/`, `klaw-trace`/`klaw-cli`, obsolete `bench/` harnesses), decouples `site/` from the core gate, and fixes the parallel `on_progress` panic trap.
+- **m2** cuts `0.8.0` and holds post-release work grounded in real-world Rust validation.

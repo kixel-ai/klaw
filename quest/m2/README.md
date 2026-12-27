@@ -1,5 +1,5 @@
-# After 0.7
+# m2 — 0.8.0 release and post-release validation
 
 ## Goal
 
-Features and graph properties that build on the `0.7.0` API shapes.
+Ship `klaw 0.8.0` cleanly, then let real-world usage on `moq-dev/moq` and external Rust crates dictate any further work.
