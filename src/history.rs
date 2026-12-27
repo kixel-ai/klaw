@@ -12,7 +12,9 @@ use crate::error::Breach;
 use crate::panic::{Payload, blame, context};
 use crate::progress::Hook;
 use crate::search::{Check, Find, Mode};
-use crate::{Bound, Counterexample, Disabled, Error, Exceeded, Progress, Stats, Violation, ViolationKind, Witness};
+use crate::{
+	Bound, Counterexample, Disabled, Error, Exceeded, Full, Progress, Stats, Violation, ViolationKind, Witness,
+};
 
 /// A model whose state is the events it accepted, checked by replaying each candidate history
 /// from scratch, such as production code that cannot be cloned, compared, or hashed.
@@ -271,6 +273,7 @@ pub fn history<'a, H: History>(model: H) -> Histories<'a, H, Unset> {
 		histories: None,
 		progress: Hook::default(),
 		depth: Unset,
+		searches: Full,
 		goals: Goals::default(),
 	}
 }
@@ -293,10 +296,11 @@ enum Limit {
 	UpTo(usize),
 }
 
-/// A bounded history search, configured by [`history`]. `'a` is what the goals registered by
-/// [`cover`](Histories::cover) borrow.
+/// A bounded history search, configured by [`history`], where `D` says whether its depth is set, and
+/// `S` on how many threads it runs. `'a` is what the goals registered by [`cover`](Histories::cover)
+/// borrow.
 #[must_use = "a history search runs only when checked"]
-pub struct Histories<'a, H: History, D = DepthPolicy> {
+pub struct Histories<'a, H: History, D = DepthPolicy, S = Full> {
 	goals: Goals<Goal<'a, H>>,
 	model: H,
 	audit: bool,
@@ -305,25 +309,26 @@ pub struct Histories<'a, H: History, D = DepthPolicy> {
 	/// Called as a search on one thread runs.
 	progress: Hook<'a>,
 	depth: D,
+	searches: S,
 }
 
-impl<'a, H: History> Histories<'a, H, Unset> {
+impl<'a, H: History, S> Histories<'a, H, Unset, S> {
 	/// Require every history to end within `d` events, so a pass covers the whole model and
 	/// checked the [quiet rule](History::quiet) at the end of every branch. If any history of `d`
 	/// events can be extended, the search ends with [`Exceeded`] once every history up to `d` is
 	/// checked without a verdict.
-	pub fn max_depth(self, d: usize) -> Histories<'a, H> {
+	pub fn max_depth(self, d: usize) -> Histories<'a, H, DepthPolicy, S> {
 		self.limit(Limit::MaxDepth(d))
 	}
 
 	/// Search only the histories of at most `d` events, leaving out longer ones. One of `d`
 	/// events is never extended, so it is never quiet, whether or not an event could extend it.
 	/// A pass proves the rules only up to `d`.
-	pub fn up_to(self, d: usize) -> Histories<'a, H> {
+	pub fn up_to(self, d: usize) -> Histories<'a, H, DepthPolicy, S> {
 		self.limit(Limit::UpTo(d))
 	}
 
-	fn limit(self, limit: Limit) -> Histories<'a, H> {
+	fn limit(self, limit: Limit) -> Histories<'a, H, DepthPolicy, S> {
 		Histories {
 			goals: self.goals,
 			model: self.model,
@@ -331,13 +336,14 @@ impl<'a, H: History> Histories<'a, H, Unset> {
 			histories: self.histories,
 			progress: self.progress,
 			depth: DepthPolicy(limit),
+			searches: self.searches,
 		}
 	}
 }
 
 /// A goal, asked of each accepted history as not known to be terminal, then of each terminal
 /// one as that, so it calls its predicate for one of the two.
-type Goal<'a, H> = dyn Fn(&H, &<H as History>::Observation, bool) -> bool + 'a;
+type Goal<'a, H> = dyn Fn(&H, &<H as History>::Observation, bool) -> bool + Sync + 'a;
 
 /// What a find returns.
 type Found<E> = Result<Option<Vec<E>>, Box<Exceeded<Vec<E>>>>;
@@ -352,7 +358,7 @@ fn quiet<H: History>(pred: impl Fn(&H, &H::Observation) -> bool) -> impl Fn(&H, 
 	move |model, observation, terminal| terminal && pred(model, observation)
 }
 
-impl<'a, H: History + 'a, D> Histories<'a, H, D> {
+impl<'a, H: History + 'a, D, S> Histories<'a, H, D, S> {
 	/// Repeat replays and offers, comparing acceptance, rules broken, offered events, and observable
 	/// rule or goal results. Differences invisible to those callbacks cannot be detected.
 	///
@@ -400,7 +406,9 @@ impl<'a, H: History + 'a, D> Histories<'a, H, D> {
 			..self
 		}
 	}
+}
 
+impl<'a, H: History + 'a, D> Histories<'a, H, D> {
 	/// Call `f` as the search runs, always in [`Explore`](crate::SearchPhase::Explore): before it
 	/// extends each level of histories, and each 256 it replays. Once `f` breaks it
 	/// is not called again, and the search ends with [`Error::Exceeded`] by [`Bound::Stopped`],
@@ -415,7 +423,8 @@ impl<'a, H: History + 'a, D> Histories<'a, H, D> {
 	}
 
 	/// Require an accepted history `pred` holds of, given the model and what the history's
-	/// replay observed. It is asked at most once of each history.
+	/// replay observed. It is asked at most once of each history, and must be `Sync`, though the
+	/// model need not be.
 	///
 	/// # Panics
 	///
@@ -423,7 +432,7 @@ impl<'a, H: History + 'a, D> Histories<'a, H, D> {
 	pub fn cover(
 		mut self,
 		name: impl Into<Cow<'static, str>>,
-		pred: impl Fn(&H, &H::Observation) -> bool + 'a,
+		pred: impl Fn(&H, &H::Observation) -> bool + Sync + 'a,
 	) -> Self {
 		self.goals.add(name, Box::new(any(pred)));
 		self
@@ -435,7 +444,7 @@ impl<'a, H: History + 'a, D> Histories<'a, H, D> {
 	pub fn cover_quiet(
 		mut self,
 		name: impl Into<Cow<'static, str>>,
-		pred: impl Fn(&H, &H::Observation) -> bool + 'a,
+		pred: impl Fn(&H, &H::Observation) -> bool + Sync + 'a,
 	) -> Self {
 		self.goals.add(name, Box::new(quiet(pred)));
 		self
@@ -1136,8 +1145,6 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 }
 
 mod threads;
-
-pub use threads::Threaded;
 
 #[cfg(test)]
 mod test;

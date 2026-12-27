@@ -118,8 +118,8 @@
 //! - [`Property`]`<'a, M, F>`: `F` is [`Graph`] for one [`properties`](Checker::properties) can
 //!   check without fairness, or [`Liveness`] for any [`live`](Checker::live) checks. The
 //!   constructors that work with either infer it from the call.
-//! - [`Histories`]`<'a, H, D>`: `D` is [`history::Unset`] until a depth is set, then
-//!   [`history::DepthPolicy`].
+//! - [`Histories`]`<'a, H, D, S>`: `D` is [`history::Unset`] until a depth is set, then
+//!   [`history::DepthPolicy`], and `S` is [`Full`] or [`Parallel`] as above.
 //!
 //! Two types are called `Report`. [`klaw::Report`](Report) is what a [`Checker`] returns: each
 //! [`witness`](Report::witness) is a [`Trace`] of the machine, replayed when first asked for.
@@ -283,7 +283,7 @@ use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
-use coverage::{Goals, Local, Offer, Shared, quiet, state, step};
+use coverage::{Goal, Goals, Offer, quiet, state, step};
 use matching::{Canonical, Visited, matching};
 use progress::Hook;
 use search::{At, Audit, Bounds, Check, Find, Mode, Names, Run, SPREAD};
@@ -394,7 +394,6 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 		bounds: Bounds::default(),
 		searches: Full,
 		goals: Goals::default(),
-		shared: Goals::default(),
 		progress: Hook::default(),
 		canonical: Identity,
 	}
@@ -407,12 +406,7 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 /// symmetry. `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
 #[must_use = "a checker searches only when run"]
 pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
-	/// The goals of a search on one thread.
-	pub(crate) goals: Goals<Local<'a, M>>,
-	/// The goals of a search on several, kept apart so their type proves them `Sync`. A trait
-	/// choosing one type by `S` would make `'a` invariant, so a helper's `Checker<'static, _>`
-	/// could not take a goal borrowing a local.
-	shared: Goals<Shared<'a, M>>,
+	pub(crate) goals: Goals<Goal<'a, M>>,
 	/// Called as a search on one thread runs.
 	pub(crate) progress: Hook<'a>,
 	pub(crate) init: M,
@@ -423,7 +417,7 @@ pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
 	canonical: C,
 }
 
-/// A [`Checker`] that searches on one thread.
+/// A [`Checker`] or [`Histories`] that searches on one thread.
 #[derive(Clone, Copy, Debug)]
 pub struct Full;
 
@@ -440,11 +434,13 @@ pub struct Symmetry<F>(F);
 #[derive(Clone, Copy, Debug)]
 pub struct Quotient<F>(F);
 
-/// A [`Checker`] that searches on [several threads](Checker::threads).
+/// A [`Checker`] or [`Histories`] that searches on several threads, set by [`Checker::threads`] or
+/// [`Histories::threads`].
 #[derive(Clone, Copy, Debug)]
 pub struct Parallel {
 	threads: NonZeroUsize,
-	/// The most states in a level worth another thread, which tests lower to 1.
+	/// How many of a level's states or histories are worth each further thread, which tests lower
+	/// to 1.
 	spread: usize,
 }
 
@@ -642,7 +638,6 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 			bounds: self.bounds,
 			searches: self.searches,
 			goals: self.goals,
-			shared: self.shared,
 			progress: self.progress,
 			canonical: Symmetry(f),
 		}
@@ -744,7 +739,6 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 			bounds: self.bounds,
 			searches: self.searches,
 			goals: self.goals,
-			shared: self.shared,
 			progress: self.progress,
 			canonical: Quotient(f),
 		}
@@ -801,7 +795,7 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// to there, on these threads, to build the trace, as does reading a [`Report`]'s witnesses. A
 	/// [`find`](Checker::find) keeps them as it goes, so it never searches twice. Where the model
 	/// panics, one thread searches that level again to name the events. The machine must be
-	/// `Send + Sync`, a [`find`](Checker::find) or [`cover`](Checker::cover) goal and a
+	/// `Send + Sync`, a [`find`](Checker::find) goal and a
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) closure `Sync`, and its keys
 	/// and a [`Fair::Class`] `Send`. The threads get Rust's default
 	/// stack size, which `RUST_MIN_STACK` raises for a machine that recurses deeply.
@@ -834,18 +828,11 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	///
 	/// # Panics
 	///
-	/// If [`cover`](Checker::cover) or its variants already registered a goal, which the
-	/// threads could not share unless it were `Sync`. Register goals after this call. Or if
-	/// [`on_progress`](Checker::on_progress) registered a callback, which only a search on one
+	/// If [`on_progress`](Checker::on_progress) registered a callback, which only a search on one
 	/// thread calls.
 	///
 	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
 	pub fn threads(self, n: NonZeroUsize) -> Checker<'a, M, Parallel, C> {
-		assert!(
-			self.goals.is_empty() && self.shared.is_empty(),
-			"call `.parallel()` or `.threads()` before registering `.cover*()` goals, as in \
-			 `.parallel().cover(...)`"
-		);
 		assert!(
 			!self.progress.is_set(),
 			"a search on several threads does not call `.on_progress()`: search on one thread"
@@ -865,7 +852,6 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 				spread: SPREAD,
 			},
 			goals: self.goals,
-			shared: self.shared,
 			progress: self.progress,
 			canonical: self.canonical,
 		}
@@ -990,7 +976,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	/// Refuse to drop registered goals silently.
 	fn goalless(&self) {
 		assert!(
-			self.goals.is_empty() && self.shared.is_empty(),
+			self.goals.is_empty(),
 			"`.find*()` does not check registered `.cover*()` goals: run it on a checker without \
 			 them, or end this one with `.check()`"
 		);

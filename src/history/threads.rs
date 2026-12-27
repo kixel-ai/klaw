@@ -6,41 +6,28 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-use super::{Evaluator, Extended, Histories, History, Level, Limit, Outcome, Report, Scratch, Verdict};
+use super::{DepthPolicy, Evaluator, Extended, Histories, History, Level, Outcome, Report, Scratch, Verdict};
 use super::{broken, distinct, offered, search, write_path};
-use crate::Error;
 use crate::error::Breach;
 use crate::progress::Hook;
 use crate::search::Check;
+use crate::{Error, Parallel};
 
 /// The histories a level needs for each further thread.
 const SPREAD: usize = 4;
 
-/// A bounded history check on several threads, configured by [`Histories::threads`] or
-/// [`Histories::parallel`].
-#[must_use = "a history search runs only when checked"]
-pub struct Threaded<H> {
-	pub(super) model: H,
-	pub(super) audit: bool,
-	pub(super) limit: Limit,
-	pub(super) histories: Option<usize>,
-	pub(super) threads: NonZeroUsize,
-	/// The histories a level needs for each further thread.
-	pub(super) spread: usize,
-}
-
-impl<H: History> Histories<'_, H> {
-	/// [Check](Threaded::check) on as many threads as the host runs at once
+impl<'a, H: History, D, S> Histories<'a, H, D, S> {
+	/// [Check](Histories::check) on as many threads as the host runs at once
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
 	/// unknown, as on WASM), as [`threads`](Histories::threads) does.
 	///
 	/// Inside `cargo test`, those threads compete with the other tests it runs at once, so they
 	/// may slow those by as much as they speed up this check.
-	pub fn parallel(self) -> Threaded<H> {
+	pub fn parallel(self) -> Histories<'a, H, D, Parallel> {
 		self.threads(thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
 	}
 
-	/// [Check](Threaded::check) on up to `n` threads, for the result one thread returns.
+	/// [Check](Histories::check) on up to `n` threads, for the result one thread returns.
 	///
 	/// This pays off where a replay takes milliseconds: a MoQ check replaying for 6 ms at a time
 	/// ran six times as fast on eight threads for the same CPU. Replays of a few microseconds
@@ -122,7 +109,7 @@ impl<H: History> Histories<'_, H> {
 	/// it would not call.
 	///
 	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
-	pub fn threads(self, n: NonZeroUsize) -> Threaded<H> {
+	pub fn threads(self, n: NonZeroUsize) -> Histories<'a, H, D, Parallel> {
 		assert!(
 			self.goals.is_empty(),
 			"a history check on several threads does not check registered `.cover*()` goals: check \
@@ -137,18 +124,22 @@ impl<H: History> Histories<'_, H> {
 			n.get() == 1,
 			"this WASM target cannot start threads: check on one, as `.parallel()` does here, not {n}"
 		);
-		Threaded {
+		Histories {
+			goals: self.goals,
 			model: self.model,
 			audit: self.audit,
-			limit: self.depth.0,
 			histories: self.histories,
-			threads: n,
-			spread: SPREAD,
+			progress: self.progress,
+			depth: self.depth,
+			searches: Parallel {
+				threads: n,
+				spread: SPREAD,
+			},
 		}
 	}
 }
 
-impl<H> Threaded<H>
+impl<H> Histories<'_, H, DepthPolicy, Parallel>
 where
 	H: History + Sync,
 	H::Event: Send + Sync,
@@ -164,17 +155,16 @@ where
 	/// As [`Histories::check`], for the history one thread would panic at. A panic from a history
 	/// one thread would not evaluate changes nothing, though its message is still printed.
 	pub fn check(self) -> Result<Report<H::Event>, Error<Vec<H::Event>>> {
-		// Only `cover` and `find` ask goals, so there is none, but the type must be `Sync`.
-		type Goal<H> = fn(&H, &<H as History>::Observation, bool) -> bool;
-		let evaluator: Evaluator<'_, H, Check, Goal<H>> = Evaluator {
+		let evaluator = Evaluator {
 			model: &self.model,
 			audit: self.audit,
 			mode: Check,
 			settles: true,
-			goals: &[],
+			// None: `threads` refuses them, and `cover` is not offered after it.
+			goals: &self.goals.0,
 		};
-		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.threads, self.spread);
-		match search(&evaluator, self.limit, self.histories, &mut Hook::default(), ahead) {
+		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
+		match search(&evaluator, self.depth.0, self.histories, &mut Hook::default(), ahead) {
 			Outcome::Complete(stats, _) => Ok(Report {
 				stats,
 				witnesses: Vec::new(),
@@ -190,8 +180,7 @@ where
 fn spread<H, G>(
 	evaluator: &Evaluator<'_, H, Check, G>,
 	level: &Level<'_, H::Event>,
-	threads: NonZeroUsize,
-	spread: usize,
+	Parallel { threads, spread }: Parallel,
 ) -> Vec<Extended<H::Event, Breach>>
 where
 	H: History + Sync,

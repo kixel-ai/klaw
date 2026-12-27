@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::{ALPHABET, Broken, Log, Probe, Recorded, SEEDS, Tiny, bare, broken, check, draw, judge, kind, unwrap_log};
@@ -1523,29 +1524,117 @@ fn find_stops_at_its_witness() {
 	assert_eq!(replays(3, true, |seen| seen != [2]), (None, 1 + 3 + 6 + 18 + 1));
 }
 
-/// Each predicate is asked once of each history it applies to, and may borrow a local that is
-/// not `Sync`.
+/// Each predicate is asked once of each history it applies to, and may borrow a local, though the
+/// model is not `Sync`.
 #[test]
 fn goals_are_asked_once() {
-	let calls = std::cell::RefCell::new(Vec::new());
+	let calls = Mutex::new(Vec::new());
 	let model = Counted { replays: Rc::default() };
 	let report = history(model)
 		.up_to(2)
 		.cover("deep", |_, seen| {
-			calls.borrow_mut().push(("deep", seen.clone()));
+			calls.lock().unwrap().push(("deep", seen.clone()));
 			seen == &[1, 2]
 		})
 		.cover_quiet("end", |_, seen| {
-			calls.borrow_mut().push(("end", seen.clone()));
+			calls.lock().unwrap().push(("end", seen.clone()));
 			true
 		});
 	// The default quiet rule breaks at `[2]`, after both goals were asked.
 	assert_eq!(report.check().unwrap_err().rule(), Some("Deadlock"));
-	let calls = calls.into_inner();
+	let calls = calls.into_inner().unwrap();
 	assert_eq!(calls.iter().filter(|(name, _)| *name == "end").count(), 1);
 	assert!(calls.contains(&("end", vec![2])));
 	let deep: BTreeSet<_> = calls.iter().filter(|(name, _)| *name == "deep").collect();
 	assert_eq!(deep.len() + 1, calls.len(), "{calls:?}");
+}
+
+/// Offers `0, 1, 2` after every history, refusing any that repeats an event running, and counts
+/// replays.
+struct Turns<'a> {
+	replays: &'a AtomicUsize,
+	/// The longest history accepted.
+	longest: usize,
+}
+
+impl History for Turns<'_> {
+	type Event = u8;
+	type Observation = Vec<u8>;
+
+	fn events(&self, _: &[u8], _: &Vec<u8>, out: &mut Vec<u8>) {
+		out.extend(0..3);
+	}
+
+	fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<Vec<u8>, Disabled> {
+		self.replays.fetch_add(1, Ordering::Relaxed);
+		if history.len() > self.longest || history.windows(2).any(|pair| pair[0] == pair[1]) {
+			return Err(Disabled);
+		}
+		Ok(history.to_vec())
+	}
+
+	fn invariant(&self, seen: &Vec<u8>) -> Result<(), &'static str> {
+		if *seen == [2, 0, 1, 0, 1] { Err("Taken") } else { Ok(()) }
+	}
+
+	fn quiet(&self, _: &Vec<u8>) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+/// Threads, the audit, the bound on histories, and the depth end a check as one thread does in
+/// whatever order they are set. None is dropped: an audit replays twice, and the bounds bind.
+#[test]
+fn threads_and_bounds_come_in_any_order() {
+	let four = NonZeroUsize::new(4).unwrap();
+	let mut ended = BTreeSet::new();
+	for (longest, depth, most) in [(4, 4, 1000), (4, 3, 1000), (4, 4, 30), (9, 5, 1000), (9, 5, 40)] {
+		macro_rules! run {
+			($($set:ident($($to:expr)?)).+) => {{
+				let replays = AtomicUsize::new(0);
+				let result = history(Turns { replays: &replays, longest }).$($set($($to)?)).+.check();
+				(result, replays.into_inner())
+			}};
+		}
+		// Each as `$depth` names it.
+		macro_rules! orders {
+			($depth:ident) => {{
+				let plain = run!($depth(depth).max_histories(most));
+				let one = run!($depth(depth).max_histories(most).audit());
+				assert_eq!(one.0, plain.0);
+				assert_eq!(one.1, 2 * plain.1, "an audit replays each history twice");
+				let label = match &one.0 {
+					Ok(_) => "pass".to_string(),
+					Err(Error::Exceeded(exceeded)) => format!("{:?}", exceeded.bound),
+					Err(error) => error.rule().unwrap().to_string(),
+				};
+				let orders = [
+					run!(threads(four).$depth(depth).max_histories(most).audit()),
+					run!(threads(four).audit().max_histories(most).$depth(depth)),
+					run!($depth(depth).threads(four).audit().max_histories(most)),
+					run!($depth(depth).audit().max_histories(most).threads(four)),
+					run!(audit().threads(four).$depth(depth).max_histories(most)),
+					run!(max_histories(most).threads(four).audit().$depth(depth)),
+					run!(audit().max_histories(most).threads(four).$depth(depth)),
+					run!(parallel().audit().$depth(depth).threads(four).max_histories(most)),
+				];
+				for (order, many) in orders.iter().enumerate() {
+					let context = format!("longest {longest} depth {depth} most {most} order {order}: {label}");
+					assert_eq!(many.0, one.0, "{context}");
+					// A failing check may replay more of its last level.
+					match one.0 {
+						Ok(_) => assert_eq!(many.1, one.1, "{context}"),
+						Err(_) => assert!(many.1 >= one.1, "{context}"),
+					}
+				}
+				ended.insert(label);
+			}};
+		}
+		orders!(max_depth);
+		orders!(up_to);
+	}
+	let expected = ["Depth(3)", "Histories(30)", "Histories(40)", "Taken", "pass"];
+	assert_eq!(ended.iter().map(String::as_str).collect::<Vec<_>>(), expected);
 }
 
 #[test]

@@ -28,6 +28,13 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- **Breaking:** every `.cover*()` goal, on `Checker` and `Histories`, must be `Sync`, as a `Property` already must, even on
+  one thread. A goal that captures a `Cell` or `RefCell` takes an atomic or a `Mutex` instead; the machine need not be
+  `Sync`. In return `Checker`'s `.cover*()` and `.parallel()` or `.threads(n)` go in any order, where goals before
+  threads panicked.
+- **Breaking:** `history::Threaded<H>` is gone. `Histories::parallel` and `threads` return `Histories<'a, H, D, Parallel>`,
+  by a new `S` parameter that defaults to `Full`, so the depth, `audit`, and `max_histories` may be set before or after
+  them.
 - Coverage goals and `Property` constructors accept both string literals and owned names such as `format!("peer-{i}")`.
   `Witness::name`, `Reached::name`, entries in `Uncovered::missing`, and `Violation::rule` are now `Cow<'static, str>`.
   Match on `violation.rule.as_ref()` or use `Error::rule()`, which borrows the name from the error. `Reached` remains

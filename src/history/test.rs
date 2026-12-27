@@ -14,14 +14,13 @@ use common::{Broken, Recorded, SEEDS, Tiny, bare, broken, check, judge, kind, un
 
 use super::*;
 use crate::tests::{SHARDS, shards};
-use crate::{Bound, SearchPhase};
+use crate::{Bound, Parallel, SearchPhase};
 
 /// `search` on `threads` threads, which share every level of two histories or more.
-fn on<H: History>(search: Histories<H>, threads: usize) -> Threaded<H> {
-	Threaded {
-		spread: 1,
-		..search.threads(NonZeroUsize::new(threads).unwrap())
-	}
+fn on<H: History>(search: Histories<H>, threads: usize) -> Histories<H, DepthPolicy, Parallel> {
+	let mut many = search.threads(NonZeroUsize::new(threads).unwrap());
+	many.searches.spread = 1;
+	many
 }
 
 /// Every small drawn model at every depth up to four: on any count of threads, `check` returns

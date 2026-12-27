@@ -4,6 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use klaw::{Disabled, Fair, Fairness, History, Machine, Property, ReplayCx, Step, checker, history};
 
@@ -1535,11 +1536,11 @@ fn nondeterminism_shows_both_answers() {
 /// is asked again.
 #[test]
 fn goals_may_not_depend_on_each_other() {
-	let seen = Cell::new(false);
+	let seen = AtomicBool::new(false);
 	let run = checker(Model(0, Fault::None))
-		.cover("after", |_| seen.get())
+		.cover("after", |_| seen.load(Ordering::Relaxed))
 		.cover("mark", |s| {
-			seen.set(seen.get() || s.0 == 1);
+			seen.fetch_or(s.0 == 1, Ordering::Relaxed);
 			s.0 == 1
 		});
 	assert_eq!(

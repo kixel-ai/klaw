@@ -79,7 +79,7 @@ type Witnesses<M> = Vec<Witness<Trace<M>>>;
 /// never searches again.
 ///
 /// ```
-/// use std::cell::Cell;
+/// use std::sync::atomic::{AtomicUsize, Ordering};
 ///
 /// use klaw::{Disabled, Machine, Step};
 ///
@@ -99,16 +99,16 @@ type Witnesses<M> = Vec<Witness<Trace<M>>>;
 ///     }
 /// }
 ///
-/// let asked = Cell::new(0);
+/// let asked = AtomicUsize::new(0);
 /// let report = klaw::checker(Toggle(false))
 ///     .cover("on", |t| {
-///         asked.set(asked.get() + 1);
+///         asked.fetch_add(1, Ordering::Relaxed);
 ///         t.0
 ///     })
 ///     .cover_step("off again", |before, (), after| before.0 && !after.0)
 ///     .check()
 ///     .unwrap();
-/// assert_eq!((report.stats.distinct, asked.get()), (2, 2));
+/// assert_eq!((report.stats.distinct, asked.load(Ordering::Relaxed)), (2, 2));
 /// assert_eq!(report.witness("off again").unwrap().events.len(), 2);
 /// ```
 #[non_exhaustive]
@@ -230,10 +230,8 @@ pub(crate) fn step<M: Machine>(pred: impl Fn(&M, &M::Event, &M) -> bool) -> impl
 	move |offer| matches!(offer, Offer::Step { before, event, after } if pred(before, event, after))
 }
 
-/// The goals of a search on one thread.
-pub(crate) type Local<'a, M> = dyn Fn(&Offer<'_, M>) -> bool + 'a;
-/// The goals of a search on several.
-pub(crate) type Shared<'a, M> = dyn Fn(&Offer<'_, M>) -> bool + Sync + 'a;
+/// A goal of a search on any number of threads.
+pub(crate) type Goal<'a, M> = dyn Fn(&Offer<'_, M>) -> bool + Sync + 'a;
 
 /// Named predicates in registration order, and the positions of those [added](Goals::add_step) as
 /// asked only of steps.
@@ -336,7 +334,7 @@ impl<P: ?Sized> Goals<P> {
 	}
 }
 
-impl<'a, M: Machine + 'a, C> Checker<'a, M, Full, C> {
+impl<'a, M: Machine + 'a, S, C> Checker<'a, M, S, C> {
 	/// Require a state `pred` holds in, on a [`check`](Checker::check),
 	/// [`live`](Checker::live), or [`properties`](Checker::properties) run. A broken rule or exceeded bound takes precedence over a
 	/// missing goal.
@@ -344,40 +342,9 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Full, C> {
 	/// Goals must be deterministic and answer alike for states sharing a
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key. They see only states that keep the invariant.
 	///
-	/// Goals here may borrow anything, such as a `Cell`. For a search on several threads, call
-	/// [`parallel`](Checker::parallel) or [`threads`](Checker::threads) first, after which they
-	/// must be `Sync`.
-	///
-	/// # Panics
-	///
-	/// If the name is already registered.
-	pub fn cover(mut self, name: impl Into<Cow<'static, str>>, pred: impl Fn(&M) -> bool + 'a) -> Self {
-		self.goals.add(name, Box::new(state(pred)));
-		self
-	}
-
-	/// As [`cover`](Checker::cover), for a state where no event is enabled. The goal passes only
-	/// where [`quiet`](Machine::quiet) accepts such a state.
-	pub fn cover_quiet(mut self, name: impl Into<Cow<'static, str>>, pred: impl Fn(&M) -> bool + 'a) -> Self {
-		self.goals.add(name, Box::new(quiet(pred)));
-		self
-	}
-
-	/// As [`cover`](Checker::cover), for an enabled step, given the state it leaves, its event,
-	/// and the state it reaches. Its witness ends with that event. Steps into already visited
-	/// states count, so a model need not record in its state that a step was taken.
-	pub fn cover_step(
-		mut self,
-		name: impl Into<Cow<'static, str>>,
-		pred: impl Fn(&M, &M::Event, &M) -> bool + 'a,
-	) -> Self {
-		self.goals.add(name, Box::new(step(pred)));
-		self
-	}
-}
-
-impl<'a, M: Machine + 'a, C> Checker<'a, M, Parallel, C> {
-	/// As [`cover`](Checker::cover) on one thread, with a goal the threads can share.
+	/// A goal must be `Sync` on any number of threads, so [`parallel`](Checker::parallel) and
+	/// [`threads`](Checker::threads) may come before or after it. The machine need not be. A goal
+	/// that notes what it is asked takes an atomic or a `Mutex`, not a `Cell`:
 	///
 	/// ```compile_fail,E0277
 	/// # use klaw::{Disabled, Machine, Step};
@@ -391,30 +358,33 @@ impl<'a, M: Machine + 'a, C> Checker<'a, M, Parallel, C> {
 	/// #     }
 	/// # }
 	/// let asked = std::cell::Cell::new(false);
-	/// let _ = klaw::checker(Idle).parallel().cover("asked", |_| asked.replace(true));
+	/// let _ = klaw::checker(Idle).cover("asked", |_| asked.replace(true));
 	/// ```
 	///
 	/// # Panics
 	///
 	/// If the name is already registered.
 	pub fn cover(mut self, name: impl Into<Cow<'static, str>>, pred: impl Fn(&M) -> bool + Sync + 'a) -> Self {
-		self.shared.add(name, Box::new(state(pred)));
+		self.goals.add(name, Box::new(state(pred)));
 		self
 	}
 
-	/// As [`cover_quiet`](Checker::cover_quiet) on one thread, with a goal the threads can share.
+	/// As [`cover`](Checker::cover), for a state where no event is enabled. The goal passes only
+	/// where [`quiet`](Machine::quiet) accepts such a state.
 	pub fn cover_quiet(mut self, name: impl Into<Cow<'static, str>>, pred: impl Fn(&M) -> bool + Sync + 'a) -> Self {
-		self.shared.add(name, Box::new(quiet(pred)));
+		self.goals.add(name, Box::new(quiet(pred)));
 		self
 	}
 
-	/// As [`cover_step`](Checker::cover_step) on one thread, with a goal the threads can share.
+	/// As [`cover`](Checker::cover), for an enabled step, given the state it leaves, its event,
+	/// and the state it reaches. Its witness ends with that event. Steps into already visited
+	/// states count, so a model need not record in its state that a step was taken.
 	pub fn cover_step(
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&M, &M::Event, &M) -> bool + Sync + 'a,
 	) -> Self {
-		self.shared.add_step(name, Box::new(step(pred)));
+		self.goals.add_step(name, Box::new(step(pred)));
 		self
 	}
 }
@@ -664,7 +634,7 @@ where
 	/// [`fingerprint`](Checker::fingerprint). Unlike on one thread, it does
 	/// not check that the second search stops for the same reason as the first.
 	pub fn check(self) -> Result<Report<'a, M>, Error<Trace<M>>> {
-		let goals = &self.shared;
+		let goals = &self.goals;
 		self.validate(true, &goals.0, None);
 		let seen = Seen::new(goals);
 		let stats = self.safety(
@@ -681,12 +651,12 @@ where
 
 	/// As [`witnesses`](Checker::witnesses) on one thread.
 	fn witnesses(&self, depths: &[usize]) -> Vec<Trace<M>> {
-		let first = First::new(&self.shared, depths);
+		let first = First::new(&self.goals, depths);
 		let mut nodes = Vec::new();
 		let run = self.run(Find).until(first.limit());
 		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| first.observe(offer, depth, index, at);
 		let names = Names {
-			goal: &|i| &self.shared.0[i].0,
+			goal: &|i| &self.goals.0[i].0,
 			..Names::NONE
 		};
 		matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, names, |_| false, &mut nodes));

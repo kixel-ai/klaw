@@ -116,7 +116,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	);
 	assert_eq!((exact.distinct, one.stats.distinct), (192, 15));
 
-	// Choose the threads before any goal: they share its predicate, so it must be `Sync`.
 	// `.parallel()` picks as many threads as the host has.
 	let many = klaw::checker(Pool::new())
 		.canonical(Pool::sorted)

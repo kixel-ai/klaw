@@ -10,7 +10,7 @@ Non-goals: adding multi-threaded `.on_progress()` callbacks (can stay single-thr
 
 ### Friction observed in real downstream models
 
-`llms.txt:216` and `src/history/threads.rs:94-131` explicitly reject `.cover*()` and `.find*()` on `history::Threaded<H>` (with `compile_fail,E0599` tests and a runtime panic if `.cover*()` was registered before `.threads()`).
+`llms.txt:216` and `src/history/threads.rs:94-131` explicitly reject `.cover*()` and `.find*()` on `Histories<'_, H, D, Parallel>` (with `compile_fail,E0599` tests and a runtime panic if `.cover*()` was registered before `.threads()`).
 
 In practice, replay-backed `History` models (which spin up real Tokio/protocol drivers taking milliseconds per replay — the exact workload `src/history/threads.rs:47-51` notes gets 6x speedup on 8 threads) almost always combine safety checking with reachability witnesses or `.find*()` checks:
 - `moq-dev/moq` `rs/moq-net/src/session/tests/idle_model.rs:520-541`
@@ -25,7 +25,7 @@ Today these suites must either stay single-threaded (giving up 4–8x wall-clock
 ### Concrete design
 
 1. **Enable `cover*` and `find*` on `Histories<'a, H, D, Parallel>` (`src/history/threads.rs`, `src/history.rs:298-545`)**
-   - Building on [Unify Checker and Histories single-thread and parallel builders with Sync goals](/quest/m2/unify-checker-and-histories-builders.md) (which folds `history::Threaded` into `Histories<'a, H, D = DepthPolicy, S = Full>` and already stores `+ Sync` goals on `Histories`):
+   - Building on `Histories<'a, H, D = DepthPolicy, S = Full>`, which already stores `+ Sync` goals:
      - Move `cover` and `cover_quiet` from `Histories<'a, H, D, Full>` onto `impl<'a, H: History + 'a, D, S> Histories<'a, H, D, S>` and drop the registered-goals panic in `Histories::threads()` (so `.cover*()` and `.parallel()` / `.threads(n)` compose in any order, updating `tests/history.rs:1525`'s `threads_refuse_registered_goals` into an order-independence parity test).
      - Add terminal search methods on `impl<H> Histories<'_, H, DepthPolicy, Parallel>` (where `H: History + Sync, H::Event: Send + Sync`):
        - `pub fn find(self, goal: impl Fn(&H, &H::Observation) -> bool + Sync) -> Found<H::Event>`
@@ -54,8 +54,4 @@ Today these suites must either stay single-threaded (giving up 4–8x wall-clock
 
 ### Settled decisions
 
-- ✅ Build multi-threaded history `cover*` and `find*` directly on `Histories<'a, H, D = DepthPolicy, S = Full>` (with `S = Parallel` and unified `+ Sync` goals from [Unify Checker and Histories single-thread and parallel builders with Sync goals](/quest/m2/unify-checker-and-histories-builders.md)), eliminating the `Threaded<'a, H>` vs. `ThreadedGoals<'a, H>` split and allowing `.cover*()` before or after `.parallel()` / `.threads(n)` without panicking (rejected: adding a lifetime to a separate `Threaded<'a, H>` or introducing a third `ThreadedGoals<'a, H>` builder type).
-
-## Required
-
-- [Unify Checker and Histories single-thread and parallel builders with Sync goals](/quest/m2/unify-checker-and-histories-builders.md) - folds `history::Threaded<H>` into `Histories<'a, H, D, S>` with `+ Sync` goals
+- ✅ Build multi-threaded history `cover*` and `find*` directly on `Histories<'a, H, D = DepthPolicy, S = Full>` (with `S = Parallel` and `+ Sync` goals), eliminating the `Threaded<'a, H>` vs. `ThreadedGoals<'a, H>` split and allowing `.cover*()` before or after `.parallel()` / `.threads(n)` without panicking (rejected: adding a lifetime to a separate `Threaded<'a, H>` or introducing a third `ThreadedGoals<'a, H>` builder type).

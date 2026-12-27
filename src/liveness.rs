@@ -795,15 +795,15 @@ where
 		F: Scope<M> + Sync,
 		F::Class: Send,
 	{
-		self.validate(true, &self.shared.0, Some(&mut Promises::new(properties)));
-		let seen = Seen::new(&self.shared);
+		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
+		let seen = Seen::new(&self.goals);
 		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| {
 			seen.observe(offer, depth, Some(index), at);
 			false
 		};
 		let run = self.run(Check);
 		let names = Names {
-			goal: &|i| &self.shared.0[i].0,
+			goal: &|i| &self.goals.0[i].0,
 			property: &|i| &properties[i].name,
 		};
 		let (stats, nodes) = matching!(self.fingerprint, K => threads::search::<_, _, _, K>(
@@ -815,7 +815,7 @@ where
 			|| seen.steps(true)
 		))?;
 		let Reaches { depths, indices } = seen.finish(stats)?;
-		let (init, goals) = (self.init, self.shared);
+		let (init, goals) = (self.init, self.goals);
 		Ok(Report::new(stats, goals.names(), move || {
 			First::found(&goals, &depths, indices).traces(&init, &nodes)
 		}))

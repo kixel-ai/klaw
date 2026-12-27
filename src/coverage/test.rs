@@ -1,12 +1,13 @@
 //! What reading a [`Report`] costs, and what registering a goal refuses. The
 //! [oracle](crate::oracle) checks which witnesses come back.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use std::fmt::Debug;
 use std::hash::Hasher;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::tests::spread;
@@ -177,29 +178,26 @@ fn live_replays_only_the_witness() {
 	assert_eq!(calls.take(), (0, 0));
 }
 
-/// Each goal is asked once of each state or step until it holds, and may hold what no thread
-/// could share.
+/// Each goal is asked once of each state or step until it holds. A find, which never leaves its
+/// thread, may hold what no thread could share.
 #[test]
-fn one_thread_takes_goals_that_are_not_sync() {
-	let asked = Rc::new(RefCell::new(Vec::new()));
-	let steps = Cell::new(0);
+fn one_thread_asks_each_goal_until_it_holds() {
+	let asked = Mutex::new(Vec::new());
+	let steps = AtomicUsize::new(0);
 	let report = checker(ring(4))
-		.cover("three", {
-			let asked = Rc::clone(&asked);
-			move |r| {
-				asked.borrow_mut().push(r.at);
-				r.at == 3
-			}
+		.cover("three", |r| {
+			asked.lock().unwrap().push(r.at);
+			r.at == 3
 		})
 		.cover_step("last", |before, event, _| {
-			steps.set(steps.get() + 1);
+			steps.fetch_add(1, Ordering::Relaxed);
 			before.at == 3 && *event == Move::Reset
 		})
 		.check()
 		.unwrap();
-	assert_eq!(*asked.borrow(), [0, 1, 2, 3]);
+	assert_eq!(*asked.lock().unwrap(), [0, 1, 2, 3]);
 	// Two out of each state, all but three into a state already visited.
-	assert_eq!(steps.get(), 8);
+	assert_eq!(steps.load(Ordering::Relaxed), 8);
 	assert_eq!(report.witness("last").unwrap().events.len(), 4);
 
 	let last = Cell::new(None);
@@ -224,6 +222,8 @@ fn a_static_helper_takes_goals_borrowing_a_local() {
 	let report = base().cover("target", |r| r.at == target).check().unwrap();
 	assert_eq!(report.witness("target").unwrap().events.len(), 2);
 	let report = threaded().cover("target", |r| r.at == target).check().unwrap();
+	assert_eq!(report.witness("target").unwrap().events.len(), 2);
+	let report = base().cover("target", |r| r.at == target).parallel().check().unwrap();
 	assert_eq!(report.witness("target").unwrap().events.len(), 2);
 }
 
@@ -282,18 +282,165 @@ fn message<T>(run: impl FnOnce() -> T) -> String {
 	}
 }
 
-#[test]
-fn threads_refuse_goals_registered_before() {
-	let two = NonZeroUsize::new(2).unwrap();
-	for message in [
-		message(|| checker(ring(4)).cover("one", |r| r.at == 1).parallel()),
-		message(|| checker(ring(4)).cover_quiet("one", |r| r.at == 1).threads(two)),
-		message(|| checker(ring(4)).cover_step("one", |_, _, r| r.at == 1).threads(two)),
-		message(|| checker(ring(4)).parallel().cover("one", |r| r.at == 1).threads(two)),
-	] {
-		assert!(message.contains("before registering `.cover*()` goals"), "{message}");
-		assert!(message.contains("`.parallel().cover(...)`"), "{message}");
+/// Two counters, each raised to 3, which end where both are. Neither `Send` nor `Sync`, unless `P`
+/// is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Climb<P>([u8; 2], P);
+
+impl<P: Clone + Debug + Eq + Hash> Machine for Climb<P> {
+	type Event = usize;
+
+	fn step(&self, side: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		if self.0[side] == 3 {
+			return Err(Disabled);
+		}
+		cx.mutate().0[side] += 1;
+		Ok(())
 	}
+
+	fn events(&self, out: &mut Vec<usize>) {
+		out.extend([0, 1]);
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+impl<P: Clone + Debug + Eq + Hash> Fair for Climb<P> {
+	type Class = ();
+
+	fn fairness(&self, _: &usize, _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
+	}
+}
+
+/// How the goals of a [`Climb`] end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+	Reached,
+	/// A goal of each kind is not.
+	Missed,
+	/// A goal on a state panics.
+	State,
+	/// A goal on a step panics.
+	Step,
+}
+
+type Climber<'a, P, S, C> = Checker<'a, Climb<P>, S, C>;
+
+/// Half of a [`Climb`]'s goals, one of each kind, on however many threads. A step into `[1, 1]`
+/// is by either side, so the witnesses say which is first.
+fn half<'a, P: Clone + Debug + Eq + Hash + 'static, S, C>(
+	checker: Climber<'a, P, S, C>,
+	names: [&'static str; 3],
+	ends: Ends,
+) -> Climber<'a, P, S, C> {
+	checker
+		.cover(names[0], move |c| {
+			assert!(ends != Ends::State || c.0 != [2, 1], "a state");
+			c.0 == [2, 2]
+		})
+		.cover_quiet(names[1], move |_| ends != Ends::Missed)
+		.cover_step(names[2], move |before, side, after| {
+			assert!(ends != Ends::Step || after.0 != [2, 0], "a step by {side}");
+			before.0 != after.0 && after.0 == [1, 1] && ends != Ends::Missed
+		})
+}
+
+fn first<P: Clone + Debug + Eq + Hash + 'static, S, C>(
+	checker: Climber<'_, P, S, C>,
+	ends: Ends,
+) -> Climber<'_, P, S, C> {
+	half(checker, ["state", "quiet", "step"], ends)
+}
+
+fn second<P: Clone + Debug + Eq + Hash + 'static, S, C>(checker: Climber<'_, P, S, C>) -> Climber<'_, P, S, C> {
+	half(checker, ["state 2", "quiet 2", "step 2"], Ends::Reached)
+}
+
+/// All that a run reports, with every witness, or the message it panics with. The widest queue
+/// counts differently on several threads.
+fn outcome<P: Clone + Debug + Eq + Hash>(
+	run: impl FnOnce() -> Result<Report<'static, Climb<P>>, Error<Trace<Climb<P>>>>,
+) -> String {
+	let ended = std::panic::catch_unwind(AssertUnwindSafe(|| match run() {
+		Ok(report) => {
+			let stats = Stats {
+				queue: 0,
+				..report.stats
+			};
+			format!("{stats:?} {:?}", report.witnesses())
+		}
+		Err(Error::Uncovered(mut uncovered)) => {
+			uncovered.stats.queue = 0;
+			let Uncovered {
+				stats,
+				missing,
+				reached,
+			} = *uncovered;
+			format!("{stats:?} {missing:?} {reached:?}")
+		}
+		Err(error) => panic!("no rule or bound is broken: {error:?}"),
+	}));
+	ended.unwrap_or_else(|payload| *payload.downcast::<String>().expect("a string payload"))
+}
+
+/// Goals registered before the threads are set, after, or on both sides end a run alike, and as
+/// one thread does, with every level spread over all of them.
+#[test]
+fn goals_and_threads_come_in_any_order() {
+	let start = || checker(Climb([0; 2], ()));
+	let always = || Property::eventually("ends", |c: &Climb<()>| c.0 == [3, 3]);
+	// A key that merges nothing keeps every goal.
+	let key = |c: &Climb<()>| c.0;
+	for ends in [Ends::Reached, Ends::Missed, Ends::State, Ends::Step] {
+		let one = outcome(|| second(first(start(), ends)).check());
+		let expected = match ends {
+			Ends::Reached => "name: \"step 2\", path: ",
+			Ends::Missed => "[\"quiet\", \"step\"] [Reached { name: \"state\", depth: 4 }",
+			Ends::State => "a state",
+			Ends::Step => "a step",
+		};
+		assert!(one.contains(expected), "{ends:?}: {one}");
+
+		let two = NonZeroUsize::new(2).unwrap();
+		let checks = [
+			outcome(|| second(first(spread(start(), 3), ends)).check()),
+			outcome(|| second(spread(first(start(), ends), 3)).check()),
+			outcome(|| spread(second(first(start(), ends)), 3).check()),
+			outcome(|| second(first(start(), ends)).parallel().check()),
+			outcome(|| second(first(start(), ends).threads(two)).threads(two).check()),
+			outcome(|| spread(second(first(start(), ends)).canonical(key), 3).check()),
+			outcome(|| spread(second(first(start(), ends)), 3).quotient(key).check()),
+		];
+		for (order, many) in checks.iter().enumerate() {
+			assert_eq!(*many, one, "{ends:?} in order {order}");
+		}
+
+		let one = outcome(|| second(first(start(), ends)).live(&[always()]));
+		let lives = [
+			outcome(|| second(first(spread(start(), 3), ends)).live(&[always()])),
+			outcome(|| second(spread(first(start(), ends), 3)).live(&[always()])),
+			outcome(|| spread(second(first(start(), ends)), 3).live(&[always()])),
+		];
+		for (order, many) in lives.iter().enumerate() {
+			assert_eq!(*many, one, "{ends:?} live in order {order}");
+		}
+	}
+}
+
+/// A goal is `Sync` by what it captures, so it may ask about a machine that is not.
+#[test]
+fn a_machine_that_is_not_sync_takes_goals() {
+	let start = || checker(Climb([0; 2], Rc::new(7)));
+	let covered = || second(first(start(), Ends::Reached)).cover("shared", |c| *c.1 == 7);
+	let report = covered().check().unwrap();
+	assert_eq!(report.witness("shared").unwrap().events, []);
+	assert_eq!(report.witness("step").unwrap().events, [0, 1]);
+	let ends = Property::eventually("ends", |c: &Climb<Rc<u8>>| c.0 == [3, 3]);
+	let live = covered().live(&[ends]).unwrap();
+	assert_eq!(live.witnesses(), report.witnesses());
 }
 
 #[test]
@@ -323,17 +470,24 @@ fn a_name_is_registered_once() {
 			.cover_step("same", |_, _, _| true)
 	});
 	assert_eq!(twice, "duplicate coverage goal \"same\"");
+	let across = message(|| {
+		checker(ring(4))
+			.cover("same", |_| true)
+			.parallel()
+			.cover("same", |_| true)
+	});
+	assert_eq!(across, twice);
 }
 
 /// A goal that answers differently the second time is not replayed to a wrong witness.
 #[test]
 fn a_replay_that_disagrees_panics() {
-	let holds = Cell::new(true);
+	let holds = AtomicBool::new(true);
 	let report = checker(ring(4))
-		.cover("fickle", |r| r.at == 2 && holds.get())
+		.cover("fickle", |r| r.at == 2 && holds.load(Ordering::Relaxed))
 		.check()
 		.unwrap();
-	holds.set(false);
+	holds.store(false, Ordering::Relaxed);
 	let message = message(|| report.witness("fickle").is_some());
 	assert!(
 		message.contains("coverage changed for \"fickle\" during replay"),

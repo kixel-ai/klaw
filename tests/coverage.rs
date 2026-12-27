@@ -13,7 +13,7 @@ use klaw::checker;
 #[test]
 fn formatted_goals_follow_their_witnesses() {
 	let init = walk(3, &[(0, 1, W), (1, 2, W)]);
-	// The same registrations exercise both the local and shared predicate APIs.
+	// The same registrations on one thread and on several, whose checkers differ in type.
 	macro_rules! check {
 		($checker:expr, $missing:expr) => {{
 			let mut search = $checker.cover("start", |s| s.at == 0);

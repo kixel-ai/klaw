@@ -90,7 +90,7 @@ impl Fair for Link {
 
 let init = Link { in_flight: false, acked: false };
 let report = klaw::checker(init.clone())
-    .parallel() // before any `.cover*()`
+    .parallel()
     .audit()
     .cover_step("lost", |_, event, _| *event == Event::Receive { lost: true })
     .live(&[
@@ -111,11 +111,11 @@ walk.check_quiet().unwrap();
 
 These compile and then panic, fail to compile with an unhelpful error, or pass without checking what you meant.
 
-- **Builder order**: call `.parallel()` or `.threads(NonZeroUsize::new(n).unwrap())` before `.cover*()`; the reverse compiles and panics. So does `.cover*()` with `.find*()`, a history's `.cover*()` with `.threads(n)` or `.parallel()`, `.live(&[])`, and `.properties(&[])`.
+- **Builders that panic**: `.cover*()` with `.find*()`, a history's `.cover*()` before `.threads(n)` or `.parallel()`, `.on_progress(...)` before either, `.live(&[])`, and `.properties(&[])` compile and panic. After `.threads(n)` or `.parallel()`, neither a history's `.cover*()` nor any `.on_progress(...)` compiles: run those on one thread. Other builders go in any order. `.threads` takes `NonZeroUsize::new(n).unwrap()`.
 - **Derives**: give a `Machine` state `Debug` beside `Clone, PartialEq, Eq, Hash`. `Trace<M>` prints states, so without it `Error<Trace<M>>` has no `Debug`, `Display`, or `std::error::Error`, and `.unwrap()` and `?` into `Box<dyn Error>` fail to compile. `Machine::Event` needs `Clone, Debug`, and `PartialEq` for `klaw::walk`; `History::Event` needs `Clone, Debug, PartialEq, Eq`.
 - **Refusing after acting panics**, even without `.audit()`: return `Err(Disabled)` before any `cx.mutate()`, `cx.replace(...)`, `cx.emit(...)`, `cx.require(false, ...)`, or `cx.rule(Err(...))`. A `History::replay` that breaks a rule on its `ReplayCx` and then refuses panics too.
 - **`Ok(())` without a change is enabled**: the state is not quiet, and `transition` and `.cover_step(...)` see the step. But `.live()` and `.properties()` drop every step back into an equal state as a stutter, as TLA+ does: fairness, step deadlines, and `steps_settle` never see it. Under `.quotient(key)`, a step into a different state with the same key is no stutter: all of them see it.
-- **`Property` closures must be `Sync`**, even on one thread, so they cannot capture a `Cell`, `RefCell`, or `Rc`. Annotate their argument (`|s: &State|`).
+- **`Property` and `.cover*()` closures must be `Sync`**, even on one thread, so they cannot capture a `Cell`, `RefCell`, or `Rc`, though the state may hold one. Annotate a `Property` closure's argument (`|s: &State|`).
 - **`Property` scopes**: `eventually`, `settles`, `leads_to`, and `steps_settle` run only under `.live()`. The rest (`recoverable`, `can_reach`, `once`, `historically`, `since`, and every `_within`) take the scope of the call they are written in, and one bound to `let p: Property<'_, State, klaw::Graph>` goes to `.live()` as `p.into()`.
 - **Two `Report`s**: `checker` returns `klaw::Report<'a, M>`, which is neither `Send` nor `Clone`, may borrow what its goals do, and replays on the first `witness(name) -> Option<&Trace<M>>`. `history` returns `klaw::history::Report<E>`, which is `Clone + Eq` and already holds each `witness(name) -> Option<&[E]>`.
 - **Which failure you see**: a broken rule comes before `Exceeded`, then a broken property, then `Uncovered`, so a missing goal says that everything else passed. For one step, `cx.require` comes before `transition`, and that before the next state's `invariant`. `.find*()` checks no rules, and `.cover*()` sees only states and steps that pass them.
@@ -133,7 +133,7 @@ These compile and then panic, fail to compile with an unhelpful error, or pass w
 - States are matched exactly, by `Eq`. Where a large model runs out of memory, `.fingerprint()` keeps 128-bit hashes instead: it needs `Hash` to cover every field `Eq` compares, and assumes no collisions (`~n² / 2¹²⁹`).
 - `.canonical(|s| key)` collapses interchangeable parts (workers, peers, streams): every state sharing `key` must agree on invariants, `quiet`, goals, and renamed events, taking as many steps into each key and refusing as many (`.audit()` checks concrete states; `max_states` counts keys, so a key covering infinitely many needs `max_depth` or `.audit_limit(n)`). Not offered under `.live()`, since symmetry may rename fairness classes, nor under `.properties()`.
 - `.quotient(|s| key)` drops what no behavior reads (time past the last deadline, finished tasks) without a manual `Eq`/`Hash`, which would hide it from `.audit()`. It works under `.live()` and `.properties()` too: states sharing `key` must agree on rules, goals, properties, and each non-stuttering step's target key, fairness classes, and `cover_step` and `steps_settle` answers.
-- `.parallel()` or `.threads(n)`, called before `.cover()`, runs `check`, `find`, `live`, and `properties` on several threads with one thread's verdict and trace, for a `Send + Sync` machine and `Sync` goals and key closures. `.quotient(...)` works with all of them, and `.canonical(...)` with `check` and `find`. `live` and `properties` then take two to three times the memory one thread does. On WASM, which has no threads, use `.parallel()`: it runs on one, and `.threads(n)` panics for more.
+- `.parallel()` or `.threads(n)` runs `check`, `find`, `live`, and `properties` on several threads with one thread's verdict and trace, for a `Send + Sync` machine and `Sync` `find` goals and key closures. `.quotient(...)` works with all of them, and `.canonical(...)` with `check` and `find`. `live` and `properties` then take two to three times the memory one thread does. On WASM, which has no threads, use `.parallel()`: it runs on one, and `.threads(n)` panics for more.
 
 ## Bounded histories (`history`)
 
