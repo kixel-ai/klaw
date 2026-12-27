@@ -10,11 +10,13 @@ Decided 2026-12-25 (maintainer, `/quest-run`): agent deployed the updated site (
 
 Settled 2026-12-26 (triage, `/quest-import`): folded [#144](https://github.com/kixel-ai/klaw/issues/144)'s cross-browser playground trial and sharing into this quest instead of opening a duplicate try-and-share quest, while splitting the `just deploy-site` rollout into a separate `m0` quest so live 404 fixes for `/llms.txt`, `/SKILL.md`, and `/llms-full.txt` do not wait on manual evaluation.
 
-The agent-doc fix shipped in [#154](https://github.com/kixel-ai/klaw/pull/154). Deploy the simplified playground from [#171](https://github.com/kixel-ai/klaw/pull/171) as part of this trial.
+The agent-doc fix shipped in [#154](https://github.com/kixel-ai/klaw/pull/154).
+
+Decided 2026-12-26 (maintainer, `/quest-run`): agent deployed the simplified 3-model playground from [#171](https://github.com/kixel-ai/klaw/pull/171) (`just deploy-site`, version `407e16ee`, `klaw_playground.wasm` 272,517 bytes) and verified live in Chrome with zero console errors; cross-browser Firefox/Safari trial and sharing stay with the maintainer.
 
 ## Waiting
 
-- Maintainer (action): Once the simplified playground is merged, run `just deploy-site` from `main` (or ask an agent to run it), then try [klaw.kixel.me](https://klaw.kixel.me/) in Chrome, Firefox, and Safari (Buggy vs. Fixed toggle, live trace/witnesses, and JS-disabled static fallback), try the [agent prompt](https://klaw.kixel.me/) on a Rust project, and share the site once the results are useful.
+- Maintainer (action): The simplified 3-model playground is live on [klaw.kixel.me](https://klaw.kixel.me/). Try it in Chrome, Firefox, and Safari (Buggy vs. Fixed toggle, live trace/witnesses, and JS-disabled static fallback), try the [agent prompt](https://klaw.kixel.me/) on a Rust project, and share the site once the results are useful.
 
 ## Closes
 
