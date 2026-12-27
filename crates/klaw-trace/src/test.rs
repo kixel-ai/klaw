@@ -1475,7 +1475,29 @@ fn formats() {
 }
 
 #[test]
-fn format_diff_shows_tasks_and_flow_in_every_format() {
+fn step_markdown_keeps_backticks_inside_the_state() {
+	let json = r#"{
+		"format":"klaw.trace.v1","outcome":"passed","path":{"kind":"witness","stem":0},
+		"steps":[{"index":0,"segment":"stem","event":null,"diff":[],"outputs":[],
+			"state":{"debug":"```","fields":{"$raw":"```"}}}]
+	}"#;
+	let text = format_step(json, 0, Format::Markdown, None).unwrap();
+	assert!(text.ends_with("**state**\n````text\n```\n````\n"), "{text}");
+}
+
+#[test]
+fn format_step_orders_tuple_fields_by_index() {
+	let json = r#"{
+		"format":"klaw.trace.v1","outcome":"passed","path":{"kind":"witness","stem":0},
+		"steps":[{"index":0,"segment":"stem","event":null,"diff":[],"outputs":[],
+			"state":{"debug":"Pair(1, 2)","fields":{"$type":"Pair","1":2,"0":1}}}]
+	}"#;
+	let text = format_step(json, 0, Format::Compact, None).unwrap();
+	assert!(text.ends_with("state:\nPair(1, 2)\n"), "{text}");
+}
+
+#[test]
+fn diff_and_step_show_tasks_and_flow_in_every_format() {
 	let json = r#"{
 		"format":"klaw.trace.v1","outcome":"passed",
 		"actors":["sender","receiver","self","<actor>"],
@@ -1530,6 +1552,14 @@ fn format_diff_shows_tasks_and_flow_in_every_format() {
 	assert!(markdown.contains("\\<actor\\>"), "{markdown}");
 	let ansi = format_diff(json, Format::Ansi).unwrap();
 	assert!(ansi.contains("\\u{1b}[31m--"), "{ansi}");
+
+	let step = format_step(json, 1, Format::Compact, None).unwrap();
+	assert!(step.contains("2: foreground parked (orphaned)"), "{step}");
+	assert!(step.contains("self ↻ loop"), "{step}");
+	assert!(step.contains("self ↻ lost loop (dropped)"), "{step}");
+	assert!(step.contains("<actor> ✕ sender: \\u{1b}[31m-- (dropped)"), "{step}");
+	let ansi = format_step(json, 1, Format::Ansi, None).unwrap();
+	assert!(ansi.contains("\x1b[31m2: foreground parked (orphaned)"), "{ansi}");
 }
 
 #[test]

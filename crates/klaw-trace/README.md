@@ -54,6 +54,7 @@ assert!(page.starts_with("<!doctype html>"));
 - `Exporter::with_graph(&init, max_states)` includes the graph of states reachable from `init`, unless there are more than `max_states`. For a search with `.quotient(key)` or `.canonical(key)`, `Exporter::with_graph_by(&init, max_states, key)` draws its reduced graph, one node for each key, so a lasso that returns only to its key still closes.
 - `Observed` replays a history search's result against its model, for the states its events alone do not have.
 - `validate` checks a document from anywhere, `format_diff` prints one, `Summary` says its verdict and events in brief, and `render_html` turns one into a page that works offline.
+- `format_diff_witness` can limit the diff to a named witness. On the main path or a named witness, `last_step` returns the final index, `format_step` prints a step and its full state, and `step_json` returns the step object as JSON.
 
 In a test, `save_if_env` takes the name of an environment variable, and writes the trace to the file it names only where it is set:
 

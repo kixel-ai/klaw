@@ -87,6 +87,26 @@ pub fn format_diff(json: &str, format: Format) -> Result<String, Invalid> {
 	text::format_diff(json, format)
 }
 
+/// Print a trace diff, optionally selecting one named witness.
+pub fn format_diff_witness(json: &str, format: Format, witness: Option<&str>) -> Result<String, Invalid> {
+	text::format_diff_witness(json, format, witness)
+}
+
+/// Print one step from the main path or a named witness.
+pub fn format_step(json: &str, index: usize, format: Format, witness: Option<&str>) -> Result<String, Invalid> {
+	text::format_step(json, index, format, witness)
+}
+
+/// Return one step from the main path or a named witness as JSON.
+pub fn step_json(json: &str, index: usize, witness: Option<&str>) -> Result<String, Invalid> {
+	text::step_json(json, index, witness)
+}
+
+/// Return the last step index from the main path or a named witness.
+pub fn last_step(json: &str, witness: Option<&str>) -> Result<usize, Invalid> {
+	text::last_step(json, witness)
+}
+
 /// Render a `klaw.trace.v1` document as one HTML page holding the viewer, which loads nothing.
 pub fn render_html(json: &str) -> Result<String, Invalid> {
 	html::render_html(json)

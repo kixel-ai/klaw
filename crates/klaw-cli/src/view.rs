@@ -9,13 +9,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::{Failure, failed};
 
 /// Write `page`, the page of the trace at `trace`, returning where.
-pub fn write(trace: &Path, out: Option<PathBuf>, open: bool, page: &str) -> Result<PathBuf, Failure> {
+pub fn write(trace: Option<&Path>, out: Option<PathBuf>, open: bool, page: &str) -> Result<PathBuf, Failure> {
 	if out.is_none() && open {
-		return temporary(trace, page);
+		return temporary(trace.unwrap_or_else(|| Path::new("trace")), page);
 	}
-	let out = out.unwrap_or_else(|| trace.with_extension("html"));
+	let out = out.unwrap_or_else(|| {
+		trace
+			.expect("view from stdin requires --out or --open")
+			.with_extension("html")
+	});
 	// The page must not replace its trace, by whatever name.
-	if let (Ok(from), Ok(to)) = (fs::canonicalize(trace), fs::canonicalize(&out))
+	if let Some(trace) = trace
+		&& let (Ok(from), Ok(to)) = (fs::canonicalize(trace), fs::canonicalize(&out))
 		&& from == to
 	{
 		return Err(failed(&out, "is the trace itself: name another file with --out"));

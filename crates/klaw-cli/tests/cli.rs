@@ -2,8 +2,10 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::process::Stdio;
 
 use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 use klaw_trace::{Exporter, Format};
@@ -96,6 +98,10 @@ fn witnesses() -> String {
 	klaw_trace::to_json(&klaw::checker(link(2)).cover("acked", |link| link.acked).check())
 }
 
+fn mapped() -> String {
+	r#"{"format":"klaw.trace.v1","outcome":"violation","rule":"Bad","violation_kind":"invariant","actors":["a","b"],"path":{"kind":"trace","stem":1},"steps":[{"index":0,"segment":"stem","event":null,"state":{"debug":"Net { peers: {1: Peer { ready: false }}, seen: {x} }","fields":{"$type":"Net","peers":{"$entries":{"1":{"$type":"Peer","ready":false}}},"seen":{"$entries":{"x":null}}}},"diff":[],"outputs":[],"tasks":[{"id":100,"role":"background","state":"ready","orphaned":false}]},{"index":1,"segment":"stem","event":"Go","state":{"debug":"Net { peers: {1: Peer { ready: true }}, seen: {x} }","fields":{"$type":"Net","peers":{"$entries":{"1":{"$type":"Peer","ready":true}}},"seen":{"$entries":{"x":null}}}},"diff":[{"path":"peers[\"1\"].ready","op":"changed","before":false,"after":true}],"outputs":["done"],"tasks":[{"id":100,"role":"background","state":"done","orphaned":false}],"flow":[{"from":"a","to":"b","label":"ping","dropped":false}]}]}"#.to_owned()
+}
+
 fn exceeded() -> String {
 	klaw_trace::to_json(&klaw::checker(link(2)).max_states(2).check())
 }
@@ -138,6 +144,22 @@ fn command(args: &[&dyn AsRef<OsStr>]) -> Command {
 
 fn run(mut command: Command) -> Ran {
 	let output = command.output().unwrap();
+	Ran {
+		code: output.status.code(),
+		out: String::from_utf8(output.stdout).unwrap(),
+		err: String::from_utf8(output.stderr).unwrap(),
+	}
+}
+
+fn run_stdin(args: &[&dyn AsRef<OsStr>], json: &str) -> Ran {
+	let mut command = command(args);
+	command
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
+	let mut child = command.spawn().unwrap();
+	child.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
+	let output = child.wait_with_output().unwrap();
 	Ran {
 		code: output.status.code(),
 		out: String::from_utf8(output.stdout).unwrap(),
@@ -348,6 +370,29 @@ fn view_opens() {
 	assert_eq!(fs::read_to_string(path).unwrap(), page);
 	assert!(!directory.join("broken.html").exists());
 
+	let mut stdin_view = command(&[&"trace", &"view", &"-", &"--open"]);
+	stdin_view
+		.current_dir(&directory)
+		.env("PATH", &bin)
+		.env("TMPDIR", &temporary)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
+	let mut child = stdin_view.spawn().unwrap();
+	child.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
+	let output = child.wait_with_output().unwrap();
+	assert_eq!(
+		output.status.code(),
+		Some(0),
+		"{}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	let output = String::from_utf8(output.stdout).unwrap();
+	let (path, opened) = output.split_once('\n').unwrap();
+	assert_eq!(opened, format!("opened {path}"));
+	assert!(Path::new(path).starts_with(&temporary), "{path}");
+	assert_eq!(fs::read_to_string(path).unwrap(), page);
+
 	// A name that starts like a flag reaches the opener as a path.
 	let ran = run(&[&"trace", &"view", &file, &"--open", &"--out", &"-report.html"]);
 	assert_eq!(ran.code, Some(0), "{}", ran.err);
@@ -403,6 +448,10 @@ fn every_command_refuses_a_malformed_trace() {
 				format!("error: {}: {expected}\n", file.display())
 			);
 		}
+		assert_eq!(
+			fails(1, &[&"trace", &"step", &file, &"0"]),
+			format!("error: {}: {expected}\n", file.display())
+		);
 		assert!(!directory.join("malformed.html").exists());
 	}
 	// Text from the trace holds no terminal codes.
@@ -423,12 +472,14 @@ fn help() {
 		for command in ["diff", "summary", "view", "validate"] {
 			assert!(text.contains(&format!("klaw trace {command} <file.json>")), "{text}");
 		}
+		assert!(text.contains("klaw trace step <file.json> <index|last>"), "{text}");
 	}
 	for (command, flags) in [
 		("diff", &["--format"][..]),
 		("summary", &["--json"]),
 		("view", &["--out", "--open"]),
 		("validate", &[]),
+		("step", &["--witness", "--format", "--json"]),
 	] {
 		let text = ok(&[&"trace", &command, &"--help"]);
 		assert!(
@@ -484,7 +535,7 @@ fn wrong_arguments() {
 	for (args, reason) in [
 		(&[][..], "expected a command"),
 		(&["check"], "unknown command `check`"),
-		(&["trace"], "expected diff, summary, view, or validate"),
+		(&["trace"], "expected diff, summary, view, validate, or step"),
 		(&["trace", "show", file], "unknown command `trace show`"),
 		(&["trace", "diff"], "expected a trace file"),
 		(&["trace", "diff", file, file], "unexpected argument"),
@@ -500,6 +551,10 @@ fn wrong_arguments() {
 		),
 		(&["trace", "summary", file, "--json", "--json"], "--json is given twice"),
 		(&["trace", "summary", file, "--open"], "unknown flag `--open`"),
+		(
+			&["trace", "view", "-"],
+			"cannot infer an output file for standard input: pass --out or --open",
+		),
 		(&["trace", "view", file, "--out"], "--out needs a value"),
 		(&["trace", "view", file, "--out", "--open"], "--out needs a value"),
 		(&["trace", "view", file, "--out", "--help"], "--out needs a value"),
@@ -516,4 +571,118 @@ fn wrong_arguments() {
 		assert!(error.contains(reason), "{error}");
 	}
 	assert!(!directory.join("trace.html").exists());
+}
+
+#[test]
+fn stdin_and_equals_flags() {
+	let directory = directory("stdin");
+	let json = broken();
+	let ran = run_stdin(&[&"trace", &"diff", &"-", &"--format=markdown"], &json);
+	assert_eq!((ran.code, ran.err.as_str()), (Some(0), ""));
+	assert!(ran.out.contains("broken after"), "{}", ran.out);
+	let ran = run_stdin(&[&"trace", &"summary", &"-"], &json);
+	assert_eq!((ran.code, ran.err.as_str()), (Some(0), ""));
+	assert!(ran.out.contains("verdict: FewLosses"), "{}", ran.out);
+	let ran = run_stdin(&[&"trace", &"validate", &"-"], &json);
+	assert_eq!((ran.code, ran.err.as_str()), (Some(0), ""));
+	assert!(ran.out.starts_with("<stdin>: valid"), "{}", ran.out);
+	let ran = run_stdin(&[&"trace", &"step", &"-", &"last", &"--json"], &json);
+	assert_eq!((ran.code, ran.err.as_str()), (Some(0), ""));
+	assert!(ran.out.contains(r#""index":2"#), "{}", ran.out);
+
+	let mut view_command = command(&[&"trace", &"view", &"-", &"--out=report.html"]);
+	view_command
+		.current_dir(&directory)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
+	let mut child = view_command.spawn().unwrap();
+	child.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
+	let output = child.wait_with_output().unwrap();
+	assert_eq!(
+		output.status.code(),
+		Some(0),
+		"{}",
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert_eq!(String::from_utf8(output.stdout).unwrap(), "report.html\n");
+	assert!(directory.join("report.html").exists());
+
+	let trace = save(&directory, "trace.json", &json);
+	let ran = run(command(&[&"trace", &"diff", &"--format=markdown", &trace]));
+	assert_eq!((ran.code, ran.err.as_str()), (Some(0), ""));
+	assert!(ran.out.contains("FewLosses broken"), "{}", ran.out);
+	let trace = save(&directory, "trace2.json", &json);
+	let ran = run(command(&[&"trace", &"view", &trace, &"--out="]));
+	assert_eq!(ran.code, Some(2));
+	assert!(ran.err.contains("--out needs a non-empty path"), "{}", ran.err);
+}
+
+#[test]
+fn version_help_witness_and_step() {
+	let directory = directory("step");
+	let json = klaw_trace::to_json(
+		&klaw::checker(link(2))
+			.cover("acked", |link| link.acked)
+			.cover("lost", |link| link.lost > 0)
+			.check(),
+	);
+	let file = save(&directory, "witnesses.json", &json);
+	let version = format!("klaw {}\n", env!("CARGO_PKG_VERSION"));
+	assert_eq!(ok(&[&"--version"]), version);
+	assert_eq!(ok(&[&"-V"]), version);
+	assert!(ok(&[&"help", &"trace", &"diff"]).contains("--witness"));
+	assert!(ok(&[&"trace", &"help", &"step"]).contains("<index|last>"));
+	let error = fails(2, &[&"help", &"bogus"]);
+	assert!(error.contains("unknown help target `bogus`"), "{error}");
+	assert!(ok(&[&"help", &"--help"]).contains("Usage:"));
+	assert!(ok(&[&"trace", &"help", &"--help"]).contains("Usage:"));
+
+	let selected = ok(&[&"trace", &"diff", &file, &"--witness", &"acked", &"--format=compact"]);
+	assert!(selected.contains("Witness: acked"), "{selected}");
+	assert!(!selected.contains("Witness: lost"), "{selected}");
+	let error = fails(1, &[&"trace", &"diff", &file, &"--witness", &"missing"]);
+	assert!(error.contains("available witnesses: acked, lost"), "{error}");
+
+	let text = ok(&[&"trace", &"step", &file, &"0", &"--witness=acked", &"--format=compact"]);
+	assert!(text.contains("index 0") && text.contains("state:"), "{text}");
+	let json_step = ok(&[&"trace", &"step", &file, &"last", &"--witness", &"acked", &"--json"]);
+	assert!(json_step.contains(r#""event":"Deliver""#), "{json_step}");
+	assert_eq!(
+		ok(&[
+			&"trace",
+			&"step",
+			&file,
+			&"last",
+			&"--witness=acked",
+			&"--format=markdown",
+			&"--json"
+		]),
+		json_step
+	);
+	let error = fails(1, &[&"trace", &"step", &file, &"99", &"--witness", &"acked"]);
+	assert!(error.contains("valid range 0..=2"), "{error}");
+}
+
+#[test]
+fn step_renders_the_whole_tree_and_lanes() {
+	let directory = directory("mapped-step");
+	let file = save(&directory, "mapped.json", &mapped());
+	let text = ok(&[&"trace", &"step", &file, &"1", &"--format=compact"]);
+	assert!(text.contains("index 1  segment stem  event Go"), "{text}");
+	assert!(text.contains("peers[\"1\"].ready: false → true"), "{text}");
+	assert!(text.contains("100: background done"), "{text}");
+	assert!(text.contains("a → b: ping"), "{text}");
+	assert!(
+		text.contains("Net {\n  peers: {\n    1: Peer {\n      ready: true"),
+		"{text}"
+	);
+	assert!(!text.contains("$type") && !text.contains("$entries"), "{text}");
+	let markdown = ok(&[&"trace", &"step", &file, &"1", &"--format=markdown"]);
+	assert!(markdown.contains("**index 1  segment stem  event** `Go`"), "{markdown}");
+	for section in ["diff", "outputs", "tasks", "flow", "state"] {
+		assert!(markdown.contains(&format!("\n\n**{section}**\n")), "{markdown}");
+	}
+	assert!(markdown.contains("```text\nNet {"), "{markdown}");
+	assert!(markdown.ends_with("}\n```\n"), "{markdown}");
 }
