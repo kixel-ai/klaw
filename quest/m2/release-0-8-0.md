@@ -29,10 +29,6 @@ Follow the `Releases` checklist in `CONTRIBUTING.md`:
 4. **Post-release discipline**
    - Do not scope new `m2` feature quests until real-world feedback from `moq-dev/moq` adoption, `eval/cold-start` agent runs, or external Rust codebases identifies concrete friction.
 
-## Required
-
-- [/quest/m1/prune-benches-and-decouple-site-ci.md](/quest/m1/prune-benches-and-decouple-site-ci.md) - clean up obsolete benches and site CI gate before 0.8.0
-
 ## Related
 
 - [/quest/m1/try-site.md](/quest/m1/try-site.md) - cross-browser trial and sharing of `klaw.kixel.me`

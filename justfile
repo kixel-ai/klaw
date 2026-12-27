@@ -17,9 +17,9 @@ check *args:
 test *args:
     quest test --all --only test --only doctest {{ args }}
 
-# Run the state-matching benchmark harness; see bench/state-matching/README.md.
+# Run the comparison benchmarks documented in bench/compare/README.md. TLC is used when it is installed.
 bench *args:
-    python3 bench/state-matching/run.py {{ args }}
+    if command -v tlc >/dev/null; then python3 bench/compare/run.py {{ args }}; else python3 bench/compare/run.py --skip-tlc {{ args }}; fi
 
 # Compare klaw's verdicts against TLC's on small random graphs, with `TLC_JAR` or `tlc` if installed, else from nixpkgs.
 tlc-oracle:
@@ -39,8 +39,12 @@ eval-check:
 site:
     python3 site/build.py
 
+# Test, lint, and build the site. A cached pass would leave deploy-site without fresh assets.
+site-check:
+    quest test --all --only site --no-cache
+
 # Publish the static site to its Cloudflare custom domain.
-deploy-site: site
+deploy-site: site-check
     nix shell --inputs-from . nixpkgs#wrangler -c wrangler deploy
 
 # Redirect the old domain only after the new site is live.

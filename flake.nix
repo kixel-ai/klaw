@@ -30,7 +30,7 @@
         { pkgs, ... }:
         {
           shell.packages = with pkgs; [
-            # bench/state-matching/run.py is Python.
+            # bench/compare/run.py is Python.
             python3
             ruff
             # `wasm-opt`, for site/build.py.

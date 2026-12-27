@@ -32,8 +32,7 @@ impl<'a, H: History, D, S> Histories<'a, H, D, S> {
 	/// This pays off where a replay takes milliseconds: a MoQ check replaying for 6 ms at a time
 	/// ran six times as fast on eight threads for the same CPU. Replays of a few microseconds
 	/// can lose, as threads contend for the allocator: some took twice the CPU to finish no
-	/// sooner on two threads. See
-	/// [the measurements](https://github.com/kixel-ai/klaw/blob/main/bench/history-baseline/README.md#on-several-threads).
+	/// sooner on two threads.
 	///
 	/// Each level's histories are extended on up to `n` threads, one for every few histories,
 	/// before the next level's. So the search needs a `Sync` model and `Send + Sync` events, while

@@ -64,7 +64,6 @@ def prepare_rust(work):
 	shutil.rmtree(runner / "src", ignore_errors=True)
 	shutil.copytree(MODELS, runner / "src", ignore=shutil.ignore_patterns("*.tla", "*.cfg"))
 	shutil.copyfile(HERE / "main.rs", runner / "src" / "main.rs")
-	shutil.copyfile(ROOT / "bench" / "state-matching" / "abp.rs", runner / "src" / "abp.rs")
 	(runner / "Cargo.toml").write_text(
 		'[package]\nname = "klaw-compare"\nversion = "0.0.0"\n'
 		'edition = "2024"\npublish = false\n\n[dependencies]\n'
@@ -150,24 +149,57 @@ def measure_tlc(tla_dir, case, tool):
 	return states, seconds, int(own[0]) / 1000, peak_bytes
 
 
+def scaling(binary, runs, writer):
+	case = "credit-four"
+	writer.writerow((
+		"case", "checker", "matching", "run", "verdict", "states", "steps", "inline_bytes",
+		"seconds", "states_per_second", "peak_rss_bytes", "peak_bytes_per_state",
+	))
+	for run in range(1, runs + 1):
+		# Alternate which matching strategy runs first at each thread count.
+		order = ("128", "exact") if run % 2 else ("exact", "128")
+		for threads in (1, 2, 4, 8):
+			for matching in order:
+				result = command(
+					binary, "--scaling", matching, str(threads), cwd=binary.parent, stdout=subprocess.PIPE, text=True,
+				)
+				verdict, states, steps, size, seconds, peak = result.stdout.strip().split(",")
+				states, steps, size, peak = map(int, (states, steps, size, peak))
+				seconds = float(seconds)
+				if (verdict, states, steps) != ("pass", CASES[case], 35_233_128) or min(size, seconds, peak) <= 0:
+					raise ValueError(f"invalid scaling measurement for {matching}/{threads}: {result.stdout}")
+				writer.writerow((
+					case, f"threads-{threads}", matching, run, verdict, states, steps, size,
+					seconds, states / seconds, peak, peak / states,
+				))
+				sys.stdout.flush()
+
+
 def main():
 	parser = argparse.ArgumentParser(description=__doc__)
 	parser.add_argument("--runs", type=int, default=3)
-	parser.add_argument("--case", choices=CASES, action="append")
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument("--case", choices=CASES, action="append")
+	mode.add_argument("--scaling", action="store_true", help="emit scaling.csv for credit-four on 1, 2, 4 and 8 threads")
 	parser.add_argument("--skip-tlc", action="store_true")
 	args = parser.parse_args()
+	if args.runs < 1:
+		parser.error("--runs must be positive")
 	if sys.platform != "linux":
 		parser.error("this comparison harness measures Linux VmHWM and wait4 ru_maxrss")
 	work = ROOT / ".tmp" / "klaw-compare"
 	runner = prepare_rust(work)
 	command("cargo", "build", "--release", "--target-dir", work / "target", cwd=runner)
 	binary = work / "target" / "release" / "klaw-compare"
+	writer = csv.writer(sys.stdout, lineterminator="\n")
+	if args.scaling:
+		return scaling(binary, args.runs, writer)
+
 	have_tlc = not args.skip_tlc
 	if have_tlc and shutil.which("tlc") is None:
 		parser.error("tlc is not on PATH; pass --skip-tlc to leave it out")
 	tla_dir = prepare_tla(work) if have_tlc else None
 
-	writer = csv.writer(sys.stdout, lineterminator="\n")
 	writer.writerow(("case", "tool", "run", "states", "wall_seconds", "search_seconds", "states_per_second", "peak_rss_bytes", "peak_bytes_per_state"))
 	for case in args.case or CASES:
 		tools = list(HISTORY_TOOLS if case == "async-sem" else RUST_TOOLS)

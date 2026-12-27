@@ -352,7 +352,7 @@ def make_scaling(scaling, t):
 def main():
 	OUT.mkdir(parents=True, exist_ok=True)
 	compare = medians("compare/results.csv", ("case", "tool"))
-	scaling = medians("state-matching/scaling.csv", ("checker", "matching"))
+	scaling = medians("compare/scaling.csv", ("checker", "matching"))
 	for name, theme in THEMES.items():
 		(OUT / f"vs-tlc-{name}.svg").write_text(make_vs_tlc(compare, theme), encoding="utf-8")
 		(OUT / f"vs-stateright-{name}.svg").write_text(make_vs_stateright(compare, theme), encoding="utf-8")

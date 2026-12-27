@@ -116,6 +116,28 @@ where
 	}
 }
 
+/// Scaling uses the parallel search even for the one-thread baseline.
+fn measure_scaling(matching: &str, threads: NonZeroUsize) {
+	let model = configs::four_groups();
+	let inline_bytes = std::mem::size_of_val(&model);
+	let start = Instant::now();
+	let checker = klaw::checker(model).threads(threads);
+	let stats = match matching {
+		"exact" => checker.check(),
+		"128" => checker.fingerprint().check(),
+		_ => panic!("unknown matching strategy {matching}"),
+	}
+	.unwrap()
+	.stats;
+	let seconds = start.elapsed().as_secs_f64();
+	println!(
+		"pass,{},{},{inline_bytes},{seconds:.9},{}",
+		stats.distinct,
+		stats.generated,
+		peak_rss()
+	);
+}
+
 fn run_async_sem(tool: &str) {
 	assert_eq!(tool, "klaw-history-1", "only klaw's histories poll futures");
 	let start = Instant::now();
@@ -140,8 +162,13 @@ fn peak_rss() -> usize {
 
 fn main() {
 	let args: Vec<_> = std::env::args().skip(1).collect();
+	if let [flag, matching, threads] = args.as_slice()
+		&& flag == "--scaling"
+	{
+		return measure_scaling(matching, threads.parse().unwrap());
+	}
 	let [case, tool] = args.as_slice() else {
-		panic!("expected: <case> <tool>");
+		panic!("expected: <case> <tool> or --scaling <matching> <threads>");
 	};
 	match case.as_str() {
 		"credit-live" => run(tool, configs::live(None), world::quiets()),

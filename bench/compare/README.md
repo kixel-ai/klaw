@@ -14,7 +14,7 @@ Matching counts alone cannot establish that two graphs have the same states and 
 - **SendCreditStreams, 4 groups** (`10,969,374` distinct states): extends `SendCreditStreams` from
   3 to 4 groups per subscription (56 inline bytes per state, 35.2M generated transitions).
 - **Alternating bit** (`810,000` distinct states): two independent links over lossy, heap-backed
-  4-slot FIFO channels ([`../state-matching/abp.rs`](../state-matching/abp.rs)). Its state graph is
+  4-slot FIFO channels ([`models/abp.rs`](models/abp.rs)). Its state graph is
   cyclic, most offered events are refused, and its liveness property requires strong fairness
   (21 Tarjan SCC passes).
 - **Async semaphore** (`985` histories): three real `async` tasks contend on a one-permit
@@ -158,8 +158,10 @@ row on one thread. The process peaked at 3.2 MiB. `results.csv` counts all 985,0
 From the repository root on Linux:
 
 ```sh
-nix develop --command nix shell nixpkgs#tlaplus --command quest gate python3 bench/compare/run.py --runs 3
+nix develop --command nix shell nixpkgs#tlaplus --command quest gate python3 bench/compare/run.py --runs 3 > bench/compare/results.csv
+nix develop --command quest gate python3 bench/compare/run.py --scaling --runs 3 > bench/compare/scaling.csv
+python3 bench/charts.py
 ```
 
-It prints the rows of [results.csv](results.csv), from which `python3 bench/charts.py` draws the charts.
+The first command regenerates [results.csv](results.csv) for the comparison tables. The second regenerates [scaling.csv](scaling.csv) for the scaling chart. Its one-thread rows use the parallel search, matching the 8-thread scaling comparison rather than the serial search in the comparison tables. `python3 bench/charts.py` draws all six charts from both files.
 Pass `--skip-tlc` to run only `klaw` and `stateright`, or `--case <name>` to run a single workload.
