@@ -175,7 +175,7 @@ run = "cargo deny --locked check advisories"
 [tests.tlc-oracle]
 tier = "nightly"
 cpu_features = true
-paths = ["src/", "tests/tlc_oracle.rs", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
+paths = ["src/", "tests/tlc_oracle.rs", "tests/common/tlc.rs", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
 caches = ["mbx"]
 run = "just tlc-oracle"
 

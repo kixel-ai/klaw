@@ -257,3 +257,14 @@ pub fn named(lifted: &Copies, mixed: &[Mixed; 4]) -> Vec<Property<'static, Walk>
 		})
 		.collect()
 }
+
+pub const LIFTS: usize = 6_000;
+
+pub fn lifts() -> impl Iterator<Item = Copies> {
+	let mut next = super::random(0x510e_527f_ade6_82d1);
+	(0..LIFTS).map(move |_| {
+		let (nodes, copies) = [(1, 2), (1, 3), (1, 6), (2, 2), (2, 3), (3, 2)][next(6) as usize];
+		let edges = edges(&mut next, nodes, copies);
+		lift(nodes, copies, &edges, Prop::random(&mut next, nodes))
+	})
+}

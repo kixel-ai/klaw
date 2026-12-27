@@ -31,7 +31,7 @@ tlc-oracle:
     fi
     "${oracle[@]}"
 
-# Prove the standalone pure-Rattle safety core and compare it with Rust on the same graphs.
+# Prove the standalone pure-Rattle checker and compare it with Rust on the same graphs.
 rattle-parity:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -45,6 +45,7 @@ rattle-parity:
     "${snek_bin[@]}" prove --tests klaw
     "${snek_bin[@]}" prove --executable klaw_parity
     cargo test --locked --test rattle_parity -- --ignored --nocapture
+    bash rattle/test_external.sh "${snek_bin[@]}"
 
 # Check the cold-start agent eval's reference solutions against this checkout; see eval/cold-start/README.md.
 eval-check:

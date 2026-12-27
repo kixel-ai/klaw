@@ -1,11 +1,14 @@
-//! Exhaustive safety checks for pure, deterministic machines.
+//! Exhaustive safety and fair liveness checks for pure, deterministic machines.
 //!
 //! Rattle checks memory safety, arithmetic, indexing and absence of panics in
 //! the 64-bit MIR, assuming non-panicking model, key and predicate methods.
 //! Allocation failure may abort. An infinite graph may not terminate.
-//! Differential tests against Rust check the verdicts, counts and trace order.
+//! This includes recording the CSR StateGraph, iterative Tarjan splitting,
+//! fairness pruning, shortest-stem lasso extraction and concrete replay.
+//! Differential tests and independent graph oracles check the temporal
+//! semantics, verdicts, counts and trace order.
 //! Clones must preserve behavior. States equal under the chosen key must
-//! agree on rules and goals and have equivalent successors. We keep the
+//! agree on rules, goals, properties and labelled successors. We keep the
 //! first concrete representative so replay never has to invert a key.
 
 #![targets("x86_64-linux")]
@@ -15,6 +18,7 @@ mod trace;
 mod walk;
 mod search;
 mod coverage;
+mod liveness;
 #[cfg(test)]
 mod test;
 
@@ -22,6 +26,7 @@ pub use trace::{Trace, Replay};
 pub use walk::{walk, Walk, WalkError, Refusal, NotQuiet};
 pub use search::{checker, Checker, Identity, Symmetry, Quotient, Matching};
 pub use coverage::{Report, Witness, Reached, Uncovered};
+pub use liveness::{Fair, Fairness, Form, Property, Predicate, Properties, Visitor, List, properties};
 
 use core::hash::Hash;
 use core::marker::Unconditional;
@@ -130,16 +135,17 @@ pub struct Stats {
 pub enum Bound { States(usize), Depth(usize) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
-pub enum ViolationKind { Invariant, StepRule, Transition, Quiet }
+pub enum ViolationKind { Invariant, StepRule, Transition, Quiet, Liveness }
 
 #[derive(Clone, Drop)]
 pub enum Counterexample<M: Machine> {
     Trace(Trace<M>),
+    Lasso { stem: Trace<M>, cycle: Trace<M> },
 }
 
 #[derive(Clone, Drop)]
 pub struct Violation<M: Machine> {
-    pub rule: &'static str,
+    pub rule: String,
     pub kind: ViolationKind,
     pub path: Counterexample<M>,
     pub stats: Option<Stats>,
@@ -147,10 +153,24 @@ pub struct Violation<M: Machine> {
 
 impl<M: Machine> Violation<M> {
     pub fn trace(&self) -> &Trace<M> {
-        match &self.path { Counterexample::Trace(path) => path }
+        match &self.path {
+            Counterexample::Trace(path) => path,
+            Counterexample::Lasso { stem, .. } => stem,
+        }
     }
 
-    pub fn replay(&self) -> Replay<M> { self.trace().replay() }
+    pub fn replay(&self) -> Replay<M> {
+        self.trace().with_cycle(self.cycle().unwrap_or(&[]))
+    }
+
+    pub fn cycle(&self) -> Option<&[M::Event]> {
+        match &self.path {
+            Counterexample::Trace(_) => None,
+            Counterexample::Lasso { cycle, .. } => Some(&cycle.events),
+        }
+    }
+
+    pub fn is_lasso(&self) -> bool { matches!(self.path, Counterexample::Lasso { .. }) }
 }
 
 #[derive(Drop)]
@@ -161,7 +181,7 @@ struct Breach {
 
 impl Breach {
     fn violation<M: Machine>(self, trace: Trace<M>, stats: Option<Stats>) -> Violation<M> {
-        Violation { rule: self.rule, kind: self.kind, path: Counterexample::Trace(trace), stats }
+        Violation { rule: self.rule.to_string(), kind: self.kind, path: Counterexample::Trace(trace), stats }
     }
 }
 
@@ -182,6 +202,8 @@ pub enum ContractError {
     InvalidTrace,
     /// A count or a one-based step number no longer fits in usize.
     Overflow,
+    ConflictingFairness,
+    EmptyProperties,
 }
 
 #[derive(Drop)]

@@ -561,29 +561,17 @@ fn live_stops_at_a_bound() {
 /// Random graphs of up to six nodes, every property kind, against [`oracle`].
 #[test]
 fn matches_brute_force_on_random_graphs() {
-	let mut next = random(0x9e37_79b9_7f4a_7c15);
 	let mut broken = 0;
 	// How many steps are promised under each number of classes.
 	let mut overlaps = [0; 4];
-	let cases = 10_000;
-	for _ in 0..cases {
-		let nodes = 1 + next(6) as u8;
-		let steps: Vec<WalkStep> = (0..next(11))
-			.map(|_| {
-				let promises = Promises::random(&mut next, |next| match next(3) {
-					0 => Promise::Weak(next(2) as u16),
-					1 => Promise::Strong(2 + next(2) as u16),
-					_ => Promise::Weak(9),
-				});
-				overlaps[promises.classes().len()] += 1;
-				(next(u64::from(nodes)) as u8, next(u64::from(nodes)) as u8, promises)
-			})
-			.collect();
-		let init = walk(nodes, &steps);
-		let prop = Prop::random(&mut next, nodes);
+	let cases = common::GRAPHS;
+	for (init, prop) in common::graphs() {
+		for &(_, _, promises) in &init.spec.steps {
+			overlaps[promises.classes().len()] += 1;
+		}
 		let expected = oracle(&init.spec, prop);
 		let got = run(&init, prop).map(|(stem, _)| stem.len());
-		assert_eq!(got, expected, "{prop:?} on {steps:?}");
+		assert_eq!(got, expected, "{prop:?} on {:?}", init.spec.steps);
 		broken += usize::from(got.is_some());
 	}
 	// Both outcomes are well represented.

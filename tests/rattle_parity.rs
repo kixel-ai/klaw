@@ -5,13 +5,19 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use klaw::{Error, Exceeded, Machine, Report, Stats, Trace, Violation, checker};
+use klaw::{Counterexample, Error, Exceeded, Machine, Property, Report, Stats, Trace, Violation, checker};
 use safety::{Limits, Shape, Walk, cover};
 
+#[path = "common/liveness/mod.rs"]
+pub mod liveness;
 #[path = "common/safety.rs"]
 pub mod safety;
 #[path = "common/schedule.rs"]
 pub mod schedule;
+#[path = "common/support.rs"]
+pub mod support;
+#[path = "common/tlc.rs"]
+pub mod tlc;
 
 #[derive(Default)]
 struct Cases {
@@ -34,7 +40,13 @@ impl Cases {
 			.expect("run just rattle-parity to build the executable");
 		child.stdin.take().unwrap().write_all(self.input.as_bytes()).unwrap();
 		let output = child.wait_with_output().unwrap();
-		assert!(output.status.success(), "Rattle exited with {}", output.status);
+		assert!(
+			output.status.success(),
+			"Rattle exited with {}\n{}\ninput:\n{}",
+			output.status,
+			String::from_utf8_lossy(&output.stderr),
+			self.input
+		);
 		let text = String::from_utf8(output.stdout).unwrap();
 		let mut lines = text.lines();
 		for (request, expected) in self.input.lines().zip(&self.expected) {
@@ -52,6 +64,18 @@ trait Node: Machine + std::fmt::Debug {
 impl Node for Walk {
 	fn position(&self) -> (u8, u8) {
 		(self.at, self.copy)
+	}
+}
+
+impl Node for liveness::Walk {
+	fn position(&self) -> (u8, u8) {
+		(self.at, 0)
+	}
+}
+
+impl Node for tlc::At<'_> {
+	fn position(&self) -> (u8, u8) {
+		(self.node, 0)
 	}
 }
 
@@ -79,13 +103,17 @@ fn trace<M: Node>(path: &Trace<M>) -> String {
 }
 
 fn violation<M: Node>(v: &Violation<Trace<M>>) -> String {
-	format!(
+	let mut out = format!(
 		" VIOLATION {:?} {}{}{}",
 		v.kind,
 		v.rule,
 		v.stats.map(stats).unwrap_or_default(),
 		trace(v.trace())
-	)
+	);
+	if let Counterexample::Lasso { cycle, .. } = &v.path {
+		write!(out, " CYCLE {:?} {}", cycle.events, cycle.init.position().0).unwrap();
+	}
+	out
 }
 
 fn exceeded<M: Node>(e: &Exceeded<Trace<M>>) -> String {
@@ -96,6 +124,384 @@ fn exceeded<M: Node>(e: &Exceeded<Trace<M>>) -> String {
 		stats(e.stats),
 		trace(&e.trace)
 	)
+}
+
+fn live_graph(init: &liveness::Walk) -> String {
+	live_graph_with(init, 0, 0, false)
+}
+
+fn live_graph_with(init: &liveness::Walk, broken: usize, banned: usize, deadlock: bool) -> String {
+	let mut out = String::new();
+	write!(out, "{broken} {banned} {deadlock}").unwrap();
+	for (i, &(from, to, promises)) in init.spec.steps.iter().enumerate() {
+		write!(out, " {from} {to} {}", from == to && i % 2 == 1).unwrap();
+		for promise in promises.0 {
+			match promise {
+				liveness::Promise::Unfair => out.push_str(" - 0 0"),
+				liveness::Promise::Weak(class) => write!(out, " W {class} {}", usize::MAX).unwrap(),
+				liveness::Promise::Strong(class) => write!(out, " S {class} {}", usize::MAX).unwrap(),
+			}
+		}
+	}
+	out
+}
+
+fn live_request(_init: &liveness::Walk, prop: liveness::Prop) -> String {
+	live_request_keys(prop, None)
+}
+
+fn live_request_keys(prop: liveness::Prop, keys: Option<&[u8; 8]>) -> String {
+	let (form, p, q, bad) = match prop {
+		liveness::Prop::Eventually(p) => ("Eventually", p, 0, 0),
+		liveness::Prop::Settles(p) => ("Settles", p, 0, 0),
+		liveness::Prop::LeadsTo(p, q) => ("LeadsTo", p, q, 0),
+		liveness::Prop::StepsSettle(bad) => ("StepsSettle", 0, 0, bad),
+	};
+	live_request_full(
+		None,
+		None,
+		"none",
+		keys,
+		&[("prop", form, p as usize, q as usize, bad as usize)],
+	)
+}
+
+fn live_request_full(
+	states: Option<usize>,
+	depth: Option<usize>,
+	coverage: &str,
+	keys: Option<&[u8; 8]>,
+	properties: &[(&str, &str, usize, usize, usize)],
+) -> String {
+	let bound = |value: Option<usize>| value.map_or_else(|| "-".to_owned(), |n| n.to_string());
+	let mut request = format!(
+		"live {} {} {coverage} {}",
+		bound(states),
+		bound(depth),
+		keys.map_or(0, |_| 8)
+	);
+	if let Some(keys) = keys {
+		for key in keys {
+			write!(request, " {key}").unwrap();
+		}
+	}
+	for &(name, form, p, q, bad) in properties {
+		write!(request, " {name} {form} {p} {q} {bad}").unwrap();
+	}
+	request
+}
+
+fn live_parity(cases: &mut Cases, init: liveness::Walk, prop: liveness::Prop) {
+	let request = live_request(&init, prop);
+	let result = checker(init.clone()).live(&[prop.property()]);
+	if let Err(Error::Violation(v)) = &result {
+		liveness::validate(&init, prop, v);
+	}
+	let expected = check(result);
+	cases.push(&format!("{request}|{}", live_graph(&init)), expected);
+}
+
+fn live_parity_quotient(cases: &mut Cases, copies: liveness::quotient::Copies) {
+	let request = live_request_keys(copies.prop, Some(&copies.key));
+	let expected = check(copies.checker().live(&[copies.prop.property()]));
+	cases.push(&format!("{request}|{}", live_graph(&copies.init)), expected);
+}
+
+fn tlc_graph(graph: &tlc::Graph) -> String {
+	let mut out = format!(
+		"{} {} {}",
+		graph.broken,
+		graph
+			.banned
+			.iter()
+			.fold(0usize, |m, &(a, b)| m | (1usize << (a * 8 + b))),
+		graph.deadlock
+	);
+	for edge in &graph.edges {
+		write!(out, " {} {} false", edge.from, edge.to).unwrap();
+		for class in 0..tlc::CLASSES {
+			if tlc::has(edge.classes, class as u8) {
+				write!(
+					out,
+					" {} {} {}",
+					if graph.strong[class] { "S" } else { "W" },
+					class,
+					usize::MAX
+				)
+				.unwrap();
+			} else if tlc::has(graph.into[class], edge.to) {
+				write!(
+					out,
+					" {} {} {}",
+					if graph.strong[class] { "S" } else { "W" },
+					class,
+					graph.into[class]
+				)
+				.unwrap();
+			} else {
+				out.push_str(" - 0 0");
+			}
+		}
+	}
+	out
+}
+
+fn tlc_request(graph: &tlc::Graph, name: &str) -> String {
+	let bad = graph
+		.busy
+		.iter()
+		.fold(0usize, |mask, &(from, to)| mask | (1usize << (from * 8 + to)));
+	format!("live - - none 0 {name} {name} {} {} {bad}", graph.p, graph.q)
+}
+
+#[test]
+#[ignore = "requires the x86_64-linux snek executable built by just rattle-parity"]
+fn liveness_parity_random_graphs() {
+	let mut cases = Cases::default();
+	let controls = [
+		(
+			liveness::walk(2, &[(0, 1, liveness::N)]),
+			liveness::Prop::Eventually(0b10),
+		),
+		(
+			liveness::walk(3, &[(0, 1, liveness::W), (1, 0, liveness::N), (1, 2, liveness::W)]),
+			liveness::Prop::Eventually(0b100),
+		),
+		(
+			liveness::walk(
+				4,
+				&[
+					(0, 1, liveness::N),
+					(1, 0, liveness::N),
+					(1, 2, liveness::Promise::Strong(2)),
+					(0, 3, liveness::Promise::Weak(1)),
+					(3, 0, liveness::Promise::Weak(1)),
+				],
+			),
+			liveness::Prop::Eventually(0b100),
+		),
+		(
+			liveness::walk(
+				4,
+				&[
+					(0, 1, liveness::W),
+					(1, 2, liveness::W),
+					(2, 3, liveness::W),
+					(3, 0, liveness::W),
+				],
+			),
+			liveness::Prop::Settles(0b0101),
+		),
+		(
+			liveness::walk(
+				4,
+				&[
+					(0, 1, liveness::W),
+					(1, 2, liveness::W),
+					(2, 3, liveness::W),
+					(3, 0, liveness::W),
+				],
+			),
+			liveness::Prop::StepsSettle(1 << 1 | 1 << (2 * 8 + 3)),
+		),
+		(
+			liveness::walk(2, &[(0, 1, liveness::W), (1, 0, liveness::W)]),
+			liveness::Prop::LeadsTo(0b10, 0),
+		),
+	];
+	for (init, prop) in controls {
+		live_parity(&mut cases, init, prop);
+	}
+	// Directed precedence and API cases which random graphs cannot guarantee.
+	let ring = liveness::walk(3, &[(0, 1, liveness::W), (1, 2, liveness::W), (2, 0, liveness::W)]);
+	let reached = liveness::Prop::Eventually(0b100);
+	let bounded = checker(ring.clone()).max_states(2).live(&[reached.property()]);
+	cases.push(
+		&format!(
+			"{}|{}",
+			live_request_full(Some(2), None, "none", None, &[("prop", "Eventually", 0b100, 0, 0)]),
+			live_graph(&ring)
+		),
+		check(bounded),
+	);
+	let covered = checker(ring.clone())
+		.cover("two", |s| s.at == 2)
+		.live(&[reached.property()]);
+	cases.push(
+		&format!(
+			"{}|{}",
+			live_request_full(None, None, "two", None, &[("prop", "Eventually", 0b100, 0, 0)]),
+			live_graph(&ring)
+		),
+		check(covered),
+	);
+	let missing = checker(ring.clone())
+		.cover("two", |s| s.at == 2)
+		.cover("never", |_| false)
+		.live(&[reached.property()]);
+	cases.push(
+		&format!(
+			"{}|{}",
+			live_request_full(None, None, "missing", None, &[("prop", "Eventually", 0b100, 0, 0)]),
+			live_graph(&ring)
+		),
+		check(missing),
+	);
+	let depth = checker(ring.clone()).max_depth(1).live(&[reached.property()]);
+	cases.push(
+		&format!(
+			"{}|{}",
+			live_request_full(None, Some(1), "none", None, &[("prop", "Eventually", 0b100, 0, 0)]),
+			live_graph(&ring)
+		),
+		check(depth),
+	);
+	let broken = liveness::walk(2, &[(0, 1, liveness::N)]);
+	let broken_prop = liveness::Prop::Eventually(0b100);
+	let broken_result = checker(broken.clone())
+		.cover("two", |s| s.at == 1)
+		.cover("never", |_| false)
+		.live(&[broken_prop.property()]);
+	cases.push(
+		&format!(
+			"{}|{}",
+			live_request_full(None, None, "missing1", None, &[("prop", "Eventually", 0b100, 0, 0)]),
+			live_graph(&broken)
+		),
+		check(broken_result),
+	);
+	let all = checker(ring.clone())
+		.cover_step("go", |_, _, _| true)
+		.cover_quiet("end", |_| true)
+		.live(&[reached.property()]);
+	cases.push(
+		&format!(
+			"{}|{}",
+			live_request_full(None, None, "all", None, &[("prop", "Eventually", 0b100, 0, 0)]),
+			live_graph(&ring)
+		),
+		check(all),
+	);
+	let mixed_init = liveness::walk(2, &[(0, 1, liveness::W), (1, 0, liveness::W)]);
+	fn state_two(s: &liveness::Walk) -> bool {
+		s.at == 2
+	}
+	let mixed_props = [
+		Property::eventually("first", state_two as fn(&liveness::Walk) -> bool),
+		Property::eventually("second", state_two as fn(&liveness::Walk) -> bool),
+	];
+	let mixed_result = checker(mixed_init.clone()).live(&mixed_props);
+	cases.push(
+		&format!(
+			"{}|{}",
+			live_request_full(
+				None,
+				None,
+				"none",
+				None,
+				&[
+					("first", "Eventually", 0b100, 0, 0),
+					("second", "Eventually", 0b100, 0, 0)
+				]
+			),
+			live_graph(&mixed_init)
+		),
+		check(mixed_result),
+	);
+	let conflict = liveness::walk(
+		2,
+		&[(0, 1, liveness::Promises([liveness::W, liveness::S, liveness::N]))],
+	);
+	cases.push(
+		&format!(
+			"{}|{}",
+			live_request(&conflict, liveness::Prop::Eventually(0)),
+			live_graph(&conflict)
+		),
+		" CONTRACT ConflictingFairness".into(),
+	);
+	let fork = liveness::walk(
+		6,
+		&[
+			(0, 1, liveness::W),
+			(1, 2, liveness::W),
+			(0, 3, liveness::W),
+			(3, 4, liveness::W),
+			(4, 5, liveness::W),
+			(5, 4, liveness::W),
+		],
+	);
+	live_parity(&mut cases, fork, liveness::Prop::LeadsTo(0b100010, 0));
+	let pair = liveness::quotient::Copies {
+		init: liveness::walk(
+			3,
+			&[
+				(0, 1, liveness::W),
+				(1, 0, liveness::W),
+				(0, 2, liveness::W),
+				(1, 2, liveness::W),
+			],
+		),
+		key: [0, 0, 1, 0, 0, 0, 0, 0],
+		prop: liveness::Prop::Eventually(0b100),
+	};
+	live_parity_quotient(&mut cases, pair);
+	let steps_pair = liveness::quotient::Copies {
+		init: liveness::walk(
+			3,
+			&[
+				(0, 1, liveness::N),
+				(0, 2, liveness::N),
+				(1, 2, liveness::N),
+				(1, 0, liveness::N),
+				(2, 0, liveness::N),
+				(2, 1, liveness::N),
+			],
+		),
+		key: [0; 8],
+		prop: liveness::Prop::StepsSettle(1 << 2 | 1 << 8 | 1 << (2 * 8 + 1)),
+	};
+	live_parity_quotient(&mut cases, steps_pair);
+	for (_, graph, property, _) in tlc::controls() {
+		if let Some(property) = property {
+			let request = tlc_request(&graph, property);
+			let expected = check(checker(tlc::At { node: 0, graph: &graph }).live(&[tlc::property(property)]));
+			cases.push(&format!("{request}|{}", tlc_graph(&graph)), expected);
+		}
+	}
+	for (init, prop) in liveness::graphs().take(500) {
+		let expected = liveness::oracle(&init.spec, prop);
+		let actual = checker(init.clone()).live(&[prop.property()]);
+		assert_eq!(actual.is_err(), expected.is_some(), "oracle verdict");
+		if let (Some(stem), Err(Error::Violation(v))) = (expected, &actual) {
+			assert_eq!(v.trace().events.len(), stem);
+		}
+		live_parity(&mut cases, init, prop);
+	}
+	for lifted in liveness::quotient::lifts().take(200) {
+		let expected = liveness::oracle(&lifted.init.spec, lifted.prop);
+		let actual = lifted.run();
+		assert_eq!(actual.map(|(stem, _)| stem), expected, "quotient oracle");
+		live_parity_quotient(&mut cases, lifted);
+	}
+	for seed in 0..tlc::CASES {
+		let graph = tlc::Graph::random(seed).lawful();
+		for property in tlc::PROPERTIES {
+			let request = tlc_request(&graph, property);
+			let expected = check(checker(tlc::At { node: 0, graph: &graph }).live(&[tlc::property(property)]));
+			cases.push(&format!("{request}|{}", tlc_graph(&graph)), expected);
+		}
+	}
+	// Keep a safety-bearing sample in the live parity suite so broken invariants,
+	// actions, and deadlocks retain precedence over temporal verdicts.
+	for seed in 0..tlc::CASES {
+		let graph = tlc::Graph::random(seed);
+		let property = tlc::PROPERTIES[(seed as usize) % tlc::PROPERTIES.len()];
+		let request = tlc_request(&graph, property);
+		let expected = check(checker(tlc::At { node: 0, graph: &graph }).live(&[tlc::property(property)]));
+		cases.push(&format!("{request}|{}", tlc_graph(&graph)), expected);
+	}
+	cases.compare();
 }
 
 fn check<M: Node>(result: Result<Report<'_, M>, Error<Trace<M>>>) -> String {

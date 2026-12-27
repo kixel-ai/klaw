@@ -338,3 +338,20 @@ pub fn random(mut seed: u64) -> impl FnMut(u64) -> u64 {
 		seed % bound
 	}
 }
+
+pub const GRAPHS: usize = 10_000;
+
+/// Keep the same seeded stream in the Rust and native parity suites.
+pub fn graphs() -> impl Iterator<Item = (Walk, Prop)> {
+	let mut next = random(0x9e37_79b9_7f4a_7c15);
+	(0..GRAPHS).map(move |_| {
+		let nodes = 1 + next(6) as u8;
+		let steps: Vec<_> = (0..next(11))
+			.map(|_| {
+				let promises = quotient::promises(&mut next);
+				(next(nodes.into()) as u8, next(nodes.into()) as u8, promises)
+			})
+			.collect();
+		(walk(nodes, &steps), Prop::random(&mut next, nodes))
+	})
+}

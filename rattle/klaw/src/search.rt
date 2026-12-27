@@ -1,6 +1,6 @@
 use core::hash::Hash;
 use core::marker::Unconditional;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use crate::{Bound, Breach, ContractError, Error, Exceeded, Machine, Report, Stats, Trace, ViolationKind, take};
 use crate::coverage::{Edge, Goal, Goals, Offer, Predicate, State};
 
@@ -98,7 +98,7 @@ impl<M: Machine, C: Matching<M>, G: Goals<M>> Checker<M, C, G> {
 
     pub fn check(mut self) -> Result<Report<M>, Error<M>> {
         if self.duplicate { return Err(Error::Contract(ContractError::DuplicateGoal)); }
-        let (stats, _) = self.search(NoFind, false)?;
+        let (stats, _) = self.search(NoFind, false, &mut (), &mut HashMap::new())?;
         Report::collect(self.goals, stats)
     }
 
@@ -125,19 +125,19 @@ impl<M: Machine, C: Matching<M>> Checker<M, C> {
     pub fn find<F: Fn(&M) -> bool + Drop + Unconditional>(mut self, goal: F)
         -> Result<Option<Trace<M>>, Error<M>>
     {
-        Ok(self.search(State(goal, false), true)?.1)
+        Ok(self.search(State(goal, false), true, &mut (), &mut HashMap::new())?.1)
     }
 
     pub fn find_quiet<F: Fn(&M) -> bool + Drop + Unconditional>(mut self, goal: F)
         -> Result<Option<Trace<M>>, Error<M>>
     {
-        Ok(self.search(State(goal, true), true)?.1)
+        Ok(self.search(State(goal, true), true, &mut (), &mut HashMap::new())?.1)
     }
 
     pub fn find_step<F: Fn(&M, &M::Event, &M) -> bool + Drop + Unconditional>(mut self, goal: F)
         -> Result<Option<Trace<M>>, Error<M>>
     {
-        Ok(self.search(Edge(goal), true)?.1)
+        Ok(self.search(Edge(goal), true, &mut (), &mut HashMap::new())?.1)
     }
 }
 
@@ -182,7 +182,9 @@ fn increment(n: &mut usize) -> Result<(), ContractError> {
 }
 
 impl<M: Machine, C: Matching<M>, G: Goals<M>> Checker<M, C, G> {
-    fn search<P: Predicate<M>>(&mut self, goal: P, finding: bool)
+    fn search<P: Predicate<M>, R: Record<M>>(
+        &mut self, goal: P, finding: bool, record: &mut R, seen: &mut HashMap<C::Key, usize>,
+    )
         -> Result<(Stats, Option<Trace<M>>), Error<M>>
     {
         let root = Trace { init: self.init.clone(), events: Vec::new() };
@@ -199,8 +201,7 @@ impl<M: Machine, C: Matching<M>, G: Goals<M>> Checker<M, C, G> {
             }
         }
 
-        let mut seen = HashSet::new();
-        seen.insert(self.matching.key(&self.init));
+        seen.insert(self.matching.key(&self.init), 0usize);
         let mut queue = VecDeque::new();
         let mut tree = Tree { init: &self.init, links: Vec::new() };
         queue.push_back((self.init.clone(), 0usize));
@@ -245,12 +246,15 @@ impl<M: Machine, C: Matching<M>, G: Goals<M>> Checker<M, C, G> {
                     if passed.is_some() { continue; }
                     if let Some(next) = &cx.next {
                         let key = self.matching.key(next);
-                        if !seen.contains(&key) {
+                        let target = if let Some(&known) = seen.get(&key) {
+                            known
+                        } else {
                             if let Some(bound) = self.bound(stats) {
                                 passed = Some((bound, stats.depth, tree.step(index, &event)?));
                                 continue;
                             }
-                            seen.insert(key);
+                            let id = seen.len();
+                            seen.insert(key, id);
                             stats.distinct = seen.len();
                             if !finding {
                                 if let Err(rule) = next.invariant() {
@@ -260,10 +264,13 @@ impl<M: Machine, C: Matching<M>, G: Goals<M>> Checker<M, C, G> {
                                 }
                             }
                             queue.push_back((next.clone(), tree.add(index, &event)?));
-                        }
+                            id
+                        };
+                        record.edge(&state, &event, next, index, target)?;
                     }
                     self.goals.observe(&offer, &tree, index)?;
                 }
+                record.end_state(&state, stats.depth)?;
                 stats.queue = stats.queue.max(queue.len());
                 if quiet { increment(&mut stats.quiet)?; }
                 let offer = Offer::State(&state, quiet);
@@ -283,6 +290,36 @@ impl<M: Machine, C: Matching<M>, G: Goals<M>> Checker<M, C, G> {
         if let Some((bound, _, trace)) = passed {
             return Err(Error::Exceeded(Exceeded { bound, stats, levels, trace }));
         }
+        record.finish(&tree)?;
         Ok((stats, None))
+    }
+}
+
+/// The liveness recorder sees the very same search as check(), including
+/// its level ordering, shortest witnesses, safety precedence and bounds.
+pub(crate) trait Record<M: Machine> {
+    fn edge(&mut self, _s: &M, _event: &M::Event, _t: &M, _from: usize, _to: usize)
+        -> Result<(), ContractError> { Ok(()) }
+    fn end_state(&mut self, _state: &M, _depth: usize) -> Result<(), ContractError> { Ok(()) }
+    fn finish(&mut self, _tree: &Tree<M>) -> Result<(), ContractError> { Ok(()) }
+}
+
+impl<M: Machine> Record<M> for () {}
+
+pub trait LiveMatching<M: Machine>: Matching<M> {}
+impl<M: Machine> LiveMatching<M> for Identity {}
+impl<M: Machine, K: Hash + Drop, F: Fn(&M) -> K + Drop + Unconditional> LiveMatching<M> for Quotient<F> {}
+
+impl<M: crate::Fair, C: LiveMatching<M>, G: Goals<M>> Checker<M, C, G> {
+    /// Check safety and bounds first, then properties in order, then coverage.
+    /// A quotient must preserve state predicates and, per non-stuttering
+    /// step, its target key, class set and step predicates.
+    pub fn live<P: crate::Properties<M>>(mut self, properties: P) -> Result<Report<M>, Error<M>> {
+        if self.duplicate { return Err(Error::Contract(ContractError::DuplicateGoal)); }
+        let mut recorder = crate::liveness::Recorder::<M, P>::new(properties)?;
+        let mut seen = HashMap::new();
+        let (stats, _) = self.search(NoFind, false, &mut recorder, &mut seen)?;
+        recorder.verdict(&self.matching, &seen, stats)?;
+        Report::collect(self.goals, stats)
     }
 }

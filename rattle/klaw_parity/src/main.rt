@@ -4,6 +4,7 @@
 #![never_panics]
 
 mod model;
+mod live;
 mod schedule;
 use model::State;
 use std::io::{self, Read, Write};
@@ -102,6 +103,7 @@ fn bound(text: &str) -> Option<Option<usize>> {
 
 fn run(out: &mut String, line: &str) -> Option<()> {
     let (args, graph) = line.split_once('|')?;
+    if let Some(request) = args.strip_prefix("live ") { return live::run(out, request, graph); }
     let init = State::read(graph)?;
     if let Some(script) = args.strip_prefix("walk ") {
         return schedule::run(out, init, script);

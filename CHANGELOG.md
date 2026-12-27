@@ -7,6 +7,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Added
 
+- Standalone pure-Rattle fair liveness checking with typed temporal property lists, CSR graph
+  recording, fair Tarjan-SCC pruning, shortest-stem lasso witnesses, and an external-crate smoke test.
 - Standalone pure-Rattle safety checking under `rattle/klaw/`, with an x86-64 Linux proof and nightly differential parity harness.
 - `Checker::audit_merges` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at
   every distinct one-step merge from a representative under `canonical` or `quotient`. A finite reduced

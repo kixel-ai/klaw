@@ -7,7 +7,7 @@ mod common;
 #[path = "common/support.rs"]
 mod support;
 
-use common::quotient::{Copies, Mixed, NAMES, edges, lift, mixed, named};
+use common::quotient::{Copies, Mixed, NAMES, lift, mixed, named};
 use common::{N, Promise, Prop, S, W, deadline, oracle, past, random, recover, walk};
 use klaw::{Disabled, Error, Machine, Step, checker};
 use support::violation;
@@ -138,17 +138,18 @@ fn replays_the_step_that_breaks_the_predicate() {
 /// those brute force finds in the whole graph.
 #[test]
 fn matches_brute_force_on_random_lifts() {
-	let mut next = random(0x510e_527f_ade6_82d1);
 	let (mut broken, mut inner) = (0, 0);
-	let cases = 6_000;
-	for _ in 0..cases {
-		let (nodes, copies) = [(1, 2), (1, 3), (1, 6), (2, 2), (2, 3), (3, 2)][next(6) as usize];
-		let edges = edges(&mut next, nodes, copies);
-		let prop = Prop::random(&mut next, nodes);
-		let lifted = lift(nodes, copies, &edges, prop);
+	let cases = common::quotient::LIFTS;
+	for lifted in common::quotient::lifts() {
 		let got = lifted.run();
 		let expected = oracle(&lifted.init.spec, lifted.prop);
-		assert_eq!(got.map(|(stem, _)| stem), expected, "{prop:?} on {edges:?}");
+		assert_eq!(
+			got.map(|(stem, _)| stem),
+			expected,
+			"{:?} on {:?}",
+			lifted.prop,
+			lifted.init.spec.steps
+		);
 		broken += usize::from(got.is_some());
 		inner += usize::from(got.is_some_and(|(_, within)| within));
 	}

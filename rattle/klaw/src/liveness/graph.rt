@@ -1,0 +1,74 @@
+//! Rows close in BFS order. Targets can point into the next frontier,
+//! so check their bounds against the completed graph.
+
+use super::{at, ContractError, InvalidTrace};
+use std::collections::HashMap;
+use core::ops::Range;
+
+#[derive(Drop)]
+pub(super) struct StateGraph {
+    offsets: Vec<usize>,
+    to: Vec<u32>,
+    labels: Vec<u32>,
+    sets: Vec<Vec<usize>>,
+    pub(super) strong: Vec<bool>,
+    pub(super) depths: Vec<usize>,
+}
+
+impl StateGraph {
+    pub(super) fn new() -> Self {
+        Self {
+            offsets: vec![0], to: Vec::new(), labels: Vec::new(), sets: Vec::new(),
+            strong: Vec::new(), depths: Vec::new(),
+        }
+    }
+
+    pub(super) fn edge(&mut self, sets: &mut HashMap<Vec<usize>, u32>, to: usize, classes: Vec<usize>)
+        -> Result<(), ContractError>
+    {
+        let label = if let Some(&label) = sets.get(&classes) {
+            label
+        } else {
+            let id = u32::try_from(self.sets.len()).map_err(|_| ContractError::Overflow)?;
+            sets.insert(classes.clone(), id);
+            self.sets.push(classes);
+            id
+        };
+        self.to.push(u32::try_from(to).map_err(|_| ContractError::Overflow)?);
+        self.labels.push(label);
+        Ok(())
+    }
+
+    pub(super) fn end(&mut self, depth: usize) {
+        self.depths.push(depth);
+        self.offsets.push(self.to.len());
+    }
+
+    pub(super) fn len(&self) -> usize { self.depths.len() }
+
+    pub(super) fn out(&self, s: usize) -> Result<Range<usize>, ContractError> {
+        if s >= self.len() { return Err(InvalidTrace); }
+        let start = at(&self.offsets, s)?;
+        let end = at(&self.offsets, s + 1)?;
+        if start > end || end > self.to.len() { return Err(InvalidTrace); }
+        Ok(start..end)
+    }
+
+    pub(super) fn target(&self, e: usize) -> Result<usize, ContractError> {
+        let t = at(&self.to, e)? as usize;
+        if t >= self.len() { return Err(InvalidTrace); }
+        Ok(t)
+    }
+
+    pub(super) fn classes(&self, e: usize) -> Result<&[usize], ContractError> {
+        let label = at(&self.labels, e)?;
+        Ok(self.sets.get(label as usize).ok_or(InvalidTrace)?)
+    }
+
+    pub(super) fn enables(&self, state: usize, class: usize) -> Result<bool, ContractError> {
+        for e in self.out(state)? {
+            if self.classes(e)?.contains(&class) { return Ok(true); }
+        }
+        Ok(false)
+    }
+}
