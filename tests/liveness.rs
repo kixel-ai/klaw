@@ -81,6 +81,169 @@ fn strong_fairness_keeps_the_subcycle_that_never_enables_it() {
 }
 
 #[test]
+fn lasso_fairness_explains_taken_and_disabled_classes() {
+	let init = walk(3, &[(0, 1, Promise::Weak(0)), (1, 0, N), (1, 2, Promise::Weak(1))]);
+	let violation = violation(checker(init).live(&[Prop::Eventually(0b100).property()]));
+	let fairness = violation.lasso_fairness().expect("a lasso explanation");
+	assert_eq!(fairness.taken.len(), 1);
+	assert_eq!(fairness.taken[0].class, "0");
+	assert!(!fairness.taken[0].strong);
+	assert_eq!(fairness.taken[0].step, 1);
+	assert_eq!(fairness.disabled_weak.len(), 1);
+	assert_eq!(fairness.disabled_weak[0].class, "1");
+	assert_eq!(fairness.disabled_weak[0].step, 0);
+	let text = violation.to_string();
+	assert!(
+		text.contains("--- cycle repeats from step 1 to 2 forever ---"),
+		"{text}"
+	);
+	assert!(
+		text.contains("cycle fairness: taken Weak(0); disabled Weak(1) at step 0"),
+		"{text}"
+	);
+}
+
+#[test]
+fn lasso_fairness_reports_a_strong_class_never_enabled() {
+	let init = walk(
+		4,
+		&[
+			(0, 1, N),
+			(1, 0, N),
+			(1, 2, Promise::Strong(2)),
+			(0, 3, Promise::Weak(1)),
+			(3, 0, Promise::Weak(1)),
+		],
+	);
+	let violation = violation(checker(init).live(&[Prop::Eventually(0b100).property()]));
+	let fairness = violation.lasso_fairness().expect("a lasso explanation");
+	assert_eq!(fairness.never_enabled.len(), 1);
+	assert_eq!(fairness.never_enabled[0].class, "2");
+	assert!(fairness.never_enabled[0].strong);
+	assert!(violation.to_string().contains("never enabled: Strong(2)"));
+}
+
+#[test]
+fn stuttering_lasso_explains_that_no_fair_class_is_enabled() {
+	let init = walk(3, &[(0, 1, N), (1, 2, Promise::Strong(0))]);
+	let violation = violation(checker(init).live(&[Property::eventually("Never", |_: &Walk| false)]));
+	let fairness = violation.lasso_fairness().expect("a lasso explanation");
+	assert!(fairness.taken.is_empty());
+	assert!(fairness.disabled_weak.is_empty());
+	assert_eq!(fairness.never_enabled.len(), 1);
+	assert_eq!(fairness.never_enabled[0].class, "0");
+	let text = violation.to_string();
+	assert!(text.contains("--- stutters forever ---"), "{text}");
+	assert!(
+		text.contains("cycle fairness: no fair class is enabled at step 0"),
+		"{text}"
+	);
+	assert!(text.contains("never enabled: Strong(0)"), "{text}");
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LongLasso(u8);
+
+impl Machine for LongLasso {
+	type Event = ();
+
+	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0 = match self.0 {
+			0..=79 => self.0 + 1,
+			80 => 81,
+			81 => 80,
+			_ => return Err(Disabled),
+		};
+		Ok(())
+	}
+
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+}
+
+impl Fair for LongLasso {
+	type Class = ();
+
+	fn fairness(&self, (): &(), _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
+	}
+}
+
+#[test]
+fn long_lasso_display_keeps_its_cycle_boundary_visible() {
+	let violation = violation(checker(LongLasso(0)).live(&[Property::eventually("Never", |_| false)]));
+	let text = violation.to_string();
+	assert!(text.contains("\n80: ()\n"), "{text}");
+	assert!(
+		text.contains("--- cycle repeats from step 81 to 82 forever ---"),
+		"{text}"
+	);
+	assert!(text.contains("\n81: ()\n"), "{text}");
+}
+
+#[test]
+fn reported_fairness_breakdown_matches_random_cycle_edges() {
+	let mut next = random(0x243f_6a88_85a3_08d3);
+	for _ in 0..1_000 {
+		let nodes = 1 + next(6) as u8;
+		let steps: Vec<WalkStep> = (0..next(11))
+			.map(|_| {
+				let promises = Promises::random(&mut next, |next| match next(3) {
+					0 => Promise::Weak(next(3) as u16),
+					1 => Promise::Strong(3 + next(3) as u16),
+					_ => N,
+				});
+				(next(nodes as u64) as u8, next(nodes as u64) as u8, promises)
+			})
+			.collect();
+		let init = walk(nodes, &steps);
+		let result = checker(init.clone()).live(&[Property::eventually("Never", |_| false)]);
+		if let Err(error) = result {
+			let violation = violation(Err(error));
+			let Some(fairness) = violation.lasso_fairness() else {
+				panic!("a lasso explanation");
+			};
+			let stem = violation.trace().events.len();
+			let cycle = violation.cycle().expect("a lasso");
+			let mut states = vec![init.at];
+			let mut replay = violation.replay();
+			while replay.step().is_some() {
+				states.push(replay.state().at);
+			}
+			let enabled = |state: u8, class: u16| {
+				init.spec.steps.iter().any(|&(from, to, promises)| {
+					from == state && from != to && promises.classes().iter().any(|&(c, _)| c == class)
+				})
+			};
+			let takes = |event: usize, class: u16| init.spec.steps[event].2.classes().iter().any(|&(c, _)| c == class);
+			for taken in &fairness.taken {
+				let class = taken.class.parse::<u16>().expect("numeric test class");
+				let offset = taken.step.checked_sub(stem + 1).expect("cycle step");
+				assert!(offset < cycle.len(), "{taken:?}");
+				assert!(takes(cycle[offset], class), "{taken:?}");
+				assert!((0..offset).all(|i| !takes(cycle[i], class)), "{taken:?}");
+			}
+			for disabled in &fairness.disabled_weak {
+				let class = disabled.class.parse::<u16>().expect("numeric test class");
+				let offset = disabled.step.checked_sub(stem).expect("cycle state");
+				assert!(offset < cycle.len(), "{disabled:?}");
+				assert!(!enabled(states[stem + offset], class), "{disabled:?}");
+				assert!(
+					(0..cycle.len()).any(|i| enabled(states[stem + i], class)),
+					"{disabled:?}"
+				);
+				assert!((0..cycle.len()).all(|i| !takes(cycle[i], class)), "{disabled:?}");
+			}
+			for never in &fairness.never_enabled {
+				let class = never.class.parse::<u16>().expect("numeric test class");
+				assert!((0..cycle.len()).all(|i| !enabled(states[stem + i], class)), "{never:?}");
+			}
+		}
+	}
+}
+
+#[test]
 fn overlapping_classes_keep_a_behavior_disjoint_ones_forbid() {
 	// 0 and 1 loop, and either exits to 2.
 	let pc = |loops: Promises, exits: Promise| {

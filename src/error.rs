@@ -8,6 +8,95 @@ use crate::trace::write_steps;
 use crate::{Checker, Histories, History, Property, ReplayCx, Step, Walk};
 use crate::{Machine, Replay, Stats, Trace, Uncovered};
 
+/// Why every fairness promise permits a lasso's cycle.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LassoFairness {
+	/// Fair classes taken by the cycle, with the first step that takes each one.
+	pub taken: Vec<LassoFairnessTaken>,
+	/// Weakly fair classes enabled somewhere in the cycle but disabled at least once.
+	pub disabled_weak: Vec<LassoFairnessDisabledWeak>,
+	/// Fair classes enabled at no state in the cycle.
+	pub never_enabled: Vec<LassoFairnessNeverEnabled>,
+}
+
+/// A fair class taken by a lasso cycle.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LassoFairnessTaken {
+	/// The class's `Debug` representation.
+	pub class: String,
+	/// Whether the class is strongly fair. `false` means weakly fair.
+	pub strong: bool,
+	/// The first cycle step that takes the class, numbered from the initial state.
+	pub step: usize,
+}
+
+/// A weakly fair class that a lasso cycle disables at least once.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LassoFairnessDisabledWeak {
+	/// The class's `Debug` representation.
+	pub class: String,
+	/// The first cycle step whose state disables the class, numbered from the initial state.
+	pub step: usize,
+}
+
+/// A fair class that a lasso cycle never enables.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LassoFairnessNeverEnabled {
+	/// The class's `Debug` representation.
+	pub class: String,
+	/// Whether the class is strongly fair. `false` means weakly fair.
+	pub strong: bool,
+}
+
+impl fmt::Display for LassoFairness {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		if self.taken.is_empty() && self.disabled_weak.is_empty() && self.never_enabled.is_empty() {
+			return write!(f, "no fair class is enabled");
+		}
+		let mut section = true;
+		if !self.taken.is_empty() {
+			write!(f, "taken ")?;
+			for (i, taken) in self.taken.iter().enumerate() {
+				if i > 0 {
+					write!(f, ", ")?;
+				}
+				write!(f, "{}({})", if taken.strong { "Strong" } else { "Weak" }, taken.class)?;
+			}
+			section = false;
+		}
+		if !self.disabled_weak.is_empty() {
+			if !section {
+				write!(f, "; ")?;
+			}
+			write!(f, "disabled ")?;
+			for (i, disabled) in self.disabled_weak.iter().enumerate() {
+				if i > 0 {
+					write!(f, ", ")?;
+				}
+				write!(f, "Weak({}) at step {}", disabled.class, disabled.step)?;
+			}
+			section = false;
+		}
+		if !self.never_enabled.is_empty() {
+			if !section {
+				write!(f, "; ")?;
+			}
+			write!(f, "never enabled: ")?;
+			for (i, never) in self.never_enabled.iter().enumerate() {
+				if i > 0 {
+					write!(f, ", ")?;
+				}
+				write!(f, "{}({})", if never.strong { "Strong" } else { "Weak" }, never.class)?;
+			}
+		}
+		Ok(())
+	}
+}
+
 /// A path that breaks a rule or property, `P` being a [`Trace`] for a [`Checker`] and the
 /// events for a [history search](mod@crate::history).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +155,7 @@ impl Breach {
 			rule: Cow::Borrowed(self.rule),
 			kind: self.kind,
 			path: Counterexample::Trace(path),
+			lasso_fairness: None,
 			stats,
 		}
 	}
@@ -81,6 +171,8 @@ pub struct Violation<P> {
 	pub kind: ViolationKind,
 	/// The path that breaks it.
 	pub path: Counterexample<P>,
+	/// Why the cycle satisfies every fairness promise, if this is a liveness lasso.
+	pub(crate) lasso_fairness: Option<Box<LassoFairness>>,
 	/// What the search covered: for a rule, until it stopped there, and for a property, every
 	/// state. `None` for a [`Walk`], which searches nothing. [`Stats::depth`] is the depth a
 	/// [`Checker`] was expanding, so the last step of a trace may be one deeper.
@@ -100,6 +192,15 @@ impl<P> Violation<P> {
 	/// trace.
 	pub fn is_lasso(&self) -> bool {
 		matches!(self.path, Counterexample::Lasso { .. })
+	}
+
+	/// Why the cycle satisfies every fairness promise, or `None` for a trace violation.
+	pub fn lasso_fairness(&self) -> Option<&LassoFairness> {
+		self.lasso_fairness.as_deref()
+	}
+
+	pub(crate) fn set_lasso_fairness(&mut self, fairness: Option<Box<LassoFairness>>) {
+		self.lasso_fairness = fairness;
 	}
 }
 
@@ -139,7 +240,19 @@ impl<M: Machine + fmt::Debug> fmt::Display for Violation<Trace<M>> {
 				stem + cycle.len()
 			)?;
 		}
-		write_steps(f, self.replay(), stem + cycle.len())
+		write_steps(f, self.replay(), stem + cycle.len(), Some((stem, cycle.len())))?;
+		if let Some(fairness) = self.lasso_fairness() {
+			if cycle.is_empty() && fairness.taken.is_empty() && fairness.disabled_weak.is_empty() {
+				write!(f, "cycle fairness: no fair class is enabled at step {stem}")?;
+				if !fairness.never_enabled.is_empty() {
+					write!(f, "; {fairness}")?;
+				}
+				writeln!(f)?;
+			} else {
+				writeln!(f, "cycle fairness: {fairness}")?;
+			}
+		}
+		Ok(())
 	}
 }
 

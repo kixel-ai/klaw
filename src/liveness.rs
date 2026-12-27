@@ -60,7 +60,8 @@ use crate::progress::Hook;
 use crate::search::{At, Check, End, Names, Node, Record, Run, What, path, trace};
 use crate::step::Taken;
 use crate::{
-	Bound, Checker, Counterexample, Error, Exceeded, Machine, Parallel, Report, SearchPhase, Stats, Trace, Violation,
+	Bound, Checker, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak,
+	LassoFairnessNeverEnabled, LassoFairnessTaken, Machine, Parallel, Report, SearchPhase, Stats, Trace, Violation,
 	ViolationKind,
 };
 
@@ -1133,6 +1134,16 @@ fn broken<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	let Some((i, path)) = (0..).zip(paths).find_map(|(i, path)| Some((i, path?))) else {
 		return Ok(());
 	};
+	let fairness = path.cycle.as_ref().map(|cycle| {
+		lasso_fairness(
+			&graph,
+			path.start,
+			&path.stem,
+			cycle,
+			levels.depth(path.start) as usize + path.stem.len(),
+			classes,
+		)
+	});
 
 	let hops = |edges: Vec<usize>| -> Vec<Hop> {
 		edges
@@ -1155,7 +1166,7 @@ fn broken<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 	drop(graph);
 	let states = recall(replay.states().collect());
 	let engine = Engine::detect();
-	let violation = replay.run(
+	let mut violation = replay.run(
 		run.init,
 		nodes,
 		|state, index| {
@@ -1166,7 +1177,73 @@ fn broken<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 		&properties[i],
 		stats,
 	);
+	violation.set_lasso_fairness(fairness.map(Box::new));
 	Err(Error::Violation(Box::new(violation)))
+}
+
+fn lasso_fairness<C: fmt::Debug + Eq + Hash>(
+	graph: &StateGraph,
+	start: u32,
+	stem: &[usize],
+	cycle: &[usize],
+	stem_len: usize,
+	classes: &Classes<C>,
+) -> LassoFairness {
+	let entry = stem.last().map_or(start, |&edge| graph.to(edge));
+	let mut states = Vec::with_capacity(cycle.len().max(1));
+	states.push(entry);
+	for &edge in cycle.iter().take(cycle.len().saturating_sub(1)) {
+		states.push(graph.to(edge));
+	}
+
+	let mut taken = vec![None; graph.strong.len()];
+	for (offset, &edge) in cycle.iter().enumerate() {
+		for class in graph.classes(edge) {
+			taken[class].get_or_insert(stem_len + offset + 1);
+		}
+	}
+	let mut enabled = vec![false; graph.strong.len()];
+	let mut disabled = vec![None; graph.strong.len()];
+	for (offset, &state) in states.iter().enumerate() {
+		for class in 0..graph.strong.len() {
+			if graph.enables(state, class) {
+				enabled[class] = true;
+			} else {
+				disabled[class].get_or_insert(stem_len + offset);
+			}
+		}
+	}
+
+	let mut report = LassoFairness {
+		taken: Vec::new(),
+		disabled_weak: Vec::new(),
+		never_enabled: Vec::new(),
+	};
+	let mut names = vec![String::new(); graph.strong.len()];
+	for (class, &index) in &classes.index {
+		names[index] = format!("{class:?}");
+	}
+	for class in 0..graph.strong.len() {
+		let name = std::mem::take(&mut names[class]);
+		if let Some(step) = taken[class] {
+			report.taken.push(LassoFairnessTaken {
+				class: name,
+				strong: graph.strong[class],
+				step,
+			});
+		} else if !enabled[class] {
+			report.never_enabled.push(LassoFairnessNeverEnabled {
+				class: name,
+				strong: graph.strong[class],
+			});
+		} else if !graph.strong[class] {
+			report.disabled_weak.push(LassoFairnessDisabledWeak {
+				class: name,
+				step: disabled[class].expect("an enabled class is disabled in a fair cycle"),
+			});
+		}
+	}
+	report
 }
 
 /// Why a search refuses a step back into an equal state that it matches as another.
@@ -1433,6 +1510,7 @@ impl Replay {
 				Query::Past(_) => ViolationKind::Past,
 			},
 			path,
+			lasso_fairness: None,
 			stats: Some(stats),
 		}
 	}

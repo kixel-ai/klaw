@@ -1,5 +1,7 @@
 //! Searches matching by a quotient key against the unreduced graph's brute force.
 
+use std::num::NonZeroUsize;
+
 #[path = "common/liveness/mod.rs"]
 mod common;
 #[path = "common/support.rs"]
@@ -31,6 +33,24 @@ fn a_fair_step_within_a_key_is_no_stutter() {
 	assert_eq!(pair(W, W, flap).run(), Some((0, true)));
 	assert_eq!(pair(N, W, flap).run(), None);
 	assert_eq!(pair(N, N, flap).run(), Some((0, true)));
+}
+
+#[test]
+fn quotient_parallel_lasso_fairness_is_reproducible() {
+	let copies = Copies {
+		init: walk(3, &[(0, 1, W), (1, 0, W), (0, 2, W), (1, 2, W)]),
+		key: [0, 0, 1, 0, 0, 0, 0, 0],
+		prop: Prop::Eventually(0b100),
+	};
+	let one = violation(copies.live(copies.checker()));
+	let parallel = violation(
+		copies
+			.checker()
+			.threads(NonZeroUsize::new(2).unwrap())
+			.live(&[copies.prop.property()]),
+	);
+	assert_eq!(one.lasso_fairness(), parallel.lasso_fairness());
+	assert_eq!(one.to_string(), parallel.to_string());
 }
 
 #[test]

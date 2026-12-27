@@ -13,6 +13,7 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - `Histories::max_histories(n)` bounds a history search by count, ending by `Bound::Histories`.
 - `Violation::kind`, a `ViolationKind`, says what kind of rule or property is broken, and `Violation::stats` what the
   search covered, the same on any number of threads.
+- Liveness lasso violations expose a `LassoFairness` breakdown and mark the cycle boundary in formatted traces.
 - `Tasks::ids` lists every task a pool ever spawned, and `Tasks::is_background` and `Tasks::is_orphaned` say what one
   is, so a tool can show the whole pool at each step.
 - `crates/klaw-trace`, in this repository but not on crates.io, exports a result as `klaw.trace.v1` JSON with what each

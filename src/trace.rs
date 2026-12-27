@@ -170,28 +170,56 @@ pub(crate) fn write_steps<M: Machine + fmt::Debug>(
 	f: &mut fmt::Formatter<'_>,
 	mut replay: Replay<'_, M>,
 	len: usize,
+	cycle_entry: Option<(usize, usize)>,
 ) -> fmt::Result {
 	writeln!(f, "0: {:?}", replay.state())?;
+	if let Some((stem, cycle_len)) = cycle_entry
+		&& stem == 0
+	{
+		write_cycle_marker(f, stem, cycle_len)?;
+	}
+	let mut elided = None;
 	while let Some(event) = replay.step() {
 		let index = replay.taken();
-		if index > HEAD && index + TAIL <= len {
-			if index == HEAD + 1 {
-				let elided = len - HEAD - TAIL;
-				writeln!(f, "... {elided} steps elided; replay the trace for them ...")?;
-			}
+		let boundary =
+			cycle_entry.map(|(stem, cycle_len)| (index == stem && stem > 0) || (cycle_len > 0 && index == stem + 1));
+		let show = boundary.unwrap_or(false) || index <= HEAD || index + TAIL > len;
+		if !show {
+			elided.get_or_insert(index);
 			continue;
+		}
+		if let Some(start) = elided.take() {
+			writeln!(f, "... {} steps elided; replay the trace for them ...", index - start)?;
 		}
 		writeln!(f, "{index}: {event:?}\n   {:?}", replay.state())?;
 		if !replay.outputs().is_empty() {
 			writeln!(f, "   outputs: [{}]", replay.outputs().join(", "))?;
 		}
+		if let Some((stem, cycle_len)) = cycle_entry
+			&& index == stem
+		{
+			write_cycle_marker(f, stem, cycle_len)?;
+		}
 	}
 	Ok(())
+}
+
+fn write_cycle_marker(f: &mut fmt::Formatter<'_>, stem: usize, cycle_len: usize) -> fmt::Result {
+	if cycle_len == 0 {
+		writeln!(f, "--- stutters forever ---")
+	} else {
+		writeln!(
+			f,
+			"--- cycle repeats from step {} to {} forever ---",
+			stem + 1,
+			stem + cycle_len
+		)
+	}
 }
 
 /// Replays every step, but shows only the first 16 and last 48 of a longer trace.
 impl<M: Machine + fmt::Debug> fmt::Display for Trace<M> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write_steps(f, self.replay(), self.events.len())
+		write_steps(f, self.replay(), self.events.len(), None)
 	}
 }

@@ -268,7 +268,10 @@ mod docs {
 extern crate self as klaw;
 
 pub use coverage::{Reached, Report, Uncovered, Witness};
-pub use error::{Bound, Counterexample, Error, Exceeded, Violation, ViolationKind};
+pub use error::{
+	Bound, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak, LassoFairnessNeverEnabled,
+	LassoFairnessTaken, Violation, ViolationKind,
+};
 pub use history::{Histories, History, ReplayCx, history};
 pub use liveness::{Fair, Fairness, Graph, Liveness, Property};
 pub use progress::{Progress, SearchPhase};
