@@ -1,0 +1,148 @@
+//! The two graph machines from tests/common. Only the safety graphs have
+//! renamed events, an idle copy, and an output tag on each edge.
+use klaw::{Disabled, Machine, Step};
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq, Hash)]
+struct Edge {
+    from: usize,
+    to: usize,
+    tag: usize,
+    everywhere: bool,
+    step: bool,
+    transition: bool,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq, Hash)]
+pub struct State {
+    pub at: usize,
+    pub copy: usize,
+    edges: Vec<Edge>,
+    invariant: usize,
+    quiet: usize,
+    goal: usize,
+    flips: usize,
+    idle: bool,
+    schedule: bool,
+    counter: Option<bool>,
+}
+
+fn bit(mask: usize, index: usize) -> bool {
+    index < 64 && (mask >> index) & 1 != 0
+}
+
+impl State {
+    pub fn read(line: &str) -> Option<Self> {
+        if line == "count" || line == "impure" {
+            let impure = line == "impure";
+            return Some(State {
+                at: if impure { 2 } else { 0 }, copy: 0, edges: Vec::new(),
+                invariant: 0, quiet: 0, goal: 0, flips: 0, idle: false,
+                schedule: false, counter: Some(impure),
+            });
+        }
+        let mut words = line.split_whitespace();
+        let schedule = match words.next()? {
+            "walk" => true,
+            "search" => false,
+            _ => return None,
+        };
+        let invariant = words.next()?.parse().ok()?;
+        let quiet = words.next()?.parse().ok()?;
+        let goal = words.next()?.parse().ok()?;
+        let flips = words.next()?.parse().ok()?;
+        let idle = words.next()?.parse::<bool>().ok()?;
+        let mut edges = Vec::new();
+        while let Some(from) = words.next() {
+            edges.push(Edge {
+                from: from.parse().ok()?,
+                to: words.next()?.parse().ok()?,
+                tag: words.next()?.parse().ok()?,
+                everywhere: words.next()?.parse::<bool>().ok()?,
+                step: words.next()?.parse::<bool>().ok()?,
+                transition: words.next()?.parse::<bool>().ok()?,
+            });
+        }
+        Some(Self { at: 0, copy: 0, edges, invariant, quiet, goal, flips, idle, schedule, counter: None })
+    }
+
+    pub fn goal(&self) -> bool { bit(self.goal, self.at) }
+    pub fn bad(&self, event: usize) -> bool {
+        self.edges.get(self.rename(event)).is_some_and(|edge| edge.tag == 1)
+    }
+
+    fn rename(&self, index: usize) -> usize {
+        let n = self.edges.len();
+        if self.copy == 1 && index < n { n - 1 - index } else { index }
+    }
+}
+
+impl Machine for State {
+    type Event = usize;
+
+    fn events(&self, out: &mut Vec<usize>) {
+        if self.counter.is_some() {
+            out.push(1);
+            out.push(2);
+            return;
+        }
+        for (i, edge) in self.edges.iter().enumerate() {
+            if !self.schedule || edge.everywhere || edge.from == self.at { out.push(self.rename(i)); }
+        }
+        if self.idle { out.push(self.edges.len()); }
+    }
+
+    fn step(&self, event: usize, cx: &mut Step<Self>) -> Result<(), Disabled> {
+        if let Some(impure) = self.counter {
+            if impure { cx.mutate(); }
+            let next = self.at.checked_add(event).ok_or(Disabled)?;
+            if next > 2 { return Err(Disabled); }
+            cx.mutate().at = next;
+            cx.emit(|| next);
+            return Ok(());
+        }
+        let i = self.rename(event);
+        let Some(edge) = self.edges.get(i) else {
+            if self.idle && self.copy == 1 && event == self.edges.len() {
+                for e in &self.edges {
+                    if e.from == self.at { return Ok(()); }
+                }
+            }
+            return Err(Disabled);
+        };
+        if (!self.schedule || edge.everywhere) && edge.from != self.at { return Err(Disabled); }
+        let copy = self.copy ^ usize::from(bit(self.flips, i));
+        match i % 3 {
+            0 if (self.at, self.copy) == (edge.to, copy) => {}
+            1 => cx.replace(Self { at: edge.to, copy, ..self.clone() }),
+            _ => {
+                let next = cx.mutate();
+                (next.at, next.copy) = (edge.to, copy);
+            }
+        }
+        if self.schedule {
+            cx.emit(|| i);
+            cx.emit(|| "sent");
+            cx.require(!edge.step, "step");
+        } else {
+            cx.emit(|| edge.tag);
+            cx.require(!edge.step || edge.tag != 1, "step");
+            cx.require(!edge.step || edge.tag != 1, "step again");
+        }
+        Ok(())
+    }
+
+    fn invariant(&self) -> Result<(), &'static str> {
+        if bit(self.invariant, self.at) { Err("invariant") } else { Ok(()) }
+    }
+
+    fn transition(&self, event: &usize, next: &Self) -> Result<(), &'static str> {
+        let Some(edge) = self.edges.get(self.rename(*event)) else { return Ok(()) };
+        if (self.at, next.at) != (edge.from, edge.to) { return Err("wrong endpoint"); }
+        if edge.transition && (self.schedule || edge.tag == 1) { Err("transition") } else { Ok(()) }
+    }
+
+    fn quiet(&self) -> Result<(), &'static str> {
+        if self.counter.is_some() { return Err("Deadlock"); }
+        if bit(self.quiet, self.at) { Err("quiet") } else { Ok(()) }
+    }
+}

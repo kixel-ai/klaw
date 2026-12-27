@@ -74,10 +74,6 @@ This quest completes [kixel-ai/klaw#156](https://github.com/kixel-ai/klaw/issues
 - linux - standalone `snek` proving and native Rattle executables run only on x86-64 Linux
 - x86_64
 
-## Required
-
-- [/quest/m2/native-rattle-safety-core.md](/quest/m2/native-rattle-safety-core.md) - establishes standalone `snek`, `rattle/klaw/`, exact BFS `checker`, `walk`, `cover`, and the `x86_64-linux` parity harness
-
 ## Closes
 
 - https://github.com/kixel-ai/klaw/issues/156 - completes the pure-Rattle safety + `Fair` liveness core contract awaited by `kixel-ai/rattle2`

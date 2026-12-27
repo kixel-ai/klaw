@@ -1,0 +1,122 @@
+use crate::{Breach, ContractError, Machine, Trace, Violation, ViolationKind, take};
+
+#[derive(Clone, Drop)]
+pub struct Walk<M: Machine> {
+    trace: Trace<M>,
+    state: M,
+    checked: bool,
+    outputs: Vec<String>,
+}
+
+pub fn walk<M: Machine>(init: M) -> Walk<M> {
+    let state = init.clone();
+    Walk { trace: Trace { init, events: Vec::new() }, state, checked: false, outputs: Vec::new() }
+}
+
+#[derive(Clone, Drop)]
+pub struct Refusal<E: Drop> {
+    pub step: usize,
+    pub event: E,
+    /// None if offered but refused by the machine.
+    pub offered: Option<Vec<E>>,
+}
+
+#[derive(Clone, Drop)]
+pub struct NotQuiet<E: Drop> {
+    pub taken: usize,
+    pub event: E,
+}
+
+#[derive(Clone, Drop)]
+pub enum WalkError<M: Machine> {
+    Disabled(Refusal<M::Event>),
+    Violation(Violation<M>),
+    NotQuiet(NotQuiet<M::Event>),
+    Contract(ContractError),
+}
+
+impl<M: Machine> From<ContractError> for WalkError<M> {
+    fn from(error: ContractError) -> Self { Self::Contract(error) }
+}
+
+impl<M: Machine> Walk<M> {
+    pub fn state(&self) -> &M { &self.state }
+    pub fn into_state(self) -> M { self.state }
+    pub fn taken(&self) -> usize { self.trace.events.len() }
+    pub fn trace(&self) -> Trace<M> { self.trace.clone() }
+    pub fn as_trace(&self) -> &Trace<M> { &self.trace }
+    pub fn into_trace(self) -> Trace<M> { self.trace }
+    pub fn outputs(&self) -> &[String] { &self.outputs }
+
+    fn check_init(&mut self) -> Result<(), WalkError<M>> {
+        if !self.checked {
+            if let Err(rule) = self.state.invariant() {
+                let broken = Breach { rule, kind: ViolationKind::Invariant };
+                return Err(WalkError::Violation(broken.violation(self.trace(), None)));
+            }
+            self.checked = true;
+        }
+        Ok(())
+    }
+
+    pub fn check_quiet(&mut self) -> Result<(), WalkError<M>> {
+        self.check_init()?;
+        let mut offered = Vec::new();
+        self.state.events(&mut offered);
+        for event in offered {
+            if take(&self.state, &event, None)?.is_some() {
+                return Err(WalkError::NotQuiet(NotQuiet { taken: self.taken(), event }));
+            }
+        }
+        if let Err(rule) = self.state.quiet() {
+            let broken = Breach { rule, kind: ViolationKind::Quiet };
+            return Err(WalkError::Violation(broken.violation(self.trace(), None)));
+        }
+        Ok(())
+    }
+}
+
+impl<M: Machine> Walk<M> where M::Event: PartialEq {
+    pub fn step(&mut self, event: M::Event) -> Result<&M, WalkError<M>> {
+        self.run([event])
+    }
+
+    /// Keep the accepted prefix and its outputs, even when a later event fails.
+    pub fn run<I: IntoIterator<Item = M::Event> + Drop>(&mut self, events: I) -> Result<&M, WalkError<M>>
+    where
+        I::IntoIter: Drop,
+    {
+        self.outputs.clear();
+        self.check_init()?;
+        for event in events { self.advance(event)?; }
+        Ok(&self.state)
+    }
+
+    fn advance(&mut self, event: M::Event) -> Result<(), WalkError<M>> {
+        let step = self.taken().checked_add(1).ok_or(ContractError::Overflow)?;
+        let mut offered = Vec::new();
+        self.state.events(&mut offered);
+        if !offered.contains(&event) {
+            return Err(WalkError::Disabled(Refusal { step, event, offered: Some(offered) }));
+        }
+        let mut outputs = Vec::new();
+        let Some(cx) = take(&self.state, &event, Some(&mut outputs))? else {
+            return Err(WalkError::Disabled(Refusal { step, event, offered: None }));
+        };
+        let mut result = cx.check(&event);
+        if result.is_ok() {
+            if let Some(next) = &cx.next {
+                if let Err(rule) = next.invariant() {
+                    result = Err(Breach { rule, kind: ViolationKind::Invariant });
+                }
+            }
+        }
+        if let Err(broken) = result {
+            return Err(WalkError::Violation(broken.violation(self.trace.then(&event), None)));
+        }
+        if let Some(next) = cx.next { self.state = next; }
+        self.outputs.append(&mut outputs);
+        self.trace.events.push(event);
+        Ok(())
+    }
+}

@@ -1,0 +1,37 @@
+//! Walk the exact script chosen by the Rust oracle, including failures on
+//! the same cursor, branching on a clone, and re-running a prefix as a batch.
+use std::fmt::Write;
+use klaw::{WalkError, walk};
+use crate::{State, trace, violation};
+
+pub fn run(out: &mut String, init: State, script: &str) -> Option<()> {
+    let mut cursor = walk(init.clone());
+    let mut stack = Vec::new();
+    let mut words = script.split_whitespace();
+    while let Some(command) = words.next() {
+        let result = match command {
+            "save" => { stack.push(cursor.clone()); continue; }
+            "restore" => { cursor = stack.pop()?; continue; }
+            "reset" => { cursor = walk(init.clone()); continue; }
+            "quiet" => cursor.check_quiet(),
+            "step" => cursor.step(words.next()?.parse().ok()?).map(|_| ()),
+            "run" => {
+                let n = words.next()?.parse::<usize>().ok()?;
+                let mut batch = Vec::new();
+                for _ in 0..n { batch.push(words.next()?.parse::<usize>().ok()?); }
+                cursor.run(batch).map(|_| ())
+            }
+            _ => return None,
+        };
+        match result {
+            Ok(()) => out.push_str(" OK"),
+            Err(WalkError::Violation(v)) => violation(out, &v)?,
+            Err(WalkError::NotQuiet(n)) => write!(out, " ENABLED {} {}", n.taken, n.event).ok()?,
+            Err(WalkError::Disabled(r)) => write!(out, " DISABLED {} {} {:?}", r.step, r.event, r.offered).ok()?,
+            Err(WalkError::Contract(e)) => write!(out, " CONTRACT {e:?}").ok()?,
+        }
+        write!(out, " @{} {} {:?}", cursor.state().at, cursor.taken(), cursor.outputs()).ok()?;
+        trace(out, cursor.as_trace())?;
+    }
+    if stack.is_empty() { Some(()) } else { None }
+}

@@ -1,188 +1,9 @@
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-
 use klaw::{Checker, Disabled, Error, Machine, Step, Walk, WalkError, checker, walk};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-const NODES: u8 = 4;
-const EDGES: u64 = 5;
-/// The schedules tried on each graph have up to this many events.
-const LENGTH: usize = 3;
-const GRAPHS: u64 = 2000;
-
-#[derive(Clone, Copy, Debug)]
-struct Edge {
-	from: u8,
-	to: u8,
-	/// Whether every node offers the edge, leaving `step` to refuse it, rather than `events`
-	/// offering it only where it starts, leaving `step` to accept it anywhere.
-	everywhere: bool,
-	/// Whether the step breaks its own rule.
-	step: bool,
-	/// Whether the step breaks the transition rule.
-	transition: bool,
-}
-
-/// A graph and where its rules break, each mask holding a bit per node.
-#[derive(Clone, Debug)]
-struct Graph {
-	edges: Vec<Edge>,
-	invariant: u8,
-	quiet: u8,
-}
-
-fn bit(mask: u8, node: u8) -> bool {
-	mask >> node & 1 == 1
-}
-
-/// A splitmix64 generator, so each graph is drawn the same way every run.
-struct Random(u64);
-
-impl Random {
-	fn below(&mut self, n: u64) -> u64 {
-		self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-		let mut z = self.0;
-		z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-		z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-		(z ^ (z >> 31)) % n
-	}
-
-	/// A mask with each node's bit set one time in `n`.
-	fn mask(&mut self, n: u64) -> u8 {
-		(0..NODES).fold(0, |mask, node| mask | u8::from(self.below(n) == 0) << node)
-	}
-}
-
-impl Graph {
-	fn new(seed: u64) -> Self {
-		let mut random = Random(seed);
-		let edges = (0..=random.below(EDGES))
-			.map(|_| Edge {
-				from: random.below(NODES.into()) as u8,
-				to: random.below(NODES.into()) as u8,
-				everywhere: random.below(2) == 0,
-				step: random.below(8) == 0,
-				transition: random.below(8) == 0,
-			})
-			.collect();
-		Self {
-			edges,
-			invariant: random.mask(8),
-			quiet: random.mask(2),
-		}
-	}
-
-	/// The graph with no rule to break.
-	fn lawful(&self) -> Self {
-		let mut graph = self.clone();
-		for edge in &mut graph.edges {
-			(edge.step, edge.transition) = (false, false);
-		}
-		(graph.invariant, graph.quiet) = (0, 0);
-		graph
-	}
-
-	/// The first rule that taking `edge` breaks, in the order a check reports them.
-	fn breaks(&self, edge: usize) -> Option<&'static str> {
-		let edge = self.edges[edge];
-		match edge {
-			_ if edge.step => Some("step"),
-			_ if edge.transition => Some("transition"),
-			_ if bit(self.invariant, edge.to) => Some("invariant"),
-			_ => None,
-		}
-	}
-
-	fn enabled(&self, node: u8) -> Option<usize> {
-		self.edges.iter().position(|edge| edge.from == node)
-	}
-}
-
-/// A node of a [`Graph`], each event an edge's index.
-#[derive(Clone)]
-struct At {
-	node: u8,
-	graph: Arc<Graph>,
-}
-
-impl At {
-	fn new(graph: Graph) -> Self {
-		Self {
-			node: 0,
-			graph: Arc::new(graph),
-		}
-	}
-}
-
-impl fmt::Debug for At {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "{}", self.node)
-	}
-}
-
-impl PartialEq for At {
-	fn eq(&self, other: &Self) -> bool {
-		self.node == other.node
-	}
-}
-
-impl Eq for At {}
-
-impl Hash for At {
-	fn hash<H: Hasher>(&self, hasher: &mut H) {
-		self.node.hash(hasher);
-	}
-}
-
-impl Machine for At {
-	type Event = usize;
-
-	fn events(&self, out: &mut Vec<usize>) {
-		let offered = |edge: &Edge| edge.everywhere || edge.from == self.node;
-		out.extend((0..self.graph.edges.len()).filter(|&index| offered(&self.graph.edges[index])));
-	}
-
-	fn step(&self, index: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let edge = self.graph.edges[index];
-		if edge.everywhere && edge.from != self.node {
-			return Err(Disabled);
-		}
-		match index % 3 {
-			// A step that stays put by changing nothing.
-			0 if edge.to == self.node => {}
-			1 => cx.replace(Self {
-				node: edge.to,
-				graph: self.graph.clone(),
-			}),
-			_ => cx.mutate().node = edge.to,
-		}
-		cx.emit(|| index);
-		cx.emit(|| "sent");
-		cx.require(!edge.step, "step");
-		Ok(())
-	}
-
-	fn transition(&self, &index: &usize, next: &Self) -> Result<(), &'static str> {
-		let edge = self.graph.edges[index];
-		assert_eq!((self.node, next.node), (edge.from, edge.to));
-		if edge.transition { Err("transition") } else { Ok(()) }
-	}
-
-	fn invariant(&self) -> Result<(), &'static str> {
-		match bit(self.graph.invariant, self.node) {
-			true => Err("invariant"),
-			false => Ok(()),
-		}
-	}
-
-	fn quiet(&self) -> Result<(), &'static str> {
-		match bit(self.graph.quiet, self.node) {
-			true => Err("quiet"),
-			false => Ok(()),
-		}
-	}
-}
+#[path = "common/schedule.rs"]
+mod schedule;
+use schedule::*;
 
 fn outputs(events: &[usize]) -> Vec<String> {
 	events
@@ -287,10 +108,6 @@ fn explore(graph: &Graph, walk: &mut Walk<At>, path: &mut Vec<usize>, left: usiz
 	unmoved(walk, path);
 }
 
-fn walk_of(graph: &Graph) -> Walk<At> {
-	walk(At::new(graph.clone()))
-}
-
 #[test]
 fn takes_exactly_the_graph_s_steps() {
 	let mut seen = Seen::default();
@@ -381,33 +198,6 @@ fn agrees_with_the_checker() {
 	}
 	let verdicts: Vec<_> = verdicts.into_keys().collect();
 	assert_eq!(verdicts, ["invariant", "passed", "quiet", "step", "transition"]);
-}
-
-/// Counts up to 2, each event a step, with a refusal that can break the contract.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Count {
-	n: u8,
-	impure: bool,
-}
-
-impl Machine for Count {
-	type Event = u8;
-
-	fn events(&self, out: &mut Vec<u8>) {
-		out.extend([1, 2]);
-	}
-
-	fn step(&self, by: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		if self.impure {
-			cx.mutate();
-		}
-		if self.n + by > 2 {
-			return Err(Disabled);
-		}
-		cx.mutate().n += by;
-		cx.emit(|| self.n + by);
-		Ok(())
-	}
 }
 
 #[test]

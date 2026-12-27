@@ -1,0 +1,197 @@
+//! Exhaustive safety checks for pure, deterministic machines.
+//!
+//! Rattle checks memory safety, arithmetic, indexing and absence of panics in
+//! the 64-bit MIR, assuming non-panicking model, key and predicate methods.
+//! Allocation failure may abort. An infinite graph may not terminate.
+//! Differential tests against Rust check the verdicts, counts and trace order.
+//! Clones must preserve behavior. States equal under the chosen key must
+//! agree on rules and goals and have equivalent successors. We keep the
+//! first concrete representative so replay never has to invert a key.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod trace;
+mod walk;
+mod search;
+mod coverage;
+#[cfg(test)]
+mod test;
+
+pub use trace::{Trace, Replay};
+pub use walk::{walk, Walk, WalkError, Refusal, NotQuiet};
+pub use search::{checker, Checker, Identity, Symmetry, Quotient, Matching};
+pub use coverage::{Report, Witness, Reached, Uncovered};
+
+use core::hash::Hash;
+use core::marker::Unconditional;
+use std::fmt::{Debug, Write};
+
+/// Refuse an offered event before acting on it.
+#[derive(Clone, Copy, Debug, Drop)]
+pub struct Disabled;
+
+pub trait Machine: Clone + Hash + Drop {
+    type Event: Clone + Drop;
+
+    /// Append events in deterministic tie-breaking order.
+    fn events(&self, out: &mut Vec<Self::Event>);
+    /// Accepting without touching the context is an enabled self-loop.
+    fn step(&self, event: Self::Event, cx: &mut Step<Self>) -> Result<(), Disabled>;
+
+    fn invariant(&self) -> Result<(), &'static str> { Ok(()) }
+    fn transition(&self, _event: &Self::Event, _next: &Self) -> Result<(), &'static str> { Ok(()) }
+    fn quiet(&self) -> Result<(), &'static str> { Err("Deadlock") }
+}
+
+/// Only klaw constructs a Step. Nothing is committed until the step succeeds.
+#[derive(Drop)]
+pub struct Step<'a, M: Machine> {
+    base: &'a M,
+    next: Option<M>,
+    broken: Option<&'static str>,
+    emitted: bool,
+    format_error: bool,
+    outputs: Option<&'a mut Vec<String>>,
+}
+
+impl<M: Machine> Step<'_, M> {
+    pub fn mutate(&mut self) -> &mut M {
+        let base = self.base;
+        self.next.get_or_insert_with(|| base.clone())
+    }
+
+    pub fn replace(&mut self, next: M) {
+        self.next = Some(next);
+    }
+
+    pub fn rule(&mut self, result: Result<(), &'static str>) {
+        if let Err(rule) = result {
+            if self.broken.is_none() { self.broken = Some(rule); }
+        }
+    }
+
+    pub fn require(&mut self, holds: bool, rule: &'static str) {
+        if !holds { self.rule(Err(rule)); }
+    }
+
+    /// Only walk and replay ask for the debug text.
+    pub fn emit<T: Debug + Drop>(&mut self, output: impl FnOnce() -> T + Drop + Unconditional) {
+        self.emitted = true;
+        if let Some(out) = &mut self.outputs {
+            let mut text = String::new();
+            if write!(&mut text, "{:?}", output()).is_err() {
+                self.format_error = true;
+            } else {
+                out.push(text);
+            }
+        }
+    }
+
+    fn check(&self, event: &M::Event) -> Result<(), Breach> {
+        if let Some(rule) = self.broken {
+            return Err(Breach { rule, kind: ViolationKind::StepRule });
+        }
+        let after = self.next.as_ref().unwrap_or(self.base);
+        match self.base.transition(event, after) {
+            Ok(()) => Ok(()),
+            Err(rule) => Err(Breach { rule, kind: ViolationKind::Transition }),
+        }
+    }
+}
+
+/// None means disabled, independently of whether the step changed state.
+fn take<'a, M: Machine>(base: &'a M, event: &M::Event, outputs: Option<&'a mut Vec<String>>)
+    -> Result<Option<Step<'a, M>>, ContractError>
+{
+    let mut cx = Step { base, next: None, broken: None, emitted: false, format_error: false, outputs };
+    if base.step(event.clone(), &mut cx).is_ok() {
+        if cx.format_error { return Err(ContractError::OutputFormat); }
+        Ok(Some(cx))
+    } else if cx.next.is_some() || cx.broken.is_some() || cx.emitted {
+        Err(ContractError::RefusedAfterActing)
+    } else {
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct Stats {
+    pub distinct: usize,
+    pub generated: usize,
+    pub depth: usize,
+    /// High water mark of the BFS queue, including the root.
+    pub queue: usize,
+    pub refused: usize,
+    pub quiet: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Bound { States(usize), Depth(usize) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum ViolationKind { Invariant, StepRule, Transition, Quiet }
+
+#[derive(Clone, Drop)]
+pub enum Counterexample<M: Machine> {
+    Trace(Trace<M>),
+}
+
+#[derive(Clone, Drop)]
+pub struct Violation<M: Machine> {
+    pub rule: &'static str,
+    pub kind: ViolationKind,
+    pub path: Counterexample<M>,
+    pub stats: Option<Stats>,
+}
+
+impl<M: Machine> Violation<M> {
+    pub fn trace(&self) -> &Trace<M> {
+        match &self.path { Counterexample::Trace(path) => path }
+    }
+
+    pub fn replay(&self) -> Replay<M> { self.trace().replay() }
+}
+
+#[derive(Drop)]
+struct Breach {
+    rule: &'static str,
+    kind: ViolationKind,
+}
+
+impl Breach {
+    fn violation<M: Machine>(self, trace: Trace<M>, stats: Option<Stats>) -> Violation<M> {
+        Violation { rule: self.rule, kind: self.kind, path: Counterexample::Trace(trace), stats }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Exceeded<M: Machine> {
+    pub bound: Bound,
+    pub stats: Stats,
+    pub levels: Vec<usize>,
+    pub trace: Trace<M>,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum ContractError {
+    RefusedAfterActing,
+    DuplicateGoal,
+    OutputFormat,
+    /// A recorded event was refused during replay.
+    InvalidTrace,
+    /// A count or a one-based step number no longer fits in usize.
+    Overflow,
+}
+
+#[derive(Drop)]
+pub enum Error<M: Machine> {
+    Violation(Violation<M>),
+    Exceeded(Exceeded<M>),
+    Uncovered(Uncovered),
+    Contract(ContractError),
+}
+
+impl<M: Machine> From<ContractError> for Error<M> {
+    fn from(error: ContractError) -> Self { Self::Contract(error) }
+}

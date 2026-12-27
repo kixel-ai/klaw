@@ -5,44 +5,13 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+
+#[path = "../tests/common/safety.rs"]
+mod safety;
+use safety::*;
 
 use crate::tests::{SHARDS, shards, spread};
-use crate::{
-	Bound, Counterexample, Disabled, Error, Exceeded, Fair, Fairness, Machine, Property, Report, Stats, Step, Trace,
-	checker,
-};
-
-/// Every ordered list of up to `EDGES` edges among `NODES` nodes, each emitting one of `TAGS`
-/// outputs, so lists cover refusals, self-loops, converging paths, parallel edges with
-/// different outputs, nodes with no edge out, and unreachable nodes.
-const NODES: u8 = 3;
-const EDGES: usize = 3;
-const TAGS: u8 = 2;
-/// The output whose step breaks the step's own rule and the transition rule, where a graph sets each.
-const BAD: u8 = 1;
-/// Rules, goals, and bounds drawn for each graph.
-const VARIANTS: usize = 2;
-
-/// A graph and where its rules break, each mask holding a bit per node.
-struct Graph {
-	/// Each edge's source, target, and output, in the order the machine offers them.
-	edges: Vec<(u8, u8, u8)>,
-	invariant: u8,
-	quiet: u8,
-	/// Whether a step emitting [`BAD`] breaks a rule itself.
-	step: bool,
-	/// Whether a step emitting [`BAD`] breaks the transition rule.
-	transition: bool,
-	goal: u8,
-	/// The edges, a bit each, that lead a walk to its node's other copy. Both copies of a node
-	/// are alike but for what they name each event, so matching them by node alone is sound.
-	flips: u8,
-	/// Whether a walk is offered one more event, which only a second copy of a node some edge
-	/// leaves accepts, as a stutter: the copies are then no symmetry, but still bisimilar.
-	idle: bool,
-}
+use crate::{Bound, Counterexample, Error, Exceeded, Property, Report, Stats, Trace, checker};
 
 /// What a goal is asked of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,199 +24,6 @@ enum Goal {
 }
 
 const GOALS: [Goal; 3] = [Goal::State, Goal::Quiet, Goal::Step];
-
-fn bit(mask: u8, node: u8) -> bool {
-	mask >> node & 1 == 1
-}
-
-impl Graph {
-	/// The edges out of `node`, in order.
-	fn out(&self, node: u8) -> impl Iterator<Item = usize> + '_ {
-		self.edges
-			.iter()
-			.enumerate()
-			.filter(move |(_, edge)| edge.0 == node)
-			.map(|(index, _)| index)
-	}
-
-	/// The rule taking `edge` breaks, the step's own before the transition rule.
-	fn breaks(&self, edge: usize) -> Option<&'static str> {
-		match self.edges[edge].2 == BAD {
-			true if self.step => Some("step"),
-			true if self.transition => Some("transition"),
-			_ => None,
-		}
-	}
-
-	fn stuck(&self, node: u8) -> bool {
-		self.out(node).next().is_none()
-	}
-
-	/// The event naming `edge` in `copy`, and the edge an event names: the second copy counts the
-	/// edges from the last. The idle event, one past them, is itself in both.
-	fn rename(&self, copy: u8, index: usize) -> usize {
-		match copy {
-			1 if index < self.edges.len() => self.edges.len() - 1 - index,
-			_ => index,
-		}
-	}
-
-	/// The copy `edge` leads to from `copy`.
-	fn turn(&self, copy: u8, edge: usize) -> u8 {
-		copy ^ (self.flips >> edge & 1)
-	}
-
-	/// Whether `copy` of `node` accepts the idle event.
-	fn idles(&self, copy: u8, node: u8) -> bool {
-		self.idle && copy == 1 && !self.stuck(node)
-	}
-
-	/// The edges `events` take from the first copy of node 0.
-	fn taken(&self, events: &[usize]) -> Vec<usize> {
-		let mut copy = 0;
-		events
-			.iter()
-			.map(|&event| {
-				let edge = self.rename(copy, event);
-				copy = self.turn(copy, edge);
-				edge
-			})
-			.collect()
-	}
-
-	fn step_goal(&self, edge: usize) -> bool {
-		bit(self.goal, self.edges[edge].1) && self.edges[edge].2 == BAD
-	}
-}
-
-/// A walk along a [`Graph`] from node 0, each event naming an edge; states are told apart by
-/// node and copy alone, which a fingerprint matches without collisions.
-#[derive(Clone)]
-struct Walk {
-	at: u8,
-	copy: u8,
-	graph: Arc<Graph>,
-}
-
-impl Walk {
-	fn new(graph: &Arc<Graph>) -> Self {
-		Self {
-			at: 0,
-			copy: 0,
-			graph: graph.clone(),
-		}
-	}
-
-	/// The edge `event` names here, unless it is the idle one.
-	fn edge(&self, event: usize) -> Option<(usize, (u8, u8, u8))> {
-		let edge = self.graph.rename(self.copy, event);
-		Some((edge, *self.graph.edges.get(edge)?))
-	}
-
-	/// Whether `event` takes an edge emitting [`BAD`].
-	fn bad(&self, event: usize) -> bool {
-		self.edge(event).is_some_and(|(_, (_, _, tag))| tag == BAD)
-	}
-}
-
-impl fmt::Debug for Walk {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "{}", self.at)
-	}
-}
-
-impl PartialEq for Walk {
-	fn eq(&self, other: &Self) -> bool {
-		(self.at, self.copy) == (other.at, other.copy)
-	}
-}
-
-impl Eq for Walk {}
-
-impl Hash for Walk {
-	fn hash<H: Hasher>(&self, hasher: &mut H) {
-		(self.at, self.copy).hash(hasher);
-	}
-}
-
-impl Machine for Walk {
-	type Event = usize;
-
-	fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let Some((edge, (from, to, tag))) = self.edge(event) else {
-			return if self.graph.idles(self.copy, self.at) {
-				Ok(())
-			} else {
-				Err(Disabled)
-			};
-		};
-		if from != self.at {
-			return Err(Disabled);
-		}
-		let copy = self.graph.turn(self.copy, edge);
-		// Every way to say where a step leads, a self-loop also by changing nothing.
-		match edge % 3 {
-			0 if (from, self.copy) == (to, copy) => {}
-			1 => cx.replace(Self {
-				at: to,
-				copy,
-				graph: self.graph.clone(),
-			}),
-			_ => {
-				let next = cx.mutate();
-				(next.at, next.copy) = (to, copy);
-			}
-		}
-		cx.emit(|| tag);
-		cx.require(!self.graph.step || tag != BAD, "step");
-		// Only the first broken rule counts.
-		cx.require(!self.graph.step || tag != BAD, "step again");
-		Ok(())
-	}
-
-	fn invariant(&self) -> Result<(), &'static str> {
-		if bit(self.graph.invariant, self.at) {
-			Err("invariant")
-		} else {
-			Ok(())
-		}
-	}
-
-	fn events(&self, out: &mut Vec<usize>) {
-		// In the edges' order in either copy, and so not in the events'.
-		let events = self.graph.edges.len() + usize::from(self.graph.idle);
-		out.extend((0..events).map(|edge| self.graph.rename(self.copy, edge)));
-	}
-
-	fn transition(&self, &event: &usize, next: &Self) -> Result<(), &'static str> {
-		let Some((_, (from, to, tag))) = self.edge(event) else {
-			assert_eq!(self, next);
-			return Ok(());
-		};
-		assert_eq!((self.at, next.at), (from, to));
-		if self.graph.transition && tag == BAD {
-			Err("transition")
-		} else {
-			Ok(())
-		}
-	}
-
-	fn quiet(&self) -> Result<(), &'static str> {
-		if bit(self.graph.quiet, self.at) {
-			Err("quiet")
-		} else {
-			Ok(())
-		}
-	}
-}
-
-impl Fair for Walk {
-	type Class = ();
-
-	fn fairness(&self, _: &usize, _: &Self, out: &mut Vec<Fairness>) {
-		out.push(Fairness::Unfair);
-	}
-}
 
 /// The reachable nodes in breadth-first order, each node's edges taken in order, with each
 /// node's distance from node 0 and the edge first reaching it.
@@ -366,12 +142,6 @@ impl Order {
 		}
 		levels.into_iter().max().expect("a level")
 	}
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Limits {
-	states: Option<usize>,
-	depth: Option<usize>,
 }
 
 /// The nodes a bounded search admits, a prefix of the order, and the first step past them.
@@ -531,9 +301,6 @@ fn expect_find(graph: &Graph, order: &Order, limits: Limits, goal: Goal) -> Expe
 	}
 }
 
-/// The names of the goals no search reaches, which leave its verdict and counts alone.
-const NEVER: [&str; 3] = ["never", "never quiet", "never step"];
-
 /// What a search reported.
 enum Got {
 	Pass(Stats),
@@ -648,29 +415,6 @@ fn compare(graph: &Graph, expected: &Expected, got: Got, threaded: bool) {
 	}
 }
 
-/// Every edge list over the graph's nodes and outputs, up to [`EDGES`] long.
-fn edge_lists() -> Vec<Vec<(u8, u8, u8)>> {
-	let kinds: Vec<_> = (0..NODES)
-		.flat_map(|from| (0..NODES).flat_map(move |to| (0..TAGS).map(move |tag| (from, to, tag))))
-		.collect();
-	let mut lists = vec![Vec::new()];
-	let mut last = lists.clone();
-	for _ in 0..EDGES {
-		last = last
-			.iter()
-			.flat_map(|list| {
-				kinds.iter().map(|&kind| {
-					let mut list = list.clone();
-					list.push(kind);
-					list
-				})
-			})
-			.collect();
-		lists.extend(last.iter().cloned());
-	}
-	lists
-}
-
 /// A label for the coverage tally.
 fn kind(expected: &Expected, past: bool) -> String {
 	let kind = match expected {
@@ -684,17 +428,6 @@ fn kind(expected: &Expected, past: bool) -> String {
 		Expected::Exceeded { bound, .. } => return format!("{bound:?}").split('(').next().expect("a name").to_string(),
 	};
 	if past { format!("{kind} past a bound") } else { kind }
-}
-
-/// The machine walking a graph, and the key it is matched by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shape {
-	/// One copy, matched by the state itself.
-	Plain,
-	/// Two copies some edges lead between, a symmetry, matched by a canonical key.
-	Mirrored,
-	/// Two copies of which only one idles, still a bisimulation, matched by a quotient.
-	Idling,
 }
 
 // Tests for each shape, so that they run at once.
@@ -721,125 +454,91 @@ shards!(quotient_verdicts_match_tiny_graphs);
 /// on several each spreading a level over all of them, by fingerprint and exactly, report what
 /// the graph's breadth-first order says they must, however many copies of it a key merges.
 fn safety_verdicts(shape: Shape, shard: usize) {
-	let mut seed = 0x6a09_e667_f3bc_c908u64;
-	let mut next = move |bound: u64| {
-		seed ^= seed << 13;
-		seed ^= seed >> 7;
-		seed ^= seed << 17;
-		(seed % bound) as usize
-	};
 	let mut seen = HashMap::<String, usize>::new();
 	// Passes that a key makes shorter, and those that count an idle step.
 	let (mut merged, mut idled) = (0, 0);
-	for (index, edges) in edge_lists().into_iter().enumerate() {
-		for _ in 0..VARIANTS {
-			let mut mask = |one_in: u64| {
-				(0..NODES)
-					.filter(|_| next(one_in) == 0)
-					.fold(0, |mask, node| mask | 1 << node)
-			};
-			// Quiet breaks most often, as only a node with no edge out shows it.
-			let (invariant, quiet, goal) = (mask(8), !mask(4), mask(3));
-			let (step, transition) = (next(4) == 0, next(4) == 0);
-			let flips = next(1 << EDGES) as u8;
-			let graph = Arc::new(Graph {
-				edges: edges.clone(),
-				invariant,
-				quiet,
-				step,
-				transition,
-				goal,
-				flips: if shape == Shape::Plain { 0 } else { flips },
-				idle: shape == Shape::Idling,
-			});
-			// Spawning threads costs far more than the search, so several threads find one kind.
-			let turn = next(3);
-			let limits = Limits {
-				states: (next(2) == 0).then(|| next(NODES as u64 + 1)),
-				depth: (next(2) == 0).then(|| next(NODES as u64)),
-			};
-			let order = Order::new(&graph);
-			let check = expect_check(&graph, &order, limits);
-			let finds = GOALS.map(|goal| (goal, expect_find(&graph, &order, limits, goal)));
-			let past = limits.states != Some(0) && Admitted::new(&graph, &order, limits).past.is_some();
-			*seen.entry(kind(&check, past)).or_default() += 1;
-			for (goal, find) in &finds {
-				*seen.entry(format!("{goal:?} {}", kind(find, past))).or_default() += 1;
-			}
+	for (index, graph, turn, limits) in graphs(shape) {
+		let order = Order::new(&graph);
+		let check = expect_check(&graph, &order, limits);
+		let finds = GOALS.map(|goal| (goal, expect_find(&graph, &order, limits, goal)));
+		let past = limits.states != Some(0) && Admitted::new(&graph, &order, limits).past.is_some();
+		*seen.entry(kind(&check, past)).or_default() += 1;
+		for (goal, find) in &finds {
+			*seen.entry(format!("{goal:?} {}", kind(find, past))).or_default() += 1;
+		}
 
-			let at = |walk: &Walk| bit(walk.graph.goal, walk.at);
-			let into = |walk: &Walk, event: &usize, _: &Walk| {
-				walk.edge(*event).is_some_and(|(edge, _)| walk.graph.step_goal(edge))
-			};
-			let node = |walk: &Walk| walk.at;
-			// The two kinds of checker share no type, so each search is written once here.
-			macro_rules! compare_all {
-				($checker:expr, $threaded:expr, $finds:expr) => {{
-					let checker = || $checker;
-					compare(&graph, &check, Got::check(checker().check()), $threaded);
-					let covered = checker()
-						.cover(NEVER[0], |_| false)
-						.cover_quiet(NEVER[1], |_| false)
-						.cover_step(NEVER[2], |_, _, _| false)
-						.check();
-					assert!(covered.is_err());
-					compare(&graph, &check, Got::check(covered), $threaded);
-					for (goal, find) in $finds {
-						let got = match goal {
-							Goal::State => checker().find(at),
-							Goal::Quiet => checker().find_quiet(at),
-							Goal::Step => checker().find_step(into),
-						};
-						compare(&graph, find, Got::find(got), $threaded);
-					}
-				}};
-			}
-			if let Expected::Pass { stats, .. } = &check {
-				// Without a key or bounds, which may leave a copy out.
-				let whole = checker(Walk::new(&graph)).check().expect("a pass").stats;
-				merged += usize::from(whole.distinct > stats.distinct);
-				let steps = order.nodes.iter().map(|&node| graph.out(node).count()).sum();
-				idled += usize::from(stats.generated > steps);
-			}
-			// Every shard draws and tallies every graph, and compares only its own.
-			if index % SHARDS != shard {
-				continue;
-			}
-			for exact in [false, true] {
-				let one = || {
-					let mut one = checker(Walk::new(&graph));
-					one.fingerprint = !exact;
-					one.bounds.states = limits.states;
-					one.bounds.depth = limits.depth;
-					one
-				};
-				let context = || format!("{:?} {limits:?} exact {exact}", graph_context(&graph));
-				let run = |threads: Option<usize>| {
-					let finds = match threads {
-						Some(threads) if threads > 1 => &finds[turn..=turn],
-						_ => &finds[..],
+		let at = |walk: &Walk| bit(walk.graph.goal, walk.at);
+		let into = |walk: &Walk, event: &usize, _: &Walk| {
+			walk.edge(*event).is_some_and(|(edge, _)| walk.graph.step_goal(edge))
+		};
+		let node = |walk: &Walk| walk.at;
+		// The two kinds of checker share no type, so each search is written once here.
+		macro_rules! compare_all {
+			($checker:expr, $threaded:expr, $finds:expr) => {{
+				let checker = || $checker;
+				compare(&graph, &check, Got::check(checker().check()), $threaded);
+				let covered = checker()
+					.cover(NEVER[0], |_| false)
+					.cover_quiet(NEVER[1], |_| false)
+					.cover_step(NEVER[2], |_, _, _| false)
+					.check();
+				assert!(covered.is_err());
+				compare(&graph, &check, Got::check(covered), $threaded);
+				for (goal, find) in $finds {
+					let got = match goal {
+						Goal::State => checker().find(at),
+						Goal::Quiet => checker().find_quiet(at),
+						Goal::Step => checker().find_step(into),
 					};
-					match (shape, threads) {
-						(Shape::Plain, None) => compare_all!(one(), false, finds),
-						(Shape::Plain, Some(n)) => compare_all!(spread(one(), n), true, finds),
-						(Shape::Mirrored, None) => {
-							compare_all!(one().canonical(node), false, finds);
-							compare_all!(one().canonical(node).audit(), false, finds);
-						}
-						(Shape::Mirrored, Some(n)) => compare_all!(spread(one().canonical(node), n), true, finds),
-						(Shape::Idling, None) => {
-							compare_all!(one().quotient(node), false, finds);
-							compare_all!(one().quotient(node).audit(), false, finds);
-						}
-						(Shape::Idling, Some(n)) => compare_all!(spread(one().quotient(node), n), true, finds),
-					}
+					compare(&graph, find, Got::find(got), $threaded);
+				}
+			}};
+		}
+		if let Expected::Pass { stats, .. } = &check {
+			// Without a key or bounds, which may leave a copy out.
+			let whole = checker(Walk::new(&graph)).check().expect("a pass").stats;
+			merged += usize::from(whole.distinct > stats.distinct);
+			let steps = order.nodes.iter().map(|&node| graph.out(node).count()).sum();
+			idled += usize::from(stats.generated > steps);
+		}
+		// Every shard draws and tallies every graph, and compares only its own.
+		if index % SHARDS != shard {
+			continue;
+		}
+		for exact in [false, true] {
+			let one = || {
+				let mut one = checker(Walk::new(&graph));
+				one.fingerprint = !exact;
+				one.bounds.states = limits.states;
+				one.bounds.depth = limits.depth;
+				one
+			};
+			let context = || format!("{:?} {limits:?} exact {exact}", graph_context(&graph));
+			let run = |threads: Option<usize>| {
+				let finds = match threads {
+					Some(threads) if threads > 1 => &finds[turn..=turn],
+					_ => &finds[..],
 				};
-				for threads in [None, Some(1), Some(3)] {
-					let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(threads)));
-					if let Err(panic) = result {
-						eprintln!("{threads:?} threads: {}", context());
-						std::panic::resume_unwind(panic);
+				match (shape, threads) {
+					(Shape::Plain, None) => compare_all!(one(), false, finds),
+					(Shape::Plain, Some(n)) => compare_all!(spread(one(), n), true, finds),
+					(Shape::Mirrored, None) => {
+						compare_all!(one().canonical(node), false, finds);
+						compare_all!(one().canonical(node).audit(), false, finds);
 					}
+					(Shape::Mirrored, Some(n)) => compare_all!(spread(one().canonical(node), n), true, finds),
+					(Shape::Idling, None) => {
+						compare_all!(one().quotient(node), false, finds);
+						compare_all!(one().quotient(node).audit(), false, finds);
+					}
+					(Shape::Idling, Some(n)) => compare_all!(spread(one().quotient(node), n), true, finds),
+				}
+			};
+			for threads in [None, Some(1), Some(3)] {
+				let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(threads)));
+				if let Err(panic) = result {
+					eprintln!("{threads:?} threads: {}", context());
+					std::panic::resume_unwind(panic);
 				}
 			}
 		}
@@ -894,24 +593,7 @@ fn graph_context(graph: &Graph) -> String {
 fn coverage_matches_offer_order(shard: usize) {
 	let (mut covered, mut uncovered, mut revisits) = (0, 0, 0);
 	let mut threaded = [0; 4];
-	for (index, edges) in edge_lists().into_iter().enumerate().skip(shard).step_by(SHARDS) {
-		// Vary how states are matched, which edges lead between the copies a key merges, and which
-		// goals several threads cover, from graph to graph: running every combination on every
-		// graph would mostly repeat itself.
-		let turn = (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
-		let graph = |flips| {
-			Arc::new(Graph {
-				edges: edges.clone(),
-				invariant: 0,
-				quiet: 0,
-				step: false,
-				transition: false,
-				goal: 0,
-				flips,
-				idle: false,
-			})
-		};
-		let (graph, mirrored) = (graph(0), graph((turn >> 8) as u8 % (1 << EDGES)));
+	for (turn, graph, mirrored) in coverage_graphs().skip(shard).step_by(SHARDS) {
 		let order = Order::new(&graph);
 		let state = |holds: &dyn Fn(u8) -> bool| order.state(&graph, order.nodes.len(), holds);
 		let step = |holds: &dyn Fn(usize) -> bool| order.step(&graph, &order.nodes, holds);
@@ -928,31 +610,7 @@ fn coverage_matches_offer_order(shard: usize) {
 			("bad", step(&|edge| graph.edges[edge].2 == BAD)),
 		];
 		revisits += usize::from(all[5].1.is_some());
-		macro_rules! cover {
-			($checker:expr, $names:expr) => {{
-				let mut checker = $checker;
-				for &name in $names {
-					checker = match name {
-						"root" => checker.cover(name, |_| true),
-						"away" => checker.cover(name, |s| s.at != 0),
-						"quiet" => checker.cover_quiet(name, |_| true),
-						"quiet two" => checker.cover_quiet(name, |s| s.at == 2),
-						"step" => checker.cover_step(name, |_, _, _| true),
-						"back" => checker.cover_step(name, |_, _, after| after.at == 0),
-						"bad" => checker.cover_step(name, |before, event, _| before.bad(*event)),
-						_ => unreachable!(),
-					};
-				}
-				checker
-			}};
-		}
-		let names: [&[&'static str]; 4] = [
-			&["bad", "root", "back", "quiet two", "away", "step", "quiet"],
-			&["quiet", "root"],
-			&["back", "away"],
-			&["step", "bad"],
-		];
-		for (set, names) in names.into_iter().enumerate() {
+		for (set, names) in SETS.into_iter().enumerate() {
 			let expected: Vec<_> = (names.iter())
 				.map(|name| all.iter().find(|(goal, _)| goal == name).expect("a goal"))
 				.collect();

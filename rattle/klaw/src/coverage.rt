@@ -1,0 +1,132 @@
+//! An ordered list of typed predicates. Each can borrow from its caller,
+//! and the no-panic guarantee survives dispatch through its Fn bound.
+
+use core::marker::Unconditional;
+use crate::{ContractError, Error, Machine, Stats, Trace};
+use crate::search::Tree;
+
+#[derive(Clone, Drop)]
+pub struct Witness<M: Machine> {
+    pub name: String,
+    pub path: Trace<M>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Reached {
+    pub name: String,
+    pub depth: usize,
+}
+
+#[derive(Clone, Drop)]
+pub struct Uncovered {
+    pub stats: Stats,
+    pub missing: Vec<String>,
+    pub reached: Vec<Reached>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Report<M: Machine> {
+    pub stats: Stats,
+    witnesses: Vec<Witness<M>>,
+}
+
+impl<M: Machine> Report<M> {
+    pub fn witness(&self, name: &str) -> Option<&Trace<M>> {
+        for witness in &self.witnesses {
+            if witness.name == name { return Some(&witness.path); }
+        }
+        None
+    }
+
+    pub fn witnesses(&self) -> &[Witness<M>] { &self.witnesses }
+
+    pub(crate) fn collect<G: Goals<M>>(goals: G, stats: Stats) -> Result<Self, Error<M>> {
+        let mut witnesses = Vec::new();
+        let mut missing = Vec::new();
+        goals.finish(&mut witnesses, &mut missing);
+        if missing.is_empty() { return Ok(Self { stats, witnesses }); }
+        let mut reached = Vec::new();
+        for witness in witnesses {
+            reached.push(Reached { name: witness.name, depth: witness.path.events.len() });
+        }
+        Err(Error::Uncovered(Uncovered { stats, missing, reached }))
+    }
+}
+
+#[derive(Drop)]
+pub enum Offer<'a, M: Machine> {
+    State(&'a M, bool),
+    Step(&'a M, &'a M::Event, &'a M),
+}
+
+pub trait Predicate<M: Machine>: Drop {
+    fn holds(&self, offer: &Offer<M>) -> bool;
+}
+
+#[derive(Drop)]
+pub struct State<F>(pub(crate) F, pub(crate) bool);
+
+impl<M: Machine, F: Fn(&M) -> bool + Drop + Unconditional> Predicate<M> for State<F> {
+    fn holds(&self, offer: &Offer<M>) -> bool {
+        match offer {
+            Offer::State(state, quiet) => (!self.1 || *quiet) && (self.0)(state),
+            Offer::Step(_, _, _) => false,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Edge<F>(pub(crate) F);
+
+impl<M: Machine, F: Fn(&M, &M::Event, &M) -> bool + Drop + Unconditional> Predicate<M> for Edge<F> {
+    fn holds(&self, offer: &Offer<M>) -> bool {
+        match offer {
+            Offer::Step(before, event, after) => (self.0)(before, event, after),
+            Offer::State(_, _) => false,
+        }
+    }
+}
+
+pub trait Goals<M: Machine>: Drop {
+    fn contains(&self, name: &str) -> bool;
+    fn observe(&mut self, offer: &Offer<M>, tree: &Tree<M>, index: usize) -> Result<(), ContractError>;
+    fn finish(self, witnesses: &mut Vec<Witness<M>>, missing: &mut Vec<String>);
+}
+
+impl<M: Machine> Goals<M> for () {
+    fn contains(&self, _name: &str) -> bool { false }
+    fn observe(&mut self, _offer: &Offer<M>, _tree: &Tree<M>, _index: usize) -> Result<(), ContractError> { Ok(()) }
+    fn finish(self, _witnesses: &mut Vec<Witness<M>>, _missing: &mut Vec<String>) {}
+}
+
+#[derive(Drop)]
+pub struct Goal<M: Machine, G, P> {
+    pub(crate) earlier: G,
+    pub(crate) name: String,
+    pub(crate) predicate: P,
+    pub(crate) witness: Option<Trace<M>>,
+}
+
+impl<M: Machine, G: Goals<M>, P: Predicate<M>> Goals<M> for Goal<M, G, P> {
+    fn contains(&self, name: &str) -> bool {
+        self.name == name || self.earlier.contains(name)
+    }
+
+    fn observe(&mut self, offer: &Offer<M>, tree: &Tree<M>, index: usize) -> Result<(), ContractError> {
+        self.earlier.observe(offer, tree, index)?;
+        if self.witness.is_none() && self.predicate.holds(offer) {
+            let mut trace = tree.trace(index)?;
+            if let Offer::Step(_, event, _) = offer { trace.events.push((**event).clone()); }
+            self.witness = Some(trace);
+        }
+        Ok(())
+    }
+
+    fn finish(self, witnesses: &mut Vec<Witness<M>>, missing: &mut Vec<String>) {
+        self.earlier.finish(witnesses, missing);
+        match self.witness {
+            Some(path) => witnesses.push(Witness { name: self.name, path }),
+            None => missing.push(self.name),
+        }
+    }
+}
