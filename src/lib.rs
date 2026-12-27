@@ -210,6 +210,10 @@
 //! `Hash` or a [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key tells
 //! apart, or where states sharing a key behave differently. It keeps every concrete state, so run it on a
 //! small instance while developing the model, or cap it with [`audit_limit`](Checker::audit_limit).
+//! When the reduced graph is finite but concrete histories or clocks grow without bound,
+//! [`audit_merges`](Checker::audit_merges) checks one step from each key's representative.
+//! It misses differences hidden by `Eq` or only visible deeper along a merged path.
+//!
 //! [`Histories::audit`] instead repeats `events` and `replay`
 //! during the search and panics where acceptance or a rule or goal result differs. Neither can prove
 //! purity.
@@ -454,7 +458,8 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	/// [`max_depth`](Checker::max_depth) bounds every concrete state audited, but
 	/// [`max_states`](Checker::max_states) counts [`canonical`](Checker::canonical) or
 	/// [`quotient`](Checker::quotient) keys, so that every state sharing an admitted key is audited. Where infinitely many share one,
-	/// the audit ends only under `max_depth` or [`audit_limit`](Checker::audit_limit).
+	/// bound this audit by `max_depth` or [`audit_limit`](Checker::audit_limit), or check just
+	/// the reduced graph's merges with [`audit_merges`](Checker::audit_merges).
 	///
 	/// # Panics
 	///
@@ -477,7 +482,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	/// counting each concrete state rather than its key,
 	/// and leave the search that follows unbounded. This keeps a large model's audit cheap
 	/// enough to leave on, but says nothing of the states past the limit. With zero, nothing
-	/// is audited. The later of this and `audit` wins.
+	/// is audited. The last audit setting wins.
 	///
 	/// # Panics
 	///
@@ -722,8 +727,8 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	///     klaw::checker(init).quotient(|t: &Timer| (t.now.min(3), t.fired))
 	/// };
 	/// let fires = Property::eventually("Fires", |t: &Timer| t.fired);
-	/// // The clock's states never end, so bound the audit, which visits every one.
-	/// let stats = timer().audit_limit(100).live(&[fires]).unwrap().stats;
+	/// // Audit merges across the five keys even though the clock keeps ticking.
+	/// let stats = timer().audit_merges().live(&[fires]).unwrap().stats;
 	/// assert_eq!(stats.distinct, 5);
 	///
 	/// // The clock ticks on past the deadline, though the key stays the same.

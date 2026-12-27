@@ -448,6 +448,41 @@ fn step<M: Machine>(
 	Some((next, hash, verdict))
 }
 
+impl<M: Machine, S, C: matching::Reduced> Checker<'_, M, S, C> {
+	/// Audit merges across a finite reduced graph, even when concrete histories grow without bound.
+	///
+	/// Before the search, one thread expands the first state of each key in breadth-first order
+	/// within [`max_states`](Checker::max_states) and [`max_depth`](Checker::max_depth). A step
+	/// from such a representative can merge into an admitted key even one step past the depth
+	/// bound. For each new concrete merge target, the audit compares its rules, goals, property
+	/// predicates and outgoing steps with the representative's, including fairness under
+	/// [`live`](Checker::live). [`canonical`](Checker::canonical) preserves step and refusal
+	/// counts up to renaming. [`quotient`](Checker::quotient) compares sets of steps instead.
+	///
+	/// The audit retains these targets by `Eq`, but never queues their children. A later
+	/// multi-threaded search may expand a different representative for a key and continue
+	/// from a merge target whose children this audit did not examine. Keep history in `Eq`
+	/// and project it away in the key so the audit can see different histories. A
+	/// difference visible only by continuing from a merged target can still go unnoticed.
+	/// Pair this with [`audit`](Checker::audit) on a small finite instance. The last audit
+	/// setting wins.
+	///
+	/// ```compile_fail,E0599
+	/// fn exact<M: klaw::Machine>(init: M) {
+	///     let _ = klaw::checker(init).audit_merges();
+	/// }
+	/// ```
+	///
+	/// # Panics
+	///
+	/// As [`audit`](Checker::audit) does on the states examined, including its repeated
+	/// calls to check determinism and its `Eq`, `Hash`, key and fingerprint checks.
+	pub fn audit_merges(mut self) -> Self {
+		self.audit = Audit::Merges;
+		self
+	}
+}
+
 impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 	/// Audit the model if asked, and what `live` says a liveness search reads of it.
 	pub(crate) fn validate<P: Fn(&Offer<'_, M>) -> bool + ?Sized>(
@@ -456,10 +491,11 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 		goals: &[(Cow<'static, str>, Box<P>)],
 		mut live: Option<&mut dyn Temporal<M>>,
 	) {
-		let limit = match self.audit {
+		let (limit, merges) = match self.audit {
 			Audit::Off => return,
-			Audit::Full => None,
-			Audit::Limit(n) => Some(n),
+			Audit::Full => (None, false),
+			Audit::Limit(n) => (Some(n), false),
+			Audit::Merges => (None, true),
 		};
 		if limit == Some(0) || self.bounds.states == Some(0) {
 			return;
@@ -541,8 +577,10 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 		// Each state's hash, index, and key's number.
 		let mut seen = HashMap::from([(self.init.clone(), (init_hash, 0, 0))]);
 		let mut links = Vec::new();
-		let mut queue = VecDeque::from([(self.init.clone(), 0, 0, 0)]);
-		while let Some((state, index, group, depth)) = queue.pop_front() {
+		// FIFO puts each representative before any merge into its key. Both run the
+		// same checks, but only an expanding state can admit keys or queue children.
+		let mut queue = VecDeque::from([(self.init.clone(), 0, 0, 0, true)]);
+		while let Some((state, index, group, depth, expand)) = queue.pop_front() {
 			let here = || path(&links, index, None);
 			let check = || guard("`invariant`", here, None, || state.invariant());
 			let invariant = check();
@@ -625,12 +663,11 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				if let Some(prior) = prior {
 					panic!("equal states of unequal `Hash` after {prior} and {}", reached());
 				}
-				// These bound every concrete state, since one key may cover infinitely many;
-				// `max_states` instead counts keys, so it never cuts a class short.
+				// Full and limited audits bound concrete depth even within a single key.
 				let past = self.bounds.depth.is_some_and(|d| depth >= d) || limit == Some(seen.len());
 				let full = |count| self.bounds.states == Some(count);
 				let kept = !rules || verdict.is_ok();
-				let (id, within) = if C::REDUCED {
+				let (id, within, expand_next) = if C::REDUCED {
 					let count = keys.len();
 					let (id, prior) = match keys.entry(target.clone()) {
 						Entry::Occupied(entry) => {
@@ -660,13 +697,21 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 							reached()
 						);
 					}
-					let within = kept && !past && (admitted.contains(&id) || !full(admitted.len()));
-					if within {
+					// Even at max_depth the search merges steps into visited keys.
+					// Numbering a key to compare successors does not itself admit it.
+					let merge = admitted.contains(&id);
+					let allowed = if merge {
+						merges || !past
+					} else {
+						!past && !full(admitted.len())
+					};
+					let within = expand && kept && allowed;
+					if within && !merge {
 						admitted.insert(id);
 					}
-					(id, within)
+					(id, within, !merges || !merge)
 				} else {
-					(links.len() + 1, known.is_some() || !(past || full(seen.len())))
+					(links.len() + 1, known.is_some() || !(past || full(seen.len())), true)
 				};
 				// A key's states are compared by every step they take, even past the frontier,
 				// which another of them may be nearer. Identity matching compares none, so it
@@ -697,7 +742,7 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 				sampled.keep(&next, hash, reached);
 				links.push((index, event));
 				seen.insert(next.clone(), (hash, links.len(), id));
-				queue.push_back((next, links.len(), id, depth + 1));
+				queue.push_back((next, links.len(), id, depth + 1, expand_next));
 				if let Some(fingerprint) = fingerprint {
 					fingerprints.entry(fingerprint).or_insert((target, links.len()));
 				}
@@ -757,6 +802,7 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 					);
 				}
 			} else {
+				debug_assert!(expand, "a merge target must follow its representative");
 				representatives.insert(group, (index, behavior));
 			}
 		}

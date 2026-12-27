@@ -80,10 +80,20 @@ fn matches_exactly_unless_told_to_fingerprint() {
 	);
 
 	// Which an audit of the same search refuses.
-	let audit = || drop(checker(back).fingerprint().audit().check());
+	let audit = || drop(checker(back.clone()).fingerprint().audit().check());
 	let panic = std::panic::catch_unwind(audit).unwrap_err();
 	let message = panic.downcast_ref::<String>().unwrap();
 	assert!(message.contains("Hash collision"), "{message}");
+
+	// A reduced search fingerprints the key, even during a merge audit.
+	let reduced = || checker(back).quotient(Clone::clone).fingerprint().audit_merges();
+	let collision = || drop(reduced().check());
+	let panic = std::panic::catch_unwind(collision).unwrap_err();
+	let message = panic.downcast_ref::<String>().unwrap();
+	assert!(
+		message.contains("Hash collision for unequal quotient keys after [1] and [2]"),
+		"{message}"
+	);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

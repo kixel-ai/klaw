@@ -25,6 +25,7 @@ enum Fault {
 	Events,
 	Enabled,
 	Next,
+	MergedNext,
 	Output,
 	Rule,
 	Transition,
@@ -63,7 +64,8 @@ impl Machine for Model {
 		if event == 0 || self.1 == Fault::Enabled && flip() {
 			return Err(Disabled);
 		}
-		cx.mutate().0 = event + u8::from(self.1 == Fault::Next && flip());
+		let unstable = self.1 == Fault::Next || (self.1 == Fault::MergedNext && self.0 == 2);
+		cx.mutate().0 = event + u8::from(unstable && flip());
 		cx.emit(|| self.1 == Fault::Output && flip());
 		cx.require(self.1 != Fault::Rule || flip(), "step");
 		Ok(())
@@ -609,6 +611,59 @@ fn sorted(pool: &Pool) -> [u8; 3] {
 }
 
 #[test]
+fn merge_audits_allow_renamed_refusals() {
+	// [2, 1, 0] and [1, 2, 0] refuse different workers but the same number of events.
+	let report = checker(Pool([0; 3], None))
+		.canonical(sorted)
+		.audit_merges()
+		.check()
+		.unwrap();
+	assert_eq!(report.stats.distinct, 10);
+}
+
+#[test]
+fn only_the_full_audit_follows_a_merged_state_to_its_children() {
+	// 1 and 2 both lead to key 2. Only following 2 to 4 reveals its broken invariant.
+	let run = || checker(Model(0, Fault::AsymmetricRule)).quotient(group);
+	run().audit_merges().check().unwrap();
+	rejects("disagrees after [1, 3] and [2, 4]: invariant", || {
+		drop(run().audit().check())
+	});
+}
+
+#[test]
+fn merge_audits_check_contracts_even_at_the_frontier() {
+	// At depth zero, 1 already merges with 0. A full audit at that depth checks only 0.
+	let run = |clock| checker(clock).quotient(|_| ()).max_depth(0).max_states(1);
+	run(Clock::odd(1)).audit().check().unwrap();
+	rejects("disagrees after [] and [()]: invariant", || {
+		drop(run(Clock::odd(1)).audit_merges().check())
+	});
+	let unstable = || checker(Clock::new(Fault::None)).quotient(|c| c.now == 1 && flip());
+	rejects("quotient is not deterministic", || {
+		drop(unstable().audit_merges().check())
+	});
+	let tagged = || checker(Tagged::new(Tag::Apart, false)).quotient(|t| t.at);
+	rejects("equal states of unequal `Hash`", || {
+		drop(tagged().audit_merges().check())
+	});
+	let merged = || checker(Model(0, Fault::MergedNext)).quotient(group);
+	rejects("step for 4 after [2] is not deterministic", || {
+		drop(merged().audit_merges().check())
+	});
+	let twins = || {
+		checker(Twins(0, Split::None))
+			.quotient(|t| t.0 - u8::from(t.0 == 2))
+			.audit_merges()
+	};
+	rejects("goal \"find\"", || drop(twins().parallel().find(|t| t.0 == 2)));
+	rejects("property \"two\"", || {
+		let property = Property::recoverable("two", |t: &Twins| t.0 == 2);
+		drop(twins().threads(NonZeroUsize::MIN).properties(&[property]));
+	});
+}
+
+#[test]
 fn max_states_counts_keys() {
 	let audited = RefCell::new(HashSet::new());
 	let found = checker(Pool([0; 3], None))
@@ -750,6 +805,9 @@ fn quotients_must_be_fair_bisimulations() {
 		assert!(run(split).live(&[settles()]).is_ok(), "{split:?}");
 		rejects("quotient key 1 disagrees after [0] and [1]", || {
 			drop(run(split).audit().live(&[settles()]));
+		});
+		rejects("quotient key 1 disagrees after [0] and [1]", || {
+			drop(run(split).audit_merges().live(&[settles()]));
 		});
 	}
 	// No rule reads fairness, but one may read which keys a state steps to.
@@ -1296,6 +1354,10 @@ fn canonical_keys_count_steps_and_refusals() {
 			drop(run().canonical(key).audit().check());
 		});
 		run().quotient(key).audit().check().unwrap();
+		rejects("canonical key 1 disagrees after [0] and [1]", || {
+			drop(run().canonical(key).audit_merges().check());
+		});
+		run().quotient(key).audit_merges().check().unwrap();
 	}
 }
 

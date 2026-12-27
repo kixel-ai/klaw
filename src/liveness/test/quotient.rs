@@ -83,11 +83,35 @@ fn audits_accept_exactly_the_sound_quotients() {
 		});
 
 		let context = || format!("{prop:?} on {steps:?} by {key:?}");
+		// Enumerate just the representatives independently, in event order. For
+		// every edge out of one, compare its target with the first of that key.
+		let mut reps = vec![0];
+		let mut agrees = true;
+		let mut i = 0;
+		while i < reps.len() {
+			let from = reps[i];
+			for &(_, to, _) in steps.iter().filter(|step| step.0 == from) {
+				match reps.iter().find(|&&s| copied.key(s) == copied.key(to)) {
+					Some(&rep) => agrees &= behavior(rep) == behavior(to),
+					None => reps.push(to),
+				}
+			}
+			i += 1;
+		}
+		let merges = std::panic::AssertUnwindSafe(|| drop(copied.live(copied.checker().audit_merges())));
+		let result = std::panic::catch_unwind(merges);
+		assert_eq!(result.is_ok(), agrees, "{}", context());
+		if let Err(panic) = result {
+			let message = panic.downcast_ref::<String>().expect("a message");
+			assert!(message.starts_with("quotient key"), "{message}: {}", context());
+			// Below, every unsound key must also fail a full audit.
+			assert!(!sound, "{}", context());
+		}
 		if !sound {
 			let audited = std::panic::AssertUnwindSafe(|| drop(copied.live(copied.checker().audit())));
 			let panic = std::panic::catch_unwind(audited).expect_err(&context());
 			let message = panic.downcast_ref::<String>().expect("a message");
-			assert!(message.contains("quotient key"), "{message}: {}", context());
+			assert!(message.starts_with("quotient key"), "{message}: {}", context());
 			rejected += 1;
 			continue;
 		}

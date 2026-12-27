@@ -215,12 +215,13 @@ Start with `checker(init)` or `history(model)`, and end with one of `check`, `fi
 | `checker(..).quotient(key)`, then `check`, `find*`, `live`, or `properties` | Works, on any number of threads |
 | `checker(..).canonical(key)`, then `check` or `find*` | Works, on any number of threads |
 | `checker(..).canonical(key)`, then `live` or `properties` | Does not compile (`E0599`), on any number of threads |
+| `checker(..).audit_merges()` before or without `.canonical(key)` or `.quotient(key)` | Does not compile (`E0599`); set a reduced key first |
 | `.canonical(key)` and `.quotient(key)` together, or either twice | Does not compile (`E0599`) |
 | `.live(..)` on a machine that is not `Fair` | Does not compile (`E0599`) |
 | `.properties(..)` given `eventually`, `settles`, `leads_to`, or `steps_settle` | Does not compile (`E0308`); those need `.live(..)` |
 | `.threads(4)` | Does not compile (`E0308`); pass `NonZeroUsize::new(4).unwrap()` |
 | `history(..)` run without `.max_depth(d)` or `.up_to(d)` | Does not compile (`E0599`) |
-| `history(..)` with `max_states`, `audit_limit`, `live`, `properties`, or `cover_step` | Does not compile (`E0599`); those are for `checker`. Cap a history search with `.max_histories(n)` |
+| `history(..)` with `max_states`, `audit_limit`, `audit_merges`, `live`, `properties`, or `cover_step` | Does not compile (`E0599`); those are for `checker`. Cap a history search with `.max_histories(n)` |
 | `.cover*()`, on `checker` or `history` | Works; the goal must be `Sync`, even on one thread, so it cannot capture a `Cell`, `RefCell`, or `Rc`, though the machine or model may hold one |
 | `checker(..).cover*()`, before or after `.parallel()` or `.threads(n)` | Works |
 | `history(..)` with `.up_to(d)` or `.max_depth(d)` and `.threads(n)` or `.parallel()`, then `check` | Works, for a `Sync` model with `Send + Sync` events |
@@ -233,6 +234,8 @@ Start with `checker(init)` or `history(model)`, and end with one of `check`, `fi
 | `.live(&[])` or `.properties(&[])` | Compiles, then **panics**; use `check` |
 | Two `.cover*()` goals with one name | Compiles, then **panics** |
 | `Err(Disabled)` from `step` after `cx.mutate()`, `cx.replace(..)`, `cx.emit(..)`, or a broken `cx.require(..)` or `cx.rule(..)` | Compiles, then **panics**, with or without `.audit()` |
+
+After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at each distinct one-step merge from one representative per key. A finite reduced graph suffices. Keep history in `Eq` and omit it only from the key so the audit sees different histories. Pair it with `.audit()` on a small finite instance for differences that appear only by continuing from a merged state. On a klaw release predating this builder, including published 0.7.0, use `.audit_limit(n)` instead.
 
 ## Results
 

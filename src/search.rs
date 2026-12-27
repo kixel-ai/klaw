@@ -28,6 +28,8 @@ pub(crate) enum Audit {
 	Full,
 	/// As `Full`, but at most this many concrete states.
 	Limit(usize),
+	/// One representative per reduced key, plus every one-step merge target.
+	Merges,
 }
 
 /// The bounds a search stops at.

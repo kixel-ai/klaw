@@ -34,6 +34,12 @@ pub trait Canonical<M> {
 	fn key<'a>(&self, state: &'a M) -> Cow<'a, Self::Key>;
 }
 
+/// A matching that can merge unequal states by key.
+pub trait Reduced {}
+
+impl<F> Reduced for Symmetry<F> {}
+impl<F> Reduced for Quotient<F> {}
+
 /// What a search for properties may match a state by: a key that renames no fairness class.
 pub trait LiveCanonical<M>: Canonical<M> {}
 

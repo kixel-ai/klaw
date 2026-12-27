@@ -100,7 +100,14 @@ This repository’s tests run the snippet, so that is its exact output.
 | Code that can't be cloned, by [replaying its events](examples/history.rs) | `klaw::history(model).max_depth(d)` or `.up_to(d)` |
 | [Real futures](examples/async_tasks.rs) for lost wakeups, stale wakers, and cancel safety | `klaw::history` with `klaw::Tasks` |
 | One schedule, such as a counterexample kept as a regression test | `klaw::walk(init).run(events)` |
-| The model itself: determinism, `Eq` and `Hash`, and reduction keys | `.audit()`, or `.audit_limit(n)` on a large model |
+| The model itself, including determinism, `Eq`, `Hash` and reduction keys | `.audit()` on a finite instance, `.audit_limit(n)` on a concrete prefix, or `.audit_merges()` across the reduced graph |
+
+When a clock or replay log grows without bound, use `.quotient(key).audit_merges()` or
+`.canonical(key).audit_merges()` on a finite reduced graph. The audit expands one representative
+per key and checks the immediate behavior of each distinct state that merges in one step from
+a representative. Keep the log in `Eq` and omit it from the key so the audit can see different
+histories. It can miss differences that appear only by continuing from a merged state.
+Pair it with `.audit()` on a small finite instance.
 
 | To search | Use |
 | :--- | :--- |

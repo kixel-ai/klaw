@@ -9,8 +9,78 @@ mod support;
 
 use common::quotient::{Copies, Mixed, NAMES, edges, lift, mixed, named};
 use common::{N, Promise, Prop, S, W, deadline, oracle, past, random, recover, walk};
-use klaw::Error;
+use klaw::{Disabled, Error, Machine, Step, checker};
 use support::violation;
+
+/// A replay log with two choices at every tick. Even the events carry absolute time.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Log(Vec<(usize, bool)>);
+
+impl Machine for Log {
+	type Event = (usize, bool);
+
+	fn events(&self, out: &mut Vec<Self::Event>) {
+		let now = self.0.len();
+		out.extend([(now, false), (now, true)]);
+	}
+
+	fn step(&self, event: Self::Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().0.push(event);
+		Ok(())
+	}
+}
+
+#[test]
+fn merge_audit_covers_the_reduced_graph_and_only_its_immediate_targets() {
+	// Until tick 8 each first choice reaches a new key. At 8 both choices merge back.
+	let run = || checker(Log(Vec::new())).quotient(|s| s.0.len().min(8)).audit_merges();
+	for (audit, last) in [
+		(run(), 9),
+		(run().max_depth(8), 9),
+		(run().max_states(9), 9),
+		(run().max_depth(7), 7),
+		(run().max_states(8), 7),
+	] {
+		let seen = std::cell::RefCell::new(std::collections::HashSet::new());
+		// The search finds the root immediately, so the audit alone must visit the rest.
+		let found = audit.find(|s| {
+			assert!(s.0.len() <= last, "followed a merge or passed the frontier");
+			seen.borrow_mut().insert(s.0.clone());
+			true
+		});
+		assert!(found.unwrap().unwrap().events.is_empty());
+		let mut expected = std::collections::HashSet::from([vec![]]);
+		for tick in 0..last {
+			for choice in [false, true] {
+				let mut log: Vec<_> = (0..tick).map(|t| (t, false)).collect();
+				log.push((tick, choice));
+				expected.insert(log);
+			}
+		}
+		assert_eq!(seen.into_inner(), expected);
+	}
+}
+
+#[test]
+fn a_deep_merge_beyond_the_concrete_prefix_names_both_paths_and_the_goal() {
+	// There are 255 histories through depth 7. Only the second choice at depth 8
+	// makes the goal false, and the key forgets it.
+	let run = || {
+		checker(Log(Vec::new()))
+			.quotient(|s| s.0.len().min(8))
+			.cover("safe", |s| s.0.last() != Some(&(7, true)))
+	};
+	run().audit_limit(200).check().unwrap();
+	let panic = std::panic::catch_unwind(|| drop(run().audit_merges().check())).unwrap_err();
+	let message = panic.downcast_ref::<String>().unwrap();
+	let first: Vec<_> = (0..8).map(|tick| (tick, false)).collect();
+	let mut second = first.clone();
+	second[7].1 = true;
+	assert_eq!(
+		*message,
+		format!("quotient key 8 disagrees after {first:?} and {second:?}: goal \"safe\": true vs false")
+	);
+}
 
 #[test]
 fn a_fair_step_within_a_key_is_no_stutter() {
