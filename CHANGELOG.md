@@ -11,6 +11,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   every distinct one-step merge from a representative under `canonical` or `quotient`. A finite reduced
   graph suffices even for unbounded histories. Keep history in `Eq` so the audit sees it, and use
   `audit` on a small finite instance to catch differences deeper along merged paths.
+- Multi-threaded `Histories` searches now support `.cover*()` and `.find*()` with deterministic results matching a single-threaded search.
+
 - `Checker::on_progress` and `Histories::on_progress` call back as a search on one thread runs, with a `Progress` of
   its counts, levels, and `SearchPhase`. Breaking stops it with `Error::Exceeded` by `Bound::Stopped`, so a caller can
   bound a search's time.

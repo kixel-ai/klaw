@@ -9,6 +9,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1638,12 +1639,225 @@ fn threads_and_bounds_come_in_any_order() {
 }
 
 #[test]
-#[should_panic(expected = "does not check registered `.cover*()` goals")]
-fn threads_refuse_registered_goals() {
-	let _ = history(Counter { limit: 2 })
-		.up_to(1)
+fn threads_allow_registered_goals_in_any_order() {
+	let serial = history(WideGoals { depth: 1 })
+		.max_depth(1)
 		.cover_quiet("one", |_, _| true)
-		.parallel();
+		.check();
+	let before = history(WideGoals { depth: 1 })
+		.max_depth(1)
+		.cover_quiet("one", |_, _| true)
+		.threads(NonZeroUsize::new(4).unwrap())
+		.check();
+	let after = history(WideGoals { depth: 1 })
+		.max_depth(1)
+		.threads(NonZeroUsize::new(4).unwrap())
+		.cover_quiet("one", |_, _| true)
+		.check();
+	assert_eq!(before, serial);
+	assert_eq!(after, serial);
+}
+
+/// A wide, finite history tree that makes the threaded worker path observable at depth two.
+struct WideGoals {
+	depth: usize,
+}
+
+impl History for WideGoals {
+	type Event = u8;
+	type Observation = Vec<u8>;
+
+	fn events(&self, history: &[u8], _: &Vec<u8>, out: &mut Vec<u8>) {
+		if history.len() < self.depth {
+			out.extend(0..16);
+		}
+	}
+
+	fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<Vec<u8>, Disabled> {
+		if history.last() == Some(&15) {
+			return Err(Disabled);
+		}
+		Ok(history.to_vec())
+	}
+
+	fn quiet(&self, _: &Vec<u8>) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+/// A wide model whose replay changes one observation on its second call per history.
+struct FlickerWide {
+	calls: Mutex<BTreeMap<Vec<u8>, usize>>,
+}
+
+impl History for FlickerWide {
+	type Event = u8;
+	type Observation = Vec<u8>;
+
+	fn events(&self, history: &[u8], _: &Vec<u8>, out: &mut Vec<u8>) {
+		if history.len() < 2 {
+			out.extend(0..16);
+		}
+	}
+
+	fn replay(&self, history: &[u8], _: &mut ReplayCx) -> Result<Vec<u8>, Disabled> {
+		let mut calls = self.calls.lock().unwrap();
+		let count = calls.entry(history.to_vec()).or_default();
+		let before = *count;
+		*count += 1;
+		let mut observation = history.to_vec();
+		if history == [0, 0] && before == 1 {
+			observation.push(255);
+		}
+		Ok(observation)
+	}
+
+	fn quiet(&self, _: &Vec<u8>) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+#[test]
+fn threaded_cover_and_find_match_serial_results() {
+	let serial = history(WideGoals { depth: 2 })
+		.max_depth(2)
+		.cover("deep", |_, seen| seen.len() == 2 && seen[1] == 7)
+		.cover_quiet("quiet", |_, seen| seen == &[0, 0])
+		.check();
+	for threads in [1, 2, 4] {
+		let parallel = history(WideGoals { depth: 2 })
+			.max_depth(2)
+			.cover("deep", |_, seen| seen.len() == 2 && seen[1] == 7)
+			.cover_quiet("quiet", |_, seen| seen == &[0, 0])
+			.audit()
+			.threads(NonZeroUsize::new(threads).unwrap())
+			.check();
+		assert_eq!(parallel, serial, "threads {threads}");
+	}
+
+	let find = history(WideGoals { depth: 2 }).up_to(2).find(|_, seen| seen == &[0, 7]);
+	for threads in [1, 2, 4] {
+		let threaded_find = history(WideGoals { depth: 2 })
+			.up_to(2)
+			.threads(NonZeroUsize::new(threads).unwrap())
+			.find(|_, seen| seen == &[0, 7]);
+		assert_eq!(threaded_find, find, "threads {threads}");
+	}
+
+	let quiet = history(WideGoals { depth: 2 })
+		.max_depth(2)
+		.find_quiet(|_, seen| seen == &[0, 0]);
+	let threaded_quiet = history(WideGoals { depth: 2 })
+		.max_depth(2)
+		.audit()
+		.threads(NonZeroUsize::new(4).unwrap())
+		.find_quiet(|_, seen| seen == &[0, 0]);
+	assert_eq!(threaded_quiet, quiet);
+}
+
+#[test]
+fn threaded_find_respects_max_histories_before_goal() {
+	let serial = history(WideGoals { depth: 2 })
+		.up_to(2)
+		.max_histories(16)
+		.find(|_, seen| seen.len() == 2);
+	let parallel = history(WideGoals { depth: 2 })
+		.up_to(2)
+		.max_histories(16)
+		.threads(NonZeroUsize::new(4).unwrap())
+		.find(|_, seen| seen.len() == 2);
+	assert_eq!(
+		parallel.as_ref().map_err(|error| Past::from(error.clone())),
+		serial.as_ref().map_err(|error| Past::from(error.clone()))
+	);
+	assert!(matches!(parallel, Err(error) if error.bound == Bound::Histories(16)));
+
+	let serial = history(WideGoals { depth: 3 })
+		.max_depth(2)
+		.find(|_, seen| seen.len() == 3);
+	let parallel = history(WideGoals { depth: 3 })
+		.max_depth(2)
+		.threads(NonZeroUsize::new(4).unwrap())
+		.find(|_, seen| seen.len() == 3);
+	assert_eq!(
+		parallel.as_ref().map_err(|error| Past::from(error.clone())),
+		serial.as_ref().map_err(|error| Past::from(error.clone()))
+	);
+	assert!(matches!(parallel, Err(error) if error.bound == Bound::Depth(2)));
+}
+
+#[test]
+fn threaded_uncovered_goals_match_serial_error() {
+	let serial = history(WideGoals { depth: 2 })
+		.up_to(2)
+		.cover("missing", |_, seen| seen == &[99])
+		.check();
+	let parallel = history(WideGoals { depth: 2 })
+		.up_to(2)
+		.threads(NonZeroUsize::new(4).unwrap())
+		.cover("missing", |_, seen| seen == &[99])
+		.check();
+	assert_eq!(parallel, serial);
+}
+
+#[test]
+fn threaded_cover_ignores_a_goal_panic_after_an_earlier_hit() {
+	let goal = |_: &WideGoals, seen: &Vec<u8>| {
+		if seen == &[0, 1] {
+			panic!("deferred goal panic");
+		}
+		seen == &[0, 0]
+	};
+	let serial = history(WideGoals { depth: 2 }).up_to(2).cover("goal", goal).check();
+	let parallel = history(WideGoals { depth: 2 })
+		.up_to(2)
+		.cover("goal", goal)
+		.threads(NonZeroUsize::new(4).unwrap())
+		.check();
+	assert_eq!(parallel, serial);
+	assert!(parallel.is_ok());
+}
+
+#[test]
+fn threaded_cover_keeps_an_unreached_goal_panic() {
+	let run = |threads| {
+		catch_unwind(AssertUnwindSafe(|| {
+			let search = history(WideGoals { depth: 2 }).up_to(2).cover("goal", |_, seen| {
+				if seen == &[0, 2] {
+					panic!("unreached goal panic");
+				}
+				false
+			});
+			if let Some(threads) = threads {
+				search.threads(NonZeroUsize::new(threads).unwrap()).check()
+			} else {
+				search.check()
+			}
+		}))
+	};
+	assert!(run(None).is_err());
+	assert!(run(Some(4)).is_err());
+}
+
+#[test]
+fn threaded_audit_catches_goal_replay_nondeterminism() {
+	let run = |threads| {
+		catch_unwind(AssertUnwindSafe(|| {
+			let search = history(FlickerWide {
+				calls: Mutex::new(BTreeMap::new()),
+			})
+			.max_depth(2)
+			.audit()
+			.cover("goal", |_, seen| seen == &[0, 0]);
+			if let Some(threads) = threads {
+				search.threads(NonZeroUsize::new(threads).unwrap()).check()
+			} else {
+				search.check()
+			}
+		}))
+	};
+	assert!(run(None).is_err());
+	assert!(run(Some(4)).is_err());
 }
 
 #[test]

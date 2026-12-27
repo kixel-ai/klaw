@@ -225,8 +225,8 @@ Start with `checker(init)` or `history(model)`, and end with one of `check`, `fi
 | `.cover*()`, on `checker` or `history` | Works; the goal must be `Sync`, even on one thread, so it cannot capture a `Cell`, `RefCell`, or `Rc`, though the machine or model may hold one |
 | `checker(..).cover*()`, before or after `.parallel()` or `.threads(n)` | Works |
 | `history(..)` with `.up_to(d)` or `.max_depth(d)` and `.threads(n)` or `.parallel()`, then `check` | Works, for a `Sync` model with `Send + Sync` events |
-| `history(..).threads(n)` or `.parallel()`, then `cover*` or `find*` | Does not compile (`E0599`); cover and find on one thread |
-| `history(..).cover*()`, then `.parallel()` or `.threads(n)` | Compiles, then **panics**; cover on one thread |
+| `history(..).threads(n)` or `.parallel()`, then `cover*` or `find*` | Works, for a `Sync` model with `Send + Sync` events and `Sync` goals |
+| `history(..).cover*()`, then `.parallel()` or `.threads(n)` | Works, with byte-for-byte deterministic results matching one thread |
 | `.on_progress(f)`, on `checker` or `history` | Works on one thread; `f` returns `ControlFlow`, and breaking stops the search, such as at a deadline |
 | `.on_progress(f)`, then `.parallel()` or `.threads(n)` | Compiles, then **panics** |
 | `.parallel()` or `.threads(n)`, then `.on_progress(f)` | Does not compile (`E0599`) |

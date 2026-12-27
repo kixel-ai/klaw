@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::ops::{ControlFlow, Range};
-use std::panic::resume_unwind;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 
 use crate::coverage::Goals;
 use crate::error::Breach;
@@ -348,6 +348,12 @@ type Goal<'a, H> = dyn Fn(&H, &<H as History>::Observation, bool) -> bool + Sync
 /// What a find returns.
 type Found<E> = Result<Option<Vec<E>>, Box<Exceeded<Vec<E>>>>;
 
+/// A goal predicate panicked while a worker was evaluating a history.
+type GoalPanic = (usize, Payload);
+
+/// A terminal history's quiet verdict and goals reached there.
+type Settled<H> = (Result<(), H>, Vec<usize>);
+
 /// A goal on any accepted history.
 fn any<H: History>(pred: impl Fn(&H, &H::Observation) -> bool) -> impl Fn(&H, &H::Observation, bool) -> bool {
 	move |model, observation, terminal| !terminal && pred(model, observation)
@@ -421,10 +427,13 @@ impl<'a, H: History + 'a, D> Histories<'a, H, D> {
 			..self
 		}
 	}
+}
 
+impl<'a, H: History + 'a, D, S> Histories<'a, H, D, S> {
 	/// Require an accepted history `pred` holds of, given the model and what the history's
-	/// replay observed. It is asked at most once of each history, and must be `Sync`, though the
-	/// model need not be.
+	/// replay observed. It is asked at most once of each history, except a worker may replay a
+	/// child after ignoring a goal panic that an earlier history made irrelevant. It must be
+	/// `Sync`, though the model need not be.
 	///
 	/// # Panics
 	///
@@ -654,17 +663,24 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 		observation: &H::Observation,
 		terminal: bool,
 		hits: &[Option<Vec<H::Event>>],
-	) -> Vec<usize> {
-		(self.goals.iter().zip(hits).enumerate())
-			.filter(|(_, ((name, goal), hit))| {
-				(self.audit || hit.is_none())
-					&& blame(
+	) -> Result<Vec<usize>, GoalPanic> {
+		let mut holding = Vec::new();
+		for (index, ((name, goal), hit)) in self.goals.iter().zip(hits).enumerate() {
+			if self.audit || hit.is_none() {
+				let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+					blame(
 						|| goal(self.model, observation, terminal),
 						|| context(format_args!("goal {name:?}"), &path, None),
 					)
-			})
-			.map(|(index, _)| index)
-			.collect()
+				}));
+				match result {
+					Ok(true) => holding.push(index),
+					Ok(false) => {}
+					Err(payload) => return Err((index, payload)),
+				}
+			}
+		}
+		Ok(holding)
 	}
 
 	/// The names of goals two evaluations disagree on.
@@ -700,13 +716,13 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 		want_events: bool,
 		hits: &[Option<Vec<H::Event>>],
 		offered: &mut Vec<H::Event>,
-	) -> Verdict<D::Hit> {
+	) -> Result<Verdict<D::Hit>, GoalPanic> {
 		offered.clear();
 		let (Ok(observation), broken) = self.replay(path) else {
-			return Verdict::Disabled;
+			return Ok(Verdict::Disabled);
 		};
 		if let Some(hit) = broken {
-			return Verdict::Broken(hit);
+			return Ok(Verdict::Broken(hit));
 		}
 		let invariant = || {
 			blame(
@@ -715,7 +731,7 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 			)
 		};
 		if let Some(hit) = self.mode.rule(ViolationKind::Invariant, invariant) {
-			return Verdict::Broken(hit);
+			return Ok(Verdict::Broken(hit));
 		}
 		if want_events {
 			blame(
@@ -723,7 +739,7 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 				|| context("`events`", &path, None),
 			);
 		}
-		Verdict::Accepted(self.holding(path, &observation, false, hits))
+		Ok(Verdict::Accepted(self.holding(path, &observation, false, hits)?))
 	}
 
 	/// Evaluate `path`, appending the events it offers, if wanted and accepted, to `offers`.
@@ -734,13 +750,13 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 		hits: &[Option<Vec<H::Event>>],
 		scratch: &mut Scratch<H::Event>,
 		offers: &mut Vec<H::Event>,
-	) -> Verdict<D::Hit> {
+	) -> Result<Verdict<D::Hit>, GoalPanic> {
 		let Scratch([offered, repeated]) = scratch;
-		let verdict = self.evaluate_once(path, want_events, hits, offered);
+		let verdict = self.evaluate_once(path, want_events, hits, offered)?;
 		if self.audit {
 			// The first observation is dropped before the second replay runs. Require identical
 			// acceptance, verdicts, goal answers, and offered events.
-			let second = self.evaluate_once(path, want_events, hits, repeated);
+			let second = self.evaluate_once(path, want_events, hits, repeated)?;
 			match (&verdict, &second) {
 				(Verdict::Disabled, Verdict::Disabled) => {}
 				(Verdict::Disabled, _) | (_, Verdict::Disabled) => {
@@ -759,14 +775,16 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 		if matches!(verdict, Verdict::Accepted(_)) {
 			offers.append(offered);
 		}
-		verdict
+		Ok(verdict)
 	}
 
 	/// Replay a terminal history again for its quiet rule, where checked, and quiet goals.
-	fn settle_quiet(&self, path: &[H::Event], hits: &[Option<Vec<H::Event>>]) -> (Result<(), D::Hit>, Vec<usize>) {
-		let once = || {
+	fn settle_quiet(&self, path: &[H::Event], hits: &[Option<Vec<H::Event>>]) -> Result<Settled<D::Hit>, GoalPanic> {
+		let once = || -> Result<_, GoalPanic> {
 			let (result, broken) = self.replay(path);
-			let observation = result.ok()?;
+			let Some(observation) = result.ok() else {
+				return Ok(None);
+			};
 			if let Some(rule) = broken {
 				panic!(
 					"an accepted history broke rule {rule:?} on another replay after {path:?}: replay must be deterministic"
@@ -774,11 +792,11 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 			}
 			let quiet = || blame(|| self.model.quiet(&observation), || context("`quiet`", &path, None));
 			let verdict = self.mode.rule(ViolationKind::Quiet, quiet).map_or(Ok(()), Err);
-			Some((verdict, self.holding(path, &observation, true, hits)))
+			Ok(Some((verdict, self.holding(path, &observation, true, hits)?)))
 		};
-		let settled = once();
+		let settled = once()?;
 		if self.audit {
-			let second = once();
+			let second = once()?;
 			assert_eq!(settled.is_some(), second.is_some(), "replay/quiet after {path:?}");
 			if let (Some((a, x)), Some((b, y))) = (&settled, &second) {
 				assert_eq!(a, b, "replay/quiet after {path:?}");
@@ -786,9 +804,9 @@ impl<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool> Evaluator<'_
 				assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
 			}
 		}
-		settled.unwrap_or_else(|| {
+		Ok(settled.unwrap_or_else(|| {
 			panic!("an accepted history no longer replays after {path:?}: replay must be deterministic")
-		})
+		}))
 	}
 
 	/// Whether `path` replays, checking nothing else of it.
@@ -870,6 +888,8 @@ struct Level<'a, E> {
 	past: bool,
 	/// How many children the search may still admit.
 	room: usize,
+	/// Goals that were unreached before this level started.
+	hits: &'a [Option<Vec<E>>],
 }
 
 /// What extending one parent ahead of the search found, as far as one thread would extend it.
@@ -877,9 +897,11 @@ struct Extended<E, H> {
 	/// Each distinct offer's verdict in order, with the events an accepted one offers in turn.
 	children: Vec<(Verdict<H>, Vec<E>)>,
 	/// The parent's quiet rule, where every offer was refused.
-	quiet: Option<Result<(), H>>,
+	quiet: Option<Settled<H>>,
 	/// What panicked: the child after `children`, or the quiet rule where every offer was refused.
 	panic: Option<Payload>,
+	/// Goal predicate panics in the order they occurred.
+	goal_panics: Vec<GoalPanic>,
 }
 
 impl<E, H> Default for Extended<E, H> {
@@ -888,6 +910,7 @@ impl<E, H> Default for Extended<E, H> {
 			children: Vec::new(),
 			quiet: None,
 			panic: None,
+			goal_panics: Vec::new(),
 		}
 	}
 }
@@ -937,7 +960,10 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 		queue: usize::from(last > 0),
 		..Stats::START
 	};
-	match evaluator.evaluate(&path, last > 0, &hits, &mut scratch, &mut current_offers) {
+	match evaluator
+		.evaluate(&path, last > 0, &hits, &mut scratch, &mut current_offers)
+		.unwrap_or_else(|(_, payload)| resume_unwind(payload))
+	{
 		Verdict::Disabled => panic!("the empty history is disabled: a history model must accept it"),
 		Verdict::Broken(hit) => return Outcome::Hit(hit, stats, path),
 		Verdict::Accepted(holding) => {
@@ -980,6 +1006,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 			keep,
 			past,
 			room: histories.map_or(usize::MAX, |n| n - stats.distinct),
+			hits: &hits,
 		})
 		.into_iter();
 		// Extending a parent replays each child, and settling a terminal one replays it, which may be
@@ -995,8 +1022,10 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 				children,
 				quiet: settled,
 				mut panic,
+				goal_panics,
 			} = extended.next().unwrap_or_default();
 			let mut children = children.into_iter();
+			let mut goal_panics = goal_panics.into_iter();
 			let mut enabled = false;
 			let mut events = distinct(parent_events);
 			loop {
@@ -1032,6 +1061,12 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 						verdict
 					}
 					None => {
+						if let Some((goal, payload)) = goal_panics.next()
+							&& (past || !probe)
+							&& (evaluator.audit || hits[goal].is_none())
+						{
+							resume_unwind(payload);
+						}
 						// Probing, one thread would only replay this child, not reach a panic in its rules
 						// or offers, so a panic ahead is not its own. In a level wholly past a bound, a
 						// thread only replayed it too.
@@ -1041,7 +1076,9 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 							resume_unwind(payload);
 						}
 						if !probe {
-							evaluator.evaluate(&path, want_events, &hits, &mut scratch, &mut next_offers)
+							evaluator
+								.evaluate(&path, want_events, &hits, &mut scratch, &mut next_offers)
+								.unwrap_or_else(|(_, payload)| resume_unwind(payload))
 						} else if evaluator.accepts(&path) {
 							Verdict::Accepted(Vec::new())
 						} else {
@@ -1076,7 +1113,8 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 						pending.get_or_insert_with(|| (hit, path.clone()));
 					}
 					Verdict::Accepted(holding) => {
-						if witness(&mut hits, &holding, &path)
+						if !beyond
+							&& witness(&mut hits, &holding, &path)
 							&& let Some(hit) = mode.found()
 						{
 							return Outcome::Hit(hit, stats, path);
@@ -1103,10 +1141,17 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::Observation, bool) -> bool>(
 			if !enabled {
 				stats.quiet += 1;
 				if evaluator.settles {
+					if let Some((goal, payload)) = goal_panics.next()
+						&& (evaluator.audit || hits[goal].is_none())
+					{
+						resume_unwind(payload);
+					}
 					let (verdict, holding) = match (settled, panic) {
-						(Some(verdict), _) => (verdict, Vec::new()),
+						(Some((verdict, holding)), _) => (verdict, holding),
 						(None, Some(payload)) => resume_unwind(payload),
-						(None, None) => evaluator.settle_quiet(&path, &hits),
+						(None, None) => evaluator
+							.settle_quiet(&path, &hits)
+							.unwrap_or_else(|(_, payload)| resume_unwind(payload)),
 					};
 					if let Err(hit) = verdict {
 						return Outcome::Hit(hit, stats, path);
