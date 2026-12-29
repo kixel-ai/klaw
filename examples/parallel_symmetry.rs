@@ -9,7 +9,7 @@
 
 use std::num::NonZeroUsize;
 
-use klaw::{Disabled, Machine, Step};
+use klaw::{Machine, Step};
 
 const WORKERS: usize = 5;
 const PERMITS: usize = 2;
@@ -60,21 +60,22 @@ impl Machine for Pool {
 		out.extend((0..WORKERS).flat_map(|id| [Event::Acquire(id), Event::Finish(id)]));
 	}
 
-	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
 		match event {
-			Event::Acquire(id) if self.workers[id] == Worker::Waiting && self.permits > 0 => {
-				let next = cx.mutate();
-				next.workers[id] = Worker::Working;
+			Event::Acquire(id) if self.workers[*id] == Worker::Waiting && self.permits > 0 => {
+				let (next, commit) = cx.mutate();
+				next.workers[*id] = Worker::Working;
 				next.permits -= 1;
+				commit.done()
 			}
-			Event::Finish(id) if self.workers[id] == Worker::Working => {
-				let next = cx.mutate();
-				next.workers[id] = Worker::Done;
+			Event::Finish(id) if self.workers[*id] == Worker::Working => {
+				let (next, commit) = cx.mutate();
+				next.workers[*id] = Worker::Done;
 				next.permits += 1;
+				commit.done()
 			}
-			_ => return Err(Disabled),
+			_ => cx.refuse(),
 		}
-		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

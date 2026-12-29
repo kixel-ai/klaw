@@ -1,4 +1,4 @@
-use klaw::{Disabled, Machine, Step};
+use klaw::{Machine, Step};
 
 use crate::queue::{Queue, Token};
 
@@ -25,23 +25,26 @@ impl Machine for Model {
 		}
 	}
 
-	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		// Only trying tells whether the queue refuses, so try on a copy.
-		let mut next = self.clone();
-		match event {
-			Event::Acquire(worker) if self.tokens[worker].is_none() => {
-				next.tokens[worker] = Some(next.queue.acquire(worker).ok_or(Disabled)?);
-			}
-			Event::Expire if next.queue.expire() => {}
+	fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
+		match *event {
+			Event::Acquire(worker) if self.tokens[worker].is_none() => cx.try_update(|next| {
+				next.tokens[worker] = next.queue.acquire(worker);
+				next.tokens[worker].is_some()
+			}),
+			Event::Expire => cx.try_update(|next| next.queue.expire()),
 			Event::Complete(worker) => {
-				let token = next.tokens[worker].take().ok_or(Disabled)?;
-				let accepted = next.queue.complete(token);
-				cx.require(accepted || next.queue.holder() == self.queue.holder(), "LeaseStolen");
+				let (next, accepted, mut commit) = match cx.try_mutate(|next| {
+					let token = next.tokens[worker].take()?;
+					Some(next.queue.complete(token))
+				}) {
+					Ok(taken) => taken,
+					Err(refused) => return refused,
+				};
+				commit.require(accepted || next.queue.holder() == self.queue.holder(), "LeaseStolen");
+				commit.done()
 			}
-			_ => return Err(Disabled),
+			_ => cx.refuse(),
 		}
-		cx.replace(next);
-		Ok(())
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {

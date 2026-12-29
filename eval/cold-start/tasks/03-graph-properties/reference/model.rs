@@ -1,4 +1,4 @@
-use klaw::{Disabled, Machine, Property, Step};
+use klaw::{Machine, Property, Step};
 
 use crate::connection::{Connection, Phase};
 
@@ -26,19 +26,13 @@ impl Machine for Model {
 		out.extend([Event::Shutdown, Event::Ack, Event::Timeout, Event::Abort]);
 	}
 
-	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let mut next = self.clone();
-		let applies = match event {
+	fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
+		cx.try_update(|next| match event {
 			Event::Shutdown => next.0.shutdown(),
 			Event::Ack => next.0.on_ack(),
 			Event::Timeout => next.0.on_timeout(),
 			Event::Abort => next.0.abort(),
-		};
-		if !applies {
-			return Err(Disabled);
-		}
-		cx.replace(next);
-		Ok(())
+		})
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {

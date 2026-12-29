@@ -50,15 +50,16 @@ impl Machine for Grid {
 		out.extend([false, true]);
 	}
 
-	fn step(&self, second: bool, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, second: &bool, cx: Step<'_, Self>) -> klaw::Transition {
 		let (a, b) = self.at;
-		let next = if second { (a, b + 1) } else { (a + 1, b) };
+		let next = if *second { (a, b + 1) } else { (a + 1, b) };
 		if next.0 > self.cap || next.1 > self.cap {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		cx.mutate().at = next;
-		cx.require(!self.breaks(Rule::Step, next), "Step");
-		Ok(())
+		let (state, mut commit) = cx.mutate();
+		state.at = next;
+		commit.require(!self.breaks(Rule::Step, next), "Step");
+		commit.done()
 	}
 
 	fn transition(&self, _: &bool, next: &Self) -> Result<(), &'static str> {
@@ -178,9 +179,8 @@ fn stops_mid_level_and_replays_there() {
 			}
 		}
 
-		fn step(&self, to: u16, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().0 = to;
-			Ok(())
+		fn step(&self, to: &u16, cx: Step<'_, Self>) -> klaw::Transition {
+			cx.update(|next| next.0 = *to)
 		}
 
 		fn quiet(&self) -> Result<(), &'static str> {
@@ -704,9 +704,8 @@ fn parallel_checker_stops_workers_inside_a_wide_level() {
 				self.1.fetch_add(1, Ordering::Relaxed);
 			}
 		}
-		fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().0 = event;
-			Ok(())
+		fn step(&self, event: &usize, cx: Step<'_, Self>) -> klaw::Transition {
+			cx.update(|next| next.0 = *event)
 		}
 		fn quiet(&self) -> Result<(), &'static str> {
 			Ok(())
@@ -806,9 +805,8 @@ fn a_callback_s_panic_ends_the_search() {
 			out.push(());
 		}
 
-		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().0 += 1;
-			Ok(())
+		fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+			cx.update(|next| next.0 += 1)
 		}
 	}
 

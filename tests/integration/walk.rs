@@ -1,4 +1,4 @@
-use klaw::{Checker, Disabled, Error, Machine, Step, Walk, WalkError, checker, walk};
+use klaw::{Checker, Error, Machine, Step, Walk, WalkError, checker, walk};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::schedule;
@@ -201,7 +201,7 @@ fn agrees_with_the_checker() {
 
 #[test]
 fn a_failed_batch_keeps_the_steps_that_passed() {
-	let mut walk = walk(Count { n: 0, impure: false });
+	let mut walk = walk(Count { n: 0 });
 	let error = walk.run([1, 2, 1]).unwrap_err();
 	assert_eq!(error.to_string(), "step 2: `step` refuses 2");
 	assert_eq!((walk.state().n, walk.outputs()), (1, &["1".to_owned()][..]));
@@ -265,20 +265,6 @@ fn walk_error_accessors_and_borrowed_trace_are_ergonomic() {
 	assert_eq!(walk.as_trace(), &walk.trace());
 }
 
-#[test]
-fn a_refusal_after_acting_panics() {
-	let ask: [fn(&mut Walk<Count>); 2] = [|walk| drop(walk.step(1)), |walk| drop(walk.check_quiet())];
-	for ask in ask {
-		let mut walk = walk(Count { n: 2, impure: true });
-		let payload = catch_unwind(AssertUnwindSafe(|| ask(&mut walk))).expect_err("accepted an impure refusal");
-		let message = payload.downcast_ref::<String>().expect("a string payload");
-		assert_eq!(
-			message,
-			"klaw: `step` panicked on 1 after events []: `step` refused 1 but changed the machine; refuse with Err(Disabled) before touching cx, or try on a clone and call cx.replace(next)"
-		);
-	}
-}
-
 /// Counts by one or two, panicking in one callback where it meets 3.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Fragile {
@@ -303,10 +289,9 @@ impl Machine for Fragile {
 		}
 	}
 
-	fn step(&self, by: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, by: &u8, cx: Step<'_, Self>) -> klaw::Transition {
 		self.meets("step", self.n + by);
-		cx.mutate().n += by;
-		Ok(())
+		cx.update(|next| next.n += by)
 	}
 
 	fn transition(&self, _: &u8, next: &Self) -> Result<(), &'static str> {

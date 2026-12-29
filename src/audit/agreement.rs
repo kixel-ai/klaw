@@ -138,19 +138,19 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 		let stutter = guard(MATCHING, || edge.here(), Some(event), || next == source.state);
 		assert!(
 			!stutter || hash == source.hash,
-			"step for {event:?} after {} led back to an equal state of unequal `Hash`",
+			"step for {event:?} after {} led back to an equal state of unequal `Hash`: {next:?}",
 			edge.here()
 		);
 		if let Some(own) = &source.own {
 			let same = key.value == own.value;
 			assert!(
 				!same || key.hash == own.hash,
-				"step for {event:?} after {} led to an equal {kind} key of unequal `Hash`",
+				"step for {event:?} after {} led to an equal {kind} key of unequal `Hash`: {next:?}",
 				edge.here()
 			);
 			assert!(
 				!stutter || same,
-				"step for {event:?} after {} led back to an equal state of an unequal {kind} key",
+				"step for {event:?} after {} led back to an equal state of an unequal {kind} key: {next:?}",
 				edge.here()
 			);
 		}
@@ -162,7 +162,10 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 		};
 		if let Some(at) = prior {
 			let prior = path(edge.links, at, None);
-			panic!("equal states of unequal `Hash` after {prior} and {}", edge.reached());
+			panic!(
+				"equal states of unequal `Hash` after {prior} and {}: {next:?}",
+				edge.reached()
+			);
 		}
 		Target { key, stutter, known }
 	}

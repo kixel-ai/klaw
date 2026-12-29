@@ -3,39 +3,19 @@
 use std::fmt;
 
 #[cfg(doc)]
-use crate::Step;
+use crate::Commit;
 use crate::{Machine, step};
 
 /// A path from the initial state: the events it takes, from which [`replay`](Trace::replay)
 /// recomputes each state one at a time, so a trace holds one state however long it is.
 #[non_exhaustive]
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trace<M: Machine> {
 	/// Where the path starts.
 	pub init: M,
 	/// The events in the order they occurred.
 	pub events: Vec<M::Event>,
 }
-
-impl<M: Machine> Clone for Trace<M> {
-	fn clone(&self) -> Self {
-		Self {
-			init: self.init.clone(),
-			events: self.events.clone(),
-		}
-	}
-}
-
-impl<M: Machine> PartialEq for Trace<M>
-where
-	M::Event: PartialEq,
-{
-	fn eq(&self, other: &Self) -> bool {
-		self.init == other.init && self.events == other.events
-	}
-}
-
-impl<M: Machine> Eq for Trace<M> where M::Event: Eq {}
 
 impl<M: Machine> Trace<M> {
 	/// A cursor stepping a copy of the initial state through the trace's events.
@@ -84,7 +64,7 @@ impl<'a, M: Machine> Replay<'a, M> {
 		&self.state
 	}
 
-	/// What the last step taken [emitted](Step::emit), formatted by `Debug`, in emission order;
+	/// What the last step taken [emitted](Commit::emit), formatted by `Debug`, in emission order;
 	/// empty before the first.
 	pub fn outputs(&self) -> &[String] {
 		&self.outputs
@@ -119,45 +99,15 @@ impl<'a, M: Machine> Replay<'a, M> {
 /// One event, the state it reached, and the outputs it emitted, as
 /// [`Replay::steps`] materializes them.
 #[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceStep<M: Machine> {
 	/// The event applied to the machine.
 	pub event: M::Event,
 	/// The machine's state after the event.
 	pub state: M,
-	/// What the step [emitted](Step::emit), formatted by `Debug`, in order.
+	/// What the step [emitted](Commit::emit), formatted by `Debug`, in order.
 	pub outputs: Vec<String>,
 }
-
-impl<M: Machine> Clone for TraceStep<M> {
-	fn clone(&self) -> Self {
-		Self {
-			event: self.event.clone(),
-			state: self.state.clone(),
-			outputs: self.outputs.clone(),
-		}
-	}
-}
-
-impl<M: Machine + fmt::Debug> fmt::Debug for TraceStep<M> {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("TraceStep")
-			.field("event", &self.event)
-			.field("state", &self.state)
-			.field("outputs", &self.outputs)
-			.finish()
-	}
-}
-
-impl<M: Machine> PartialEq for TraceStep<M>
-where
-	M::Event: PartialEq,
-{
-	fn eq(&self, other: &Self) -> bool {
-		self.event == other.event && self.state == other.state && self.outputs == other.outputs
-	}
-}
-
-impl<M: Machine> Eq for TraceStep<M> where M::Event: Eq {}
 
 /// The steps a formatted trace shows from its start and its end; it elides those between,
 /// so a long trace of growing states formats in bounded space rather than quadratic.
@@ -166,7 +116,7 @@ pub(crate) const TAIL: usize = 48;
 
 /// Write the initial state then each step of `replay`, numbered from it, eliding all but the
 /// first [`HEAD`] and last [`TAIL`] of its `len` steps.
-pub(crate) fn write_steps<M: Machine + fmt::Debug>(
+pub(crate) fn write_steps<M: Machine>(
 	f: &mut fmt::Formatter<'_>,
 	mut replay: Replay<'_, M>,
 	len: usize,
@@ -218,7 +168,7 @@ fn write_cycle_marker(f: &mut fmt::Formatter<'_>, stem: usize, cycle_len: usize)
 }
 
 /// Replays every step, but shows only the first 16 and last 48 of a longer trace.
-impl<M: Machine + fmt::Debug> fmt::Display for Trace<M> {
+impl<M: Machine> fmt::Display for Trace<M> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write_steps(f, self.replay(), self.events.len(), None)
 	}

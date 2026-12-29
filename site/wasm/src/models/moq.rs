@@ -1,6 +1,6 @@
 //! Stream credit as MoQ spends it. A small model shows how a late `STOP_SENDING` can mint credit.
 
-use klaw::{Disabled, Machine, Step};
+use klaw::{Machine, Step};
 
 use crate::catalog::Model;
 use crate::driver::{Driver, MAX_STATES};
@@ -103,29 +103,24 @@ impl Machine for Session {
 		}
 	}
 
-	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let (OpenStream(g) | Deliver(g) | ResetStream(g) | SendStop(g) | ReceiveStop(g)) = event;
+	fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
+		let (OpenStream(g) | Deliver(g) | ResetStream(g) | SendStop(g) | ReceiveStop(g)) = *event;
 		let Group { phase, stop } = self.groups[g];
 		match event {
-			OpenStream(_) if phase == Waiting && self.credit > 0 => {
-				let next = cx.mutate();
+			OpenStream(_) if phase == Waiting && self.credit > 0 => cx.update(|next| {
 				next.credit -= 1;
 				next.groups[g].phase = Streaming;
-			}
+			}),
 			// Either ends the stream, so a STOP_SENDING on its way is late.
-			Deliver(_) | ResetStream(_) if phase == Streaming => {
-				let next = cx.mutate();
+			Deliver(_) | ResetStream(_) if phase == Streaming => cx.update(|next| {
 				next.credit += 1;
 				next.groups[g] = Group {
-					phase: if event == Deliver(g) { Delivered } else { Waiting },
+					phase: if *event == Deliver(g) { Delivered } else { Waiting },
 					stop: stop.map(|_| Late),
 				};
-			}
-			SendStop(_) if phase == Streaming && stop.is_none() => {
-				cx.mutate().groups[g].stop = Some(InTime);
-			}
-			ReceiveStop(_) if stop.is_some() => {
-				let next = cx.mutate();
+			}),
+			SendStop(_) if phase == Streaming && stop.is_none() => cx.update(|next| next.groups[g].stop = Some(InTime)),
+			ReceiveStop(_) if stop.is_some() => cx.update(|next| {
 				next.groups[g].stop = None;
 				if stop == Some(InTime) {
 					next.groups[g].phase = Waiting;
@@ -134,10 +129,9 @@ impl Machine for Session {
 				if stop == Some(InTime) || !self.fixed {
 					next.credit += 1;
 				}
-			}
-			_ => return Err(Disabled),
+			}),
+			_ => cx.refuse(),
 		}
-		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

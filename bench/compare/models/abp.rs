@@ -159,10 +159,14 @@ impl<const N: usize, const C: usize> Machine for Abp<N, C> {
 		}
 	}
 
-	fn step(&self, event: Event, cx: &mut klaw::Step<'_, Self>) -> Result<(), Disabled> {
-		let rule = self.take(event, || cx.mutate())?;
-		cx.rule(rule);
-		Ok(())
+	fn step(&self, event: &Event, cx: klaw::Step<'_, Self>) -> klaw::Transition {
+		let mut next = None;
+		let Ok(rule) = self.take(*event, || next.insert(self.clone())) else {
+			return cx.refuse();
+		};
+		let mut commit = cx.replace(next.take().expect("an accepted event has a next state"));
+		commit.rule(rule);
+		commit.done()
 	}
 }
 

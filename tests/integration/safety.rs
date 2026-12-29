@@ -10,8 +10,7 @@ use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 use klaw::{
-	Bound, Checker, Disabled, Error, Fair, Fairness, Full, Machine, Property, Report, Stats, Step, Symmetry, Trace,
-	checker,
+	Bound, Checker, Error, Fair, Fairness, Full, Machine, Property, Report, Stats, Step, Symmetry, Trace, checker,
 };
 use relay::{Bug, Relay, Upstream, cancels};
 use support::violation;
@@ -52,14 +51,15 @@ impl Graph {
 impl Machine for Graph {
 	type Event = u8;
 
-	fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		if !self.edges.contains(&(self.at, to)) {
-			return Err(Disabled);
+	fn step(&self, to: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		if !self.edges.contains(&(self.at, *to)) {
+			return cx.refuse();
 		}
-		cx.mutate().at = to;
-		cx.emit(|| to);
-		cx.require(!self.broken.contains(&(Rule::Step, to)), "step");
-		Ok(())
+		let (next, mut commit) = cx.mutate();
+		next.at = *to;
+		commit.emit(|| to);
+		commit.require(!self.broken.contains(&(Rule::Step, *to)), "step");
+		commit.done()
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -116,19 +116,20 @@ struct Wake(u8);
 impl Machine for Subscription {
 	type Event = Open;
 
-	fn step(&self, event: Open, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, event: &Open, cx: Step<'_, Self>) -> klaw::Transition {
 		if self.open {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		cx.mutate().open = true;
+		let (next, mut commit) = cx.mutate();
+		next.open = true;
 		let wake = match event {
 			Open::Request => Wake(2),
 			Open::Retry => Wake(3),
 		};
-		cx.require(self.check != Check::Wake || wake == Wake(2), "wrong subscription");
-		cx.emit(|| Wake(1));
-		cx.emit(|| wake);
-		Ok(())
+		commit.require(self.check != Check::Wake || wake == Wake(2), "wrong subscription");
+		commit.emit(|| Wake(1));
+		commit.emit(|| wake);
+		commit.done()
 	}
 
 	fn events(&self, out: &mut Vec<Open>) {
@@ -255,22 +256,16 @@ fn reports_a_quiet_state_before_a_longer_step_trace() {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Countdown {
 	n: u8,
-	/// Whether a refused tick still counts down, breaking `step`'s contract.
-	leaky: bool,
 }
 
 impl Machine for Countdown {
 	type Event = ();
 
-	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
 		if self.n == 0 {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		cx.mutate().n -= 1;
-		if self.leaky && self.n == 1 {
-			return Err(Disabled);
-		}
-		Ok(())
+		cx.update(|next| next.n -= 1)
 	}
 
 	fn events(&self, out: &mut Vec<()>) {
@@ -280,15 +275,9 @@ impl Machine for Countdown {
 
 #[test]
 fn reports_a_deadlock_by_default() {
-	let violation = violation(checker(Countdown { n: 3, leaky: false }).check());
+	let violation = violation(checker(Countdown { n: 3 }).check());
 	assert_eq!(violation.rule, "Deadlock");
 	assert_eq!(violation.trace().events.len(), 3);
-}
-
-#[test]
-#[should_panic(expected = "`step` refused () but changed the machine")]
-fn panics_where_a_refusal_changes_the_machine() {
-	let _ = checker(Countdown { n: 2, leaky: true }).check();
 }
 
 #[test]
@@ -413,14 +402,11 @@ struct Counters {
 impl Machine for Counters {
 	type Event = (usize, bool);
 
-	fn step(&self, (i, reset): (usize, bool), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		match reset {
-			true if self.n[i] == 0 => return Err(Disabled),
-			true => cx.mutate().n[i] = 0,
-			false if self.n[i] == self.cap => return Err(Disabled),
-			false => cx.mutate().n[i] += 1,
+	fn step(&self, (i, reset): &(usize, bool), cx: Step<'_, Self>) -> klaw::Transition {
+		if (*reset && self.n[*i] == 0) || (!*reset && self.n[*i] == self.cap) {
+			return cx.refuse();
 		}
-		Ok(())
+		cx.update(|next| if *reset { next.n[*i] = 0 } else { next.n[*i] += 1 })
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -513,10 +499,11 @@ fn a_state_bound_selects_the_serial_prefix_after_parallel_levels() {
 				_ => {}
 			}
 		}
-		fn step(&self, lane: u16, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().lane = lane;
-			cx.mutate().depth += 1;
-			Ok(())
+		fn step(&self, lane: &u16, cx: Step<'_, Self>) -> klaw::Transition {
+			cx.update(|next| {
+				next.lane = *lane;
+				next.depth += 1
+			})
 		}
 		fn invariant(&self) -> Result<(), &'static str> {
 			if self.depth == 3 && self.lane == self.broken {
@@ -598,12 +585,11 @@ impl Hash for Fickle {
 impl Machine for Fickle {
 	type Event = u8;
 
-	fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, to: &u8, cx: Step<'_, Self>) -> klaw::Transition {
 		if self.at != 0 {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		cx.mutate().at = to;
-		Ok(())
+		cx.update(|next| next.at = *to)
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -785,8 +771,8 @@ fn error_accessors_distinguish_violations_from_other_failures() {
 	struct Stuck(bool);
 	impl Machine for Stuck {
 		type Event = ();
-		fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			if self.0 { Err(Disabled) } else { Ok(()) }
+		fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+			if self.0 { cx.refuse() } else { cx.stay().done() }
 		}
 
 		fn events(&self, out: &mut Vec<()>) {

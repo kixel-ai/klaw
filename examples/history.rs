@@ -1,6 +1,6 @@
 //! When to check histories rather than states.
 //!
-//! A graph search, [`klaw::checker`], steps a `Clone + Eq + Hash` state and matches equal states,
+//! A graph search, [`klaw::checker`], steps a `Clone + Eq + Hash + Debug` state and matches equal states,
 //! so shared states are checked once and cycles end. It also checks transition rules and
 //! liveness. Choose it whenever the production object can be the state.
 //!

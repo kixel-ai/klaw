@@ -14,8 +14,7 @@ use crate::coverage::Offer;
 use crate::matching::{Canonical, Exact, Matching, Wide};
 use crate::search::{Names, Search};
 use crate::{
-	Bounds, Check, Checker, Disabled, Fair, Fairness, Identity, Machine, Parallel, Property, Run, Stats, Step,
-	Symmetry, checker,
+	Bounds, Check, Checker, Fair, Fairness, Identity, Machine, Parallel, Property, Run, Stats, Step, Symmetry, checker,
 };
 
 /// A random graph of `nodes` nodes, each stepping to `degree` others, with some steps refused.
@@ -43,13 +42,12 @@ impl Web {
 impl Machine for Web {
 	type Event = u32;
 
-	fn step(&self, event: u32, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let mixed = (u64::from(self.at[0]) << 32 | u64::from(event)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+	fn step(&self, event: &u32, cx: Step<'_, Self>) -> crate::Transition {
+		let mixed = (u64::from(self.at[0]) << 32 | u64::from(*event)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
 		if mixed >> 61 == 0 {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		cx.mutate().at[0] = (mixed >> 29) as u32 % self.nodes;
-		Ok(())
+		cx.update(|next| next.at[0] = (mixed >> 29) as u32 % self.nodes)
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -382,12 +380,11 @@ impl Hash for Slow {
 impl Machine for Slow {
 	type Event = u8;
 
-	fn step(&self, lane: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, lane: &u8, cx: Step<'_, Self>) -> crate::Transition {
 		*self.steps.lock().unwrap().entry(thread::current().id()).or_default() += 1;
 		// Asleep, so threads gain on one whatever cores are free.
 		thread::sleep(Duration::from_millis(1));
-		cx.mutate().at = (self.at.0 + 1, lane);
-		Ok(())
+		cx.update(|next| next.at = (self.at.0 + 1, *lane))
 	}
 
 	fn events(&self, out: &mut Vec<u8>) {

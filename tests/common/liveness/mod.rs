@@ -11,9 +11,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use klaw::{
-	Counterexample, Disabled, Error, Fair, Fairness, Graph, Machine, Property, Report, Step, Trace, Violation, checker,
-};
+use klaw::{Counterexample, Error, Fair, Fairness, Graph, Machine, Property, Report, Step, Trace, Violation, checker};
 
 type Outcome = Result<Report<Trace<Walk>>, Error<Trace<Walk>>>;
 
@@ -123,16 +121,17 @@ impl Machine for Walk {
 	/// The step's index in the spec.
 	type Event = usize;
 
-	fn step(&self, step: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let (from, to, _) = self.spec.steps[step];
+	fn step(&self, step: &usize, cx: Step<'_, Self>) -> klaw::Transition {
+		let (from, to, _) = self.spec.steps[*step];
 		if from != self.at {
-			return Err(Disabled);
+			return cx.refuse();
 		}
 		// A stutter by an even step leaves the state alone, and by an odd one rewrites it.
-		if from != to || step % 2 == 1 {
-			cx.mutate().at = to;
+		if from != to || *step % 2 == 1 {
+			cx.update(|next| next.at = to)
+		} else {
+			cx.stay().done()
 		}
-		Ok(())
 	}
 
 	fn events(&self, out: &mut Vec<usize>) {

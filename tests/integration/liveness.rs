@@ -8,7 +8,7 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use common::{N, Promise, Promises, Prop, S, W, Walk, WalkStep, oracle, random, validate, walk};
-use klaw::{Bound, Checker, Disabled, Error, Fair, Fairness, Graph, Machine, Property, Step, checker};
+use klaw::{Bound, Checker, Error, Fair, Fairness, Graph, Machine, Property, Step, checker};
 use support::violation;
 
 /// Check `prop` on `init` with both fingerprint and exact matching, which must agree,
@@ -149,14 +149,14 @@ struct LongLasso(u8);
 impl Machine for LongLasso {
 	type Event = ();
 
-	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		cx.mutate().0 = match self.0 {
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		let value = match self.0 {
 			0..=79 => self.0 + 1,
 			80 => 81,
 			81 => 80,
-			_ => return Err(Disabled),
+			_ => return cx.refuse(),
 		};
-		Ok(())
+		cx.update(|next| next.0 = value)
 	}
 
 	fn events(&self, out: &mut Vec<()>) {
@@ -286,7 +286,7 @@ fn fairness_reads_where_a_step_leads() {
 		outcome: bool,
 	}
 
-	#[derive(Clone, Copy, Debug, PartialEq)]
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 	enum Event {
 		Recv,
 		Send,
@@ -295,13 +295,13 @@ fn fairness_reads_where_a_step_leads() {
 	impl Machine for Link {
 		type Event = Event;
 
-		fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().at = match (self.at, event) {
+		fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
+			let at = match (self.at, event) {
 				(0 | 1, Event::Recv) => self.at + 1,
 				(1, Event::Send) => 0,
-				_ => return Err(Disabled),
+				_ => return cx.refuse(),
 			};
-			Ok(())
+			cx.update(|next| next.at = at)
 		}
 
 		fn events(&self, out: &mut Vec<Event>) {
@@ -395,9 +395,8 @@ fn the_order_and_repeats_of_promises_say_nothing() {
 	impl Machine for Shuffled {
 		type Event = ();
 
-		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().0 = !self.0;
-			Ok(())
+		fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+			cx.update(|next| next.0 = !self.0)
 		}
 
 		fn events(&self, out: &mut Vec<()>) {
@@ -480,9 +479,8 @@ fn checks_rules_before_properties() {
 	impl Machine for Capped {
 		type Event = ();
 
-		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().0 += 1;
-			Ok(())
+		fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+			cx.update(|next| next.0 += 1)
 		}
 
 		fn invariant(&self) -> Result<(), &'static str> {
@@ -530,9 +528,8 @@ fn replay_names_fairness_that_changed() {
 	impl Machine for Drift {
 		type Event = ();
 
-		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().0 = !self.0;
-			Ok(())
+		fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+			cx.update(|next| next.0 = !self.0)
 		}
 
 		fn events(&self, out: &mut Vec<()>) {
@@ -606,13 +603,13 @@ impl Line {
 impl Machine for Line {
 	type Event = ();
 
-	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		cx.mutate().0 = if self.0 + 1 == Self::LEN {
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		let value = if self.0 + 1 == Self::LEN {
 			Self::RING
 		} else {
 			self.0 + 1
 		};
-		Ok(())
+		cx.update(|next| next.0 = value)
 	}
 
 	fn events(&self, out: &mut Vec<()>) {

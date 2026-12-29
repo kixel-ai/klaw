@@ -9,7 +9,7 @@
 //!
 //! Run with `cargo run --example liveness_fairness`.
 
-use klaw::{Disabled, Fair, Fairness, Machine, Property, Step, Trace, Violation};
+use klaw::{Fair, Fairness, Machine, Property, Step, Trace, Violation};
 
 /// What the environment promises. Only `Promised` is enough.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,21 +70,22 @@ impl Machine for Sender {
 		]);
 	}
 
-	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
 		match event {
 			Event::Send if !self.in_flight && !self.acked => {
-				let next = cx.mutate();
+				let (next, commit) = cx.mutate();
 				next.seq += 1;
 				next.in_flight = true;
+				commit.done()
 			}
 			Event::Transmit { lost } if self.in_flight => {
-				let next = cx.mutate();
+				let (next, commit) = cx.mutate();
 				next.in_flight = false;
-				next.acked = !lost;
+				next.acked = !*lost;
+				commit.done()
 			}
-			_ => return Err(Disabled),
+			_ => cx.refuse(),
 		}
-		Ok(())
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {

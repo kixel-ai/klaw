@@ -59,13 +59,13 @@ enum Move {
 impl Machine for Ring {
 	type Event = Move;
 
-	fn step(&self, event: Move, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, event: &Move, cx: Step<'_, Self>) -> crate::Transition {
 		self.calls.steps.fetch_add(1, Ordering::Relaxed);
-		cx.mutate().at = match event {
+		let at = match event {
 			Move::Next => (self.at + 1) % self.size,
 			Move::Reset => 0,
 		};
-		Ok(())
+		cx.update(|next| next.at = at)
 	}
 
 	fn events(&self, out: &mut Vec<Move>) {
@@ -228,9 +228,8 @@ fn a_check_asks_no_goal_past_a_broken_rule() {
 	impl Machine for Capped {
 		type Event = ();
 
-		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().0 += 1;
-			Ok(())
+		fn step(&self, _: &(), cx: Step<'_, Self>) -> crate::Transition {
+			cx.update(|next| next.0 += 1)
 		}
 
 		fn invariant(&self) -> Result<(), &'static str> {
@@ -281,12 +280,11 @@ struct Climb<P>([u8; 2], P);
 impl<P: Clone + Debug + Eq + Hash> Machine for Climb<P> {
 	type Event = usize;
 
-	fn step(&self, side: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		if self.0[side] == 3 {
-			return Err(Disabled);
+	fn step(&self, side: &usize, cx: Step<'_, Self>) -> crate::Transition {
+		if self.0[*side] == 3 {
+			return cx.refuse();
 		}
-		cx.mutate().0[side] += 1;
-		Ok(())
+		cx.update(|next| next.0[*side] += 1)
 	}
 
 	fn events(&self, out: &mut Vec<usize>) {
@@ -554,9 +552,8 @@ fn a_replay_that_strays_panics() {
 	impl Machine for Swapped {
 		type Event = u8;
 
-		fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().at = to;
-			Ok(())
+		fn step(&self, to: &u8, cx: Step<'_, Self>) -> crate::Transition {
+			cx.update(|next| next.at = *to)
 		}
 
 		fn events(&self, out: &mut Vec<u8>) {
@@ -654,11 +651,12 @@ impl Hash for Noted {
 impl Machine for Noted {
 	type Event = usize;
 
-	fn step(&self, to: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		if to != self.at {
-			cx.mutate().at = to;
+	fn step(&self, to: &usize, cx: Step<'_, Self>) -> crate::Transition {
+		if *to != self.at {
+			cx.update(|next| next.at = *to)
+		} else {
+			cx.stay().done()
 		}
-		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

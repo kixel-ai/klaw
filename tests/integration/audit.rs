@@ -67,15 +67,16 @@ impl Hash for Model {
 
 impl Machine for Model {
 	type Event = u8;
-	fn step(&self, event: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		if event == 0 || self.1 == Fault::Enabled && flip() {
-			return Err(Disabled);
+	fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		if *event == 0 || self.1 == Fault::Enabled && flip() {
+			return cx.refuse();
 		}
 		let unstable = self.1 == Fault::Next || (self.1 == Fault::MergedNext && self.0 == 2);
-		cx.mutate().0 = event + u8::from(unstable && flip());
-		cx.emit(|| self.1 == Fault::Output && flip());
-		cx.require(self.1 != Fault::Rule || flip(), "step");
-		Ok(())
+		let (next, mut commit) = cx.mutate();
+		next.0 = *event + u8::from(unstable && flip());
+		commit.emit(|| self.1 == Fault::Output && flip());
+		commit.require(self.1 != Fault::Rule || flip(), "step");
+		commit.done()
 	}
 	fn invariant(&self) -> Result<(), &'static str> {
 		if self.1 == Fault::Invariant && flip() || self.1 == Fault::AsymmetricRule && self.0 == 4 {
@@ -523,11 +524,10 @@ impl Clock {
 
 impl Machine for Clock {
 	type Event = ();
-	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
 		// Fail rather than run out of memory if the audit escapes its bound.
 		assert!(self.now < 100, "the audit escaped its bound");
-		cx.mutate().now += 1 + u64::from(self.fault == Fault::Next && flip());
-		Ok(())
+		cx.update(|next| next.now += 1 + u64::from(self.fault == Fault::Next && flip()))
 	}
 	fn invariant(&self) -> Result<(), &'static str> {
 		if self.odd == Some(self.now) { Err("odd") } else { Ok(()) }
@@ -602,12 +602,11 @@ struct Pool([u8; 3], Option<[u8; 3]>);
 
 impl Machine for Pool {
 	type Event = usize;
-	fn step(&self, worker: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		if self.0[worker] == 2 {
-			return Err(Disabled);
+	fn step(&self, worker: &usize, cx: Step<'_, Self>) -> klaw::Transition {
+		if self.0[*worker] == 2 {
+			return cx.refuse();
 		}
-		cx.mutate().0[worker] += 1;
-		Ok(())
+		cx.update(|next| next.0[*worker] += 1)
 	}
 	fn invariant(&self) -> Result<(), &'static str> {
 		if self.1 == Some(self.0) { Err("odd") } else { Ok(()) }
@@ -823,19 +822,18 @@ enum Split {
 
 impl Machine for Twins {
 	type Event = u8;
-	fn step(&self, event: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let next = match (self.0, event) {
-			(0, 0 | 1) => 1 + event,
+	fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		let next = match (self.0, *event) {
+			(0, 0 | 1) => 1 + *event,
 			(2, 2) if self.1 == Split::Idle => 2,
 			(2, 0) if self.1 == Split::Stutter => 2,
 			(1 | 2, 0) => 3 - self.0,
 			(2, 1) if self.1 == Split::Next => 4,
 			(1 | 2, 1) => 3,
 			(3, 1) => 4,
-			_ => return Err(Disabled),
+			_ => return cx.refuse(),
 		};
-		cx.mutate().0 = next;
-		Ok(())
+		cx.update(|state| state.0 = next)
 	}
 	fn events(&self, out: &mut Vec<u8>) {
 		out.extend([0, 1, 2]);
@@ -1005,17 +1003,17 @@ impl Machine for Tagged {
 		out.extend([0, 1, 2]);
 	}
 
-	fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let tag = match (self.how, self.at, to) {
+	fn step(&self, to: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		let tag = match (self.how, self.at, *to) {
 			(Tag::Back, 0, 0) if self.tag < 3 => self.tag + 1,
 			(Tag::Apart, 0, 1 | 2) => 0,
 			(Tag::Apart, 2, 1) => 1,
 			(Tag::Random, 0, 1) => u8::from(flip()),
-			_ => return Err(Disabled),
+			_ => return cx.refuse(),
 		};
-		let next = cx.mutate();
-		(next.at, next.tag) = (to, tag);
-		Ok(())
+		let (next, commit) = cx.mutate();
+		(next.at, next.tag) = (*to, tag);
+		commit.done()
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -1235,11 +1233,13 @@ impl Machine for Edges {
 		out.extend([0, 1]);
 	}
 
-	fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let (to, tag) = self.graph[self.at][event].ok_or(Disabled)?;
-		let next = cx.mutate();
+	fn step(&self, event: &usize, cx: Step<'_, Self>) -> klaw::Transition {
+		let Some((to, tag)) = self.graph[self.at][*event] else {
+			return cx.refuse();
+		};
+		let (next, commit) = cx.mutate();
 		(next.at, next.tag) = (to, tag);
-		Ok(())
+		commit.done()
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -1327,12 +1327,11 @@ impl Machine for Chance {
 		out.extend([1, 2]);
 	}
 
-	fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, to: &u8, cx: Step<'_, Self>) -> klaw::Transition {
 		if !matches!((self.at, to), (0, 1 | 2) | (2, 1)) {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		*cx.mutate() = Self { at: to, tag: self.at };
-		Ok(())
+		cx.replace(Self { at: *to, tag: self.at }).done()
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -1390,17 +1389,17 @@ impl Machine for Lopsided {
 		}
 	}
 
-	fn step(&self, event: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		cx.mutate().0 = match (self.0, event) {
-			(_, 9) => return Err(Disabled),
-			(0, 0 | 1) => event + 1,
+	fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		let value = match (self.0, *event) {
+			(_, 9) => return cx.refuse(),
+			(0, 0 | 1) => *event + 1,
 			(1, 0 | 1) | (2, 0) => 3,
 			(1, 2) | (2, 2) => 4,
 			(2, 1) if self.1 == Uneven::Steps => 4,
 			(2, 1) => 3,
-			_ => return Err(Disabled),
+			_ => return cx.refuse(),
 		};
-		Ok(())
+		cx.update(|next| next.0 = value)
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -1605,7 +1604,7 @@ fn nondeterminism_shows_both_answers() {
 		),
 		(
 			Fault::Next,
-			"step for 1 after [] is not deterministic: taken twice, it produced unequal states",
+			"step for 1 after [] is not deterministic: taken twice, it produced unequal states:\n  first: Model(1, Next)\n second: Model(2, Next)",
 		),
 		(
 			Fault::Output,
@@ -1658,6 +1657,26 @@ fn nondeterminism_shows_both_answers() {
 		"klaw: the canonical key panicked after events []: canonical is not deterministic: it returned unequal keys for \
 		 one state"
 	);
+}
+
+#[test]
+fn audit_rejects_duplicate_equal_events() {
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct Duplicate;
+
+	impl Machine for Duplicate {
+		type Event = u8;
+
+		fn events(&self, out: &mut Vec<u8>) {
+			out.extend([0, 0]);
+		}
+
+		fn step(&self, _: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+			cx.refuse()
+		}
+	}
+
+	rejects("duplicate equal events", || drop(checker(Duplicate).audit().check()));
 }
 
 /// A goal that reads what a later one sets answers alike twice in a row, but not once every goal
@@ -1718,8 +1737,8 @@ impl Machine for Reading {
 
 	fn events(&self, _: &mut Vec<()>) {}
 
-	fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		Err(Disabled)
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		cx.refuse()
 	}
 }
 
@@ -1735,6 +1754,7 @@ fn a_state_must_equal_itself() {
 /// The key is stable even when cloning a concrete state changes its value or just its hash.
 #[test]
 fn reductions_check_concrete_clones_at_the_root_and_past_the_frontier() {
+	#[derive(Debug)]
 	struct Broken {
 		at: u8,
 		break_at: u8,
@@ -1770,9 +1790,8 @@ fn reductions_check_concrete_clones_at_the_root_and_past_the_frontier() {
 			out.push(());
 		}
 
-		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().at = 1;
-			Ok(())
+		fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+			cx.update(|next| next.at = 1)
 		}
 	}
 
@@ -1840,9 +1859,8 @@ impl Machine for Fan {
 		}
 	}
 
-	fn step(&self, event: u16, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		cx.mutate().event = event;
-		Ok(())
+	fn step(&self, event: &u16, cx: Step<'_, Self>) -> klaw::Transition {
+		cx.update(|next| next.event = *event)
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {

@@ -77,7 +77,7 @@ impl std::error::Error for Uncovered {}
 /// ```
 /// use std::sync::atomic::{AtomicUsize, Ordering};
 ///
-/// use klaw::{Disabled, Machine, Step};
+/// use klaw::{Machine, Step};
 ///
 /// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 /// struct Toggle(bool);
@@ -89,9 +89,8 @@ impl std::error::Error for Uncovered {}
 ///         out.push(());
 ///     }
 ///
-///     fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-///         cx.mutate().0 = !self.0;
-///         Ok(())
+///     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+///         cx.update(|next| next.0 = !self.0)
 ///     }
 /// }
 ///
@@ -287,14 +286,14 @@ impl<'a, M: Machine + 'a, S, C, A> Checker<'a, M, S, C, A> {
 	/// that notes what it is asked takes an atomic or a `Mutex`, not a `Cell`:
 	///
 	/// ```compile_fail,E0277
-	/// # use klaw::{Disabled, Machine, Step};
-	/// # #[derive(Clone, PartialEq, Eq, Hash)]
+	/// # use klaw::{Machine, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
 	/// #     fn events(&self, _: &mut Vec<()>) {}
-	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	/// #         Err(Disabled)
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+	/// #         cx.refuse()
 	/// #     }
 	/// # }
 	/// let asked = std::cell::Cell::new(false);
@@ -384,8 +383,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady> Checker<'a, M, Fu
 	///
 	/// # Panics
 	///
-	/// If [`step`](Machine::step) acts on an event it refuses, or if the second
-	/// search or the replay ends somewhere else because [`events`](Machine::events) or `step`
+	/// If the second search or the replay ends somewhere else because [`events`](Machine::events) or `step`
 	/// is not deterministic.
 	///
 	/// If the model or a goal panics, such as by a `debug_assert!`, again with a `String` naming

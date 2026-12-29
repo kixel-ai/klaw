@@ -11,6 +11,13 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- **Breaking** — `Machine` now requires `Clone + Eq + Hash + Debug` and its `Event` requires
+  `Clone + Eq + Debug`. `Machine::step` takes `&Self::Event` and consumes a `Step`, returning a
+  `Transition`. Use `Step::refuse`, `update`, `try_update`, `mutate`, `try_mutate`, `replace`, or
+  `stay`, and finish accepted `Commit`s with `.done()`. `Disabled` remains available for
+  `Tasks` and `WalkError::Disabled`.
+- Audits compare offered events by exact `Eq` and reject duplicate equal events. Mismatch messages
+  include state debug output where it helps diagnose the model.
 - **Breaking** — `Checker<'a, M, S, C, A>` now tracks the audit policy in `A`. Plain searches default to `Exact`.
   A reduction or fingerprint requires `.audit()`, `.audit_limit(n)`, `.audit_merges()` (after a key), or
   `.assume_sound()` after the last matching choice. Audits cover later matching choices too. A second audit

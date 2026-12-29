@@ -1,5 +1,5 @@
 //! The graph model, seeded cases and counterexample checks used by the TLC suite.
-use klaw::{Disabled, Fair, Fairness, Machine, Property, Step, Trace, Violation};
+use klaw::{Fair, Fairness, Machine, Property, Step, Trace, Violation};
 use std::hash::{Hash, Hasher};
 
 /// How many random graphs to check, besides the [`controls`].
@@ -76,13 +76,12 @@ impl Machine for At<'_> {
 		out.extend(0..self.graph.edges.len());
 	}
 
-	fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let edge = self.graph.edges[event];
+	fn step(&self, event: &usize, cx: Step<'_, Self>) -> klaw::Transition {
+		let edge = self.graph.edges[*event];
 		if edge.from != self.node {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		cx.mutate().node = edge.to;
-		Ok(())
+		cx.update(|next| next.node = edge.to)
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

@@ -5,7 +5,7 @@ use crate::support;
 
 use common::recover::{Reach, agrees, all_pairs, nearest, reach, steps};
 use common::{N, Prop, Walk, WalkStep, has, oracle, random, validate, walk};
-use klaw::{Disabled, Error, Graph, Machine, Property, Step, checker};
+use klaw::{Error, Graph, Machine, Property, Step, checker};
 use support::violation;
 
 /// Every graph of up to three nodes, stutters included, with every `from`, target and bound.
@@ -160,12 +160,11 @@ impl Machine for Count {
 		out.push(());
 	}
 
-	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
 		if self.n == 5 {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		cx.mutate().n += 1;
-		Ok(())
+		cx.update(|next| next.n += 1)
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

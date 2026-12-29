@@ -9,7 +9,7 @@
 //! ## Quick start
 //!
 //! ```
-//! use klaw::{Checker, Disabled, Machine, Step};
+//! use klaw::{Checker, Machine, Step};
 //!
 //! /// A counter that a reset sends back to zero.
 //! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -18,7 +18,7 @@
 //!     cap: u8,
 //! }
 //!
-//! #[derive(Clone, Debug)]
+//! #[derive(Clone, Debug, PartialEq, Eq)]
 //! enum Event {
 //!     Inc,
 //!     Reset,
@@ -31,13 +31,12 @@
 //!         out.extend([Event::Inc, Event::Reset]);
 //!     }
 //!
-//!     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+//!     fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
 //!         match event {
-//!             Event::Inc if self.n == self.cap => return Err(Disabled),
-//!             Event::Inc => cx.mutate().n += 1,
-//!             Event::Reset => cx.mutate().n = 0,
+//!             Event::Inc if self.n == self.cap => return cx.refuse(),
+//!             Event::Inc => cx.update(|next| next.n += 1),
+//!             Event::Reset => cx.update(|next| next.n = 0),
 //!         }
-//!         Ok(())
 //!     }
 //!
 //!     fn invariant(&self) -> Result<(), &'static str> {
@@ -87,7 +86,7 @@
 //! | Real futures, polled and canceled in every order | [`History`] over [`Tasks`] | [`history()`] and [`Histories::check`] |
 //! | One schedule a test chooses | [`Machine`] | [`walk()`] |
 //!
-//! The checker needs only `Clone + Eq + Hash` state, so the state production keeps, with
+//! The checker needs `Clone + Eq + Hash + Debug` state, so the state production keeps, with
 //! `Vec`, `BTreeMap`, and `u64` fields, checks as it is, stepped by the methods production calls.
 //!
 //! [`walk()`] takes a machine through chosen events under the same rules, such as to keep a
@@ -105,7 +104,7 @@
 //! ### Core types and markers
 //!
 //! A model names the traits [`Machine`], [`Fair`], and [`History`], and the types they take:
-//! [`Step`], [`Transition`], [`Disabled`], [`Fairness`], [`Rules`], and [`HistoryStep`]. A test runs a [`checker`] or
+//! [`Step`], [`Commit`], [`Transition`], [`Disabled`], [`Fairness`], [`Rules`], and [`HistoryStep`]. A test runs a [`checker`] or
 //! [`history()`], passing any [`Property`], and reads the [`Report`] or [`Error`] that comes back,
 //! or steps a [`walk()`], which returns the state reached or a [`WalkError`].
 //!
@@ -129,7 +128,7 @@
 //! ## Rules, witnesses, and properties
 //!
 //! [`Checker::check`] checks the machine's [invariant](Machine::invariant), the rules each step
-//! [requires](Step::require) or its [step rule](Machine::transition) names, and its
+//! [requires](Commit::require) or its [step rule](Machine::transition) names, and its
 //! [quiet-state rule](Machine::quiet), and returns the shortest trace to the first rule broken. As
 //! in TLC, a state where no event is enabled is a deadlock unless the machine says what such a
 //! state may look like.
@@ -292,7 +291,7 @@ pub use history::{
 };
 pub use liveness::{Fair, Fairness, Graph, Liveness, Property};
 pub use progress::{Progress, SearchPhase};
-pub use step::{Step, Transition};
+pub use step::{Commit, Step, Transition};
 pub use tasks::{TaskHandle, TaskId, TaskState, TaskStep, Tasks};
 pub use trace::{Replay, Trace, TraceStep};
 pub use walk::{NotQuiet, Refusal, Walk, WalkError, walk};
@@ -315,26 +314,24 @@ use search::{At, Audit, Bounds, Check, Find, Mode, Names, Run, SPREAD};
 /// Its `Eq` must compare every field that steps or rules read. Its `Hash` must feed equal states
 /// alike, but may skip some fields, at the cost of slower lookups, unless the checker matches by [`fingerprint`](Checker::fingerprint),
 /// which takes states that hash the same input to be equal.
-pub trait Machine: Clone + Eq + Hash {
+pub trait Machine: Clone + Eq + Hash + fmt::Debug {
 	/// What the environment tells the machine.
-	type Event: Clone + fmt::Debug;
+	type Event: Clone + Eq + fmt::Debug;
 
-	/// Push every event that may be enabled here; [`step`](Machine::step) refuses the rest. A
-	/// refusal costs a step attempt and no clone, so offering a superset is cheap where refusing
-	/// is. Equal states must push the same events in the same order: a trace replays each step by
+	/// Push each event that may be enabled here once. [`Step::refuse`] rejects an extra offer
+	/// without cloning the state. Equal states must push the same events in the same order.
+	/// A trace replays each step by
 	/// its event's position here, and the checker panics where a replay goes another way.
 	fn events(&self, out: &mut Vec<Self::Event>);
 
-	/// Take `event` by changing the next state through `cx`, or refuse it where it cannot happen.
-	///
-	/// Refuse before acting: the checker panics where a step returns [`Disabled`] after
-	/// [changing](Step::mutate) the machine, breaking a [rule](Step::rule), or
-	/// [emitting](Step::emit) an output. Where only taking the event tells whether it can happen,
-	/// take it on a clone and [`replace`](Step::replace) the machine with that.
+	/// Take `event` by consuming `cx`, or refuse it where it cannot happen.
+	/// Use [`Step::update`] for a simple change, [`Step::try_update`] for a fallible one,
+	/// or [`Step::mutate`] and [`Commit::done`] to record rules and outputs.
+	/// [`Step::stay`] explicitly enables an unchanged step.
 	///
 	/// Only klaw makes a [`Step`]. A test takes chosen events with [`walk()`]; production code, or a
 	/// test of typed outputs, should share an inherent method that this calls.
-	fn step(&self, event: Self::Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled>;
+	fn step(&self, event: &Self::Event, cx: Step<'_, Self>) -> Transition;
 
 	/// Check the rules every reachable state keeps, naming the first one broken.
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -354,7 +351,7 @@ pub trait Machine: Clone + Eq + Hash {
 	/// An event accepted without changing the machine is still enabled, so a state whose every
 	/// step leads back to itself is not quiet and this never asks about it, though
 	/// [`live`](Checker::live) and the step deadlines treat it as having no way on. Refuse such an
-	/// event with [`Disabled`] unless it must be accepted, and where the machine is meant to stop,
+	/// event with [`Step::refuse`] unless it must be accepted, and where the machine is meant to stop,
 	/// check that [`Stats::quiet`] is not zero or require a
 	/// [`cover_quiet`](Checker::cover_quiet) goal.
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -380,9 +377,7 @@ pub struct Stats {
 	/// pass counts the widest level. A state limit cutting a level uses the serial
 	/// reconstruction's queue.
 	pub queue: usize,
-	/// Offered events refused: each [`step`](Machine::step), or for a
-	/// [history search](mod@crate::history) each [`History::step`], that returned
-	/// [`Disabled`].
+	/// Offered events refused by [`Machine::step`] or [`History::step`].
 	pub refused: usize,
 	/// Quiet states reached, each with no enabled event, on which a check runs the
 	/// [quiet rule](Machine::quiet); for a [history search](mod@crate::history), the terminal
@@ -491,8 +486,9 @@ impl<'a, M: Machine, S, C, A: CanAudit> Checker<'a, M, S, C, A> {
 	/// with the first 256 and a fixed-seed sample of up to 256 later entries. Conflicts between
 	/// later entries can go undetected. Under
 	/// [`live`](Checker::live) or [`properties`](Checker::properties), also on inconsistent property
-	/// predicates, and under `live` on inconsistent fairness or a class promised both weak and strong fairness. Events and [emitted](Step::emit) outputs
-	/// need stable Debug output for comparison. Repeating calls can expose nondeterminism
+	/// predicates, and under `live` on inconsistent fairness or a class promised both weak and
+	/// strong fairness. The audit compares offers by `Eq` and rejects duplicate equal events.
+	/// [Emitted](Commit::emit) outputs need stable `Debug` text. Repeating calls can expose nondeterminism
 	/// but cannot prove purity.
 	pub fn audit(self) -> Checker<'a, M, S, C, Audited> {
 		self.audited(Audit::Full)
@@ -593,12 +589,12 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	/// and every state predicate in [graph properties](Checker::properties). Renaming one state
 	/// into another with its key must rename its [events](Machine::events), each enabled where
 	/// its original is, into steps reaching states that share keys and break the
-	/// same rules, by [`Step::rule`] or [`transition`](Machine::transition). So states sharing a key take as many steps into
+	/// same rules, by [`Commit::rule`] or [`transition`](Machine::transition). So states sharing a key take as many steps into
 	/// each other key, and refuse as many events. A key that merges states which are not
 	/// symmetric leaves some reachable states unchecked.
 	///
 	/// ```
-	/// use klaw::{Disabled, Machine, Step};
+	/// use klaw::{Machine, Step};
 	///
 	/// /// Three interchangeable workers, each counting to two.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -611,12 +607,11 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	///         out.extend(0..3);
 	///     }
 	///
-	///     fn step(&self, worker: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	///         if self.0[worker] == 2 {
-	///             return Err(Disabled);
+	///     fn step(&self, worker: &usize, cx: Step<'_, Self>) -> klaw::Transition {
+	///         if self.0[*worker] == 2 {
+	///             return cx.refuse();
 	///         }
-	///         cx.mutate().0[worker] += 1;
-	///         Ok(())
+	///         cx.update(|next| next.0[*worker] += 1)
 	///     }
 	///
 	///     fn quiet(&self) -> Result<(), &'static str> {
@@ -641,14 +636,14 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	/// [`live`](Checker::live) requires an unreduced search or a [`quotient`](Checker::quotient).
 	///
 	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
-	/// # #[derive(Clone, PartialEq, Eq, Hash)]
+	/// # use klaw::{Fair, Fairness, Machine, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
 	/// #     fn events(&self, _: &mut Vec<()>) {}
-	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	/// #         Err(Disabled)
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+	/// #         cx.refuse()
 	/// #     }
 	/// # }
 	/// # impl Fair for Idle {
@@ -661,14 +656,14 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	/// ```
 	///
 	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
-	/// # #[derive(Clone, PartialEq, Eq, Hash)]
+	/// # use klaw::{Fair, Fairness, Machine, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
 	/// #     fn events(&self, _: &mut Vec<()>) {}
-	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	/// #         Err(Disabled)
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+	/// #         cx.refuse()
 	/// #     }
 	/// # }
 	/// # impl Fair for Idle {
@@ -713,7 +708,7 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	/// forever, though by events that may differ.
 	///
 	/// ```
-	/// use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
+	/// use klaw::{Fair, Fairness, Machine, Property, Step};
 	///
 	/// /// A clock that never stops, and a timer it fires at 3.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -722,7 +717,7 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	///     fired: bool,
 	/// }
 	///
-	/// #[derive(Clone, Debug)]
+	/// #[derive(Clone, Debug, PartialEq, Eq)]
 	/// enum Event {
 	///     Tick,
 	///     Fire,
@@ -735,13 +730,12 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	///         out.extend([Event::Tick, Event::Fire]);
 	///     }
 	///
-	///     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	///     fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
 	///         match event {
-	///             Event::Tick => cx.mutate().now += 1,
-	///             Event::Fire if self.now >= 3 && !self.fired => cx.mutate().fired = true,
-	///             Event::Fire => return Err(Disabled),
+	///             Event::Tick => cx.update(|next| next.now += 1),
+	///             Event::Fire if self.now >= 3 && !self.fired => cx.update(|next| next.fired = true),
+	///             Event::Fire => return cx.refuse(),
 	///         }
-	///         Ok(())
 	///     }
 	/// }
 	///
@@ -799,14 +793,14 @@ impl<'a, M: Machine + Send + Sync, S, C, A> Checker<'a, M, S, C, A> {
 	/// unknown, as on WASM), as [`threads`](Checker::threads) does.
 	///
 	/// ```
-	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
+	/// # use klaw::{Fair, Fairness, Machine, Step};
 	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
 	/// #     fn events(&self, _: &mut Vec<()>) {}
-	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	/// #         Err(Disabled)
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+	/// #         cx.refuse()
 	/// #     }
 	/// #     fn quiet(&self) -> Result<(), &'static str> {
 	/// #         Ok(())
@@ -857,14 +851,14 @@ impl<'a, M: Machine + Send + Sync, S, C, A> Checker<'a, M, S, C, A> {
 	/// stack size, which `RUST_MIN_STACK` raises for a machine that recurses deeply.
 	///
 	/// ```
-	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
+	/// # use klaw::{Fair, Fairness, Machine, Step};
 	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
 	/// #     fn events(&self, _: &mut Vec<()>) {}
-	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	/// #         Err(Disabled)
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+	/// #         cx.refuse()
 	/// #     }
 	/// #     fn quiet(&self) -> Result<(), &'static str> {
 	/// #         Ok(())
@@ -930,7 +924,7 @@ impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
 	/// done with the level. klaw reads no clock, so bound a search's time here:
 	///
 	/// ```
-	/// # use klaw::{Disabled, Machine, Step};
+	/// # use klaw::{Machine, Step};
 	/// use std::ops::ControlFlow;
 	/// use std::time::{Duration, Instant};
 	///
@@ -945,9 +939,8 @@ impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
 	///         out.push(());
 	///     }
 	///
-	///     fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	///         cx.mutate().0 += 1;
-	///         Ok(())
+	///     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+	///         cx.update(|next| next.0 += 1)
 	///     }
 	/// }
 	///
@@ -978,8 +971,7 @@ impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A> {
 	///
 	/// # Panics
 	///
-	/// If [`step`](Machine::step) acts on an event it refuses, or if the replay
-	/// ends somewhere else because [`events`](Machine::events) or `step` is not deterministic.
+	/// If replay ends somewhere else because [`events`](Machine::events) or `step` is not deterministic.
 	/// If the model or `goal` panics, as for [`check`](Checker::check). If
 	/// [`cover`](Checker::cover) or its variants registered a goal, which this would not check.
 	pub fn find(self, goal: impl Fn(&M) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {

@@ -11,7 +11,7 @@ use crate::{Machine, Trace, Violation, ViolationKind};
 /// A cursor from `init` that takes the events a test gives it, checking every rule on the way.
 ///
 /// ```
-/// use klaw::{Disabled, Machine, Step, WalkError};
+/// use klaw::{Machine, Step, WalkError};
 ///
 /// /// A door that must be closed to lock.
 /// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -21,7 +21,7 @@ use crate::{Machine, Trace, Violation, ViolationKind};
 ///     Locked,
 /// }
 ///
-/// #[derive(Clone, Debug, PartialEq)]
+/// #[derive(Clone, Debug, PartialEq, Eq)]
 /// enum Event {
 ///     Close,
 ///     Lock,
@@ -35,17 +35,17 @@ use crate::{Machine, Trace, Violation, ViolationKind};
 ///         out.extend([Event::Close, Event::Lock, Event::Kick]);
 ///     }
 ///
-///     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+///     fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
 ///         let next = match (self, &event) {
 ///             (Door::Open, Event::Close) => Door::Closed,
 ///             (Door::Closed, Event::Lock) => Door::Locked,
 ///             (Door::Closed | Door::Locked, Event::Kick) => Door::Open,
-///             _ => return Err(Disabled),
+///             _ => return cx.refuse(),
 ///         };
-///         cx.require(*self != Door::Locked, "LockHolds");
-///         cx.emit(|| "click");
-///         cx.replace(next);
-///         Ok(())
+///         let mut commit = cx.replace(next);
+///         commit.require(*self != Door::Locked, "LockHolds");
+///         commit.emit(|| "click");
+///         commit.done()
 ///     }
 /// }
 ///
@@ -93,7 +93,7 @@ pub fn walk<M: Machine>(init: M) -> Walk<M> {
 ///
 /// It takes exactly the steps a [`Checker`](crate::Checker) would: an event must be among
 /// [`Machine::events`] and accepted by [`Machine::step`], and each step is checked against the
-/// rules it [requires](crate::Step::require), then [`Machine::transition`], then the
+/// rules it [requires](crate::Commit::require), then [`Machine::transition`], then the
 /// [invariant](Machine::invariant) of the state it reaches. The first call also checks the initial
 /// state's invariant, and every call fails while that is broken. Only
 /// [`check_quiet`](Walk::check_quiet) checks [`Machine::quiet`], so call it where a schedule ends in
@@ -119,10 +119,7 @@ impl<M: Machine> Walk<M> {
 	/// # Panics
 	///
 	/// As [`run`](Walk::run).
-	pub fn step(&mut self, event: M::Event) -> Result<&M, WalkError<M>>
-	where
-		M::Event: PartialEq,
-	{
+	pub fn step(&mut self, event: M::Event) -> Result<&M, WalkError<M>> {
 		self.run([event])
 	}
 
@@ -130,15 +127,10 @@ impl<M: Machine> Walk<M> {
 	///
 	/// # Panics
 	///
-	/// If the machine refuses an event after acting on it, as [`Machine::step`] forbids.
-	///
 	/// If the machine panics, such as by a `debug_assert!`, again with a `String` naming what
 	/// panicked and the events taken to there, before the original message. A payload that is not a
 	/// string is resumed after printing them.
-	pub fn run(&mut self, events: impl IntoIterator<Item = M::Event>) -> Result<&M, WalkError<M>>
-	where
-		M::Event: PartialEq,
-	{
+	pub fn run(&mut self, events: impl IntoIterator<Item = M::Event>) -> Result<&M, WalkError<M>> {
 		self.outputs.clear();
 		self.check_init()?;
 		for event in events {
@@ -183,7 +175,7 @@ impl<M: Machine> Walk<M> {
 	}
 
 	/// What the steps taken by the last [`step`](Walk::step) or [`run`](Walk::run)
-	/// [emitted](crate::Step::emit), formatted by `Debug`, in emission order. A step that fails
+	/// [emitted](crate::Commit::emit), formatted by `Debug`, in emission order. A step that fails
 	/// adds none; replay a [violation](WalkError::violation) for the outputs of its last step.
 	pub fn outputs(&self) -> &[String] {
 		&self.outputs
@@ -223,10 +215,7 @@ impl<M: Machine> Walk<M> {
 	}
 
 	/// Take `event`, appending its outputs, or change nothing if it fails.
-	fn take(&mut self, event: M::Event) -> Result<(), WalkError<M>>
-	where
-		M::Event: PartialEq,
-	{
+	fn take(&mut self, event: M::Event) -> Result<(), WalkError<M>> {
 		let refusal = |event, offered| {
 			WalkError::Disabled(Box::new(Refusal {
 				step: self.trace.events.len() + 1,
@@ -353,7 +342,7 @@ impl<M: Machine> WalkError<M> {
 	}
 }
 
-impl<M: Machine + fmt::Debug> fmt::Display for WalkError<M> {
+impl<M: Machine> fmt::Display for WalkError<M> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
 			Self::Disabled(refusal) => fmt::Display::fmt(refusal, f),
@@ -364,13 +353,13 @@ impl<M: Machine + fmt::Debug> fmt::Display for WalkError<M> {
 }
 
 /// The same text as `Display`.
-impl<M: Machine + fmt::Debug> fmt::Debug for WalkError<M> {
+impl<M: Machine> fmt::Debug for WalkError<M> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		fmt::Display::fmt(self, f)
 	}
 }
 
-impl<M: Machine + fmt::Debug> std::error::Error for WalkError<M> {}
+impl<M: Machine> std::error::Error for WalkError<M> {}
 
 /// An event a [`Walk`] was given that cannot happen where it is.
 #[non_exhaustive]

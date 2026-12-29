@@ -36,9 +36,8 @@ impl Hash for Colliding {
 impl Machine for Colliding {
 	type Event = u8;
 
-	fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		cx.mutate().at = to;
-		Ok(())
+	fn step(&self, to: &u8, cx: Step<'_, Self>) -> crate::Transition {
+		cx.update(|next| next.at = *to)
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -152,15 +151,16 @@ impl Machine for Net {
 	/// The edge's index.
 	type Event = usize;
 
-	fn step(&self, edge: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let (from, to) = self.spec.edges[edge];
+	fn step(&self, edge: &usize, cx: Step<'_, Self>) -> crate::Transition {
+		let (from, to) = self.spec.edges[*edge];
 		if from != self.at {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		cx.mutate().at = to;
-		cx.emit(|| to);
-		cx.require(!self.spec.broken.contains(&(Rule::Step, to)), "step");
-		Ok(())
+		let (next, mut commit) = cx.mutate();
+		next.at = to;
+		commit.emit(|| to);
+		commit.require(!self.spec.broken.contains(&(Rule::Step, to)), "step");
+		commit.done()
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -509,8 +509,7 @@ fn threads_report_what_one_thread_does(shard: usize) {
 
 shards!(threads_report_what_one_thread_does);
 
-/// A fan from 0 out to 1 through 8, where 5 breaks `step`'s contract, moving on to 9 as it
-/// refuses, and 1 is a deadlock if `deadlock`.
+/// A fan from 0 out to 1 through 8, where 5 panics and 1 is a deadlock if `deadlock`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Fan {
 	at: u8,
@@ -520,16 +519,12 @@ struct Fan {
 impl Machine for Fan {
 	type Event = u8;
 
-	fn step(&self, to: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, to: &u8, cx: Step<'_, Self>) -> crate::Transition {
 		match self.at {
-			0 => cx.mutate().at = to,
-			5 => {
-				cx.mutate().at = 9;
-				return Err(Disabled);
-			}
-			_ => return Err(Disabled),
+			0 => cx.update(|next| next.at = *to),
+			5 => panic!("step at five"),
+			_ => cx.refuse(),
 		}
-		Ok(())
 	}
 
 	fn events(&self, out: &mut Vec<u8>) {
@@ -550,7 +545,7 @@ fn fan(deadlock: bool) -> Checker<'static, Fan, Parallel> {
 }
 
 #[test]
-#[should_panic(expected = "`step` refused 1 but changed the machine")]
+#[should_panic(expected = "step at five")]
 fn threads_report_a_thread_s_own_panic() {
 	let _ = fan(false).check();
 }

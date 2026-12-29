@@ -1,6 +1,6 @@
 //! A bounded lock-free queue, one atomic operation at a time.
 
-use klaw::{Disabled, Machine, Step};
+use klaw::{Machine, Step};
 
 use crate::catalog::Model;
 use crate::driver::{Driver, MAX_STATES};
@@ -115,59 +115,62 @@ impl Machine for Ring {
 		out.extend([TakeSlot, StoreHead]);
 	}
 
-	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		match event {
+	fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
+		match *event {
 			LoadTail(p) => {
 				let Producer { at, pushed } = self.producers[p];
 				if at != Idle || pushed == ITEMS || self.full() {
-					return Err(Disabled);
+					return cx.refuse();
 				}
-				cx.mutate().producers[p].at = Loaded(self.tail);
+				cx.update(|next| next.producers[p].at = Loaded(self.tail))
 			}
 			StoreTail(p) => {
 				let Loaded(tail) = self.producers[p].at else {
-					return Err(Disabled);
+					return cx.refuse();
 				};
-				let next = cx.mutate();
-				// site:fix
-				if self.fixed && self.tail != tail {
-					next.producers[p].at = Idle; // The compare-and-swap failed: try again.
-				} else {
-					next.tail = tail + 1;
-					next.producers[p].at = Reserved(tail);
-				}
+				cx.update(|next| {
+					// site:fix
+					if self.fixed && self.tail != tail {
+						next.producers[p].at = Idle; // The compare-and-swap failed: try again.
+					} else {
+						next.tail = tail + 1;
+						next.producers[p].at = Reserved(tail);
+					}
+				})
 			}
 			WriteSlot(p) => {
 				let Reserved(tail) = self.producers[p].at else {
-					return Err(Disabled);
+					return cx.refuse();
 				};
 				let slot = self.slot(tail);
-				cx.require(self.slots[slot].is_none(), "SlotOverwritten");
 				let item = Item(p, self.producers[p].pushed);
-				cx.emit(|| Transfer("push", item));
-				let next = cx.mutate();
+				let (next, mut commit) = cx.mutate();
+				commit.require(self.slots[slot].is_none(), "SlotOverwritten");
+				commit.emit(|| Transfer("push", item));
 				next.slots[slot] = Some(item);
 				next.producers[p] = Producer {
 					at: Idle,
 					pushed: item.1 + 1,
 				};
+				commit.done()
 			}
 			TakeSlot if !self.popping => {
 				let slot = self.slot(self.head);
-				let item = self.slots[slot].ok_or(Disabled)?;
-				cx.emit(|| Transfer("pop", item));
-				let next = cx.mutate();
+				let Some(item) = self.slots[slot] else {
+					return cx.refuse();
+				};
+				let (next, mut commit) = cx.mutate();
+				commit.emit(|| Transfer("pop", item));
 				next.slots[slot] = None;
 				next.popping = true;
+				commit.done()
 			}
-			StoreHead if self.popping => {
-				let next = cx.mutate();
+			StoreHead if self.popping => cx.update(|next| {
 				next.head += 1;
 				next.popping = false;
-			}
-			_ => return Err(Disabled),
+			}),
+			_ => cx.refuse(),
 		}
-		Ok(())
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {

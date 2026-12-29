@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use crate::tests::{SHARDS, shards, spread};
-use crate::{Checker, Disabled, Error, Exceeded, Machine, Report, Step, Trace, checker};
+use crate::{Checker, Error, Exceeded, Machine, Report, Step, Trace, checker};
 
 /// A walk along a random graph, told apart by node alone.
 #[derive(Clone, Debug)]
@@ -98,16 +98,19 @@ impl Machine for Maze {
 		out.extend(0..self.spec.edges[self.at as usize].len());
 	}
 
-	fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let to = self.spec.edges[self.at as usize][event].ok_or(Disabled)?;
+	fn step(&self, event: &usize, cx: Step<'_, Self>) -> crate::Transition {
+		let Some(to) = self.spec.edges[self.at as usize][*event] else {
+			return cx.refuse();
+		};
 		if event % 2 == 1 {
 			self.panics(Fault::InStep);
 		}
 		if to != self.at {
-			let next = cx.mutate();
+			let (next, commit) = cx.mutate();
 			(next.from, next.at) = (self.at, to);
+			return commit.done();
 		}
-		Ok(())
+		cx.stay().done()
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

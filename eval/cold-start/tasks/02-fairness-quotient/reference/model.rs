@@ -1,4 +1,4 @@
-use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
+use klaw::{Fair, Fairness, Machine, Property, Step};
 
 use crate::sender::Sender;
 
@@ -33,30 +33,30 @@ impl Machine for Model {
 		}
 	}
 
-	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
 		match event {
 			Event::Send if self.data.is_none() && !self.sender.is_acked() => {
-				let next = cx.mutate();
-				next.data = next.sender.send();
+				cx.update(|next| next.data = next.sender.send())
 			}
-			Event::Deliver { lost } if self.data.is_some() => {
-				let next = cx.mutate();
+			Event::Deliver { lost } if self.data.is_some() => cx.update(|next| {
 				let number = next.data.take();
-				if !lost {
+				if !*lost {
 					next.ack = number;
 				}
-			}
+			}),
 			Event::Ack { lost } => {
-				let number = self.ack.ok_or(Disabled)?;
-				let next = cx.mutate();
-				next.ack = None;
-				if !lost {
-					next.sender.on_ack(number);
-				}
+				let Some(number) = self.ack else {
+					return cx.refuse();
+				};
+				cx.update(|next| {
+					next.ack = None;
+					if !*lost {
+						next.sender.on_ack(number);
+					}
+				})
 			}
-			_ => return Err(Disabled),
+			_ => return cx.refuse(),
 		}
-		Ok(())
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {

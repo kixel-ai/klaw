@@ -18,53 +18,142 @@ impl Transition {
 	}
 }
 
-/// What one [`Machine::step`] does: the next state, the rules it breaks, and the outputs it emits.
+/// The context passed to [`Machine::step`]. Each branch must return a [`Transition`] by
+/// consuming this context. Choose [`refuse`](Self::refuse) for a disabled event or
+/// [`stay`](Self::stay) for an enabled event that leaves the state unchanged.
 ///
-/// A step that accepts its event without calling [`mutate`](Step::mutate) or
-/// [`replace`](Step::replace) stays in the state it left, at the cost of no clone. The event was
-/// still enabled, so the state is not [quiet](Machine::quiet), though no property counts it a step.
+/// ```compile_fail,E0308
+/// use klaw::{Machine, Step, Transition};
 ///
-/// Only klaw makes one, so nothing else can call [`Machine::step`]. Take chosen events in a test with
-/// [`walk()`](crate::walk()), and put what a step shares with production code, or with a test of
-/// typed outputs, in an inherent method that `step` calls.
+/// fn incomplete<M: Machine>(cx: Step<'_, M>, enabled: bool) -> Transition {
+///     match enabled {
+///         true => cx.update(|_| {}),
+///         false => {}
+///     }
+/// }
+/// ```
+///
+/// Only klaw makes a `Step`. Take chosen events in a test with [`walk()`](crate::walk()),
+/// and share production code or typed output checks through an inherent method.
 pub struct Step<'a, M> {
 	base: &'a M,
-	/// The next state once `dirty`; until then a leftover to clone into.
+	/// Scratch space, possibly holding a previous attempt, until a new state is committed.
 	spare: &'a mut Option<M>,
+	commit: Commit<'a>,
+}
+
+#[derive(Default)]
+struct Outcome {
+	accepted: bool,
 	dirty: bool,
-	/// The first rule broken, which a search that checks no rules ignores.
 	broken: Option<&'static str>,
-	/// Whether the step emitted an output, kept or not.
-	emitted: bool,
-	/// Where outputs go, or `None` where nothing reads them.
+}
+
+impl<'a, M: Machine> Step<'a, M> {
+	/// Refuse the event without cloning the state.
+	pub fn refuse(self) -> Transition {
+		Transition(())
+	}
+
+	/// Run `f` on a copy of the current state and accept the result.
+	pub fn update(self, f: impl FnOnce(&mut M)) -> Transition {
+		let (next, commit) = self.mutate();
+		f(next);
+		commit.done()
+	}
+
+	/// Try a fallible update on a copy. Returning `false` refuses the event and discards
+	/// all changes, even if `f` changed the copy before discovering the refusal.
+	pub fn try_update(self, f: impl FnOnce(&mut M) -> bool) -> Transition {
+		let (next, commit) = self.mutate();
+		if f(next) { commit.done() } else { Transition(()) }
+	}
+
+	/// Borrow a copy to change and a separate [`Commit`] to record rules and outputs.
+	/// Finish with [`Commit::done`]. A step cannot refuse once committed.
+	///
+	/// ```compile_fail,E0382
+	/// use klaw::{Machine, Step, Transition};
+	///
+	/// fn too_late<M: Machine>(cx: Step<'_, M>) -> Transition {
+	///     let (_, mut commit) = cx.mutate();
+	///     commit.require(false, "broken");
+	///     cx.refuse()
+	/// }
+	/// ```
+	pub fn mutate(self) -> (&'a mut M, Commit<'a>) {
+		let next = match self.spare {
+			Some(spare) => {
+				spare.clone_from(self.base);
+				spare
+			}
+			None => self.spare.insert(self.base.clone()),
+		};
+		self.commit.outcome.dirty = true;
+		(next, self.commit)
+	}
+
+	/// Try a fallible update that returns a value for rules or outputs. On `None`, changes
+	/// are discarded and the error is the refusal to return from [`Machine::step`].
+	pub fn try_mutate<R>(self, f: impl FnOnce(&mut M) -> Option<R>) -> Result<(&'a mut M, R, Commit<'a>), Transition> {
+		let (next, commit) = self.mutate();
+		let value = f(next).ok_or(Transition(()))?;
+		Ok((next, value, commit))
+	}
+
+	/// Accept a computed next state without first cloning the current one.
+	///
+	/// ```compile_fail,E0382
+	/// use klaw::{Machine, Step, Transition};
+	///
+	/// fn too_late<M: Machine>(cx: Step<'_, M>, next: M) -> Transition {
+	///     let _commit = cx.replace(next);
+	///     cx.refuse()
+	/// }
+	/// ```
+	pub fn replace(self, next: M) -> Commit<'a> {
+		*self.spare = Some(next);
+		self.commit.outcome.dirty = true;
+		self.commit
+	}
+
+	/// Accept an unchanged state without a clone. This event prevents [quiet](Machine::quiet)
+	/// even though temporal properties ignore the stutter.
+	///
+	/// ```compile_fail,E0382
+	/// use klaw::{Machine, Step, Transition};
+	///
+	/// fn too_late<M: Machine>(cx: Step<'_, M>) -> Transition {
+	///     let _commit = cx.stay();
+	///     cx.refuse()
+	/// }
+	/// ```
+	pub fn stay(self) -> Commit<'a> {
+		self.commit
+	}
+}
+
+/// Record rules and outputs for an enabled event and finish with [`done`](Self::done).
+///
+/// ```compile_fail,E0308
+/// use klaw::{Machine, Step, Transition};
+///
+/// fn unfinished<M: Machine>(cx: Step<'_, M>) -> Transition {
+///     let (_, commit) = cx.mutate();
+///     drop(commit)
+/// }
+/// ```
+#[must_use = "finish the accepted step with .done()"]
+pub struct Commit<'a> {
+	outcome: &'a mut Outcome,
 	outputs: Option<&'a mut Vec<String>>,
 }
 
-impl<M: Machine> Step<'_, M> {
-	/// The next state, a copy of the machine until changed. Refuse the event before calling this,
-	/// not after: the copy is made on the first call, so a refusal costs no clone.
-	pub fn mutate(&mut self) -> &mut M {
-		if !self.dirty {
-			self.dirty = true;
-			match self.spare {
-				Some(spare) => spare.clone_from(self.base),
-				None => *self.spare = Some(self.base.clone()),
-			}
-		}
-		self.spare.as_mut().expect("copied once dirty")
-	}
-
-	/// Make `next` the next state, such as one computed by a function that may refuse.
-	pub fn replace(&mut self, next: M) {
-		self.dirty = true;
-		*self.spare = Some(next);
-	}
-
-	/// Break the rule `result` names, if any, as [`Machine::transition`] would; the first broken is
-	/// reported.
+impl Commit<'_> {
+	/// Record the first failed rule, checked before [`Machine::transition`].
 	pub fn rule(&mut self, result: Result<(), &'static str>) {
 		if let Err(rule) = result {
-			self.broken.get_or_insert(rule);
+			self.outcome.broken.get_or_insert(rule);
 		}
 	}
 
@@ -79,10 +168,15 @@ impl<M: Machine> Step<'_, M> {
 	/// trace is replayed, a machine [walked](crate::walk()), or a model
 	/// [audited](crate::Checker::audit), so it must not affect the step.
 	pub fn emit<T: fmt::Debug>(&mut self, output: impl FnOnce() -> T) {
-		self.emitted = true;
 		if let Some(outputs) = &mut self.outputs {
 			outputs.push(format!("{:?}", output()));
 		}
+	}
+
+	/// Finish the accepted step.
+	pub fn done(self) -> Transition {
+		self.outcome.accepted = true;
+		Transition(())
 	}
 }
 
@@ -96,44 +190,28 @@ pub(crate) struct Taken<'a, M> {
 impl<'a, M: Machine> Taken<'a, M> {
 	/// Step `base` by `event`, building any next state in `spare`, whatever it holds, and
 	/// appending formatted outputs to `outputs` if given.
-	///
-	/// # Panics
-	///
-	/// If the machine refuses the event after acting on it. This asks what the step did rather
-	/// than compares states, so a field that `Eq` skips cannot hide a change.
 	pub(crate) fn new(
 		base: &'a M,
 		event: &M::Event,
 		spare: &'a mut Option<M>,
 		outputs: Option<&mut Vec<String>>,
 	) -> Result<Self, Disabled> {
-		let mut step = Step {
+		let mut outcome = Outcome::default();
+		let step = Step {
 			base,
-			spare: &mut *spare,
-			dirty: false,
-			broken: None,
-			emitted: false,
-			outputs,
+			spare,
+			commit: Commit {
+				outcome: &mut outcome,
+				outputs,
+			},
 		};
-		let result = base.step(event.clone(), &mut step);
-		let Step {
-			dirty, broken, emitted, ..
-		} = step;
-		if let Err(disabled) = result {
-			let acted = match (dirty, broken) {
-				(true, _) => "changed the machine",
-				(_, Some(_)) => "broke a rule",
-				_ if emitted => "emitted an output",
-				_ => return Err(disabled),
-			};
-			panic!(
-				"`step` refused {event:?} but {acted}; refuse with Err(Disabled) before touching cx, or try on a \
-				 clone and call cx.replace(next)"
-			);
+		let _ = base.step(event, step);
+		if !outcome.accepted {
+			return Err(Disabled);
 		}
 		Ok(Self {
-			next: if dirty { spare.as_ref() } else { None },
-			broken,
+			next: if outcome.dirty { spare.as_ref() } else { None },
+			broken: outcome.broken,
 		})
 	}
 

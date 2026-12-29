@@ -2,32 +2,24 @@
 
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use klaw::{Disabled, Error, Fair, Fairness, Machine, Property, Step, checker};
+use klaw::{Error, Fair, Fairness, Machine, Property, Step, checker};
 
 /// What a step does that a test looks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Act {
 	/// Nothing beyond stepping.
 	None,
-	/// Change a field `Eq` and `Hash` skip, then refuse.
-	RefuseHidden,
-	/// Break a rule, then refuse.
-	RefuseRule,
-	/// Emit an output, then refuse.
-	RefuseOutput,
 	/// Break a rule stepping to 1.
 	Rule,
 }
 
-/// Counts to 3, refusing to go past it, with a field neither `Eq` nor `Hash` sees.
+/// Counts to 3, refusing to go past it.
 #[derive(Clone, Debug)]
 struct Count {
 	n: u8,
-	hidden: u8,
 	act: Act,
 	/// The outputs formatted.
 	emitted: Arc<AtomicUsize>,
@@ -54,27 +46,21 @@ impl Machine for Count {
 		out.extend([false, true]);
 	}
 
-	fn step(&self, up: bool, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, up: &bool, cx: Step<'_, Self>) -> klaw::Transition {
 		if !up {
-			match self.act {
-				Act::RefuseHidden => cx.mutate().hidden += 1,
-				Act::RefuseRule => cx.require(false, "refused"),
-				Act::RefuseOutput => cx.emit(|| "refused"),
-				Act::None | Act::Rule => {}
-			}
-			return Err(Disabled);
+			return cx.stay().done();
 		}
 		if self.n == 3 {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		assert_eq!(self.hidden, 0, "a refused step's change leaked into the next");
-		cx.mutate().n += 1;
-		cx.emit(|| {
+		let (next, mut commit) = cx.mutate();
+		next.n += 1;
+		commit.emit(|| {
 			self.emitted.fetch_add(1, Ordering::Relaxed);
 			self.n + 1
 		});
-		cx.require(self.act != Act::Rule || self.n != 0, "Rule");
-		Ok(())
+		commit.require(self.act != Act::Rule || self.n != 0, "Rule");
+		commit.done()
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -93,53 +79,12 @@ impl Fair for Count {
 fn count(act: Act) -> Count {
 	Count {
 		n: 0,
-		hidden: 0,
 		act,
 		emitted: Arc::default(),
 	}
 }
 
 const TWO: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-
-/// A refusal after acting panics in every search, including where `Eq` cannot see the change and
-/// where the search checks no rules or keeps no outputs.
-#[test]
-fn a_refusal_after_acting_panics() {
-	for (act, acted) in [
-		(Act::RefuseHidden, "changed the machine"),
-		(Act::RefuseRule, "broke a rule"),
-		(Act::RefuseOutput, "emitted an output"),
-	] {
-		let run = move || checker(count(act));
-		type Run = (&'static str, Box<dyn Fn()>);
-		let runs: [Run; 7] = [
-			("check", Box::new(move || drop(run().check()))),
-			(
-				"fingerprint",
-				Box::new(move || drop(run().fingerprint().assume_sound().check())),
-			),
-			("find", Box::new(move || drop(run().find(|_| false)))),
-			(
-				"live",
-				Box::new(move || drop(run().live(&[Property::settles("Any", |_| true)]))),
-			),
-			("audit", Box::new(move || drop(run().audit().check()))),
-			("threads", Box::new(move || drop(run().threads(TWO).check()))),
-			(
-				"threads find",
-				Box::new(move || drop(run().threads(TWO).find(|_| false))),
-			),
-		];
-		for (name, run) in runs {
-			let payload = catch_unwind(AssertUnwindSafe(run)).expect_err("accepted an impure refusal");
-			let message = payload.downcast_ref::<String>().expect("a string payload");
-			let expected = format!(
-				"klaw: `step` panicked on false after events []: `step` refused false but {acted}; refuse with Err(Disabled) before touching cx, or try on a clone and call cx.replace(next)"
-			);
-			assert_eq!(*message, expected, "{name}");
-		}
-	}
-}
 
 #[test]
 fn find_ignores_a_step_s_broken_rule() {
@@ -195,26 +140,16 @@ fn a_step_keeps_the_last_state_it_wrote() {
 			out.extend(0..4);
 		}
 
-		fn step(&self, event: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
 			if *self != Pair(0, 0) {
-				return Err(Disabled);
+				return cx.refuse();
 			}
 			match event {
-				0 => {}
-				1 => {
-					cx.mutate().0 = 1;
-					cx.mutate().1 = 1;
-				}
-				2 => {
-					cx.mutate().0 = 9;
-					cx.replace(Pair(2, 2));
-				}
-				_ => {
-					cx.replace(Pair(3, 9));
-					cx.mutate().1 = 3;
-				}
+				0 => cx.stay().done(),
+				1 => cx.update(|next| *next = Pair(1, 1)),
+				2 => cx.replace(Pair(2, 2)).done(),
+				_ => cx.update(|next| *next = Pair(3, 3)),
 			}
-			Ok(())
 		}
 
 		fn quiet(&self) -> Result<(), &'static str> {

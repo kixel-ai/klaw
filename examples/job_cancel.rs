@@ -59,14 +59,18 @@ impl<const FIXED: bool> Machine for Job<FIXED> {
 		out.extend([Start, RequestCancel, ConfirmCancel, Complete]);
 	}
 
-	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let next = self.next(event)?;
-		cx.require(next.canceled || !self.canceled, "CancelIsFinal");
-		if next.completed && !self.completed {
-			cx.emit(|| "publish the result");
+	fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
+		let Some(next) = self.next(*event).ok() else {
+			return cx.refuse();
+		};
+		let canceled = next.canceled;
+		let completed = next.completed;
+		let mut commit = cx.replace(next);
+		commit.require(canceled || !self.canceled, "CancelIsFinal");
+		if completed && !self.completed {
+			commit.emit(|| "publish the result");
 		}
-		cx.replace(next);
-		Ok(())
+		commit.done()
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

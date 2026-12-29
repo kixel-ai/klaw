@@ -47,22 +47,21 @@ enum Add {
 impl Machine for Counter {
 	type Event = Add;
 
-	fn step(&self, event: Add, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, event: &Add, cx: Step<'_, Self>) -> klaw::Transition {
 		let next = self.0
 			+ match event {
 				Add::One => 1,
 				Add::Two => 2,
 			};
 		if next > 3 {
-			return Err(Disabled);
+			return cx.refuse();
 		}
 		match self.1 {
 			Fault::Step if self.0 == 2 => panic!("step boom"),
 			Fault::Payload if self.0 == 2 => panic_any(Boom(self.0)),
 			_ => {}
 		}
-		cx.mutate().0 = next;
-		Ok(())
+		cx.update(|state| state.0 = next)
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -493,13 +492,12 @@ impl Machine for Brittle {
 		out.extend([Add::One, Add::Two]);
 	}
 
-	fn step(&self, event: Add, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let next = self.at + if event == Add::One { 1 } else { 2 };
+	fn step(&self, event: &Add, cx: Step<'_, Self>) -> klaw::Transition {
+		let next = self.at + if *event == Add::One { 1 } else { 2 };
 		if next > 3 {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		cx.mutate().at = next;
-		Ok(())
+		cx.update(|state| state.at = next)
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {

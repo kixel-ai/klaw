@@ -6,6 +6,7 @@
 use crate::history_common as common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -412,6 +413,15 @@ impl<P> Clone for Graphed<P> {
 	}
 }
 
+impl<P> fmt::Debug for Graphed<P> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Graphed")
+			.field("history", &self.history)
+			.field("variant", &self.variant)
+			.finish()
+	}
+}
+
 impl<P: Probe> PartialEq for Graphed<P> {
 	fn eq(&self, other: &Self) -> bool {
 		self.identity() == other.identity()
@@ -429,13 +439,14 @@ impl<P: Probe> Hash for Graphed<P> {
 impl<P: Probe> Machine for Graphed<P> {
 	type Event = u8;
 
-	fn step(&self, event: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
 		let mut next = self.clone();
-		next.history.push(event);
-		let (observation, invariant) = judge(&*self.model, &next.history)?;
+		next.history.push(*event);
+		let Ok((observation, invariant)) = judge(&*self.model, &next.history) else {
+			return cx.refuse();
+		};
 		next.observe(&observation, invariant);
-		cx.replace(next);
-		Ok(())
+		cx.replace(next).done()
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

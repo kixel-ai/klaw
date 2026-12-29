@@ -21,7 +21,7 @@ This file describes klaw 0.9, including heterogeneous `Tasks`, unified `Report<P
 
 | What you check | Implement | Run |
 | :--- | :--- | :--- |
-| State that is `Clone + Eq + Hash` and decides all future behavior | `Machine` | `klaw::checker(init).check()` |
+| State that is `Clone + Eq + Hash + Debug` and decides all future behavior | `Machine` | `klaw::checker(init).check()` |
 | The same, plus "eventually" under fairness | `Machine` and `Fair` | `klaw::checker(init).live(&[Property::eventually(..)])` |
 | The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).properties(&[Property::recoverable(..)])`, optionally with `.canonical(key).audit()` in 0.9 |
 | Code that cannot be cloned, compared, or hashed | `History` | `klaw::history(model).max_depth(d).check()` or `.up_to(d)` |
@@ -31,17 +31,17 @@ This file describes klaw 0.9, including heterogeneous `Tasks`, unified `Report<P
 ## State machine
 
 ```rust
-use klaw::{Disabled, Machine, Step};
+use klaw::{Machine, Step};
 
-// The state needs `Clone + Eq + Hash`, and `Debug` for `unwrap()`, `?`, and printed traces.
+// The state needs `Clone + Eq + Hash + Debug`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Pool {
     free: u8,
     held: u8,
 }
 
-// An event needs `Clone + Debug`, and `PartialEq` for `klaw::walk`.
-#[derive(Clone, Debug, PartialEq)]
+// An event needs `Clone + Eq + Debug`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Event {
     Acquire,
     Release,
@@ -55,22 +55,22 @@ impl Machine for Pool {
         out.extend([Event::Acquire, Event::Release]);
     }
 
-    // Required: refuse with `Err(Disabled)` before touching `cx`, then change `cx.mutate()`.
-    fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+    fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
         match event {
             Event::Acquire if self.free > 0 => {
-                let next = cx.mutate();
+                let (next, commit) = cx.mutate();
                 next.free -= 1;
                 next.held += 1;
+                commit.done()
             }
             Event::Release if self.held > 0 => {
-                let next = cx.mutate();
+                let (next, commit) = cx.mutate();
                 next.free += 1;
                 next.held -= 1;
+                commit.done()
             }
-            _ => return Err(Disabled),
+            _ => cx.refuse(),
         }
-        Ok(())
     }
 
     // Optional: a rule for every reachable state.
@@ -224,7 +224,7 @@ If you have already audited the same reduction and hash on a smaller instance, `
 | `.cover*()`, then `find*` | Compiles, then **panics**; end with `check` |
 | `.live(&[])` or `.properties(&[])` | Compiles, then **panics**; use `check` |
 | Two `.cover*()` goals with one name | Compiles, then **panics** |
-| Returning `Err(Disabled)` from `Machine::step` after `cx.mutate()`, `cx.replace(..)`, `cx.emit(..)`, or a broken `cx.require(..)` or `cx.rule(..)` | Compiles, then **panics**, with or without `.audit()` |
+| Calling `cx.refuse()` after `mutate`, `replace`, or `stay` | Does not compile because consuming step contexts prevent refusal after acting |
 | Returning a refusal after consuming or committing a `HistoryStep` | Does not compile because the consuming context has already been used |
 
 After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at each distinct one-step merge from one representative per key. A finite reduced graph suffices. Keep history in `Eq` and omit it only from the key so the audit sees different histories. Pair it with `.audit()` on a small finite instance for differences that appear only by continuing from a merged state.

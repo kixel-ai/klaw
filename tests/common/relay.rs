@@ -1,7 +1,7 @@
 //! A machine symmetric in three of its parts, for searches by a canonical key.
 #![allow(dead_code, reason = "each suite that shares this uses its own part of it")]
 
-use klaw::{Disabled, Machine, Step, WalkError, walk};
+use klaw::{Machine, Step, WalkError, walk};
 
 /// Three interchangeable subscribers to a relay that deduplicates them into one upstream
 /// subscription: each subscribes and unsubscribes by a message the relay takes in any order,
@@ -128,64 +128,70 @@ impl Relay {
 impl Machine for Relay {
 	type Event = RelayEvent;
 
-	fn step(&self, event: RelayEvent, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, event: &RelayEvent, cx: Step<'_, Self>) -> klaw::Transition {
 		match event {
 			RelayEvent::Want(id) => {
+				let id = *id;
 				let sub = self.subs[usize::from(id)];
 				if sub.want || sub.tries == 2 || self.in_flight(id) {
-					return Err(Disabled);
+					return cx.refuse();
 				}
-				let next = cx.mutate();
+				let (next, commit) = cx.mutate();
 				next.subs[usize::from(id)] = Sub {
 					want: true,
 					tries: sub.tries + 1,
 					..sub
 				};
 				next.send(id, Msg::Subscribe);
+				commit.done()
 			}
 			RelayEvent::Drop(id) => {
+				let id = *id;
 				if !self.subs[usize::from(id)].want || self.in_flight(id) {
-					return Err(Disabled);
+					return cx.refuse();
 				}
-				let next = cx.mutate();
+				let (next, commit) = cx.mutate();
 				let sub = &mut next.subs[usize::from(id)];
 				sub.want = false;
 				sub.live = false;
 				next.send(id, Msg::Unsubscribe);
+				commit.done()
 			}
 			RelayEvent::Deliver(at) => {
+				let at = *at;
 				if at >= self.inbox.len() {
-					return Err(Disabled);
+					return cx.refuse();
 				}
-				let next = cx.mutate();
+				let (next, mut commit) = cx.mutate();
 				let (id, msg) = next.inbox.remove(at);
 				let id = usize::from(id);
 				next.joined[id] = msg == Msg::Subscribe;
 				match (msg, self.upstream) {
 					(Msg::Subscribe, Upstream::Idle) => {
 						next.upstream = Upstream::Requested;
-						cx.emit(|| Request::Subscribe);
+						commit.emit(|| Request::Subscribe);
 					}
 					(Msg::Subscribe, Upstream::Active) => next.subs[id].live = true,
 					(Msg::Unsubscribe, Upstream::Requested | Upstream::Active) if next.joined == [false; 3] => {
 						next.upstream = Upstream::Idle;
-						cx.emit(|| Request::Cancel);
+						commit.emit(|| Request::Cancel);
 					}
 					_ => {}
 				}
+				commit.done()
 			}
 			RelayEvent::Ack => {
 				if self.upstream != Upstream::Requested {
-					return Err(Disabled);
+					return cx.refuse();
 				}
-				let next = cx.mutate();
+				let (next, commit) = cx.mutate();
 				next.upstream = Upstream::Active;
 				for (sub, joined) in next.subs.iter_mut().zip(self.joined) {
 					sub.live |= joined && sub.want;
 				}
+				commit.done()
 			}
 		}
-		Ok(())
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

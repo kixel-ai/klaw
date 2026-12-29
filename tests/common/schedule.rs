@@ -2,7 +2,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use klaw::{Disabled, Machine, Step, Walk, walk};
+use klaw::{Machine, Step, Walk, walk};
 
 pub const NODES: u8 = 4;
 pub const EDGES: u64 = 5;
@@ -142,24 +142,28 @@ impl Machine for At {
 		out.extend((0..self.graph.edges.len()).filter(|&index| offered(&self.graph.edges[index])));
 	}
 
-	fn step(&self, index: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let edge = self.graph.edges[index];
+	fn step(&self, index: &usize, cx: Step<'_, Self>) -> klaw::Transition {
+		let edge = self.graph.edges[*index];
 		if edge.everywhere && edge.from != self.node {
-			return Err(Disabled);
+			return cx.refuse();
 		}
-		match index % 3 {
+		let mut commit = match *index % 3 {
 			// A step that stays put by changing nothing.
-			0 if edge.to == self.node => {}
+			0 if edge.to == self.node => cx.stay(),
 			1 => cx.replace(Self {
 				node: edge.to,
 				graph: self.graph.clone(),
 			}),
-			_ => cx.mutate().node = edge.to,
-		}
-		cx.emit(|| index);
-		cx.emit(|| "sent");
-		cx.require(!edge.step, "step");
-		Ok(())
+			_ => {
+				let (next, commit) = cx.mutate();
+				next.node = edge.to;
+				commit
+			}
+		};
+		commit.emit(|| index);
+		commit.emit(|| "sent");
+		commit.require(!edge.step, "step");
+		commit.done()
 	}
 
 	fn transition(&self, &index: &usize, next: &Self) -> Result<(), &'static str> {
@@ -187,11 +191,10 @@ pub fn walk_of(graph: &Graph) -> Walk<At> {
 	walk(At::new(graph.clone()))
 }
 
-/// Counts up to 2, each event a step, with a refusal that can break the contract.
+/// Counts up to 2, discovering refusals only after changing the scratch state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Count {
 	pub n: u8,
-	pub impure: bool,
 }
 
 impl Machine for Count {
@@ -201,15 +204,15 @@ impl Machine for Count {
 		out.extend([1, 2]);
 	}
 
-	fn step(&self, by: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		if self.impure {
-			cx.mutate();
-		}
-		if self.n + by > 2 {
-			return Err(Disabled);
-		}
-		cx.mutate().n += by;
-		cx.emit(|| self.n + by);
-		Ok(())
+	fn step(&self, by: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		let (_, count, mut commit) = match cx.try_mutate(|next| {
+			next.n += by;
+			(next.n <= 2).then_some(next.n)
+		}) {
+			Ok(taken) => taken,
+			Err(refused) => return refused,
+		};
+		commit.emit(|| count);
+		commit.done()
 	}
 }

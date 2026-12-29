@@ -92,15 +92,15 @@ fn the_clock_stops_a_search() {
 
 #[test]
 fn missing_goals_are_json_strings() {
-	#[derive(Clone, PartialEq, Eq, Hash)]
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	struct Idle;
 	impl klaw::Machine for Idle {
 		type Event = ();
 
 		fn events(&self, _: &mut Vec<()>) {}
 
-		fn step(&self, (): (), _: &mut klaw::Step<'_, Self>) -> Result<(), klaw::Disabled> {
-			Err(klaw::Disabled)
+		fn step(&self, _: &(), cx: klaw::Step<'_, Self>) -> klaw::Transition {
+			cx.refuse()
 		}
 
 		fn quiet(&self) -> Result<(), &'static str> {

@@ -17,7 +17,7 @@ cargo add --dev klaw
 klaw has no feature flags and needs Rust 1.88 or later. Describe each event, and the rule that must hold in every state:
 
 ```rust
-use klaw::{Disabled, Machine, Step};
+use klaw::{Machine, Step};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Job {
@@ -26,7 +26,7 @@ struct Job {
     completed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Event {
     Start,
     Cancel,
@@ -41,16 +41,15 @@ impl Machine for Job {
         out.extend([Event::Start, Event::Cancel, Event::Complete]);
     }
 
-    fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+    fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
         let ended = self.canceled || self.completed;
         match event {
-            Event::Start if !self.running && !ended => cx.mutate().running = true,
-            Event::Cancel if !ended => cx.mutate().canceled = true,
+            Event::Start if !self.running && !ended => cx.update(|next| next.running = true),
+            Event::Cancel if !ended => cx.update(|next| next.canceled = true),
             // The bug: this should also check `!self.canceled`.
-            Event::Complete if self.running && !self.completed => cx.mutate().completed = true,
-            _ => return Err(Disabled),
+            Event::Complete if self.running && !self.completed => cx.update(|next| next.completed = true),
+            _ => return cx.refuse(),
         }
-        Ok(())
     }
 
     fn invariant(&self) -> Result<(), &'static str> {

@@ -5,28 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use klaw::{Disabled, Error, Machine, Step, Trace, WalkError};
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct CloneOnlyMachine(u8);
-
-#[derive(Clone, Debug)]
-struct CloneOnlyEvent;
-
-impl Machine for CloneOnlyMachine {
-	type Event = CloneOnlyEvent;
-
-	fn events(&self, out: &mut Vec<Self::Event>) {
-		out.push(CloneOnlyEvent);
-	}
-
-	fn step(&self, _event: Self::Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		// Keep the event deliberately non-comparable while producing a distinct next state.
-		// (The checker only requires `Clone + Debug` for events.)
-		cx.mutate().0 += 1;
-		Ok(())
-	}
-}
+use klaw::{Error, Machine, Step, Trace, WalkError};
 
 /// The system allocator, counting the bytes the calling thread holds and the most it held.
 struct Counting;
@@ -83,10 +62,11 @@ struct Log(Vec<u64>);
 impl Machine for Log {
 	type Event = ();
 
-	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		cx.mutate().0.push(self.0.len() as u64);
-		cx.emit(|| self.0.len() + 1);
-		Ok(())
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		let (next, mut commit) = cx.mutate();
+		next.0.push(self.0.len() as u64);
+		commit.emit(|| self.0.len() + 1);
+		commit.done()
 	}
 
 	fn events(&self, out: &mut Vec<()>) {
@@ -166,7 +146,7 @@ fn a_literal_property_name_needs_no_allocation() {
 /// An error is a tag and a pointer however large the machine, so no caller's `Result` grows.
 #[test]
 fn errors_stay_small() {
-	#[derive(Clone, PartialEq, Eq, Hash)]
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	struct Wide([u64; 32]);
 
 	impl Machine for Wide {
@@ -174,8 +154,8 @@ fn errors_stay_small() {
 
 		fn events(&self, _: &mut Vec<()>) {}
 
-		fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			Err(Disabled)
+		fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+			cx.refuse()
 		}
 	}
 
@@ -199,14 +179,17 @@ fn traces_and_steps_are_cloneable_comparable_and_debuggable() {
 }
 
 #[test]
-fn trace_and_steps_clone_without_debug_or_event_equality() {
-	fn assert_clone<T: Clone>(_: &T) {}
-
-	let Err(Error::Exceeded(exceeded)) = klaw::checker(CloneOnlyMachine(0)).max_depth(1).check() else {
+fn machine_bounds_suffice_for_trace_and_walk() {
+	fn check<M: Machine>(trace: &Trace<M>) {
+		assert_eq!(*trace, trace.clone());
+		let steps = trace.replay().steps();
+		assert_eq!(steps, steps.clone());
+		let mut walk = klaw::walk(trace.init.clone());
+		walk.run(trace.events.clone()).unwrap();
+		assert_eq!(walk.as_trace(), trace);
+	}
+	let Err(Error::Exceeded(exceeded)) = klaw::checker(Log(vec![])).max_depth(1).check() else {
 		panic!("expected a depth bound");
 	};
-	let trace = exceeded.trace;
-	assert_clone(&trace);
-	let steps = trace.replay().steps();
-	assert_clone(&steps[0]);
+	check(&exceeded.trace);
 }

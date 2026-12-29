@@ -2,7 +2,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use klaw::{Disabled, Fair, Fairness, Machine, Step};
+use klaw::{Fair, Fairness, Machine, Step};
 
 /// Every ordered list of up to `EDGES` edges among `NODES` nodes, each emitting one of `TAGS`
 /// outputs, so lists cover refusals, self-loops, converging paths, parallel edges with
@@ -151,36 +151,37 @@ impl Hash for Walk {
 impl Machine for Walk {
 	type Event = usize;
 
-	fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let Some((edge, (from, to, tag))) = self.edge(event) else {
+	fn step(&self, event: &usize, cx: Step<'_, Self>) -> klaw::Transition {
+		let Some((edge, (from, to, tag))) = self.edge(*event) else {
 			return if self.graph.idles(self.copy, self.at) {
-				Ok(())
+				cx.stay().done()
 			} else {
-				Err(Disabled)
+				cx.refuse()
 			};
 		};
 		if from != self.at {
-			return Err(Disabled);
+			return cx.refuse();
 		}
 		let copy = self.graph.turn(self.copy, edge);
 		// Every way to say where a step leads, a self-loop also by changing nothing.
-		match edge % 3 {
-			0 if (from, self.copy) == (to, copy) => {}
+		let mut commit = match edge % 3 {
+			0 if (from, self.copy) == (to, copy) => cx.stay(),
 			1 => cx.replace(Self {
 				at: to,
 				copy,
 				graph: self.graph.clone(),
 			}),
 			_ => {
-				let next = cx.mutate();
+				let (next, commit) = cx.mutate();
 				(next.at, next.copy) = (to, copy);
+				commit
 			}
-		}
-		cx.emit(|| tag);
-		cx.require(!self.graph.step || tag != BAD, "step");
+		};
+		commit.emit(|| tag);
+		commit.require(!self.graph.step || tag != BAD, "step");
 		// Only the first broken rule counts.
-		cx.require(!self.graph.step || tag != BAD, "step again");
-		Ok(())
+		commit.require(!self.graph.step || tag != BAD, "step again");
+		commit.done()
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

@@ -12,7 +12,7 @@ use super::fair::{self, SEARCHED};
 use super::store::{Chunks, Id, Offsets, Packed, Tag};
 use super::*;
 use crate::tests::{Colliding, SHARDS, shards, spread, support, violation};
-use crate::{Disabled, Error, Graph, Property, Step, checker};
+use crate::{Error, Graph, Property, Step, checker};
 
 fn idle() -> Walk {
 	common::walk(1, &[] as &[(u8, u8, Promises)])
@@ -431,11 +431,10 @@ impl Hash for Drifting {
 impl Machine for Drifting {
 	type Event = ();
 
-	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> crate::Transition {
 		let left = self.calls.load(Ordering::Relaxed).checked_sub(1);
 		self.calls.store(left.unwrap_or(0), Ordering::Relaxed);
-		cx.mutate().at = (self.at + 1) % 3 + if left.is_some() { 0 } else { 3 };
-		Ok(())
+		cx.update(|next| next.at = (self.at + 1) % 3 + if left.is_some() { 0 } else { 3 })
 	}
 
 	fn events(&self, out: &mut Vec<()>) {

@@ -86,7 +86,7 @@ pub trait Fair: Machine {
 	/// An action may also depend on where its step leads, as a send does that the link may drop:
 	///
 	/// ```
-	/// use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
+	/// use klaw::{Fair, Fairness, Machine, Property, Step};
 	///
 	/// /// A link that delivers or drops each message, until the receiver has one.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -95,7 +95,7 @@ pub trait Fair: Machine {
 	///     delivered: bool,
 	/// }
 	///
-	/// #[derive(Clone, Debug)]
+	/// #[derive(Clone, Debug, PartialEq, Eq)]
 	/// enum Event {
 	///     Send { lost: bool },
 	/// }
@@ -107,15 +107,16 @@ pub trait Fair: Machine {
 	///         out.extend([Event::Send { lost: false }, Event::Send { lost: true }]);
 	///     }
 	///
-	///     fn step(&self, Event::Send { lost }: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	///     fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
 	///         if self.delivered {
-	///             return Err(Disabled);
+	///             return cx.refuse();
 	///         }
-	///         let next = cx.mutate();
+	///         let (next, commit) = cx.mutate();
+	///         let lost = match event { Event::Send { lost } => *lost };
 	///         next.delivered = !lost;
 	///         // Count drops around a ring, so that they may go on forever.
 	///         next.drops = (self.drops + u8::from(lost)) % 2;
-	///         Ok(())
+	///         commit.done()
 	///     }
 	///
 	///     fn quiet(&self) -> Result<(), &'static str> {
@@ -238,7 +239,7 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + Sync + 'a>;
 /// Its predicates must be `Sync`, so that several threads can share them, and may borrow for `'a`:
 ///
 /// ```
-/// # use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
+/// # use klaw::{Fair, Fairness, Machine, Property, Step};
 /// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 /// # struct Counter(u8);
 /// # impl Machine for Counter {
@@ -246,12 +247,11 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + Sync + 'a>;
 /// #     fn events(&self, out: &mut Vec<()>) {
 /// #         out.push(());
 /// #     }
-/// #     fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
 /// #         if self.0 == 3 {
-/// #             return Err(Disabled);
+/// #             return cx.refuse();
 /// #         }
-/// #         cx.mutate().0 += 1;
-/// #         Ok(())
+/// #         cx.update(|next| next.0 += 1)
 /// #     }
 /// #     fn quiet(&self) -> Result<(), &'static str> {
 /// #         Ok(())
@@ -450,7 +450,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// more steps.
 	///
 	/// ```
-	/// use klaw::{Disabled, Machine, Property, Step};
+	/// use klaw::{Machine, Property, Step};
 	///
 	/// /// A queue drained one item, or a pair, at a time.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -463,10 +463,9 @@ impl<'a, M, F> Property<'a, M, F> {
 	///         out.extend([1, 2]);
 	///     }
 	///
-	///     fn step(&self, taken: u8, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	///         let left = self.0.checked_sub(taken).ok_or(Disabled)?;
-	///         cx.mutate().0 = left;
-	///         Ok(())
+	///     fn step(&self, taken: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+	///         let Some(left) = self.0.checked_sub(*taken) else { return cx.refuse(); };
+	///         cx.update(|next| next.0 = left)
 	///     }
 	///
 	///     fn quiet(&self) -> Result<(), &'static str> {
@@ -530,7 +529,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// back into the same state changes no answer.
 	///
 	/// ```
-	/// use klaw::{Disabled, Machine, Property, Step};
+	/// use klaw::{Machine, Property, Step};
 	///
 	/// /// A connection that drains before it closes, unless aborted.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -540,7 +539,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	///     Closed,
 	/// }
 	///
-	/// #[derive(Clone, Debug)]
+	/// #[derive(Clone, Debug, PartialEq, Eq)]
 	/// enum Event {
 	///     Drain,
 	///     Close,
@@ -554,13 +553,13 @@ impl<'a, M, F> Property<'a, M, F> {
 	///         out.extend([Event::Drain, Event::Close, Event::Abort]);
 	///     }
 	///
-	///     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	///         *cx.mutate() = match (self, event) {
+	///     fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
+	///         let next = match (self, event) {
 	///             (Self::Open, Event::Drain) => Self::Draining,
 	///             (Self::Draining, Event::Close) | (Self::Open, Event::Abort) => Self::Closed,
-	///             _ => return Err(Disabled),
+	///             _ => return cx.refuse(),
 	///         };
-	///         Ok(())
+	///         cx.replace(next).done()
 	///     }
 	///
 	///     fn quiet(&self) -> Result<(), &'static str> {
@@ -696,14 +695,14 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady> Checker<'a, M, crate:
 	///
 	/// If `properties` is empty or two properties share a name. If
 	/// [`fairness`](Fair::fairness) promises one class both weak and strong fairness. If
-	/// [`step`](Machine::step) acts on an event it refuses, or leads back to an equal state that
+	/// [`step`](Machine::step) leads back to an equal state that
 	/// `Hash` or a key tells apart, or if the second search or the
 	/// replay ends somewhere else because [`events`](Machine::events), `step` or `fairness` is
 	/// not deterministic. Also if the graph would hold more than 2^32 - 2 states, or a shortest
 	/// stem would take 2^32 - 1 steps or more.
 	///
 	/// ```
-	/// use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
+	/// use klaw::{Fair, Fairness, Machine, Property, Step};
 	///
 	/// /// A sender retrying until the peer acknowledges, over a link that may drop each try.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -714,7 +713,7 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady> Checker<'a, M, crate:
 	///     strong: bool,
 	/// }
 	///
-	/// #[derive(Clone, Debug)]
+	/// #[derive(Clone, Debug, PartialEq, Eq)]
 	/// enum Event {
 	///     Send,
 	///     Drop,
@@ -728,14 +727,13 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady> Checker<'a, M, crate:
 	///         out.extend([Event::Send, Event::Drop, Event::Ack]);
 	///     }
 	///
-	///     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	///     fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
 	///         match event {
-	///             Event::Send if !self.sent && !self.acked => cx.mutate().sent = true,
-	///             Event::Drop if self.sent && !self.acked => cx.mutate().sent = false,
-	///             Event::Ack if self.sent => cx.mutate().acked = true,
-	///             _ => return Err(Disabled),
+	///             Event::Send if !self.sent && !self.acked => cx.update(|next| next.sent = true),
+	///             Event::Drop if self.sent && !self.acked => cx.update(|next| next.sent = false),
+	///             Event::Ack if self.sent => cx.update(|next| next.acked = true),
+	///             _ => return cx.refuse(),
 	///         }
-	///         Ok(())
 	///     }
 	/// }
 	///
@@ -872,7 +870,7 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	/// about 20 a state for a deadline, and searching for a broken past at most about 16 a state.
 	///
 	/// ```
-	/// use klaw::{Disabled, Machine, Property, Step};
+	/// use klaw::{Machine, Property, Step};
 	///
 	/// /// A client that may retry a failed connection, but only so many times.
 	/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -881,7 +879,7 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	///     retries: u8,
 	/// }
 	///
-	/// #[derive(Clone, Debug)]
+	/// #[derive(Clone, Debug, PartialEq, Eq)]
 	/// enum Event {
 	///     Connect,
 	///     Fail,
@@ -894,17 +892,17 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	///         out.extend([Event::Connect, Event::Fail]);
 	///     }
 	///
-	///     fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	///     fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
 	///         match event {
 	///             Event::Connect if !self.connected && self.retries > 0 => {
-	///                 let next = cx.mutate();
+	///                 let (next, commit) = cx.mutate();
 	///                 next.connected = true;
 	///                 next.retries -= 1;
+	///                 return commit.done();
 	///             }
-	///             Event::Fail if self.connected => cx.mutate().connected = false,
-	///             _ => return Err(Disabled),
+	///             Event::Fail if self.connected => cx.update(|next| next.connected = false),
+	///             _ => return cx.refuse(),
 	///         }
-	///         Ok(())
 	///     }
 	///
 	///     fn quiet(&self) -> Result<(), &'static str> {
@@ -927,14 +925,14 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	/// A property of fair behaviors needs [`live`](Checker::live):
 	///
 	/// ```compile_fail,E0308
-	/// # use klaw::{Disabled, Machine, Property, Step};
+	/// # use klaw::{Machine, Property, Step};
 	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
 	/// #     fn events(&self, _: &mut Vec<()>) {}
-	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	/// #         Err(Disabled)
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+	/// #         cx.refuse()
 	/// #     }
 	/// # }
 	/// let _ = klaw::checker(Idle).properties(&[Property::eventually("Idle", |_: &Idle| true)]);
@@ -945,14 +943,14 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	/// compares their answers on the concrete states it visits.
 	///
 	/// ```
-	/// # use klaw::{Disabled, Machine, Property, Step};
+	/// # use klaw::{Machine, Property, Step};
 	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
 	/// #     type Event = ();
 	/// #     fn events(&self, _: &mut Vec<()>) {}
-	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	/// #         Err(Disabled)
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+	/// #         cx.refuse()
 	/// #     }
 	/// #     fn quiet(&self) -> Result<(), &'static str> {
 	/// #         Ok(())

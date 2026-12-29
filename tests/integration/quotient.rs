@@ -7,7 +7,7 @@ use crate::support;
 
 use common::quotient::{Copies, Mixed, NAMES, lift, mixed, named};
 use common::{N, Promise, Prop, S, W, deadline, oracle, past, random, recover, walk};
-use klaw::{Disabled, Error, Machine, Step, checker};
+use klaw::{Error, Machine, Step, checker};
 use support::violation;
 
 /// A replay log with two choices at every tick. Even the events carry absolute time.
@@ -22,9 +22,8 @@ impl Machine for Log {
 		out.extend([(now, false), (now, true)]);
 	}
 
-	fn step(&self, event: Self::Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		cx.mutate().0.push(event);
-		Ok(())
+	fn step(&self, event: &Self::Event, cx: Step<'_, Self>) -> klaw::Transition {
+		cx.update(|next| next.0.push(*event))
 	}
 }
 

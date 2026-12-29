@@ -111,17 +111,20 @@ impl Machine for Maze {
 		out.extend(0..self.spec.edges[self.at as usize].len());
 	}
 
-	fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		let to = self.spec.edges[self.at as usize][event].0.ok_or(Disabled)?;
+	fn step(&self, event: &usize, cx: Step<'_, Self>) -> crate::Transition {
+		let Some(to) = self.spec.edges[self.at as usize][*event].0 else {
+			return cx.refuse();
+		};
 		if event % 2 == 1 {
 			self.panics(Fault::InStep);
 		}
 		// A stutter by an even event leaves the state alone, and by an odd one rewrites it.
 		if to != self.at || event % 2 == 1 {
-			let next = cx.mutate();
+			let (next, commit) = cx.mutate();
 			(next.from, next.at) = (self.at, to);
+			return commit.done();
 		}
-		Ok(())
+		cx.stay().done()
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -523,15 +526,16 @@ fn a_complete_search_takes_each_step_once() {
 			}
 		}
 
-		fn step(&self, event: Self::Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		fn step(&self, event: &Self::Event, cx: Step<'_, Self>) -> crate::Transition {
 			STEPS.fetch_add(1, Ordering::Relaxed);
-			if *event == usize::MAX {
-				return Err(Disabled);
+			if **event == usize::MAX {
+				return cx.refuse();
 			}
-			if *event != usize::MAX - 1 {
-				cx.mutate().0 = *event;
+			if **event != usize::MAX - 1 {
+				cx.update(|next| next.0 = **event)
+			} else {
+				cx.stay().done()
 			}
-			Ok(())
 		}
 
 		fn invariant(&self) -> Result<(), &'static str> {
@@ -976,9 +980,8 @@ fn a_stutter_is_told_by_its_key() {
 			out.push(());
 		}
 
-		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			cx.mutate().0 ^= true;
-			Ok(())
+		fn step(&self, _: &(), cx: Step<'_, Self>) -> crate::Transition {
+			cx.update(|next| next.0 ^= true)
 		}
 	}
 
@@ -1045,9 +1048,8 @@ impl Machine for PanicsInStutter {
 		out.push(());
 	}
 
-	fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		cx.mutate().at = true;
-		Ok(())
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> crate::Transition {
+		cx.update(|next| next.at = true)
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -1120,11 +1122,14 @@ fn asks_nothing_of_a_state_left_out() {
 			self.maze.events(out);
 		}
 
-		fn step(&self, event: usize, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-			let to = self.maze.spec.edges[self.maze.at as usize][event].0.ok_or(Disabled)?;
-			let next = &mut cx.mutate().maze;
+		fn step(&self, event: &usize, cx: Step<'_, Self>) -> crate::Transition {
+			let Some(to) = self.maze.spec.edges[self.maze.at as usize][*event].0 else {
+				return cx.refuse();
+			};
+			let (next, commit) = cx.mutate();
+			let next = &mut next.maze;
 			(next.from, next.at) = (self.maze.at, to);
-			Ok(())
+			commit.done()
 		}
 
 		fn invariant(&self) -> Result<(), &'static str> {

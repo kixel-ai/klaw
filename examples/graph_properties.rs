@@ -6,7 +6,7 @@
 //!
 //! Run with `cargo run --example graph_properties`.
 
-use klaw::{Disabled, Graph, Machine, Property, Step};
+use klaw::{Graph, Machine, Property, Step};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Phase {
@@ -42,16 +42,18 @@ impl Machine for Connection {
 		out.extend([Event::Shutdown, Event::Ack, Event::Timeout]);
 	}
 
-	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		match (self.phase, event) {
-			(Phase::Open, Event::Shutdown) if self.skips_drain => cx.mutate().phase = Phase::Closed,
-			(Phase::Open, Event::Shutdown) => cx.mutate().phase = Phase::Draining,
-			(Phase::Draining, Event::Ack) => cx.mutate().phase = Phase::Closed,
-			(Phase::Draining, Event::Timeout) if self.retries > 0 => cx.mutate().retries -= 1,
-			(Phase::Draining, Event::Timeout) => cx.mutate().phase = Phase::Aborted,
-			_ => return Err(Disabled),
-		}
-		Ok(())
+	fn step(&self, event: &Event, cx: Step<'_, Self>) -> klaw::Transition {
+		let phase = match (self.phase, event) {
+			(Phase::Open, Event::Shutdown) if self.skips_drain => Phase::Closed,
+			(Phase::Open, Event::Shutdown) => Phase::Draining,
+			(Phase::Draining, Event::Ack) => Phase::Closed,
+			(Phase::Draining, Event::Timeout) if self.retries > 0 => {
+				return cx.update(|next| next.retries -= 1);
+			}
+			(Phase::Draining, Event::Timeout) => Phase::Aborted,
+			_ => return cx.refuse(),
+		};
+		cx.update(|next| next.phase = phase)
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {

@@ -5,7 +5,7 @@ use std::fmt;
 
 use crate::trace::write_steps;
 #[cfg(doc)]
-use crate::{Checker, Histories, History, HistoryStep, Property, Rules, Step, Walk};
+use crate::{Checker, Commit, Histories, History, HistoryStep, Property, Rules, Walk};
 use crate::{Machine, Replay, Stats, Trace, Uncovered};
 
 /// Why every fairness promise permits a lasso's cycle.
@@ -124,7 +124,7 @@ pub enum Counterexample<P> {
 pub enum ViolationKind {
 	/// [`Machine::invariant`] or [`History::invariant`].
 	Invariant,
-	/// A rule a step itself names, by [`Step::rule`] or [`Step::require`], or a history names during
+	/// A rule a step itself names, by [`Commit::rule`] or [`Commit::require`], or a history names during
 	/// [`History::init`] or [`History::step`] through [`Rules`] or [`HistoryStep`].
 	StepRule,
 	/// [`Machine::transition`].
@@ -222,7 +222,7 @@ impl<M: Machine> Violation<Trace<M>> {
 
 /// Shows only the first 16 and last 48 steps of a longer lasso or trace, as [`Trace`]'s
 /// `Display` does.
-impl<M: Machine + fmt::Debug> fmt::Display for Violation<Trace<M>> {
+impl<M: Machine> fmt::Display for Violation<Trace<M>> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		let trace = self.trace();
 		let stem = trace.events.len();
@@ -454,7 +454,7 @@ pub enum Bound {
 /// - [`check`](Checker::check), [`live`](Checker::live) and
 ///   [`properties`](Checker::properties) ran the invariant on every admitted state,
 ///   [`quiet`](Machine::quiet) on every admitted state with no enabled event, and
-///   the step rules, [`transition`](Machine::transition) and [`Step::rule`], on every step out of
+///   the step rules, [`transition`](Machine::transition) and [`Commit::rule`], on every step out of
 ///   the level whose step first reached past the bound, including steps into states left out. They
 ///   ran them on no step out of a deeper level, even between two admitted states: a state
 ///   left out could break a rule with a shorter trace, so they cannot tell whether such a
@@ -521,7 +521,7 @@ impl<P> Exceeded<P> {
 	}
 }
 
-impl<M: Machine + fmt::Debug> fmt::Display for Exceeded<Trace<M>> {
+impl<M: Machine> fmt::Display for Exceeded<Trace<M>> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		self.summary(f, "states")?;
 		write!(f, ", reaching:\n{}", self.trace)

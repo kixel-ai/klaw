@@ -15,15 +15,9 @@ fn same<T: PartialEq + fmt::Debug>(first: &T, again: &T, what: impl FnOnce() -> 
 	);
 }
 
-/// What the model listed, each item formatted by `Debug`, since it need not be `Eq`.
+/// What the model emitted, each item formatted by `Debug`.
 #[derive(PartialEq, Eq)]
 struct Items(Vec<String>);
-
-impl Items {
-	fn new<T: fmt::Debug>(items: &[T]) -> Self {
-		Self(items.iter().map(|item| format!("{item:?}")).collect())
-	}
-}
 
 impl fmt::Debug for Items {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -64,12 +58,12 @@ pub(super) fn step<M: Machine>(
 	});
 	assert!(
 		equal,
-		"step for {event:?} after {} is not deterministic: taken twice, it produced unequal states",
+		"step for {event:?} after {} is not deterministic: taken twice, it produced unequal states:\n  first: {next:?}\n second: {other:?}",
 		here()
 	);
 	assert!(
 		hash == rehash,
-		"step for {event:?} after {} produced equal states of unequal `Hash`",
+		"step for {event:?} after {} produced equal states of unequal `Hash`: {next:?}",
 		here()
 	);
 	let what = |what| format!("{what} for {event:?} after {}", here());
@@ -237,9 +231,12 @@ impl<P: ?Sized> Checks<'_, P> {
 			let mut again = Vec::new();
 			guard("`events`", here, None, || state.events(&mut events));
 			guard("`events`", here, None, || state.events(&mut again));
-			same(&Items::new(&events), &Items::new(&again), || {
-				format!("`events` after {}", here())
-			});
+			assert!(
+				events.iter().enumerate().all(|(i, event)| !events[..i].contains(event)),
+				"`events` after {} offered duplicate equal events: {events:?}",
+				here()
+			);
+			same(&events, &again, || format!("`events` after {}", here()));
 		}
 		let behavior = Behavior {
 			invariant,

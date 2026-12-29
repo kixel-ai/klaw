@@ -280,8 +280,13 @@ impl<const S: usize, const G: usize> Machine for World<S, G> {
 		}
 	}
 
-	fn step(&self, action: Action, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
-		self.take(action, || cx.mutate())
+	fn step(&self, action: &Action, cx: Step<'_, Self>) -> klaw::Transition {
+		let mut next = None;
+		if self.take(*action, || next.insert(*self)).is_err() {
+			return cx.refuse();
+		}
+		cx.replace(next.take().expect("an accepted action has a next state"))
+			.done()
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

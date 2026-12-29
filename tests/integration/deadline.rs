@@ -7,7 +7,7 @@ use crate::support;
 use common::deadline::{Deadline, agrees};
 use common::recover::steps;
 use common::{N, Spec, W, Walk, WalkStep, has, moves, random, walk};
-use klaw::{Checker, Disabled, Error, Graph, Machine, Property, Step, checker};
+use klaw::{Checker, Error, Graph, Machine, Property, Step, checker};
 use sharding::{SHARDS, shards};
 use support::violation;
 
@@ -149,14 +149,13 @@ impl Machine for Climb {
 		out.extend([2, 1]);
 	}
 
-	fn step(&self, by: u32, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+	fn step(&self, by: &u32, cx: Step<'_, Self>) -> klaw::Transition {
 		let at = match self.at + by {
 			at if at <= self.top => at,
 			_ if self.loops && self.at == self.top => 0,
-			_ => return Err(Disabled),
+			_ => return cx.refuse(),
 		};
-		cx.mutate().at = at;
-		Ok(())
+		cx.update(|next| next.at = at)
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
