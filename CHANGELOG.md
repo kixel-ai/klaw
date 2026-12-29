@@ -5,6 +5,21 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
+This release completes the m3 API overhaul. Builders make unsound or incomplete searches harder to express, while the machine, history, and task APIs expose explicit transitions and replayable counterexamples.
+
+### Migrating from 0.8.0
+
+- **Machine steps are consuming and typed.** `Machine` now requires `Clone + Eq + Hash + Debug`, and `Machine::Event` requires `Clone + Eq + Debug`. Implement `fn step(&self, event: &Self::Event, cx: Step<'_, Self>) -> Transition`. Use `cx.refuse()` for a disabled offer, `cx.update`, `cx.try_update`, `cx.replace`, or `cx.stay` for simple transitions, and `cx.mutate` or `cx.try_mutate` followed by `Commit::done()` when recording rules or outputs.
+- **History models initialize once and consume state.** Replace `History::replay` with `History::init(&self, &mut Rules) -> State` and `History::step(&self, state: State, event: &Event, cx: HistoryStep<'_, State>) -> Transition`. Use `Rules` for initialization and model rules. Use `klaw::walk_history` to replay a selected event sequence in counterexample regression tests.
+- **Conditional properties are non-vacuous by default.** `.live()` and `.properties()` require unique property names and return `Error::Vacuous` when a conditional trigger is unreachable. Call `Property::allow_vacuous()` only when an unreachable trigger is intentional. Register properties with `.property(...)` or `.with_properties(...)` before the terminal.
+- **Reduced searches require an audit decision.** A checker using `.canonical(...)`, `.quotient(...)`, or `.fingerprint()` must choose `.audit()`, `.audit_limit(n)`, or `.audit_merges()` where supported, or explicitly opt out with `.assume_sound()` after its final matching choice. Audits check concrete clones, equality, hashes, keys, and immediate behavior.
+- **Tasks can hold heterogeneous futures.** A single `Tasks<'a>` pool can spawn borrowed futures of different types. `spawn` and `spawn_background` return typed `TaskHandle<T>` values. Poll with `poll_handle`, read typed output with `output`, and use `TaskHandle::id` for `TaskStep`. `stale_waker()` and `is_stale_waker` report wakes through superseded poll registrations. `offer_into` and `offer_cancels_into` compose task events into a model's event enum.
+- **Reports have one public type.** Use `klaw::Report<P>` for checker and history results. `klaw::history::Report` and the report lifetime parameter are gone. Checker reports use `Report<Trace<M>>`; history reports use `Report<Vec<E>>`.
+- **Builder states enforce complete searches.** `.threads(usize)` is shared by checker and history builders and rejects zero. A `.cover*()` goal cannot be followed by `.find*()`, and `.live()` or `.properties()` require at least one registered property.
+- **Parallel results may choose among tied traces.** Parallel searches preserve complete state counts and shortest lengths, but tied shortest traces, witnesses, and rules may differ from serial offer order. Use a serial search when event order matters. `.canonical(...).properties()` is supported for graph properties.
+
 ### Added
 
 - `.canonical(key).audit().property(p).properties()` checks recovery, deadlines and past-time rules on one or several threads.
