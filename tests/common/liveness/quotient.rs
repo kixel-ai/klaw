@@ -100,7 +100,7 @@ impl Copies {
 	pub fn live<'a>(
 		&self,
 		checker: Checker<'a, Walk, Full, Quotient<impl Fn(&Walk) -> u8 + 'a>, impl AuditReady>,
-	) -> Result<Report<'a, Walk>, Error<Trace<Walk>>> {
+	) -> Result<Report<Trace<Walk>>, Error<Trace<Walk>>> {
 		checker.live(&[self.prop.property()])
 	}
 

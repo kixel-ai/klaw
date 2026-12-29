@@ -173,7 +173,7 @@ fn found(result: Result<Option<Trace<Maze>>, Box<Exceeded<Trace<Maze>>>>) -> Str
 }
 
 /// A verdict, leaving out a passing search's queue, and each witness.
-fn checked(result: Result<Report<'_, Maze>, Error<Trace<Maze>>>) -> String {
+fn checked(result: Result<Report<Trace<Maze>>, Error<Trace<Maze>>>) -> String {
 	match result {
 		Ok(report) => {
 			let stats = crate::Stats {

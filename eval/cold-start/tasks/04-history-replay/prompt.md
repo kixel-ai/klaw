@@ -14,10 +14,10 @@ Define:
   given `None`.
 - `pub enum Event { Send(usize), Deliver }`, the history's event: send a frame of that many bytes, or deliver the oldest. An
   event is not enabled where the outbox refuses it or has nothing to deliver.
-- `pub fn check() -> Result<klaw::history::Report<Event>, klaw::Error<Vec<Event>>>`: an audited check of the whole model that
+- `pub fn check() -> Result<klaw::Report<Vec<Event>>, klaw::Error<Vec<Event>>>`: an audited check of the whole model that
   sends at most 3 frames, claiming that every history ends. It covers this witness:
   - `"drained"`: a history that ended with 3 frames delivered.
-- `pub fn endless() -> Result<klaw::history::Report<Event>, klaw::Error<Vec<Event>>>`: a check of the model that goes on
+- `pub fn endless() -> Result<klaw::Report<Vec<Event>>, klaw::Error<Vec<Event>>>`: a check of the model that goes on
   forever, only up to its first 5 events, on 4 threads.
 
 Also write a `#[test]` that calls each.

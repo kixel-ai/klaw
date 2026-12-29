@@ -43,6 +43,8 @@ pub(crate) struct Hook<'a> {
 	levels: Vec<usize>,
 	/// Whether the callback was called and never returned.
 	calling: bool,
+	/// Whether the replay phase was already announced before a reconstruction pass.
+	replay: bool,
 }
 
 impl<'a> Hook<'a> {
@@ -51,6 +53,7 @@ impl<'a> Hook<'a> {
 			callback: Some(Box::new(callback)),
 			levels: Vec::new(),
 			calling: false,
+			replay: false,
 		}
 	}
 
@@ -62,6 +65,7 @@ impl<'a> Hook<'a> {
 	pub(crate) fn restart(&mut self) {
 		self.levels.clear();
 		self.calling = false;
+		self.replay = false;
 	}
 
 	/// When to call back next, `count` states or histories in, to do so at once: past every one
@@ -90,6 +94,9 @@ impl<'a> Hook<'a> {
 
 	/// Tell the callback of a later `phase`, returning whether it breaks.
 	pub(crate) fn tell(&mut self, stats: Stats, phase: SearchPhase) -> bool {
+		if phase == SearchPhase::Replay {
+			self.replay = true;
+		}
 		if self.levels.is_empty() {
 			// The search ended at the initial state, before exploring.
 			self.levels.push(stats.distinct);
@@ -109,6 +116,10 @@ impl<'a> Hook<'a> {
 			self.callback = None;
 		}
 		breaks
+	}
+
+	pub(crate) fn replayed(&self) -> bool {
+		self.replay
 	}
 
 	/// The levels last told of, once the search is over.

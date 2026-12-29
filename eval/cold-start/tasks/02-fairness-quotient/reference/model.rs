@@ -110,7 +110,7 @@ pub fn init(link: Link) -> Model {
 	}
 }
 
-pub fn check(link: Link) -> Result<klaw::Report<'static, Model>, klaw::Error<klaw::Trace<Model>>> {
+pub fn check(link: Link) -> Result<klaw::Report<klaw::Trace<Model>>, klaw::Error<klaw::Trace<Model>>> {
 	klaw::checker(init(link))
 		.audit_limit(1000)
 		.quotient(key)

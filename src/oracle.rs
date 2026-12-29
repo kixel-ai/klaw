@@ -365,7 +365,7 @@ enum Got {
 }
 
 impl Got {
-	fn check(result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> Self {
+	fn check(result: Result<Report<Trace<Walk>>, Error<Trace<Walk>>>) -> Self {
 		match result {
 			Ok(report) => Self::Pass(report.stats),
 			Err(Error::Violation(violation)) => {

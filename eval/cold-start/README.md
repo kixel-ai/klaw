@@ -32,6 +32,9 @@ python3 eval/cold-start/run.py --runner 'claude -p --permission-mode acceptEdits
 model it names, so it may cost money. `--task` picks one task, `--timeout` bounds each attempt, and `--out` moves the
 results. The exit code is 1 unless every task passed.
 
+Before starting an agent, the runner compiles each selected reference with the published dependency.
+If the prompts use an unreleased API, use `just eval-check` to verify the checkout locally.
+
 Each attempt starts in a new directory outside this repository, holding only `llms.txt`, `skills/klaw/SKILL.md`,
 `prompt.md` ([`preamble.md`](preamble.md) and the task's own), and `starter/`, which depends on the published klaw.
 Grading starts once every attempt is over: it copies `src/model.rs` alone into a fresh starter, so other edits count for

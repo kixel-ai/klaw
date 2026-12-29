@@ -122,10 +122,9 @@
 //! - [`Histories`]`<'a, H, D, S>`: `D` is [`history::Unset`] until a depth is set, then
 //!   [`history::DepthPolicy`], and `S` is [`Full`] or [`Parallel`] as above.
 //!
-//! Two types are called `Report`. [`klaw::Report`](Report) is what a [`Checker`] returns: each
-//! [`witness`](Report::witness) is a [`Trace`] of the machine, replayed when first asked for.
-//! [`klaw::history::Report`](history::Report) is what [`Histories::check`] returns: each
-//! [`witness`](history::Report::witness) is the history's events, with no state to replay.
+//! A passing search returns a [`Report`] that owns its [witnesses](Report::witnesses).
+//! A [`Checker`] returns `Report<Trace<M>>` and [`Histories::check`] returns `Report<Vec<E>>`.
+//! Reading a [witness](Report::witness) borrows the path without calling the model again.
 //!
 //! ## Rules, witnesses, and properties
 //!
@@ -137,8 +136,8 @@
 //!
 //! [`Checker::find`] returns the shortest trace to a state a goal holds in instead, a witness that
 //! the search reaches the behavior a rule is about, and [`Checker::cover`] registers named goals
-//! that `check` requires while it checks the rules, whose shortest witnesses its [`Report`] replays
-//! if asked. [`cover_quiet`](Checker::cover_quiet) and [`cover_step`](Checker::cover_step) do so for
+//! that `check` requires while checking the rules. The [`Report`] holds a shortest witness for
+//! each. [`cover_quiet`](Checker::cover_quiet) and [`cover_step`](Checker::cover_step) do so for
 //! a state where no event is enabled and for a step, as [`find_quiet`](Checker::find_quiet) and
 //! [`find_step`](Checker::find_step) do.
 //!
@@ -848,9 +847,9 @@ impl<'a, M: Machine + Send + Sync, S, C, A> Checker<'a, M, S, C, A> {
 	/// thread searches again from the initial state to admit the serial prefix. This
 	/// can cost a full serial search. Progress restarts and can still be interrupted.
 	///
-	/// A plain unbounded [`check`](Checker::check) without a progress callback omits parent
-	/// links until a failure needs a trace. A check with coverage goals, bounds or progress,
-	/// and every [`find`](Checker::find), keeps each state's parent and event position as
+	/// A [`check`](Checker::check) without coverage goals omits parent links during its initial
+	/// pass, rebuilding them only when a failure or interruption needs a trace. A check with
+	/// coverage goals, and every [`find`](Checker::find), keeps each state's parent and event position as
 	/// it goes. A worker panic can require serial replay. The machine must be
 	/// `Send + Sync`, a [`find`](Checker::find) goal and a
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) closure `Sync`, and its keys
@@ -962,8 +961,8 @@ impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
 	/// ```
 	///
 	/// The search also calls it before each later [`SearchPhase`]. An
-	/// [audit](Checker::audit), which runs first, does not, nor does a [`Report`] replaying its
-	/// witnesses. The later of two callbacks wins.
+	/// [audit](Checker::audit), which runs first, does not, nor does building coverage witnesses
+	/// before returning. The later of two callbacks wins.
 	pub fn on_progress(mut self, f: impl FnMut(&Progress<'_>) -> ControlFlow<()> + 'a) -> Self {
 		self.progress = Hook::new(f);
 		self
@@ -971,15 +970,6 @@ impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
 }
 
 impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A> {
-	fn safety(
-		&self,
-		observe: Option<impl Fn(&Offer<'_, M>, usize, Option<&At>)>,
-		names: Names<'_>,
-		progress: &mut Hook<'_>,
-	) -> Result<Stats, Error<Trace<M>>> {
-		matching!(self.fingerprint, K => self.run(Check).check::<K>(observe, names, progress))
-	}
-
 	/// A shortest path to a state `goal` holds in; `None` once every reachable state is visited
 	/// without one, or [`Exceeded`] once a set bound stops the search first. A witness: TLC's
 	/// expected-to-fail invariant. Rules broken on the way are ignored. A

@@ -62,7 +62,7 @@ pub fn init() -> Model {
 	}
 }
 
-pub fn check() -> Result<klaw::Report<'static, Model>, klaw::Error<klaw::Trace<Model>>> {
+pub fn check() -> Result<klaw::Report<klaw::Trace<Model>>, klaw::Error<klaw::Trace<Model>>> {
 	klaw::checker(init())
 		.audit()
 		.cover("done", |model| model.queue.is_done())

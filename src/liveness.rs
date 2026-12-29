@@ -53,11 +53,11 @@ use recover::Reverse;
 use store::Index;
 
 use crate::audit::Promises;
-use crate::coverage::{First, Offer, Reaches, Seen, ask};
+use crate::coverage::{Hits, Offer, Seen};
 use crate::hash::Engine;
 use crate::matching::{FairCanonical, GraphCanonical, matching};
 use crate::progress::Hook;
-use crate::search::{At, Check, End, Names, Node, Record, Run, What, path, trace};
+use crate::search::{At, Check, Names, Node, Record, Run, What, path};
 use crate::step::Taken;
 use crate::{
 	AuditReady, Bound, Checker, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak,
@@ -684,8 +684,8 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady> Checker<'a, M, crate:
 	///
 	/// After checking for counterexamples, [`Error::Vacuous`] lists properties whose triggers
 	/// were unreachable unless they [allow vacuity](Property::allow_vacuous). A pass also
-	/// requires every [`cover`](Checker::cover) goal. Its [`Report`] keeps each
-	/// state's way in, so replaying a witness searches nothing.
+	/// requires every [`cover`](Checker::cover) goal. The search builds each witness
+	/// from the graph's parent links and returns the paths in its [`Report`].
 	///
 	/// It keeps the state graph, which a safety check does not: a step costs 4 bytes and the
 	/// few bits naming its classes, and a state about 20 bytes more than in
@@ -771,7 +771,7 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady> Checker<'a, M, crate:
 	/// assert!(violation.trace().events.is_empty());
 	/// assert_eq!(violation.cycle().unwrap().len(), 2);
 	/// ```
-	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
+	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
 		assert!(
 			!properties.is_empty(),
 			"`live` was given no properties: use `check` to check the rules alone"
@@ -797,8 +797,9 @@ where
 	///
 	/// # Panics
 	///
-	/// As on one thread.
-	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
+	/// As on one thread. A goal that is not deterministic, or that answers differently for states
+	/// sharing a key, can panic while witnesses are built before the report returns.
+	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
 		assert!(
 			!properties.is_empty(),
 			"`live` was given no properties: use `check` to check the rules alone"
@@ -818,8 +819,9 @@ where
 	///
 	/// # Panics
 	///
-	/// As on one thread.
-	pub fn properties(self, properties: &[Property<'_, M, Graph>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
+	/// As on one thread. A goal that is not deterministic, or that answers differently for states
+	/// sharing a key, can panic while witnesses are built before the report returns.
+	pub fn properties(self, properties: &[Property<'_, M, Graph>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
 		assert!(
 			!properties.is_empty(),
 			"`properties` was given no properties: use `check` to check the rules alone"
@@ -827,7 +829,7 @@ where
 		self.temporal(properties)
 	}
 
-	fn temporal<F>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<'a, M>, Error<Trace<M>>>
+	fn temporal<F>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<Trace<M>>, Error<Trace<M>>>
 	where
 		F: Scope<M> + Sync,
 		F::Class: Send,
@@ -849,11 +851,7 @@ where
 			&mut seen,
 			progress
 		))?;
-		let Reaches { depths, indices } = seen.finish(stats)?;
-		let (init, goals) = (self.init, self.goals);
-		Ok(Report::new(stats, goals.names(), move || {
-			First::found(&goals, &depths, indices).traces(&init, &nodes)
-		}))
+		seen.report(stats, &self.init, &nodes)
 	}
 }
 
@@ -968,7 +966,7 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	/// # Panics
 	///
 	/// If `properties` is empty or names repeat, and otherwise as [`live`](Checker::live) does, fairness aside.
-	pub fn properties(self, properties: &[Property<'_, M, Graph>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
+	pub fn properties(self, properties: &[Property<'_, M, Graph>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
 		assert!(
 			!properties.is_empty(),
 			"`properties` was given no properties: use `check` to check the rules alone"
@@ -976,7 +974,7 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 		self.temporal(properties)
 	}
 
-	fn temporal<F: Scope<M>>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
+	fn temporal<F: Scope<M>>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
 		assert_unique_properties(properties);
 		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
 		let progress = std::mem::take(&mut self.progress);
@@ -985,26 +983,12 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 			goal: &|i| &goals[i].0,
 			property: &|i| &properties[i].name,
 		};
-		// Each goal's first hit, and the events to it.
-		let mut hits: Vec<Option<(usize, End<M>)>> = goals.iter().map(|_| None).collect();
-		let observe = |offer: &Offer<'_, M>, depth, state_index, at: Option<&At>| {
-			for (i, ((_, goal), hit)) in goals.iter().zip(&mut hits).enumerate() {
-				if hit.is_none() && ask(i, goal, offer, at) {
-					*hit = Some((depth, offer.end(state_index)));
-				}
-			}
-			false
-		};
+		let mut hits = Hits::new(&self.goals);
+		let observe = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| hits.observe(offer, depth, index, at);
 		let (stats, nodes) = matching!(self.fingerprint, K => search::<M, F, C, K>(
 			self.run(Check), properties, names, (!goals.is_empty()).then_some(observe), progress
 		))?;
-		let depths = hits.iter().map(|hit| hit.as_ref().map(|(depth, _)| *depth));
-		self.goals.require(stats, depths)?;
-		let init = self.init;
-		Ok(Report::new(stats, self.goals.names(), move || {
-			let ends = hits.into_iter().flatten();
-			ends.map(|(_, end)| trace(&init, &nodes, end)).collect()
-		}))
+		hits.report(stats, &self.init, &nodes)
 	}
 }
 

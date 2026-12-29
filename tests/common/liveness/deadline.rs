@@ -90,7 +90,7 @@ pub fn agrees(
 	init: &Walk,
 	deadline: Deadline,
 	expected: Option<usize>,
-	result: Result<Report<'_, Walk>, Error<Trace<Walk>>>,
+	result: Result<Report<Trace<Walk>>, Error<Trace<Walk>>>,
 ) {
 	let context = || format!("{deadline:?} on {:?}", init.spec.steps);
 	assert_eq!(result.is_err(), expected.is_some(), "{}", context());

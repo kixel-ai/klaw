@@ -57,7 +57,7 @@ fn is(phase: Phase) -> impl Fn(&Model) -> bool + Sync {
 	move |model| model.0.phase() == phase
 }
 
-pub fn check() -> Result<klaw::Report<'static, Model>, klaw::Error<klaw::Trace<Model>>> {
+pub fn check() -> Result<klaw::Report<klaw::Trace<Model>>, klaw::Error<klaw::Trace<Model>>> {
 	klaw::checker(init())
 		.audit()
 		.cover_quiet("closed", is(Phase::Closed))

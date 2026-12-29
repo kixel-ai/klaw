@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::{
-	DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, Report, Verdict, any, broken,
-	distinct, offered, quiet, search, write_path,
+	DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, Verdict, any, broken, distinct,
+	offered, quiet, search, write_path,
 };
 use crate::parallel::crew::Crew;
 use crate::search::{Check, Find, Mode};
@@ -246,7 +246,7 @@ where
 	H: History + Sync,
 	H::Event: Send + Sync,
 {
-	/// As [`Histories::check`] on one thread: the same [`Report`] where every rule holds, and
+	/// As [`Histories::check`] on one thread: the same [`crate::Report`] where every rule holds, and
 	/// otherwise the same [`Error`], whichever thread finishes first.
 	///
 	/// A pass returns exactly what one thread does. Workers may advance histories ahead of the
@@ -258,7 +258,7 @@ where
 	///
 	/// As [`Histories::check`], for the history one thread would panic at. A panic from a history
 	/// one thread would not evaluate changes nothing, though its message is still printed.
-	pub fn check(mut self) -> Result<Report<H::Event>, Error<Vec<H::Event>>> {
+	pub fn check(mut self) -> super::CheckResult<H::Event> {
 		let evaluator = Evaluator {
 			model: &self.model,
 			audit: self.audit,
@@ -281,16 +281,7 @@ where
 			search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead)
 		});
 		match outcome {
-			Outcome::Complete(stats, hits) => {
-				let depths = hits.iter().map(|hit| hit.as_ref().map(Vec::len));
-				self.goals.require(stats, depths)?;
-				let names = self.goals.0.into_iter().map(|(name, _)| name);
-				let witnesses = names
-					.zip(hits.into_iter().flatten())
-					.map(|(name, path)| super::Witness { name, path })
-					.collect();
-				Ok(Report { stats, witnesses })
-			}
+			Outcome::Complete(stats, hits) => self.goals.histories(stats, hits),
 			Outcome::Hit(breach, stats, events) => Err(broken(breach, stats, events)),
 			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
 		}

@@ -8,6 +8,7 @@
 //! the start. In either case events stay local, including events that aren't Send.
 
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -123,7 +124,8 @@ impl<M: Machine> Target<M> {
 /// yields to either, and a state bound cutting a level needs the serial admission prefix.
 enum Stop<M, H> {
 	Hit(H, Target<M>),
-	Past(Bound, Target<M>),
+	// Without links, only the bound is known until the replay.
+	Past(Bound, Option<Target<M>>),
 }
 
 /// A worker panic, possibly in a speculative goal, or a cut through a level.
@@ -134,7 +136,8 @@ pub(crate) enum Restart {
 		speculative: bool,
 	},
 	Boundary,
-	Trace(usize),
+	Trace(Stats, Option<Bound>),
+	Stopped(Stats, Vec<usize>),
 }
 
 impl Restart {
@@ -159,13 +162,13 @@ impl Restart {
 				progress.restart();
 				(run, progress)
 			}
-			Restart::Trace(_) => unreachable!("reconstruction keeps links"),
+			Restart::Stopped(..) | Restart::Trace(..) => unreachable!("reconstruction keeps links"),
 		}
 	}
 
 	pub(crate) fn completed(self) {
 		match self {
-			Restart::Trace(_) | Restart::Boundary => {
+			Restart::Trace(..) | Restart::Stopped(..) | Restart::Boundary => {
 				panic!("a second search did not reach the state bound: check determinism")
 			}
 			Restart::Panic {
@@ -198,21 +201,45 @@ where
 		K::Shard: Send,
 	{
 		let mut visited = Visited::<C::Key, K>::default();
-		let mut result =
-			if goal.empty() && !progress.is_set() && self.bounds.states.is_none() && self.bounds.depth.is_none() {
-				self.pass::<K, _>(workers, &Bare, names, nodes, progress, &mut visited)
-			} else {
-				self.pass::<K, _>(workers, goal, names, nodes, progress, &mut visited)
+		let mut result = if goal.empty() {
+			self.pass::<K, _>(workers, &Bare, names, nodes, progress, &mut visited)
+		} else {
+			self.pass::<K, _>(workers, goal, names, nodes, progress, &mut visited)
+		};
+		if let Err(Restart::Stopped(stats, levels)) = result {
+			// Rebuild in parallel up to the interrupted level. Only our own hook runs
+			// here. Keep the original counts, including work done inside the level.
+			let mut stop = Hook::new(|p| {
+				if p.stats.depth == stats.depth {
+					ControlFlow::Break(())
+				} else {
+					ControlFlow::Continue(())
+				}
+			});
+			let replay = self.pass::<K, _>(workers, goal, names, nodes, &mut stop, &mut visited);
+			let Ok(Search::Exceeded(Bound::Stopped, _, replayed, end)) = replay else {
+				panic!("a second search missed the interrupted level: check determinism")
 			};
-		if let Err(Restart::Trace(depth)) = result {
-			// Only a plain, unbounded check can omit the tree. Reuse the same engine with
-			// links, bounding the reconstruction even for a non-deterministic model.
-			nodes.clear();
+			assert_eq!(replayed, levels, "the interrupted level changed: check determinism");
+			return Search::Exceeded(Bound::Stopped, stats, levels, end);
+		}
+		if let Err(Restart::Trace(stats, bound)) = result {
+			// The linked pass must observe the same bound. A state limit can still
+			// cut the level before a speculative failure, requiring serial admission.
+			if progress.is_set() && (bound.is_some() || self.bounds.states.is_none()) {
+				progress.tell(stats, crate::SearchPhase::Replay);
+			}
+			let depth = stats.depth;
 			let mut run = self;
-			run.bounds.depth = Some(depth + 1);
+			run.bounds.depth = Some(self.bounds.depth.map_or(depth + 1, |d| d.min(depth + 1)));
 			result = run.pass::<K, _>(workers, goal, names, nodes, &mut Hook::default(), &mut visited);
 			assert!(
-				!matches!(result, Ok(Search::Done(_) | Search::Exceeded(..))),
+				match &result {
+					Ok(Search::Done(_)) => false,
+					Ok(Search::Exceeded(replayed, ..)) => Some(*replayed) == bound,
+					Ok(Search::Hit(..)) => bound.is_none(),
+					Err(_) => true,
+				},
 				"a second search found no violation where the first stopped: check determinism, \
 				 agreement of states sharing a key, and whether `Hash` skips fields compared by `Eq` under `fingerprint`"
 			);
@@ -256,7 +283,13 @@ where
 		K: Matching<C::Key>,
 		K::Shard: Send,
 	{
-		let start = match self.blame(nodes, names, |tree, at| self.start(visited, tree, at)) {
+		let start = match self.blame(nodes, names, |tree, at| {
+			if G::LINKS {
+				self.start(visited, tree, at)
+			} else {
+				self.start(visited, &mut (), at)
+			}
+		}) {
 			Ok(level) => level,
 			Err(search) => return Ok(search),
 		};
@@ -292,7 +325,7 @@ where
 			loop {
 				let before = stats.distinct;
 				if progress.is_set() && progress.explore(stats, &levels) {
-					return Ok(shared.interrupt(stats, levels));
+					return shared.interrupt(stats, levels);
 				}
 				let active = spread.active(len, threads);
 				if active != parts {
@@ -316,8 +349,8 @@ where
 								depth: stats.depth,
 								speculative: observing && self.mode.found().is_none(),
 							},
-							None if !G::LINKS => Restart::Trace(stats.depth),
-							None => Restart::Boundary,
+							None if G::LINKS || shared.overflowed() => Restart::Boundary,
+							None => Restart::Trace(stats, None),
 						});
 					}
 					let Some(counts) = &shared.counts else { break };
@@ -329,7 +362,7 @@ where
 					stats.distinct = before + reached;
 					stats.queue = stats.queue.max(reached);
 					if progress.explore(stats, &levels) && !matches!(*lock(&shared.stop), Some(Stop::Hit(..))) {
-						return Ok(shared.interrupt(stats, levels));
+						return shared.interrupt(stats, levels);
 					}
 				}
 				if let Some(busy) = own.busy {
@@ -338,7 +371,11 @@ where
 				len = shared.reached.swap(0, Ordering::Relaxed);
 				stats.distinct = before + len;
 				stats.queue = stats.queue.max(len);
-				let stop = if G::LINKS { lock(&shared.stop).take() } else { None };
+				let stop = if G::LINKS || len == 0 {
+					lock(&shared.stop).take()
+				} else {
+					None
+				};
 				if G::LINKS && stop.is_none() {
 					offsets.clear();
 					for station in &shared.stations[..active] {
@@ -376,12 +413,13 @@ where
 					return match stop {
 						None => Ok(Search::Done(stats)),
 						Some(Stop::Hit(hit, target)) => Ok(Search::Hit(hit, stats, target.end(nodes))),
-						Some(Stop::Past(bound, target)) => {
+						Some(Stop::Past(bound, None)) => Err(Restart::Trace(stats, Some(bound))),
+						Some(Stop::Past(bound, Some(target))) => {
 							Ok(Search::Exceeded(bound, stats, levels, target.end(nodes)))
 						}
 					};
 				}
-				if G::LINKS {
+				if G::LINKS || progress.is_set() {
 					levels.push(len);
 				}
 				stats.depth += 1;
@@ -514,7 +552,7 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 			};
 			let to = if let Some(bound) = last {
 				let Some(to) = visited.find(&key, probe) else {
-					shared.past(bound, self.parents[i], state);
+					shared.past(bound, || self.parents[i], state);
 					self.skip |= 1 << i;
 					continue;
 				};
@@ -636,12 +674,15 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G: Observe<M>> S
 		self.crew.start(active);
 	}
 
-	fn interrupt(&self, stats: Stats, levels: Vec<usize>) -> Search<M, D::Hit> {
+	fn interrupt(&self, stats: Stats, levels: Vec<usize>) -> Result<Search<M, D::Hit>, Restart> {
+		if !G::LINKS {
+			return Err(Restart::Stopped(stats, levels));
+		}
 		for station in &self.stations {
 			let frontier = lock(&station.frontier[stats.depth % 2]);
 			if let Some(state) = frontier.first() {
 				let index = station.first.load(Ordering::Relaxed) as u32;
-				return Search::Exceeded(
+				return Ok(Search::Exceeded(
 					Bound::Stopped,
 					stats,
 					levels,
@@ -650,7 +691,7 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G: Observe<M>> S
 						state: state.clone(),
 						last: None,
 					},
-				);
+				));
 			}
 		}
 		unreachable!("interrupted with unclaimed states")
@@ -666,16 +707,24 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G: Observe<M>> S
 		Ok(())
 	}
 
-	fn past(&self, bound: Bound, node: Node, state: &M) {
+	fn overflowed(&self) -> bool {
+		self.run
+			.bounds
+			.states
+			.is_some_and(|n| self.admitted.load(Ordering::Relaxed) > n)
+	}
+
+	fn past(&self, bound: Bound, via: impl FnOnce() -> Node, state: &M) {
 		lock(&self.stop).get_or_insert_with(|| {
-			Stop::Past(
-				bound,
+			let target = G::LINKS.then(|| {
+				let node = via();
 				Target {
 					index: node.parent,
 					event: Some(node.event),
 					state: state.clone(),
-				},
-			)
+				}
+			});
+			Stop::Past(bound, target)
 		});
 	}
 
@@ -835,14 +884,10 @@ where
 			},
 			depth,
 			active,
-			last: if G::LINKS {
-				shared
-					.run
-					.bounds
-					.passed(shared.level.before.load(Ordering::Relaxed), depth)
-			} else {
-				None
-			},
+			last: shared
+				.run
+				.bounds
+				.passed(shared.level.before.load(Ordering::Relaxed), depth),
 			steps: shared.level.steps.load(Ordering::Relaxed),
 			visited: visited.as_deref_mut(),
 		};
@@ -979,7 +1024,7 @@ where
 			if let Some(visited) = &mut turn.visited {
 				let (to, new) = if let Some(bound) = turn.last {
 					let Some(to) = visited.find(&key, probe) else {
-						shared.past(bound, via(), next);
+						shared.past(bound, via, next);
 						continue;
 					};
 					(to, false)

@@ -15,7 +15,7 @@ Define:
     a step that happened, so it is enabled.
 - A terminal state is legitimate only where the job is done or out of attempts and no lease is held. Any other is
   `"Stranded"`.
-- `pub fn check() -> Result<klaw::Report<'static, Model>, klaw::Error<klaw::Trace<Model>>>`: an audited, exhaustive check
+- `pub fn check() -> Result<klaw::Report<klaw::Trace<Model>>, klaw::Error<klaw::Trace<Model>>>`: an audited, exhaustive check
   covering these witnesses:
   - `"done"`: a state where the job is done.
   - `"stale"`: a step where a completion is refused while the other worker holds the lease.

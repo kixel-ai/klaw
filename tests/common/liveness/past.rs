@@ -102,7 +102,7 @@ impl Rule {
 
 /// Check that `result` breaks `rule` with a replayable shortest trace, or passes if no path
 /// breaks it. Returns the trace's length.
-pub fn agrees(init: &Walk, rule: Rule, result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> Option<usize> {
+pub fn agrees(init: &Walk, rule: Rule, result: Result<Report<Trace<Walk>>, Error<Trace<Walk>>>) -> Option<usize> {
 	let expected = rule.shortest(&init.spec);
 	let context = || format!("{rule:?} on {:?}", init.spec.steps);
 	if expected.is_none() {

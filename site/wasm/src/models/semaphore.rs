@@ -266,8 +266,7 @@ fn run(fixed: bool, driver: &Driver<'_>) -> String {
 		search = search.audit();
 	}
 	let result = search.check();
-	let report = result.as_ref().map(|report| (report.stats, report.witnesses()));
-	trace::json(driver.elapsed_ms(), report, |events| {
+	trace::json(driver.elapsed_ms(), &result, |events| {
 		// History checks keep just the events. Advance each prefix to see the queue and tasks.
 		let observe = |prefix: &[Turn]| model.observe(prefix);
 		let mut before = observe(&[]);

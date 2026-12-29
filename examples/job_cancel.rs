@@ -84,7 +84,7 @@ impl<const FIXED: bool> Machine for Job<FIXED> {
 	}
 }
 
-pub fn check<const FIXED: bool>() -> Result<Report<'static, Job<FIXED>>, Error<Trace<Job<FIXED>>>> {
+pub fn check<const FIXED: bool>() -> Result<Report<Trace<Job<FIXED>>>, Error<Trace<Job<FIXED>>>> {
 	checker(Job::default())
 		.audit()
 		.cover_step("LateComplete", |job, event, _| job.canceled && *event == Complete)

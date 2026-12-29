@@ -90,10 +90,9 @@ fn ring(size: usize) -> Ring {
 	}
 }
 
-/// One search per check, none more for reading the counts, and one replay however many
-/// witnesses are read, which stops at the deepest.
+/// A check replays just the paths it needs. Reading or cloning the report runs no model code.
 #[test]
-fn searches_once_until_a_witness_is_read() {
+fn witnesses_are_ready_when_check_returns() {
 	let init = ring(100);
 	let calls = Arc::clone(&init.calls);
 	let once = (100, 200);
@@ -114,11 +113,12 @@ fn searches_once_until_a_witness_is_read() {
 			.cover("ten", |r| r.at == 10)
 			.cover_step("reset", |before, event, _| before.at == 20 && *event == Move::Reset)
 	};
-	// Serial check searches again to the deepest witness. Workers already kept its path.
-	let runs: [(&dyn Fn() -> _, _); 2] = [(&|| one().check().unwrap(), 21), (&|| many().check().unwrap(), 0)];
-	for (run, searched) in runs {
-		let report = run();
-		assert_eq!(calls.take(), once);
+	for parallel in [false, true] {
+		let report = if parallel { many().check() } else { one().check() }.unwrap();
+		// Replay 10 and 20 steps. Workers also need to check the first endpoint
+		// (one step establishes it isn't quiet) and recover Reset from the second.
+		let extra = if parallel { (2, 3) } else { (0, 0) };
+		assert_eq!(calls.take(), (once.0 + 30 + extra.0, once.1 + 30 + extra.1));
 		assert_eq!(
 			report.stats,
 			Stats {
@@ -126,20 +126,12 @@ fn searches_once_until_a_witness_is_read() {
 				..plain.stats
 			}
 		);
-		assert_eq!(
-			format!("{report:?}"),
-			format!(
-				"Report {{ stats: {:?}, goals: [\"ten\", \"reset\"], .. }}",
-				report.stats
-			)
-		);
+		assert_eq!(report.clone(), report);
+		assert!(format!("{report:?}").contains("reset"));
 		assert!(report.witness("absent").is_none());
 		assert_eq!(calls.take(), (0, 0));
 
 		assert_eq!(report.witness("ten").unwrap().events, [Move::Next; 10]);
-		// Through both steps out of the 21st state, then along each witness, one more to ask the
-		// first's goal where it ends, and through the 21st's again to find the second's last.
-		assert_eq!(calls.take(), (searched + 10 + 1 + 21, searched * 2 + 10 + 1 + 22));
 		let reset = report.witness("reset").unwrap();
 		assert_eq!((reset.events.len(), reset.events[20]), (21, Move::Reset));
 		assert_eq!(report.witnesses().len(), 2);
@@ -170,10 +162,9 @@ fn live_replays_only_the_witness() {
 		.cover_step("lap", |before, _, after| before.at == 99 && after.at == 0)
 		.live(&[Property::eventually("start", |r: &Ring| r.at == 0)])
 		.unwrap();
-	assert_eq!(calls.take(), (100, 200));
-	assert_eq!(report.witness("lap").unwrap().events, [Move::Next; 100]);
 	// The last step was seen to be enabled, so only those before it are taken again.
-	assert_eq!(calls.take(), (10 + 99, 10 + 99));
+	assert_eq!(calls.take(), (100 + 10 + 99, 200 + 10 + 99));
+	assert_eq!(report.witness("lap").unwrap().events, [Move::Next; 100]);
 	assert_eq!(report.witness("ten").unwrap().events.len(), 10);
 	assert_eq!(calls.take(), (0, 0));
 }
@@ -362,7 +353,7 @@ fn second<P: Clone + Debug + Eq + Hash + 'static, S, C>(checker: Climber<'_, P, 
 /// All that a run reports, with every witness, or the message it panics with. The widest queue
 /// counts differently on several threads.
 fn outcome<P: Clone + Debug + Eq + Hash>(
-	run: impl FnOnce() -> Result<Report<'static, Climb<P>>, Error<Trace<Climb<P>>>>,
+	run: impl FnOnce() -> Result<Report<Trace<Climb<P>>>, Error<Trace<Climb<P>>>>,
 ) -> String {
 	let ended = std::panic::catch_unwind(AssertUnwindSafe(|| match run() {
 		Ok(report) => {
@@ -493,16 +484,42 @@ fn a_name_is_registered_once() {
 	assert_eq!(across, twice);
 }
 
-/// A goal that answers differently the second time is not replayed to a wrong witness.
+/// A borrowed goal can go away before any witness is read.
+#[test]
+fn reports_outlive_their_goals() {
+	fn owned<T: Clone + Send + Eq + 'static>(_: &T) {}
+	let reports = {
+		let target = 2;
+		let search = || checker(ring(4)).cover("target", |r| r.at == target);
+		let live = [Property::eventually("start", |r: &Ring| r.at == 0)];
+		let graph = [Property::recoverable("start", |r: &Ring| r.at == 0)];
+		[
+			search().check(),
+			search().parallel().check(),
+			search().live(&live),
+			search().parallel().live(&live),
+			search().properties(&graph),
+			search().parallel().properties(&graph),
+		]
+	};
+	for report in reports {
+		let report = report.unwrap();
+		owned(&report);
+		assert_eq!(report.witness("target").unwrap().events, [Move::Next; 2]);
+	}
+}
+
+/// Workers recover the selected path on the caller. A changed goal must fail
+/// during the check, even if no witness would be read.
 #[test]
 fn a_replay_that_disagrees_panics() {
 	let holds = AtomicBool::new(true);
-	let report = checker(ring(4))
-		.cover("fickle", |r| r.at == 2 && holds.load(Ordering::Relaxed))
-		.check()
-		.unwrap();
-	holds.store(false, Ordering::Relaxed);
-	let message = message(|| report.witness("fickle").is_some());
+	let message = message(|| {
+		checker(ring(4))
+			.parallel()
+			.cover("fickle", |r| r.at == 2 && holds.swap(false, Ordering::Relaxed))
+			.check()
+	});
 	assert!(
 		message.contains("coverage changed for \"fickle\" during replay"),
 		"{message}"
@@ -559,14 +576,18 @@ fn a_replay_that_strays_panics() {
 		asked: Arc::default(),
 	};
 	let two = |s: &Swapped| s.at == 2;
-	for report in [
-		checker(init()).cover("two", two).check().unwrap(),
-		checker(init()).cover_quiet("two", two).check().unwrap(),
-		spread(checker(init()), 3).cover("two", two).check().unwrap(),
-		spread(checker(init()), 3).cover_quiet("two", two).check().unwrap(),
-	] {
-		let message = message(|| report.witness("two").map(|trace| trace.events.clone()));
-		assert!(message.contains("coverage changed for \"two\""), "{message}");
+	for quiet in [false, true] {
+		let search = || {
+			if quiet {
+				checker(init()).cover_quiet("two", two)
+			} else {
+				checker(init()).cover("two", two)
+			}
+		};
+		let serial = message(|| search().check());
+		assert!(serial.contains("a replayed path reached a different state"), "{serial}");
+		let parallel = message(|| spread(search(), 3).check());
+		assert!(parallel.contains("coverage changed for \"two\""), "{parallel}");
 	}
 }
 
@@ -678,7 +699,7 @@ macro_rules! run {
 }
 
 /// How a check ended, leaving out a complete search's queue, which several threads count by level.
-fn ended(result: Result<Report<'_, Noted>, Error<Trace<Noted>>>) -> String {
+fn ended(result: Result<Report<Trace<Noted>>, Error<Trace<Noted>>>) -> String {
 	match result {
 		Ok(_) => "pass".to_string(),
 		Err(Error::Violation(violation)) => {

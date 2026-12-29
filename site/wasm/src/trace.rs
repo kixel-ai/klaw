@@ -2,7 +2,7 @@
 
 use std::fmt::{Debug, Display, Write as _};
 
-use klaw::{Bound, Error, Machine, Report, Stats, TaskState, Tasks, Trace, Witness};
+use klaw::{Bound, Error, Machine, Report, TaskState, Tasks, Trace};
 
 fn quote(text: &str) -> String {
 	let mut out = String::from("\"");
@@ -29,19 +29,19 @@ fn strings(items: &[impl AsRef<str>]) -> String {
 /// A machine and a history check share the verdict and differ in how to replay a path.
 pub(crate) fn json<P>(
 	elapsed_ms: u64,
-	result: Result<(Stats, &[Witness<P>]), &Error<P>>,
+	result: &Result<Report<P>, Error<P>>,
 	steps: impl Fn(&P) -> Vec<String>,
 ) -> String {
 	let (stats, verdict) = match result {
-		Ok((stats, witnesses)) => {
+		Ok(report) => {
 			let mut paths = Vec::new();
-			for witness in witnesses {
+			for witness in report.witnesses() {
 				let name = quote(&witness.name);
 				let path = steps(&witness.path).join(",");
 				paths.push(format!(r#"{{"name":{name},"steps":[{path}]}}"#));
 			}
 			(
-				stats,
+				report.stats,
 				format!(r#""outcome":"passed","witnesses":[{}]"#, paths.join(",")),
 			)
 		}
@@ -80,10 +80,9 @@ pub(crate) fn json<P>(
 
 pub(crate) fn machine<M: Machine>(
 	elapsed_ms: u64,
-	result: &Result<Report<'_, M>, Error<Trace<M>>>,
+	result: &Result<Report<Trace<M>>, Error<Trace<M>>>,
 	compare: fn(&M, &M, &mut Diff),
 ) -> String {
-	let result = result.as_ref().map(|report| (report.stats, report.witnesses()));
 	json(elapsed_ms, result, |trace| {
 		let mut replay = trace.replay();
 		let mut steps = vec![step(0, None, &[], Diff::default(), None)];

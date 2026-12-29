@@ -188,17 +188,20 @@ def agent_env(workspace, cargo_home):
 	return env
 
 
-def preflight(task):
-	"""Stop unless a starter builds with the published klaw, before paying for any attempt."""
+def preflight(tasks):
+	"""Require the prompted API to work with the published crate before paying for a run."""
 	with tempfile.TemporaryDirectory(prefix="agent-eval-") as temp:
 		# Its own Cargo home, so the agents find no klaw source it downloads.
 		env = dict(os.environ, CARGO_HOME=f"{temp}/home", CARGO_TARGET_DIR=f"{temp}/target")
-		shutil.copytree(task / "starter", f"{temp}/starter")
-		code, output = execute(
-			("cargo", "test", "--no-run"), cwd=f"{temp}/starter", env=env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS
-		)
-		if code != 0:
-			sys.exit(f"{output}\nan untouched starter does not build here, so no submission could be graded")
+		for task in tasks:
+			crate = Path(temp) / task.name
+			shutil.copytree(task / "starter", crate)
+			shutil.copyfile(task / "reference" / "model.rs", crate / SUBMISSION)
+			code, output = execute(
+				("cargo", "test", "--no-run"), cwd=crate, env=env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS
+			)
+			if code != 0:
+				sys.exit(f"{output}\n{task.name}'s reference does not build with published klaw {requirement()}. No agent ran.")
 
 
 def evaluate(tasks, args):
@@ -208,7 +211,7 @@ def evaluate(tasks, args):
 		args.cargo_home.mkdir(parents=True, exist_ok=True)
 		if leaks := list(args.cargo_home.glob("**/registry/*/*/klaw-*")):
 			sys.exit(f"--cargo-home holds klaw's source, which the agent could read: {leaks[0]}")
-	preflight(tasks[0])
+	preflight(tasks)
 	started = datetime.now(timezone.utc)
 	out = args.out or SCRATCH / "results" / started.strftime("%Y%m%dT%H%M%SZ")
 	out = out.resolve()

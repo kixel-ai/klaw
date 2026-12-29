@@ -11,7 +11,7 @@ use crate::panic::{Payload, blame, context};
 use crate::progress::Hook;
 use crate::search::{Check, Find, Mode};
 use crate::{
-	Bound, Counterexample, Disabled, Error, Exceeded, Full, Progress, Stats, Violation, ViolationKind, Witness,
+	Bound, Counterexample, Disabled, Error, Exceeded, Full, Progress, Report, Stats, Violation, ViolationKind,
 };
 
 /// Rules recorded while a history initializes or takes one event.
@@ -456,7 +456,7 @@ impl<H: History> HistoryWalk<H> {
 /// let full = klaw::history(Stack { cap: 2 }).up_to(2).find(|stack, len| *len == stack.cap)?;
 /// assert_eq!(full, Some(vec![Op::Push, Op::Push]));
 /// let report = klaw::history(Stack { cap: 2 }).up_to(2).cover("full", |stack, len| *len == stack.cap).check()?;
-/// assert_eq!(report.witness("full").unwrap(), [Op::Push, Op::Push]);
+/// assert_eq!(report.witness("full").unwrap(), &[Op::Push, Op::Push]);
 /// let Err(klaw::Error::Violation(violation)) = klaw::history(Stack { cap: 2 }).up_to(3).check() else { panic!() };
 /// assert_eq!(violation.rule, "WithinCap");
 /// assert_eq!(violation.trace(), &[Op::Push, Op::Push, Op::Push]);
@@ -563,6 +563,7 @@ type Goal<'a, H> = dyn Fn(&H, &<H as History>::State, bool) -> bool + Sync + 'a;
 
 /// What a find returns.
 type Found<E> = Result<Option<Vec<E>>, Box<Exceeded<Vec<E>>>>;
+type CheckResult<E> = Result<Report<Vec<E>>, Error<Vec<E>>>;
 
 /// A goal predicate panicked while a worker was evaluating a history.
 type GoalPanic = (usize, Payload);
@@ -670,29 +671,6 @@ impl<'a, H: History + 'a, D, S> Histories<'a, H, D, S> {
 	}
 }
 
-/// A passing history search: every rule held and every registered goal was reached.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Report<E> {
-	/// Counts from the complete search.
-	pub stats: Stats,
-	witnesses: Vec<Witness<Vec<E>>>,
-}
-
-impl<E> Report<E> {
-	/// The first shortest history reaching a goal in offer order, or `None` if no goal has the
-	/// name.
-	pub fn witness(&self, name: &str) -> Option<&[E]> {
-		let witness = self.witnesses.iter().find(|witness| witness.name == name)?;
-		Some(&witness.path)
-	}
-
-	/// One shortest witness per goal, in registration order.
-	pub fn witnesses(&self) -> &[Witness<Vec<E>>] {
-		&self.witnesses
-	}
-}
-
 impl<H: History> Histories<'_, H> {
 	/// Check every accepted history with at most the depth's events, breadth first, and return
 	/// a shortest one breaking a rule: one its [step](History::step) names, the
@@ -719,7 +697,7 @@ impl<H: History> Histories<'_, H> {
 	/// is resumed after printing it. Histories are evaluated breadth first, so it is a shortest
 	/// one panicking in [`init`](History::init), [`step`](History::step), [`events`](History::events), or the
 	/// [invariant](History::invariant).
-	pub fn check(mut self) -> Result<Report<H::Event>, Error<Vec<H::Event>>> {
+	pub fn check(mut self) -> CheckResult<H::Event> {
 		let evaluator = Evaluator {
 			model: &self.model,
 			audit: self.audit,
@@ -730,15 +708,7 @@ impl<H: History> Histories<'_, H> {
 		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
 			Vec::new()
 		}) {
-			Outcome::Complete(stats, hits) => {
-				let depths = hits.iter().map(|hit| hit.as_ref().map(Vec::len));
-				self.goals.require(stats, depths)?;
-				let names = self.goals.0.into_iter().map(|(name, _)| name);
-				let witnesses = (names.zip(hits.into_iter().flatten()))
-					.map(|(name, path)| Witness { name, path })
-					.collect();
-				Ok(Report { stats, witnesses })
-			}
+			Outcome::Complete(stats, hits) => self.goals.histories(stats, hits),
 			Outcome::Hit(breach, stats, events) => Err(broken(breach, stats, events)),
 			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
 		}

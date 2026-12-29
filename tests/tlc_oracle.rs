@@ -78,7 +78,7 @@ enum Verdict {
 }
 
 /// Run klaw, whose every counterexample must hold on the graph.
-fn klaw<'g>(graph: &'g Graph, result: Result<Report<'_, At<'g>>, Error<Trace<At<'g>>>>) -> Verdict {
+fn klaw<'g>(graph: &'g Graph, result: Result<Report<Trace<At<'g>>>, Error<Trace<At<'g>>>>) -> Verdict {
 	match result {
 		Ok(report) => Verdict::Pass {
 			distinct: report.stats.distinct,

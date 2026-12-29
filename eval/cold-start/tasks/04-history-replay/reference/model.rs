@@ -77,7 +77,7 @@ impl History for Model {
 	}
 }
 
-type Checked = Result<klaw::history::Report<Event>, klaw::Error<Vec<Event>>>;
+type Checked = Result<klaw::Report<Vec<Event>>, klaw::Error<Vec<Event>>>;
 
 pub fn check() -> Checked {
 	klaw::history(Model { sends: Some(3) })

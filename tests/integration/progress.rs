@@ -582,6 +582,32 @@ fn parallel_break_respects_the_phase_and_pending_verdict() {
 }
 
 #[test]
+fn parallel_replay_preserves_the_depth_limit() {
+	for depth in [0, 1, 2] {
+		let mut replays = 0;
+		let result = checker(grid(3, None))
+			.parallel()
+			.max_depth(depth)
+			.on_progress(|p| {
+				if p.phase == SearchPhase::Replay {
+					replays += 1;
+					assert_eq!(p.stats.depth, depth);
+				}
+				ControlFlow::Continue(())
+			})
+			.check();
+		let Err(Error::Exceeded(limit)) = result else {
+			panic!("the grid extends beyond the depth limit")
+		};
+		assert_eq!(replays, 1);
+		assert_eq!(limit.bound, Bound::Depth(depth));
+		assert_eq!(limit.levels, (1..=depth + 1).collect::<Vec<_>>());
+		let (a, b) = limit.trace.replay().finish().at;
+		assert_eq!(usize::from(a + b), depth + 1);
+	}
+}
+
+#[test]
 fn parallel_progress_replays_a_violation_with_a_fresh_hook() {
 	let mut phases = Vec::new();
 	let error = checker(grid(3, Some((Rule::Invariant, (2, 0)))))
@@ -769,7 +795,6 @@ fn parallel_history_drains_only_the_replayed_prefix() {
 /// The callback's own panic is not blamed on the model by searching again, which an unbounded one
 /// would never finish.
 #[test]
-#[should_panic(expected = "out of time")]
 fn a_callback_s_panic_ends_the_search() {
 	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	struct Counter(u64);
@@ -787,10 +812,20 @@ fn a_callback_s_panic_ends_the_search() {
 		}
 	}
 
-	let _ = checker(Counter(0))
-		.on_progress(|progress| {
-			assert!(progress.stats.depth < 100, "out of time");
-			ControlFlow::Continue(())
+	for covered in [false, true] {
+		let panic = std::panic::catch_unwind(|| {
+			let mut search = checker(Counter(0));
+			if covered {
+				search = search.cover("start", |counter| counter.0 == 0);
+			}
+			search
+				.on_progress(|progress| {
+					assert!(progress.stats.depth < 100, "out of time");
+					ControlFlow::Continue(())
+				})
+				.check()
 		})
-		.check();
+		.expect_err("the callback should panic");
+		assert_eq!(panic.downcast_ref::<&str>(), Some(&"out of time"));
+	}
 }

@@ -65,8 +65,6 @@ impl Bounds {
 pub(crate) enum ReplayLimit {
 	/// Reproduce the full verdict, including counts for steps past a bound.
 	Verdict(usize),
-	/// Only quietness matters at the depth of the deepest witness.
-	Coverage(usize),
 	/// Stop before expanding this state, where the first search was told to.
 	Stopped(u32),
 }
@@ -150,26 +148,19 @@ impl<M, C, D> Run<'_, M, C, D> {
 }
 
 impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
-	/// Search, giving `observe`, unless `None`, each state or step offered, the events to there, and
-	/// where to note the goal it asks.
-	/// Only the first search is told to stop by `progress`: the second goes as far as that did,
-	/// so a callback reading a clock cannot part them.
-	pub(crate) fn check<K: Matching<C::Key>>(
-		self,
-		observe: Option<impl Fn(&Offer<'_, M>, usize, Option<&At>)>,
-		names: Names<'_>,
-		progress: &mut Hook<'_>,
-	) -> Result<Stats, Error<Trace<M>>> {
-		let goal = observe.as_ref().map(|observe| {
-			move |offer: &Offer<'_, M>, depth, _, at: Option<&At>| {
-				observe(offer, depth, at);
-				false
-			}
-		});
+	/// A check without goals records links only when reconstructing a failure.
+	pub(crate) fn check<K: Matching<C::Key>>(self, progress: &mut Hook<'_>) -> Result<Stats, Error<Trace<M>>> {
+		let goal = None::<fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>;
 		// The visited set is a temporary, so it and the frontier are freed before a replay
 		// allocates its own.
 		let first = std::panic::catch_unwind(AssertUnwindSafe(|| {
-			self.search(goal, names, &mut Visited::<C::Key, K>::default(), &mut (), progress)
+			self.search(
+				goal,
+				Names::NONE,
+				&mut Visited::<C::Key, K>::default(),
+				&mut (),
+				progress,
+			)
 		}));
 		let first = first.unwrap_or_else(|payload| {
 			if progress.panicked() {
@@ -180,7 +171,7 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 			// to where it does. A search that now passes the panic is not deterministic.
 			self.search(
 				goal,
-				names,
+				Names::NONE,
 				&mut Visited::<C::Key, K>::default(),
 				&mut Vec::new(),
 				&mut Hook::default(),
@@ -198,8 +189,8 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 		progress.tell(*stats, SearchPhase::Replay);
 		let mut nodes = Vec::new();
 		let replay = self.until(limit).search(
-			Some(|_: &Offer<'_, M>, _, _, _: Option<&At>| false),
-			names,
+			goal,
+			Names::NONE,
 			&mut Visited::<C::Key, K>::default(),
 			&mut nodes,
 			&mut Hook::default(),
@@ -209,6 +200,21 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 			"a second search reached a different verdict: `events` or `step` is not deterministic"
 		);
 		self.verdict(&nodes, replay)
+	}
+
+	/// Announce trace reconstruction only for a failed safety check.
+	pub(crate) fn checked(
+		self,
+		nodes: &[Node],
+		result: Search<M, Breach>,
+		progress: &mut Hook<'_>,
+	) -> Result<Stats, Error<Trace<M>>> {
+		if let Search::Hit(_, stats, _) | Search::Exceeded(_, stats, _, _) = &result
+			&& !progress.replayed()
+		{
+			progress.tell(*stats, SearchPhase::Replay);
+		}
+		self.verdict(nodes, result)
 	}
 
 	/// A search's verdict, its trace replayed along `nodes`.
@@ -334,6 +340,9 @@ impl Tree for Vec<Node> {
 	}
 
 	fn blame<M: Machine>(&self, init: &M, at: &At, names: Names<'_>, payload: panic::Payload) -> ! {
+		if matches!(at.what.get(), What::Progress) {
+			std::panic::resume_unwind(payload);
+		}
 		// Replaying steps the model already took; one that now panics is not deterministic, so
 		// only the first panic is resumed.
 		let replayed = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -657,7 +666,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					continue;
 				};
 				quiet = false;
-				if deeper.is_some() || bounds.replay == Some(ReplayLimit::Coverage(stats.depth)) {
+				if deeper.is_some() {
 					// Only whether `state` is quiet is still open, and this step answered it.
 					break;
 				}

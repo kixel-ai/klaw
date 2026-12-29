@@ -98,7 +98,7 @@ impl History for Model {
 	}
 }
 
-pub fn check() -> Result<klaw::history::Report<Event>, klaw::Error<Vec<Event>>> {
+pub fn check() -> Result<klaw::Report<Vec<Event>>, klaw::Error<Vec<Event>>> {
 	klaw::history(Model)
 		.max_depth(16)
 		.audit()

@@ -150,6 +150,41 @@ fn counts_match_one_thread_with_full_bins() {
 	}
 }
 
+/// Bounds and progress still leave a passing check without any parent storage.
+#[test]
+fn only_coverage_needs_links_on_a_pass() {
+	let web = Web::new(3_000, 3);
+	let expected = checker(web.clone()).check().unwrap().stats;
+	for covered in [false, true] {
+		let mut search = checker(web.clone())
+			.max_states(expected.distinct)
+			.max_depth(expected.depth)
+			.on_progress(|p| {
+				assert_eq!(p.stats.depth + 1, p.levels.len());
+				std::ops::ControlFlow::Continue(())
+			});
+		if covered {
+			search = search.cover("root", |state| state.at[0] == 0);
+		}
+		let mut progress = std::mem::take(&mut search.progress);
+		let mut seen = crate::coverage::Seen::new(&search.goals);
+		let mut nodes = Vec::new();
+		let result = search
+			.run(Check)
+			.parallel::<Exact>(workers(4), &mut seen, Names::NONE, &mut nodes, &mut progress);
+		let Search::Done(stats) = result else {
+			panic!("the whole graph fits")
+		};
+		assert_eq!(stats.distinct, expected.distinct);
+		if covered {
+			assert_eq!(nodes.len(), stats.distinct);
+			assert_eq!(size_of::<super::Node>(), 8);
+		} else {
+			assert_eq!(nodes.capacity(), 0);
+		}
+	}
+}
+
 /// Record each source and enabled edge, including those into an already visited key.
 /// Even after stealing or delaying a bin, each step belongs to its original parent.
 #[test]

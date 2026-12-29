@@ -354,7 +354,7 @@ fn check_replays_what_a_search_keeping_parents_reports() {
 
 /// A verdict as [`outcome`] gives it, leaving out a passing search's queue, which counts
 /// the largest level on several threads.
-fn parity(result: Result<Report<'_, Net>, Error<Trace<Net>>>) -> String {
+fn parity(result: Result<Report<Trace<Net>>, Error<Trace<Net>>>) -> String {
 	match result.map(|report| report.stats) {
 		Ok(stats) => format!(
 			"pass {} {} {} {} {}",

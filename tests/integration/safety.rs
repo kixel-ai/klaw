@@ -447,7 +447,7 @@ fn threads_agree_on_a_larger_machine() {
 	};
 	let one = checker(counters(u16::MAX)).check().unwrap().stats;
 	assert_eq!((one.distinct, one.depth), (12 * 12 * 12 * 12, 44));
-	let trace = |result: Result<Report<'_, Counters>, Error<Trace<Counters>>>| -> Vec<(usize, bool)> {
+	let trace = |result: Result<Report<Trace<Counters>>, Error<Trace<Counters>>>| -> Vec<(usize, bool)> {
 		violation(result).trace().events.clone()
 	};
 	let expected = trace(checker(counters(40)).check());
@@ -647,7 +647,7 @@ fn find_panics_where_events_are_not_deterministic() {
 // machine runs it.
 type CheckRc = fn(
 	Checker<'static, Fickle, Full, Symmetry<fn(&Fickle) -> u8>, klaw::Audited>,
-) -> Result<Report<'static, Fickle>, Error<Trace<Fickle>>>;
+) -> Result<Report<Trace<Fickle>>, Error<Trace<Fickle>>>;
 const _: CheckRc = Checker::<_, Full, _, _>::check;
 
 /// Every state reachable from `init`, by a search sharing nothing with the checker's.

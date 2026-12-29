@@ -269,7 +269,7 @@ fn caught(run: impl FnOnce() -> String) -> String {
 }
 
 /// Replay each witness or counterexample and compare lengths, allowing ties.
-fn ended(result: Result<Report<'_, Maze>, Error<Trace<Maze>>>) -> String {
+fn ended(result: Result<Report<Trace<Maze>>, Error<Trace<Maze>>>) -> String {
 	let counts = |stats| Stats { queue: 0, ..stats };
 	match result {
 		Ok(report) => {
@@ -1178,7 +1178,7 @@ fn asks_nothing_of_a_state_left_out() {
 				true
 			}),
 		];
-		let calls = |result: Result<Report<'_, Noted>, Error<Trace<Noted>>>| {
+		let calls = |result: Result<Report<Trace<Noted>>, Error<Trace<Noted>>>| {
 			let mut asked = std::mem::take(&mut *init.asked.lock().unwrap());
 			asked.sort_unstable();
 			let took = |set: &Mutex<HashSet<_>>| std::mem::take(&mut *set.lock().unwrap());

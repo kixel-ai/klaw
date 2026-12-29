@@ -131,7 +131,7 @@ fn audits_accept_exactly_the_sound_quotients() {
 }
 
 /// Replay each path, comparing shortest lengths and the counts every quotient fixes.
-fn ended(result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> String {
+fn ended(result: Result<Report<Trace<Walk>>, Error<Trace<Walk>>>) -> String {
 	match result {
 		Ok(report) => {
 			let witnesses = report

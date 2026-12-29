@@ -202,7 +202,7 @@ fn traces_and_steps_are_cloneable_comparable_and_debuggable() {
 fn trace_and_steps_clone_without_debug_or_event_equality() {
 	fn assert_clone<T: Clone>(_: &T) {}
 
-	let Error::Exceeded(exceeded) = klaw::checker(CloneOnlyMachine(0)).max_depth(1).check().unwrap_err() else {
+	let Err(Error::Exceeded(exceeded)) = klaw::checker(CloneOnlyMachine(0)).max_depth(1).check() else {
 		panic!("expected a depth bound");
 	};
 	let trace = exceeded.trace;

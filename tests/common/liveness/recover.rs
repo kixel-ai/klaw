@@ -78,7 +78,7 @@ pub fn agrees(
 	init: &Walk,
 	paths: &[Vec<Option<usize>>],
 	wedged: u64,
-	result: Result<Report<'_, Walk>, Error<Trace<Walk>>>,
+	result: Result<Report<Trace<Walk>>, Error<Trace<Walk>>>,
 ) -> Option<usize> {
 	let expected = nearest(paths, wedged);
 	let context = || format!("{wedged:#b} on {:?}", init.spec.steps);

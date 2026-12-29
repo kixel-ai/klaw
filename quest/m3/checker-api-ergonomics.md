@@ -20,5 +20,4 @@ Remove `NonZeroUsize` ceremony from `.threads()`, make compile-then-panic builde
 ## Related
 
 - [/quest/m3/typed-machine-step.md](/quest/m3/typed-machine-step.md) - owns `Machine::step(&Event, Step) -> Transition` and `Machine: Debug` / `Event: Eq`
-- [/quest/m3/unified-report.md](/quest/m3/unified-report.md) - companion `0.9.0` public API cleanup
 - [/quest/m3/release-0-9-0.md](/quest/m3/release-0-9-0.md) - ships this breaking change in `0.9.0`

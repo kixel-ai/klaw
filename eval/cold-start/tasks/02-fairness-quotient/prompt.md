@@ -22,7 +22,7 @@ Define:
 - A terminal state is legitimate only once the message is acknowledged. Any other is `"GaveUp"`.
 - `pub fn key(model: &Model) -> Key`, with `pub` type `Key` of your choice: what a state is matched on. It has finitely
   many values over all reachable states.
-- `pub fn check(link: Link) -> Result<klaw::Report<'static, Model>, klaw::Error<klaw::Trace<Model>>>`: a live check, matching
+- `pub fn check(link: Link) -> Result<klaw::Report<klaw::Trace<Model>>, klaw::Error<klaw::Trace<Model>>>`: a live check, matching
   states on `key` and auditing a bounded number of concrete states, of the property `"Acked"` that the message is
   eventually acknowledged. It covers this witness:
   - `"stale"`: a step where an acknowledgement that is not the latest try's reaches the sender.

@@ -11,7 +11,7 @@ Define:
   Any other is `"Stranded"`.
 - `pub const WORST: usize`: the largest number of events a connection can take to end once the bug is fixed. A deadline one
   event tighter must fail.
-- `pub fn check() -> Result<klaw::Report<'static, Model>, klaw::Error<klaw::Trace<Model>>>`: an audited check of these
+- `pub fn check() -> Result<klaw::Report<klaw::Trace<Model>>, klaw::Error<klaw::Trace<Model>>>`: an audited check of these
   properties:
   - `"DrainedFirst"`: a `Closed` connection was `Draining` before. Keep the default requirement that
     the trigger (`Closed`) is reachable. The quiet witness below also checks that it is terminal.

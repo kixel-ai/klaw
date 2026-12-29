@@ -1219,7 +1219,7 @@ fn covered_terminal_histories() {
 		let missing = search(model, &terminal).cover("missing", |_, _| false).check();
 		match oracle.accepted[&terminal].quiet {
 			Ok(()) => {
-				assert_eq!(covered.unwrap().witness("end"), Some(&terminal[..]));
+				assert_eq!(covered.unwrap().witness("end"), Some(&terminal));
 				let Err(Error::Uncovered(report)) = missing else {
 					panic!("{missing:?}")
 				};
@@ -1325,7 +1325,7 @@ fn coverage_keeps_owned_goal_names() {
 	let report = search().check().unwrap();
 	let names = report.witnesses().iter().map(|w| w.name.as_ref());
 	assert!(names.eq(["peer-0", "peer-1", "peer-2", "done-2"]));
-	assert_eq!(report.witness("done-2"), Some(&[1, 2][..]));
+	assert_eq!(report.witness("done-2").unwrap(), &[1, 2]);
 
 	let error = search()
 		.cover_quiet(format!("peer-{}", 3), |_, _| false)
@@ -1458,7 +1458,7 @@ fn vacuous_quiet_rule_is_visible() {
 		})
 		.check()
 		.unwrap();
-	assert_eq!(covered.witness("done"), Some(&[0; 2][..]));
+	assert_eq!(covered.witness("done").unwrap(), &[0; 2]);
 	assert_eq!(bounded().find_quiet(|_, _| true), Ok(Some(vec![0; 2])));
 }
 
@@ -1909,7 +1909,7 @@ fn max_depth_matches_a_deeper_enumeration() {
 				let goal = oracle.witness(|history| oracle.goal(history, quiet));
 				match (&checked, covered.check(), goal) {
 					(Err(want), Err(got), _) => assert_eq!(&Unpassed::from(got), want),
-					(Ok(_), Ok(report), Some(goal)) => assert_eq!(report.witness("goal"), Some(&goal[..])),
+					(Ok(_), Ok(report), Some(goal)) => assert_eq!(report.witness("goal"), Some(goal)),
 					(Ok(_), Err(Error::Uncovered(_)), None) => {}
 					other => panic!("{other:?}: {}", context()),
 				}

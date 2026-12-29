@@ -15,7 +15,7 @@ use klaw::{
 	Counterexample, Disabled, Error, Fair, Fairness, Graph, Machine, Property, Report, Step, Trace, Violation, checker,
 };
 
-type Outcome = Result<Report<'static, Walk>, Error<Trace<Walk>>>;
+type Outcome = Result<Report<Trace<Walk>>, Error<Trace<Walk>>>;
 
 /// Run the same property with and without fairness, in each matching and audit mode.
 pub fn every_mode(

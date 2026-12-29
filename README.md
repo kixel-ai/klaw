@@ -116,6 +116,10 @@ if the model never makes a request. To catch that, `.live()` and `.properties()`
 | Within a bound, failing rather than passing if the model outgrows it | `.max_states(n)`, `.max_depth(d)`, `.max_histories(n)` |
 | With live progress or a time deadline | `.on_progress(f)` |
 
+A passing search returns a `klaw::Report<P>` with counts in `report.stats` and a shortest path
+for each coverage goal. `report.witness(name)` borrows that path as a `&Trace<M>` for a
+machine or a `&Vec<E>` for a history. Reading it never runs the model again.
+
 States are matched exactly by default, so no hash collision can hide one.
 In 0.9, `.canonical(key)`, `.quotient(key)`, and `.fingerprint()` require an explicit choice before any search.
 Use `.audit()` on a finite model, `.audit_limit(n)` for a positive number of concrete states, or

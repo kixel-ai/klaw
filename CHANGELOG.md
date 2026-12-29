@@ -28,8 +28,11 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   depth. Complete searches preserve the distinct reachable count. Use serial search for offer order.
 - Parallel `.live()` and `.properties()` record each level during exploration. They no longer
   repeat steps to build the graph or merge a second copy of the graph after the search.
-- Parallel safety checks with coverage goals record parent links during exploration. Reading
-  their witnesses now replays only the selected paths.
+- Replace `Report<'a, M>` with `Report<Trace<M>>` and `history::Report<E>` with `Report<Vec<E>>`.
+  History witnesses now borrow a vector. Use `.map(Vec::as_slice)` for an `Option<&[E]>`.
+  Reports own all shortest witnesses and support `Clone`, `Debug`, `Eq`, and `Send` when the path does.
+  Safety checks with coverage goals record an 8-byte parent link per state during exploration.
+  They build witnesses before returning, so reads never run the model again.
 - Model audits now check for equal states or keys with different hashes against a reproducible sample of up to 256
   later entries as well as the first 256. Conflicts between later entries can still go undetected.
 

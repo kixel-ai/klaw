@@ -2,7 +2,7 @@
 
 > An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
 
-This file describes klaw 0.9, including the heterogeneous `Tasks` API, canonical graph properties, and required audit choices. Every Rust block here is compiled and run by klaw's own tests.
+This file describes klaw 0.9, including heterogeneous `Tasks`, unified `Report<P>`, `.canonical(key).properties(...)`, and required audit choices. Every Rust block here is compiled and run by klaw's own tests.
 
 - Install: `cargo add --dev klaw`
 - Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
@@ -231,6 +231,6 @@ After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinis
 
 ## Results
 
-- `checker(..)`'s `check`, `live`, and `properties` return `Result<klaw::Report<'a, M>, klaw::Error<klaw::Trace<M>>>`. `history(..)`'s `check` returns `Result<klaw::history::Report<E>, klaw::Error<Vec<E>>>`.
-- `Error` is `Violation`, `Exceeded` (a bound was passed or `.on_progress(..)` stopped it: no verdict), `Vacuous` (a conditional property trigger was unreachable), or `Uncovered` (every rule held, but a `.cover*()` goal was never reached). Read vacuous names with `error.vacuous().unwrap().properties`. A conditional property can opt out with `.allow_vacuous()`. Read a violation with `error.rule()` and `error.violation().unwrap().trace()`; for liveness lassos, `violation.cycle()` gives the cycle events and `violation.lasso_fairness()` why fairness permits it. `violation.kind` is a `klaw::ViolationKind`, and `violation.stats` what the search covered.
+- In 0.9, a check returns `Result<klaw::Report<P>, klaw::Error<P>>`. For `checker(..)`'s `check`, `live`, and `properties`, `P` is `klaw::Trace<M>`. For `history(..).check()`, `P` is `Vec<E>`. A report owns its shortest witnesses. `report.witness(name)` returns `Option<&P>` without running the model again, and `report.witnesses()` lists them in registration order.
+- `Error` is `Violation`, `Exceeded` (a bound was passed or `.on_progress(..)` stopped it: no verdict, and `bound` says which), `Vacuous` (a conditional property trigger was unreachable), or `Uncovered` (every rule held, but a `.cover*()` goal was never reached). Read vacuous names with `error.vacuous().unwrap().properties`. A conditional property can opt out with `.allow_vacuous()`. Read a violation with `error.rule()` and `error.violation().unwrap().trace()`; for liveness lassos, `violation.cycle()` gives the cycle events and `violation.lasso_fairness()` why fairness permits it. `violation.kind` is a `klaw::ViolationKind`, and `violation.stats` what the search covered.
 - `find*` returns `Ok(Some(witness))`, `Ok(None)` when the goal is unreachable, or `Err(exceeded)`. It checks no rules.
