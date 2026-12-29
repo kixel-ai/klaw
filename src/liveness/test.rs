@@ -97,7 +97,6 @@ fn matches_brute_force_with_several_properties(shard: usize) {
 				(from, to, promises)
 			})
 			.collect();
-		let init = walk(nodes, &steps);
 		// Some trivially true, so later ones are often reached.
 		let props: Vec<Prop> = (0..1 + next(5))
 			.map(|_| match next(8) {
@@ -108,22 +107,21 @@ fn matches_brute_force_with_several_properties(shard: usize) {
 				_ => Prop::random(&mut next, nodes),
 			})
 			.collect();
-		let expected = first_broken(&init, &props);
-		first[expected.map_or(5, |(i, _)| i)] += 1;
-		// Every shard tallies every graph, and checks only its own, by pairs so that each has
-		// graphs with and without cycles.
+		// Assign pairs so every shard checks graphs with and without cycles.
 		if case / 2 % SHARDS == shard {
+			let init = walk(nodes, &steps);
+			let expected = first_broken(&init, &props);
+			first[expected.map_or(5, |(i, _)| i)] += 1;
 			matches_oracle_together(&init, &props, expected);
 		}
 	}
-	assert!(first.iter().all(|&n| n >= 50), "{first:?}");
+	assert!(first.iter().all(|&n| n >= 50 / SHARDS), "{first:?}");
 }
 
 shards!(matches_brute_force_with_several_properties);
 
 /// As many classes as each width a packed label takes, up to past a byte, alone and overlapping.
-#[test]
-fn matches_brute_force_with_many_classes() {
+fn matches_brute_force_with_many_classes(shard: usize) {
 	let mut next = random(0xbb67_ae85_84ca_a73b);
 	let mut broken = 0;
 	// Fewer of the large ones, whose brute force takes time quadratic in the classes.
@@ -158,14 +156,27 @@ fn matches_brute_force_with_many_classes() {
 				})
 				.collect();
 			let props = [Prop::random(&mut next, nodes), Prop::random(&mut next, nodes)];
+			// Reverse every other group so each eight gives every shard both parities
+			// and one graph each with and without overlapping classes.
+			let slot = case % SHARDS;
+			let owner = if case / SHARDS % 2 == 0 {
+				slot
+			} else {
+				SHARDS - 1 - slot
+			};
+			if owner != shard {
+				continue;
+			}
 			let init = walk(nodes, &steps);
 			let expected = first_broken(&init, &props);
 			matches_oracle_together(&init, &props, expected);
 			broken += usize::from(expected.is_some());
 		}
 	}
-	assert!((100..350).contains(&broken), "{broken} broken");
+	assert!((100 / SHARDS..350 / SHARDS).contains(&broken), "{broken} broken");
 }
+
+shards!(matches_brute_force_with_many_classes);
 
 /// The states of the fair components left of `within`, by repeatedly closing reachability
 /// over what is left and dropping what cannot be on a fair cycle: each state's component.
@@ -249,6 +260,10 @@ fn splits_into_the_fair_components(shard: usize) {
 					.collect()
 			})
 			.collect();
+		let within = if next(2) == 0 { u64::MAX } else { next(u64::MAX) } & ((1 << n) - 1);
+		if case % SHARDS != shard {
+			continue;
+		}
 		let mut graph = StateGraph::new(0);
 		graph.strong.clone_from(&strong);
 		for out in &edges {
@@ -265,14 +280,9 @@ fn splits_into_the_fair_components(shard: usize) {
 		let overlaps = flat().any(|(_, (_, classes))| classes.len() > 1);
 		assert_eq!(graph.sets.len() > 0, overlaps);
 		overlapping += usize::from(overlaps);
-		let within = if next(2) == 0 { u64::MAX } else { next(u64::MAX) } & ((1 << n) - 1);
 		let expected = components(&edges, &strong, within);
 		for &set in &expected {
 			kept[usize::from(set.count_ones() > 1)] += usize::from(set != 0);
-		}
-		// Every shard tallies every graph, and splits only its own.
-		if case % SHARDS != shard {
-			continue;
 		}
 		for threads in [1, 4] {
 			let mut groups: fair::Groups = (0..n)
@@ -289,8 +299,11 @@ fn splits_into_the_fair_components(shard: usize) {
 			assert_eq!(got, expected, "{threads} threads on {edges:?} {strong:?} {within:#b}");
 		}
 	}
-	assert!(kept.iter().all(|&n| n > 1_000), "{kept:?}");
-	assert!((500..2_500).contains(&overlapping), "{overlapping} overlapping");
+	assert!(kept.iter().all(|&n| n > 1_000 / SHARDS), "{kept:?}");
+	assert!(
+		(500 / SHARDS..2_500 / SHARDS).contains(&overlapping),
+		"{overlapping} overlapping"
+	);
 }
 
 shards!(splits_into_the_fair_components);

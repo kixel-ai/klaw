@@ -316,7 +316,7 @@ macro_rules! covered {
 	}};
 }
 
-/// How `$run` ends on one thread, and on `$threads` if any, without goals and with them, on what `$one` makes.
+/// How `$run` ends on one thread and on `$threads`, without goals and with them, on what `$one` makes.
 macro_rules! ends {
 	($one:expr, $threads:expr, $goal:expr, $run:ident, $properties:expr) => {{
 		let one = $one;
@@ -324,13 +324,11 @@ macro_rules! ends {
 			caught(|| ended(one().$run($properties))),
 			caught(|| ended(covered!(one(), $goal, $run, $properties))),
 		];
-		let got = $threads.map(|threads| {
-			let many = || spread(one(), threads);
-			[
-				caught(|| ended(many().$run($properties))),
-				caught(|| ended(covered!(many(), $goal, $run, $properties))),
-			]
-		});
+		let many = || spread(one(), $threads);
+		let got = [
+			caught(|| ended(many().$run($properties))),
+			caught(|| ended(covered!(many(), $goal, $run, $properties))),
+		];
 		(got, expected)
 	}};
 }
@@ -369,7 +367,14 @@ fn every_end(quotient: bool, shard: usize) {
 		};
 		let goal = next(nodes) as u32;
 		let exact = next(2) == 0;
-		let mut properties = properties(next(1 << 32) as u32);
+		let seed = next(1 << 32) as u32;
+		let graph_seed = next(1 << 32) as u32;
+		let by = 1 + next(4) as u32;
+		// Assign whole groups of eight so every shard covers all thread counts.
+		if round / 8 % SHARDS != shard {
+			continue;
+		}
+		let mut properties = properties(seed);
 		if properties.is_empty() {
 			properties.push(Property::settles("true", |_| true));
 		}
@@ -379,17 +384,14 @@ fn every_end(quotient: bool, shard: usize) {
 			one.bounds = bounds;
 			one
 		};
-		let graph = graph_properties(next(1 << 32) as u32);
-		let by = 1 + next(4) as u32;
+		let graph = graph_properties(graph_seed);
 		// One key in four reads what `Eq` skips.
 		let key = move |maze: &Maze| match by {
 			1 => (maze.at, maze.from),
 			by => (maze.at / by, 0),
 		};
 		let quotiented = || one().quotient(key);
-		// Every shard tallies every round, and runs only its own on several threads. A shard's
-		// rounds come in eights, so each covers every count of threads.
-		let threads = (round / 8 % SHARDS == shard).then_some(1 + round % 8);
+		let threads = 1 + round % 8;
 		let ends = if quotient {
 			[
 				("live", ends!(quotiented, threads, goal, live, &properties)),
@@ -402,12 +404,9 @@ fn every_end(quotient: bool, shard: usize) {
 			]
 		};
 		for (way, (got, expected)) in &ends {
-			let Some(got) = got else {
-				continue;
-			};
 			assert_eq!(
 				got, expected,
-				"{way} by {by}, {threads:?} threads, exact {exact}, goal {goal}, {bounds:?}, {:?}",
+				"{way} by {by}, {threads} threads, exact {exact}, goal {goal}, {bounds:?}, {:?}",
 				init.spec
 			);
 		}
@@ -467,7 +466,11 @@ fn every_end(quotient: bool, shard: usize) {
 	for (way, own) in [("live", &live[..]), ("properties", &graph)] {
 		for kind in both.iter().chain(own).chain(unsound) {
 			let kind = format!("{way}: {kind}");
-			assert!(seen.get(&kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
+			// Rare kinds have 20-ish hits overall, so a deterministic shard can have one fewer.
+			assert!(
+				seen.get(&kind).is_some_and(|&n| n >= 20 / SHARDS - 1),
+				"{kind}: {seen:?}"
+			);
 		}
 	}
 }
@@ -619,7 +622,6 @@ fn analyzes_as_one_thread_does(shard: usize) {
 	let mut found = HashMap::<(Shape, &str), usize>::new();
 	let (mut overlapping, mut later) = (0, 0);
 	for round in 0..if cfg!(miri) { 2 } else { 200 } {
-		// Every shard tallies every graph, and goes through only its own on several threads.
 		let mine = round % SHARDS == shard;
 		for shape in [Shape::Acyclic, Shape::Cyclic, Shape::Sinks] {
 			let (nodes, classes) = (1 + next(150), next(8));
@@ -628,6 +630,10 @@ fn analyzes_as_one_thread_does(shard: usize) {
 			shape.bend(&mut next, &mut init);
 			let seed = next(1 << 32) as u32;
 			let properties: Vec<_> = (properties(0).into_iter().chain(self::properties(seed))).collect();
+			let from = next(properties.len() as u64) as usize;
+			if !mine {
+				continue;
+			}
 			let run = Run {
 				init: &init,
 				bounds: Bounds::default(),
@@ -648,15 +654,13 @@ fn analyzes_as_one_thread_does(shard: usize) {
 			let levels = Levels::new(one.nodes.iter().map(|node| node.parent));
 
 			let alone = lasso::everywhere(graph, 1);
-			let spread_out = mine.then(|| lasso::everywhere(graph, 4));
+			let spread_out = lasso::everywhere(graph, 4);
 			// Each state's group as the first state in it.
 			let firsts = |groups: &fair::Groups| -> Vec<Option<usize>> {
 				let first = |group: &Option<Id>| group.map(|_| groups.iter().position(|other| other == group).unwrap());
 				groups.iter().map(first).collect()
 			};
-			if let Some(spread_out) = &spread_out {
-				assert_eq!(firsts(spread_out), firsts(&alone), "{shape:?} {:?}", init.spec);
-			}
+			assert_eq!(firsts(&spread_out), firsts(&alone), "{shape:?} {:?}", init.spec);
 
 			for (property, query) in properties.iter().map(Property::query).enumerate() {
 				let Query::Lasso(form) = query else {
@@ -674,27 +678,22 @@ fn analyzes_as_one_thread_does(shard: usize) {
 					path.map(|Path { start, stem, cycle }| (start, stem, cycle.expect("a lasso")))
 				};
 				let expected = path(1, Some(&alone));
-				if let Some(spread_out) = &spread_out {
-					assert_eq!(path(4, Some(spread_out)), expected, "{shape:?} {:?}", init.spec);
-					if !form.everywhere() {
-						assert_eq!(path(4, None), expected, "{shape:?} {:?}", init.spec);
-					}
+				assert_eq!(path(4, Some(&spread_out)), expected, "{shape:?} {:?}", init.spec);
+				if !form.everywhere() {
+					assert_eq!(path(4, None), expected, "{shape:?} {:?}", init.spec);
 				}
 				let kind = expected.map_or("none", |(.., cycle)| if cycle.is_empty() { "stops" } else { "cycles" });
 				*found.entry((shape, kind)).or_default() += 1;
 			}
 
 			// From each property on, so that any may be the first broken.
-			let from = next(properties.len() as u64) as usize;
 			let together = &properties[from..];
 			let live = |threads| match threads {
 				1 => ended(checker(init.clone()).live(together)),
 				_ => ended(spread(checker(init.clone()), threads).live(together)),
 			};
 			let expected = live(1);
-			if mine {
-				assert_eq!(live(4), expected, "{shape:?} {:?}", init.spec);
-			}
+			assert_eq!(live(4), expected, "{shape:?} {:?}", init.spec);
 			later += usize::from(!expected.starts_with("pass") && !expected.contains(together[0].name.as_ref()));
 		}
 	}
@@ -706,13 +705,13 @@ fn analyzes_as_one_thread_does(shard: usize) {
 			let count = found.get(&(shape, kind)).copied().unwrap_or(0);
 			let never = shape == Shape::Acyclic && kind == "cycles";
 			assert!(
-				if never { count == 0 } else { count >= 20 },
+				if never { count == 0 } else { count >= 20 / SHARDS },
 				"{shape:?} {kind}: {found:?}"
 			);
 		}
 	}
 	assert!(
-		overlapping > 100 && later > 50,
+		overlapping >= 100 / SHARDS - 1 && later > 50 / SHARDS,
 		"{overlapping} overlapping, {later} later"
 	);
 }

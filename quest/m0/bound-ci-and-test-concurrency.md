@@ -24,4 +24,3 @@ Stop a single `just ci` run from saturating every host core, contending 6× on C
 ## Related
 
 - [/quest/m0/consolidate-integration-test-binaries.md](/quest/m0/consolidate-integration-test-binaries.md) - also edits `tests/` and `quest.toml`'s `test` task
-- [/quest/m0/dedup-sharded-tests-and-tail.md](/quest/m0/dedup-sharded-tests-and-tail.md) - cuts the other half of test CPU time by removing 4× duplicate shard baselines

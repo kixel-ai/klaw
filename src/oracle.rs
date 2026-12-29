@@ -458,6 +458,9 @@ fn safety_verdicts(shape: Shape, shard: usize) {
 	// Passes that a key makes shorter, and those that count an idle step.
 	let (mut merged, mut idled) = (0, 0);
 	for (index, graph, turn, limits) in graphs(shape) {
+		if index % SHARDS != shard {
+			continue;
+		}
 		let order = Order::new(&graph);
 		let check = expect_check(&graph, &order, limits);
 		let finds = GOALS.map(|goal| (goal, expect_find(&graph, &order, limits, goal)));
@@ -500,10 +503,6 @@ fn safety_verdicts(shape: Shape, shard: usize) {
 			merged += usize::from(whole.distinct > stats.distinct);
 			let steps = order.nodes.iter().map(|&node| graph.out(node).count()).sum();
 			idled += usize::from(stats.generated > steps);
-		}
-		// Every shard draws and tallies every graph, and compares only its own.
-		if index % SHARDS != shard {
-			continue;
 		}
 		for exact in [false, true] {
 			let one = || {
@@ -573,10 +572,10 @@ fn safety_verdicts(shape: Shape, shard: usize) {
 		"Step States",
 		"Step Depth",
 	] {
-		assert!(seen.get(kind).is_some_and(|&n| n >= 10), "{kind}: {seen:?}");
+		assert!(seen.get(kind).is_some_and(|&n| n >= 10 / SHARDS), "{kind}: {seen:?}");
 	}
-	assert_eq!(merged >= 200, shape != Shape::Plain, "{merged} merged");
-	assert_eq!(idled >= 200, shape == Shape::Idling, "{idled} idled");
+	assert_eq!(merged >= 200 / SHARDS, shape != Shape::Plain, "{merged} merged");
+	assert_eq!(idled >= 200 / SHARDS, shape == Shape::Idling, "{idled} idled");
 }
 
 /// A graph as its edges and rule masks, for a failure message.
