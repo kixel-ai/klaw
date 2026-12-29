@@ -694,6 +694,7 @@ fn ended(result: Result<Report<'_, Noted>, Error<Trace<Noted>>>) -> String {
 			};
 			format!("{:?} {stats:?}", uncovered.missing)
 		}
+		Err(Error::Vacuous(_)) => unreachable!("only unconditional properties"),
 	}
 }
 

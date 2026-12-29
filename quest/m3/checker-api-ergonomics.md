@@ -21,6 +21,5 @@ Remove `NonZeroUsize` ceremony from `.threads()`, make compile-then-panic builde
 
 - [/quest/m3/typed-machine-step.md](/quest/m3/typed-machine-step.md) - owns `Machine::step(&Event, Step) -> Transition` and `Machine: Debug` / `Event: Eq`
 - [/quest/m3/compile-time-reduction-audit-gate.md](/quest/m3/compile-time-reduction-audit-gate.md) - shares `Checker` marker parameter layout for reduction/fingerprint audit gating
-- [/quest/m3/non-vacuous-properties.md](/quest/m3/non-vacuous-properties.md) - companion `0.9.0` property non-vacuity and duplicate-name hardening
 - [/quest/m3/unified-report.md](/quest/m3/unified-report.md) - companion `0.9.0` public API cleanup
 - [/quest/m3/release-0-9-0.md](/quest/m3/release-0-9-0.md) - ships this breaking change in `0.9.0`

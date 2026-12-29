@@ -154,6 +154,7 @@ fn ended(result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> String {
 		}
 		Err(Error::Uncovered(uncovered)) => format!("uncovered {uncovered:?} {:?}", uncovered.reached),
 		Err(Error::Exceeded(exceeded)) => panic!("unbounded, yet {exceeded:?}"),
+		Err(Error::Vacuous(_)) => unreachable!("generated properties allow vacuity"),
 	}
 }
 

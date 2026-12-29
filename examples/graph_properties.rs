@@ -86,7 +86,7 @@ fn breaks(init: Connection, property: Property<'_, Connection, Graph>) -> Vec<Ev
 		.properties(&[property])
 		.expect_err("the property is broken")
 		.into_violation()
-		.expect("the search is unbounded");
+		.expect("a counterexample");
 	// Unlike a liveness property, each is broken by a trace, never a cycle.
 	assert!(!violation.is_lasso());
 	println!("{violation}\n");
@@ -96,6 +96,7 @@ fn breaks(init: Connection, property: Property<'_, Connection, Graph>) -> Vec<Ev
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let ends_within = |steps| Property::eventually_within("Ends", steps, Connection::ended);
 	let drained = || Property::once("Drained", is(Phase::Closed), is(Phase::Draining));
+	let drain_ends = || Property::leads_to_within("DrainEnds", 3, is(Phase::Draining), Connection::ended);
 
 	let stats = klaw::checker(Connection::new())
 		.audit()
@@ -114,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			),
 			// Deadlines: every path ends, using up its retries at worst.
 			ends_within(4),
-			Property::leads_to_within("DrainEnds", 3, is(Phase::Draining), Connection::ended),
+			drain_ends(),
 			// Recovery: some path to a clean close remains until the connection aborts.
 			Property::can_reach("CanStillClose", |c| c.phase != Phase::Aborted, is(Phase::Closed)),
 			Property::recoverable("CanEnd", Connection::ended),
@@ -139,6 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		..Connection::new()
 	};
 	klaw::checker(buggy.clone()).check()?;
+	// Skipping the drain also makes its deadline meaningless. No state starts the timer.
+	let error = klaw::checker(buggy.clone()).properties(&[drain_ends()]).unwrap_err();
+	assert_eq!(error.vacuous().unwrap().properties, ["DrainEnds"]);
+	println!("{error}");
 	assert_eq!(breaks(buggy, drained()), [Event::Shutdown]);
 	Ok(())
 }

@@ -159,7 +159,9 @@
 //!   [in every state so far](Property::historically), or that it held
 //!   [since another did](Property::since).
 //!
-//! `live` checks all of these too, in the same search.
+//! `live` checks all of these too, in the same search. Both methods require unique property names
+//! and report [`Error::Vacuous`] if a conditional property's trigger never holds in a reachable
+//! state, unless that property opts out with [`Property::allow_vacuous`].
 //!
 //! ## Scaling and reduction
 //!
@@ -277,7 +279,7 @@ extern crate self as klaw;
 pub use coverage::{Reached, Report, Uncovered, Witness};
 pub use error::{
 	Bound, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak, LassoFairnessNeverEnabled,
-	LassoFairnessTaken, Violation, ViolationKind,
+	LassoFairnessTaken, Vacuous, Violation, ViolationKind,
 };
 pub use history::{Histories, History, ReplayCx, history};
 pub use liveness::{Fair, Fairness, Graph, Liveness, Property};

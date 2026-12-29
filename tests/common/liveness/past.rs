@@ -18,11 +18,12 @@ pub enum Rule {
 impl Rule {
 	pub fn property<F>(self, name: &'static str) -> Property<'static, Walk, F> {
 		let at = |set| move |w: &Walk| has(set, w.at);
-		match self {
+		let property = match self {
 			Self::Once(when, earlier) => Property::once(name, at(when), at(earlier)),
 			Self::Historically(when, always) => Property::historically(name, at(when), at(always)),
 			Self::Since(when, kept, since) => Property::since(name, at(when), at(kept), at(since)),
-		}
+		};
+		property.allow_vacuous()
 	}
 
 	pub fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {

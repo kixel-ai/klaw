@@ -19,12 +19,13 @@ impl Reach {
 		let every = (1 << nodes) - 1;
 		let from = move |w: &Walk| has(from, w.at);
 		let target = move |w: &Walk| has(target, w.at);
-		match steps {
+		let property = match steps {
 			None if self.from == every => Property::recoverable(name, target),
 			None => Property::can_reach(name, from, target),
 			Some(steps) if self.from == every => Property::recoverable_within(name, steps, target),
 			Some(steps) => Property::can_reach_within(name, steps, from, target),
-		}
+		};
+		property.allow_vacuous()
 	}
 
 	/// The nodes with no short enough way to the target, by the graph's `paths`.

@@ -11,6 +11,9 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- `.live()` and `.properties()` now panic on duplicate property names and return `Error::Vacuous`
+  for unreachable triggers. Inspect `error.vacuous()` or `error.into_vacuous()` for names and counts.
+  Use `Property::allow_vacuous()` when a trigger may legitimately be absent.
 - Large `.fingerprint()` safety searches store full fingerprints in sharded hash tables. This trades
   increased peak memory for faster searches on the SendCreditStreams and alternating-bit benchmarks.
 - Parallel checker runs may choose different shortest traces, witnesses, or rules tied at one

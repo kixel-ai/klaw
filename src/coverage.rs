@@ -337,8 +337,8 @@ impl<P: ?Sized> Goals<P> {
 
 impl<'a, M: Machine + 'a, S, C> Checker<'a, M, S, C> {
 	/// Require a state `pred` holds in, on a [`check`](Checker::check),
-	/// [`live`](Checker::live), or [`properties`](Checker::properties) run. A broken rule or exceeded bound takes precedence over a
-	/// missing goal.
+	/// [`live`](Checker::live), or [`properties`](Checker::properties) run. A broken rule, exceeded
+	/// bound, broken property or [`Error::Vacuous`] takes precedence over a missing goal.
 	///
 	/// Goals must be deterministic and answer alike for states sharing a
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key. They see only states that keep the invariant.

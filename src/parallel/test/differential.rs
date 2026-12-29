@@ -196,6 +196,7 @@ fn checked(result: Result<Report<'_, Maze>, Error<Trace<Maze>>>) -> String {
 		}
 		Err(Error::Exceeded(bound)) => exceeded(&bound),
 		Err(Error::Uncovered(uncovered)) => format!("uncovered {:?} {:?}", uncovered.missing, uncovered.reached),
+		Err(Error::Vacuous(_)) => unreachable!("no properties"),
 	}
 }
 

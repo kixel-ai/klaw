@@ -102,6 +102,12 @@ This repository’s tests run the snippet, so that is its exact output.
 | One schedule, such as a counterexample kept as a regression test | `klaw::walk(init).run(events)` |
 | The model itself, including determinism, `Eq`, `Hash`, and reduction keys | `.audit()` on a finite instance, `.audit_limit(n)` on a concrete prefix, or `.audit_merges()` across a finite reduced graph (checks one step per merge; pair with `.audit()` on a small instance) |
 
+Give each property in a check a unique name. A rule like “every request gets a reply” could pass
+if the model never makes a request. To catch that, `.live()` and `.properties()` return
+`Error::Vacuous` for unreachable triggers in `leads_to`, `leads_to_within`, `can_reach`,
+`can_reach_within`, `once`, `historically`, and `since`. An immediate reply counts. Use
+`.allow_vacuous()` on a property only when its trigger may legitimately be absent.
+
 | To search | Use |
 | :--- | :--- |
 | [Fewer states](examples/parallel_symmetry.rs), by symmetry or dropping what nothing reads | `.canonical(key)`, `.quotient(key)` |

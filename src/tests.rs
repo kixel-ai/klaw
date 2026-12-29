@@ -253,7 +253,7 @@ fn outcome(result: Result<Stats, Error<Trace<Net>>>) -> String {
 			let stats = violation.stats.expect("a search counts");
 			format!("{} {:?} {stats:?}", violation.rule, steps(violation.trace()))
 		}
-		Err(Error::Uncovered(_)) => unreachable!(),
+		Err(Error::Uncovered(_) | Error::Vacuous(_)) => unreachable!(),
 		Err(Error::Exceeded(exceeded)) => {
 			format!(
 				"{:?} {:?} {:?} {:?}",
@@ -372,7 +372,7 @@ fn parity(result: Result<Report<'_, Net>, Error<Trace<Net>>>) -> String {
 			format!("broken {}", broken.trace().events.len())
 		}
 		Err(Error::Exceeded(e)) => bound(&e),
-		Err(Error::Uncovered(_)) => unreachable!(),
+		Err(Error::Uncovered(_) | Error::Vacuous(_)) => unreachable!(),
 	}
 }
 
@@ -624,6 +624,7 @@ fn errors_debug_as_they_display() {
 			Error::Violation(violation) => format!("{violation:?}"),
 			Error::Exceeded(exceeded) => format!("{exceeded:?}"),
 			Error::Uncovered(uncovered) => format!("{uncovered:?}"),
+			Error::Vacuous(vacuous) => format!("{vacuous:?}"),
 		};
 		assert_eq!(payload, text);
 	};

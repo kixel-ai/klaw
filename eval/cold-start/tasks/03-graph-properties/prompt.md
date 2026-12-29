@@ -13,7 +13,8 @@ Define:
   event tighter must fail.
 - `pub fn check() -> Result<klaw::Report<'static, Model>, klaw::Error<klaw::Trace<Model>>>`: an audited check of these
   properties:
-  - `"DrainedFirst"`: a `Closed` connection was `Draining` before.
+  - `"DrainedFirst"`: a `Closed` connection was `Draining` before. Keep the default requirement that
+    the trigger (`Closed`) is reachable. The quiet witness below also checks that it is terminal.
   - `"EndsInTime"`: every connection ends within `WORST` events.
   - `"CanEnd"`: from every state, some path to an ended connection remains.
 

@@ -268,6 +268,40 @@ where
 
 impl<P> std::error::Error for Violation<P> where Self: fmt::Display {}
 
+/// A complete search found no state that triggered one or more conditional [properties](Property).
+#[non_exhaustive]
+#[derive(Clone, PartialEq, Eq)]
+pub struct Vacuous {
+	/// Counts from the complete search.
+	pub stats: Stats,
+	/// Properties with unreachable triggers, in registration order, excluding those that
+	/// [allow vacuity](Property::allow_vacuous).
+	pub properties: Vec<Cow<'static, str>>,
+}
+
+impl fmt::Display for Vacuous {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let Stats {
+			distinct, depth, quiet, ..
+		} = self.stats;
+		write!(
+			f,
+			"vacuous properties {:?} after {distinct} distinct states (depth {depth}, {quiet} quiet). \
+			 Use .allow_vacuous() if unreachable triggers are expected",
+			self.properties
+		)
+	}
+}
+
+/// The same text as `Display`.
+impl fmt::Debug for Vacuous {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		fmt::Display::fmt(self, f)
+	}
+}
+
+impl std::error::Error for Vacuous {}
+
 /// Why a check gave no pass, `P` being what it reports paths as: a [`Trace`] for
 /// [`check`](Checker::check), [`live`](Checker::live) and
 /// [`properties`](Checker::properties), and the events for a
@@ -282,57 +316,72 @@ pub enum Error<P> {
 	Exceeded(Box<Exceeded<P>>),
 	/// A complete pass missed named goals.
 	Uncovered(Box<Uncovered>),
+	/// A complete search found no counterexample but left conditional properties untriggered.
+	Vacuous(Box<Vacuous>),
 }
 
 impl<P> Error<P> {
-	/// The broken rule or property, or `None` if the search exceeded a bound or missed goals.
+	/// The broken rule or property, if any.
 	pub fn violation(&self) -> Option<&Violation<P>> {
 		match self {
 			Self::Violation(violation) => Some(violation),
-			Self::Exceeded(_) | Self::Uncovered(_) => None,
+			_ => None,
 		}
 	}
 
-	/// Consume the error into its broken rule or property, or `None` if it exceeded a bound or
-	/// missed goals.
+	/// Consume the error into its broken rule or property, if any.
 	pub fn into_violation(self) -> Option<Violation<P>> {
 		match self {
 			Self::Violation(violation) => Some(*violation),
-			Self::Exceeded(_) | Self::Uncovered(_) => None,
+			_ => None,
 		}
 	}
 
-	/// The exceeded bound, or `None` if a rule was broken or goals were missed.
+	/// The exceeded bound, if any.
 	pub fn exceeded(&self) -> Option<&Exceeded<P>> {
 		match self {
 			Self::Exceeded(exceeded) => Some(exceeded),
-			Self::Violation(_) | Self::Uncovered(_) => None,
+			_ => None,
 		}
 	}
 
-	/// Consume the error into its exceeded bound, or `None` if a rule was broken or goals were
-	/// missed.
+	/// Consume the error into its exceeded bound, if any.
 	pub fn into_exceeded(self) -> Option<Exceeded<P>> {
 		match self {
 			Self::Exceeded(exceeded) => Some(*exceeded),
-			Self::Violation(_) | Self::Uncovered(_) => None,
+			_ => None,
 		}
 	}
 
-	/// The missed goals, or `None` if a rule was broken or the search exceeded a bound.
+	/// The missed goals reported by [`Error::Uncovered`].
 	pub fn uncovered(&self) -> Option<&Uncovered> {
 		match self {
 			Self::Uncovered(uncovered) => Some(uncovered),
-			Self::Violation(_) | Self::Exceeded(_) => None,
+			_ => None,
 		}
 	}
 
-	/// Consume the error into its missed goals, or `None` if a rule was broken or the search
-	/// exceeded a bound.
+	/// Consume the error into the missed goals reported by [`Error::Uncovered`].
 	pub fn into_uncovered(self) -> Option<Uncovered> {
 		match self {
 			Self::Uncovered(uncovered) => Some(*uncovered),
-			Self::Violation(_) | Self::Exceeded(_) => None,
+			_ => None,
+		}
+	}
+
+	/// The properties reported by [`Error::Vacuous`].
+	pub fn vacuous(&self) -> Option<&Vacuous> {
+		match self {
+			Self::Vacuous(vacuous) => Some(vacuous),
+			_ => None,
+		}
+	}
+
+	/// Consume the error into the properties reported by [`Error::Vacuous`].
+	pub fn into_vacuous(self) -> Option<Vacuous> {
+		match self {
+			Self::Vacuous(vacuous) => Some(*vacuous),
+			_ => None,
 		}
 	}
 
@@ -342,11 +391,11 @@ impl<P> Error<P> {
 			Self::Violation(violation) => violation.stats,
 			Self::Exceeded(exceeded) => Some(exceeded.stats),
 			Self::Uncovered(uncovered) => Some(uncovered.stats),
+			Self::Vacuous(vacuous) => Some(vacuous.stats),
 		}
 	}
 
-	/// The broken rule's or [property's](Property) name, or `None` if the search exceeded a
-	/// bound or missed goals.
+	/// The broken rule's or [property's](Property) name, or `None` without a [`Violation`].
 	pub fn rule(&self) -> Option<&str> {
 		self.violation().map(|violation| violation.rule.as_ref())
 	}
@@ -362,6 +411,7 @@ where
 			Self::Violation(violation) => fmt::Display::fmt(violation, f),
 			Self::Exceeded(exceeded) => fmt::Display::fmt(exceeded, f),
 			Self::Uncovered(uncovered) => fmt::Display::fmt(uncovered, f),
+			Self::Vacuous(vacuous) => fmt::Display::fmt(vacuous, f),
 		}
 	}
 }

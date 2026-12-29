@@ -379,6 +379,7 @@ impl Got {
 				Self::Pass(uncovered.stats)
 			}
 			Err(Error::Exceeded(exceeded)) => Self::Exceeded(exceeded),
+			Err(Error::Vacuous(_)) => unreachable!("no conditional properties"),
 		}
 	}
 

@@ -52,6 +52,7 @@ impl Verdict {
 			},
 			Err(Error::Exceeded(exceeded)) => Self::exceeded(*exceeded),
 			Err(Error::Uncovered(_)) => unreachable!("no goals"),
+			Err(Error::Vacuous(_)) => unreachable!("generated properties allow vacuity"),
 		}
 	}
 
@@ -141,10 +142,10 @@ fn nets(seed: u64, rounds: usize) -> impl Iterator<Item = Net> {
 /// A property of each [`ViolationKind`].
 fn properties() -> [Property<'static, Net>; 5] {
 	[
-		Property::once("Past", |net: &Net| net.at == 7, |net| net.at == 1),
+		Property::once("Past", |net: &Net| net.at == 7, |net| net.at == 1).allow_vacuous(),
 		Property::eventually_within("Deadline", 6, |net: &Net| net.at != 0),
 		Property::recoverable("Recoverability", |net: &Net| net.at < 5),
-		Property::leads_to("Liveness", |net: &Net| net.at == 2, |net| net.at == 3),
+		Property::leads_to("Liveness", |net: &Net| net.at == 2, |net| net.at == 3).allow_vacuous(),
 		Property::eventually("Liveness too", |net: &Net| net.at >= 1),
 	]
 }

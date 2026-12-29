@@ -23,7 +23,6 @@ Cut, verify, and publish `klaw 0.9.0` once all `m3` breaking API and `History`/`
 ## Required
 
 - [/quest/m3/typed-machine-step.md](/quest/m3/typed-machine-step.md) - ships in `0.9.0`
-- [/quest/m3/non-vacuous-properties.md](/quest/m3/non-vacuous-properties.md) - ships in `0.9.0`
 - [/quest/m3/compile-time-reduction-audit-gate.md](/quest/m3/compile-time-reduction-audit-gate.md) - ships in `0.9.0`
 - [/quest/m3/incremental-history.md](/quest/m3/incremental-history.md) - ships in `0.9.0`
 - [/quest/m3/unified-report.md](/quest/m3/unified-report.md) - ships in `0.9.0`

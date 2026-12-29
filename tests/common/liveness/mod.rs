@@ -167,14 +167,15 @@ impl Prop {
 	}
 
 	pub fn named(self, name: &'static str) -> Property<'static, Walk> {
-		match self {
+		let property = match self {
 			Prop::Eventually(p) => Property::eventually(name, move |w: &Walk| has(p, w.at)),
 			Prop::Settles(p) => Property::settles(name, move |w: &Walk| has(p, w.at)),
 			Prop::LeadsTo(p, q) => Property::leads_to(name, move |w: &Walk| has(p, w.at), move |w: &Walk| has(q, w.at)),
 			Prop::StepsSettle(bad) => {
 				Property::steps_settle(name, move |a: &Walk, b: &Walk| !has(bad, a.at * 8 + b.at))
 			}
-		}
+		};
+		property.allow_vacuous()
 	}
 
 	pub fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {

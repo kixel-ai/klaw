@@ -366,7 +366,8 @@ pub fn property<'g>(name: &'static str) -> Property<'static, At<'g>> {
 	match name {
 		"Eventually" => Property::eventually(name, p),
 		"Settles" => Property::settles(name, p),
-		"LeadsTo" => Property::leads_to(name, p, |at: &At<'_>| has(at.graph.q, at.node)),
+		// TLC accepts an implication whose trigger is unreachable.
+		"LeadsTo" => Property::leads_to(name, p, |at: &At<'_>| has(at.graph.q, at.node)).allow_vacuous(),
 		"StepsSettle" => Property::steps_settle(name, |at: &At<'_>, next: &At<'_>| {
 			!at.graph.busy.contains(&(at.node, next.node))
 		}),

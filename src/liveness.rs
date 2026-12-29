@@ -61,8 +61,8 @@ use crate::search::{At, Check, End, Names, Node, Record, Run, What, path, trace}
 use crate::step::Taken;
 use crate::{
 	Bound, Checker, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak,
-	LassoFairnessNeverEnabled, LassoFairnessTaken, Machine, Parallel, Report, SearchPhase, Stats, Trace, Violation,
-	ViolationKind,
+	LassoFairnessNeverEnabled, LassoFairnessTaken, Machine, Parallel, Report, SearchPhase, Stats, Trace, Vacuous,
+	Violation, ViolationKind,
 };
 
 /// A machine whose environment promises some of its events fairness.
@@ -231,6 +231,10 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + Sync + 'a>;
 /// [`Graph`] or `Liveness`, as inferred from its use, for [`Checker::properties`] on any
 /// [`Machine`] or for `live` beside the others.
 ///
+/// Give each property in a check a unique name. A conditional property requires its first state
+/// predicate to hold in at least one reachable state, even if the target already holds there.
+/// See [`allow_vacuous`](Property::allow_vacuous) for the conditional forms and how to opt out.
+///
 /// Its predicates must be `Sync`, so that several threads can share them, and may borrow for `'a`:
 ///
 /// ```
@@ -273,6 +277,7 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + Sync + 'a>;
 pub struct Property<'a, M, F = Liveness> {
 	pub(crate) name: Cow<'static, str>,
 	kind: Kind<'a, M>,
+	allow_vacuous: bool,
 	scope: PhantomData<F>,
 }
 
@@ -283,10 +288,9 @@ enum Kind<'a, M> {
 	/// Bounded as `Eventually` is.
 	LeadsTo(Predicate<'a, M>, Predicate<'a, M>, Option<usize>),
 	StepsSettle(StepPredicate<'a, M>),
-	/// From each state the first holds in, some path of at most `steps`, if bounded, reaches one
-	/// the second holds in.
+	/// From each state matching `from` (all states if absent), some path reaches `target`.
 	Reaches {
-		from: Predicate<'a, M>,
+		from: Option<Predicate<'a, M>>,
 		target: Predicate<'a, M>,
 		steps: Option<usize>,
 	},
@@ -319,7 +323,12 @@ impl Query {
 /// A shared [`Graph`] property, for [`Checker::live`].
 impl<'a, M> From<Property<'a, M, Graph>> for Property<'a, M> {
 	fn from(property: Property<'a, M, Graph>) -> Self {
-		Self::new(property.name, property.kind)
+		Self {
+			name: property.name,
+			kind: property.kind,
+			allow_vacuous: property.allow_vacuous,
+			scope: PhantomData,
+		}
 	}
 }
 
@@ -360,8 +369,23 @@ impl<'a, M, F> Property<'a, M, F> {
 		Self {
 			name: name.into(),
 			kind,
+			allow_vacuous: false,
 			scope: PhantomData,
 		}
+	}
+
+	/// Allow this property to pass when no reachable state triggers it. By default that gives
+	/// [`Error::Vacuous`]. This never suppresses a counterexample.
+	///
+	/// The trigger is `p` for [`leads_to`](Self::leads_to), `from` for [`leads_to_within`](Self::leads_to_within),
+	/// [`can_reach`](Self::can_reach) and [`can_reach_within`](Self::can_reach_within), and `when` for
+	/// [`once`](Self::once), [`historically`](Self::historically) and [`since`](Self::since).
+	///
+	/// This has no effect on unconditional properties. `eventually`, `eventually_within`, `settles`,
+	/// `steps_settle`, `recoverable` and `recoverable_within` are never vacuous.
+	pub fn allow_vacuous(mut self) -> Self {
+		self.allow_vacuous = true;
+		self
 	}
 
 	/// `AG EF P`: from every reachable state, some path reaches a state `target` holds in, so
@@ -371,7 +395,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// [`leads_to`](Property::leads_to) does under fairness. The counterexample is a shortest
 	/// trace to a state with no way to the target.
 	pub fn recoverable(name: impl Into<Cow<'static, str>>, target: impl Fn(&M) -> bool + Sync + 'a) -> Self {
-		Self::can_reach(name, |_| true, target)
+		Self::reaches(name, None, None, target)
 	}
 
 	/// `AG(P => EF Q)`: from every reachable state `from` holds in, some path reaches a state
@@ -381,7 +405,7 @@ impl<'a, M, F> Property<'a, M, F> {
 		from: impl Fn(&M) -> bool + Sync + 'a,
 		target: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
-		Self::reaches(name, None, from, target)
+		Self::reaches(name, None, Some(Box::new(from)), target)
 	}
 
 	/// [`recoverable`](Property::recoverable) in at most `steps` steps from every state. With
@@ -393,7 +417,7 @@ impl<'a, M, F> Property<'a, M, F> {
 		steps: usize,
 		target: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
-		Self::can_reach_within(name, steps, |_| true, target)
+		Self::reaches(name, Some(steps), None, target)
 	}
 
 	/// [`can_reach`](Property::can_reach) in at most `steps` steps from every state `from` holds
@@ -404,7 +428,7 @@ impl<'a, M, F> Property<'a, M, F> {
 		from: impl Fn(&M) -> bool + Sync + 'a,
 		target: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
-		Self::reaches(name, Some(steps), from, target)
+		Self::reaches(name, Some(steps), Some(Box::new(from)), target)
 	}
 
 	/// [`eventually`](Property::eventually) in at most `steps` steps: every path from the initial
@@ -484,13 +508,13 @@ impl<'a, M, F> Property<'a, M, F> {
 	fn reaches(
 		name: impl Into<Cow<'static, str>>,
 		steps: Option<usize>,
-		from: impl Fn(&M) -> bool + Sync + 'a,
+		from: Option<Predicate<'a, M>>,
 		target: impl Fn(&M) -> bool + Sync + 'a,
 	) -> Self {
 		Self::new(
 			name,
 			Kind::Reaches {
-				from: Box::new(from),
+				from,
 				target: Box::new(target),
 				steps,
 			},
@@ -604,15 +628,26 @@ impl<'a, M, F> Property<'a, M, F> {
 		}
 	}
 
+	/// Whether this property has a trigger predicate whose absence can be vacuous.
+	fn is_conditional(&self) -> bool {
+		match &self.kind {
+			Kind::LeadsTo(..) | Kind::Once(..) | Kind::Historically(..) | Kind::Since(..) => true,
+			Kind::Reaches { from, .. } => from.is_some(),
+			Kind::Eventually(..) | Kind::Settles(_) | Kind::StepsSettle(_) => false,
+		}
+	}
+
 	/// What the state predicates say of `state`: bit 0 the first, bit 1 the second,
 	/// bit 2 the third.
 	pub(crate) fn mark(&self, state: &M) -> u32 {
 		match &self.kind {
 			Kind::Eventually(p, _) | Kind::Settles(p) => u32::from(p(state)),
-			Kind::LeadsTo(p, q, _)
-			| Kind::Reaches { from: p, target: q, .. }
-			| Kind::Once(p, q)
-			| Kind::Historically(p, q) => u32::from(p(state)) | u32::from(q(state)) << 1,
+			Kind::LeadsTo(p, q, _) | Kind::Once(p, q) | Kind::Historically(p, q) => {
+				u32::from(p(state)) | u32::from(q(state)) << 1
+			}
+			Kind::Reaches { from, target, .. } => {
+				u32::from(from.as_ref().is_none_or(|p| p(state))) | u32::from(target(state)) << 1
+			}
 			Kind::Since(p, q, r) => u32::from(p(state)) | u32::from(q(state)) << 1 | u32::from(r(state)) << 2,
 			Kind::StepsSettle(_) => 0,
 		}
@@ -647,7 +682,9 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// in, checked over the same graph, and break with a trace, as in
 	/// [`properties`](Checker::properties).
 	///
-	/// A pass also requires every [`cover`](Checker::cover) goal. Its [`Report`] keeps each
+	/// After checking for counterexamples, [`Error::Vacuous`] lists properties whose triggers
+	/// were unreachable unless they [allow vacuity](Property::allow_vacuous). A pass also
+	/// requires every [`cover`](Checker::cover) goal. Its [`Report`] keeps each
 	/// state's way in, so replaying a witness searches nothing.
 	///
 	/// It keeps the state graph, which a safety check does not: a step costs 4 bytes and the
@@ -657,7 +694,7 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>> Checker<'a, M, crate::Full, C> {
 	///
 	/// # Panics
 	///
-	/// If `properties` is empty, as [`check`](Checker::check) checks the rules alone. If
+	/// If `properties` is empty or two properties share a name. If
 	/// [`fairness`](Fair::fairness) promises one class both weak and strong fairness. If
 	/// [`step`](Machine::step) acts on an event it refuses, or leads back to an equal state that
 	/// `Hash` or a key tells apart, or if the second search or the
@@ -795,6 +832,7 @@ where
 		F: Scope<M> + Sync,
 		F::Class: Send,
 	{
+		assert_unique_properties(properties);
 		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
 		let progress = std::mem::take(&mut self.progress);
 		let mut seen = Seen::new(&self.goals);
@@ -828,8 +866,9 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// breaks it.
 	///
 	/// The machine need not be [`Fair`]; one that is checks these in [`live`](Checker::live)
-	/// beside its other properties, in one search. As there, a pass requires every
-	/// [`cover`](Checker::cover) goal, a step costs 4 bytes, and a broken property under
+	/// beside its other properties, in one search. As there, counterexamples take precedence over
+	/// [`Error::Vacuous`], which takes precedence over missing [`cover`](Checker::cover) goals.
+	/// A step costs 4 bytes, and a broken property under
 	/// [`fingerprint`](Checker::fingerprint) takes a second search to replay. Searching backward
 	/// for a target takes 4 bytes a step and about 13 a state more once the search is done, or
 	/// about 20 a state for a deadline, and searching for a broken past at most about 16 a state.
@@ -928,7 +967,7 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>> Checker<'a, M, crate::Full, C> {
 	///
 	/// # Panics
 	///
-	/// If `properties` is empty, and otherwise as [`live`](Checker::live) does, fairness aside.
+	/// If `properties` is empty or names repeat, and otherwise as [`live`](Checker::live) does, fairness aside.
 	pub fn properties(self, properties: &[Property<'_, M, Graph>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
 		assert!(
 			!properties.is_empty(),
@@ -938,6 +977,7 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>> Checker<'a, M, crate::Full, C> {
 	}
 
 	fn temporal<F: Scope<M>>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<'a, M>, Error<Trace<M>>> {
+		assert_unique_properties(properties);
 		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
 		let progress = std::mem::take(&mut self.progress);
 		let goals = &self.goals.0;
@@ -1002,6 +1042,16 @@ fn finish<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 		K::recall(kept, run.init, run.bounds, run.canonical, states.into_iter())
 	})?;
 	Ok((stats, nodes))
+}
+
+fn assert_unique_properties<M, F>(properties: &[Property<'_, M, F>]) {
+	for (i, property) in properties.iter().enumerate() {
+		assert!(
+			!properties[..i].iter().any(|other| other.name == property.name),
+			"duplicate property {:?}",
+			property.name
+		);
+	}
 }
 
 /// Give the caller a chance to stop before analyzing the complete graph.
@@ -1117,6 +1167,16 @@ fn broken<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 		Some(path)
 	});
 	let Some((i, path)) = (0..).zip(paths).find_map(|(i, path)| Some((i, path?))) else {
+		let properties: Vec<_> = properties
+			.iter()
+			.zip(&graph.marks)
+			.filter(|(property, _)| property.is_conditional() && !property.allow_vacuous)
+			.filter(|(_, marks)| !graph.states().any(|s| marks.get(s as usize) & 1 != 0))
+			.map(|(property, _)| property.name.clone())
+			.collect();
+		if !properties.is_empty() {
+			return Err(Error::Vacuous(Box::new(Vacuous { stats, properties })));
+		}
 		return Ok(());
 	};
 	let fairness = path.cycle.as_ref().map(|cycle| {

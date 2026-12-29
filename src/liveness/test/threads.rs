@@ -229,7 +229,7 @@ fn properties(seed: u32) -> Vec<Property<'static, Maze>> {
 	let first = seed as usize % all.len();
 	all.rotate_left(first);
 	(all.into_iter().zip(0..))
-		.filter(|(_, i)| seed == 0 || seed.rotate_right(*i) % 3 == 0)
+		.filter(|(_, i)| seed == 0 || seed & (1 << i) != 0)
 		.map(|(property, _)| property)
 		.collect()
 }
@@ -312,6 +312,7 @@ fn ended(result: Result<Report<'_, Maze>, Error<Trace<Maze>>>) -> String {
 			uncovered.missing,
 			uncovered.reached
 		),
+		Err(Error::Vacuous(vacuous)) => format!("vacuous {:?} {:?}", counts(vacuous.stats), vacuous.properties),
 	}
 }
 
@@ -448,6 +449,7 @@ fn every_end(quotient: bool, shard: usize) {
 	let both = [
 		"pass",
 		"uncovered",
+		"vacuous",
 		"States",
 		"Depth",
 		"safety",
@@ -833,7 +835,11 @@ fn analyzes_as_one_thread_does(shard: usize) {
 			let mut init = maze(&mut next, nodes, 4, classes, overlaps, Vec::new());
 			shape.bend(&mut next, &mut init);
 			let seed = next(1 << 32) as u32;
-			let properties: Vec<_> = (properties(0).into_iter().chain(self::properties(seed))).collect();
+			let mut properties = properties(0);
+			properties.extend(self::properties(seed).into_iter().map(|mut property| {
+				property.name = format!("extra {}", property.name).into();
+				property
+			}));
 			let from = next(properties.len() as u64) as usize;
 			if !mine {
 				continue;
@@ -1175,7 +1181,8 @@ fn asks_nothing_of_a_state_left_out() {
 				Ok(_) => "pass".to_string(),
 				Err(Error::Exceeded(e)) => format!("{:?} {}", e.bound, e.trace.events.len()),
 				Err(Error::Violation(v)) => format!("{} {}", v.rule, v.trace().events.len()),
-				Err(Error::Uncovered(_)) => unreachable!(),
+				Err(Error::Uncovered(_)) => unreachable!("no goals"),
+				Err(Error::Vacuous(_)) => unreachable!("only unconditional properties"),
 			};
 			(end, asked, marked, stepped)
 		};

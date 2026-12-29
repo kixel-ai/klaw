@@ -24,10 +24,11 @@ impl Deadline {
 	pub fn named<F>(self, name: &'static str) -> Property<'static, Walk, F> {
 		let Self { from, target, steps } = self;
 		let target = move |w: &Walk| has(target, w.at);
-		match from {
+		let property = match from {
 			None => Property::eventually_within(name, steps, target),
 			Some(from) => Property::leads_to_within(name, steps, move |w: &Walk| has(from, w.at), target),
-		}
+		};
+		property.allow_vacuous()
 	}
 
 	pub fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {
