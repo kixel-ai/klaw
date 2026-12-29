@@ -105,7 +105,7 @@ This repository’s tests run the snippet, so that is its exact output.
 | To search | Use |
 | :--- | :--- |
 | [Fewer states](examples/parallel_symmetry.rs), by symmetry or dropping what nothing reads | `.canonical(key)`, `.quotient(key)` |
-| On several threads, for the same verdict and trace | `.parallel()` for every core, or `.threads(n)` |
+| On several threads, preserving verdicts and shortest safety traces (ties may differ) | `.parallel()` for every core, or `.threads(n)` |
 | In less memory, matching states by a 128-bit hash | `.fingerprint()` |
 | Within a bound, failing rather than passing if the model outgrows it | `.max_states(n)`, `.max_depth(d)`, `.max_histories(n)` |
 | With live progress or a time deadline | `.on_progress(f)` |

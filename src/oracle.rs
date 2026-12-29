@@ -1,6 +1,6 @@
 //! Safety verdicts checked against every small graph, independently of klaw's search: a plain
 //! breadth-first walk of each graph's edge list orders its nodes, and the verdict, broken rule,
-//! trace, first excluded step, and counts each search mode must report follow from that order alone.
+//! shortest depth, and admitted counts follow from that order. Parallel traces may break ties differently.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -373,7 +373,7 @@ fn walk(graph: &Graph, trace: &Trace<Walk>) -> u8 {
 }
 
 /// Assert a search on several threads (`threaded`) or one reported `expected`.
-fn compare(graph: &Graph, expected: &Expected, got: Got, threaded: bool) {
+fn compare(graph: &Graph, expected: &Expected, got: Got, threaded: bool, goal: Option<Goal>) {
 	match (expected, &got) {
 		(Expected::Pass { stats, widest }, Got::Pass(got)) => {
 			let queue = if threaded { *widest } else { stats.queue };
@@ -388,12 +388,30 @@ fn compare(graph: &Graph, expected: &Expected, got: Got, threaded: bool) {
 			assert_eq!(*got, stats);
 		}
 		(Expected::Broken { rule, events }, Got::Broken(got, trace)) => {
-			assert_eq!((got.as_ref(), &graph.taken(&trace.events)), (*rule, events));
-			walk(graph, trace);
+			let at = walk(graph, trace);
+			let taken = graph.taken(&trace.events);
+			assert_eq!(taken.len(), events.len());
+			match got.as_ref() {
+				"invariant" => assert!(bit(graph.invariant, at)),
+				"quiet" => assert!(bit(graph.quiet, at) && graph.stuck(at)),
+				other => assert_eq!(graph.breaks(*taken.last().unwrap()), Some(other)),
+			}
+			if !threaded {
+				assert_eq!((got.as_ref(), &taken), (*rule, events));
+			}
 		}
 		(Expected::Found(events), Got::Found(trace)) => {
-			assert_eq!(&graph.taken(&trace.events), events, "not the first shortest witness");
-			walk(graph, trace);
+			let at = walk(graph, trace);
+			let taken = graph.taken(&trace.events);
+			assert_eq!(taken.len(), events.len());
+			match goal.unwrap() {
+				Goal::State => assert!(bit(graph.goal, at)),
+				Goal::Quiet => assert!(bit(graph.goal, at) && graph.stuck(at)),
+				Goal::Step => assert!(graph.step_goal(*taken.last().unwrap())),
+			}
+			if !threaded {
+				assert_eq!(&taken, events, "not the first shortest witness");
+			}
 		}
 		(Expected::Unreachable, Got::Unreachable) => {}
 		(
@@ -405,11 +423,23 @@ fn compare(graph: &Graph, expected: &Expected, got: Got, threaded: bool) {
 			},
 			Got::Exceeded(got),
 		) => {
+			let at = walk(graph, &got.trace);
 			assert_eq!(
-				(got.bound, got.stats, &got.levels, &graph.taken(&got.trace.events)),
-				(*bound, *stats, levels, events)
+				(got.bound, &got.levels, got.trace.events.len()),
+				(*bound, levels, events.len())
 			);
-			walk(graph, &got.trace);
+			if threaded {
+				assert_eq!(got.stats.distinct, stats.distinct);
+				assert_eq!(got.stats.depth, stats.depth);
+				assert_eq!(got.stats.quiet, stats.quiet);
+				assert_eq!(got.stats.generated + got.stats.refused, stats.generated + stats.refused);
+				if !graph.idle {
+					assert_eq!(got.stats.generated, stats.generated);
+				}
+				assert!(Order::new(graph).position(at) >= stats.distinct);
+			} else {
+				assert_eq!((got.stats, &graph.taken(&got.trace.events)), (*stats, events));
+			}
 		}
 		_ => panic!("got {got:?}"),
 	}
@@ -479,21 +509,21 @@ fn safety_verdicts(shape: Shape, shard: usize) {
 		macro_rules! compare_all {
 			($checker:expr, $threaded:expr, $finds:expr) => {{
 				let checker = || $checker;
-				compare(&graph, &check, Got::check(checker().check()), $threaded);
+				compare(&graph, &check, Got::check(checker().check()), $threaded, None);
 				let covered = checker()
 					.cover(NEVER[0], |_| false)
 					.cover_quiet(NEVER[1], |_| false)
 					.cover_step(NEVER[2], |_, _, _| false)
 					.check();
 				assert!(covered.is_err());
-				compare(&graph, &check, Got::check(covered), $threaded);
+				compare(&graph, &check, Got::check(covered), $threaded, None);
 				for (goal, find) in $finds {
 					let got = match goal {
 						Goal::State => checker().find(at),
 						Goal::Quiet => checker().find_quiet(at),
 						Goal::Step => checker().find_step(into),
 					};
-					compare(&graph, find, Got::find(got), $threaded);
+					compare(&graph, find, Got::find(got), $threaded, Some(*goal));
 				}
 			}};
 		}
@@ -587,8 +617,8 @@ fn graph_context(graph: &Graph) -> String {
 }
 
 /// Every small graph: a passing check or liveness run with goals of every kind, on one thread
-/// and several, by fingerprint, exactly, and by a key, replays each goal's first shortest
-/// witness in offer order, or names every goal missed and how far the rest are.
+/// and several, by fingerprint, exactly, and by a key, replays each goal's shortest
+/// witness (in offer order on a serial search), or names every goal missed and how far the rest are.
 fn coverage_matches_offer_order(shard: usize) {
 	let (mut covered, mut uncovered, mut revisits) = (0, 0, 0);
 	let mut threaded = [0; 4];
@@ -625,7 +655,7 @@ fn coverage_matches_offer_order(shard: usize) {
 			};
 			let (one, copies) = (|| of(&graph), || of(&mirrored));
 			let passes = || [Property::eventually("root", |s: &Walk| s.at == 0)];
-			let mut results = vec![
+			let serial = [
 				(&graph, cover!(one(), names).max_depth(2).max_states(3).check()),
 				(&mirrored, cover!(copies(), names).canonical(|s: &Walk| s.at).check()),
 				(&graph, cover!(one(), names).live(&passes())),
@@ -633,6 +663,8 @@ fn coverage_matches_offer_order(shard: usize) {
 					&mirrored,
 					cover!(copies(), names).quotient(|s: &Walk| s.at).live(&passes()),
 				),
+			];
+			let mut results = vec![
 				(&graph, cover!(spread(one(), 1), names).check()),
 				(&graph, cover!(spread(one(), 1), names).live(&passes())),
 			];
@@ -646,21 +678,35 @@ fn coverage_matches_offer_order(shard: usize) {
 				});
 				results.push((&graph, cover!(spread(one(), 3), names).live(&passes())));
 			}
-			for (graph, result) in results {
+			for (ordered, (graph, result)) in serial
+				.into_iter()
+				.map(|r| (true, r))
+				.chain(results.into_iter().map(|r| (false, r)))
+			{
 				let stats = match result {
 					Ok(report) => {
 						assert!(missing.is_empty(), "{missing:?} {:?}", graph.edges);
 						assert!(report.witness("absent").is_none());
 						assert_eq!(report.witnesses().len(), expected.len());
 						for (got, (name, path)) in report.witnesses().iter().zip(&expected) {
-							assert_eq!(
-								(got.name.as_ref(), Some(&graph.taken(&got.path.events))),
-								(*name, path.as_ref()),
-								"{:?}",
-								graph.edges
-							);
+							let taken = graph.taken(&got.path.events);
+							assert_eq!(got.name, *name);
+							assert_eq!(taken.len(), path.as_ref().unwrap().len());
+							if ordered {
+								assert_eq!(&taken, path.as_ref().unwrap());
+							}
 							assert_eq!(report.witness(name).unwrap().events, got.path.events);
-							walk(graph, &got.path);
+							let at = walk(graph, &got.path);
+							match *name {
+								"root" => assert_eq!(at, 0),
+								"away" => assert_ne!(at, 0),
+								"quiet" => assert!(graph.stuck(at)),
+								"quiet two" => assert!(at == 2 && graph.stuck(at)),
+								"step" => assert!(!taken.is_empty()),
+								"back" => assert!(at == 0 && !taken.is_empty()),
+								"bad" => assert_eq!(graph.edges[*taken.last().unwrap()].2, BAD),
+								_ => unreachable!(),
+							}
 						}
 						covered += 1;
 						report.stats

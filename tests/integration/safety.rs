@@ -437,7 +437,7 @@ impl Machine for Counters {
 }
 
 /// Tens of thousands of states, in levels wide enough for every thread, through the public
-/// builder: each thread count visits the same states and reports the same trace as one.
+/// builder: each thread count visits the same states and reports a shortest trace.
 #[test]
 fn threads_agree_on_a_larger_machine() {
 	let counters = |broken| Counters {
@@ -464,9 +464,12 @@ fn threads_agree_on_a_larger_machine() {
 				(stats.distinct, stats.generated, stats.depth, stats.refused, stats.quiet),
 				(one.distinct, one.generated, one.depth, one.refused, one.quiet)
 			);
-			assert_eq!(trace(many(40).check()), expected);
+			let broken = violation(many(40).check());
+			assert_eq!(broken.trace().events.len(), expected.len());
+			assert_eq!(broken.trace().replay().finish().invariant(), Err("Sum"));
 			let found = many(u16::MAX).find(|c| c.n == [11, 10, 9, 8]).unwrap().unwrap();
 			assert_eq!(found.events.len(), 38);
+			assert_eq!(found.replay().finish().n, [11, 10, 9, 8]);
 		}
 	}
 	// The bound falls inside a level, whose states the threads reach in any order, yet they
@@ -484,7 +487,87 @@ fn threads_agree_on_a_larger_machine() {
 	};
 	assert_eq!(many.stats, expected.stats);
 	assert_eq!(many.levels, expected.levels);
-	assert_eq!(many.trace.events, expected.trace.events);
+	assert_eq!(many.trace.events.len(), expected.trace.events.len());
+	assert_eq!(many.trace.replay().finish(), expected.trace.replay().finish());
+}
+
+/// The second wide level has already scrambled parent order when the third crosses
+/// the state bound. Only the first successor fits. Its sibling must not affect the verdict.
+#[test]
+fn a_state_bound_selects_the_serial_prefix_after_parallel_levels() {
+	#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+	struct Fan {
+		depth: u8,
+		lane: u16,
+		broken: u16,
+	}
+	const WIDTH: u16 = 1024;
+	impl Machine for Fan {
+		type Event = u16;
+		fn events(&self, out: &mut Vec<u16>) {
+			match self.depth {
+				0 => out.extend(0..WIDTH),
+				1 | 2 => out.push(self.lane),
+				_ => {}
+			}
+		}
+		fn step(&self, lane: u16, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().lane = lane;
+			cx.mutate().depth += 1;
+			Ok(())
+		}
+		fn invariant(&self) -> Result<(), &'static str> {
+			if self.depth == 3 && self.lane == self.broken {
+				Err("bad lane")
+			} else {
+				Ok(())
+			}
+		}
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let limit = 2 * usize::from(WIDTH) + 2;
+	for broken in [0, 1, WIDTH - 1] {
+		let one = || {
+			checker(Fan {
+				depth: 0,
+				lane: 0,
+				broken,
+			})
+			.max_states(limit)
+		};
+		let expected = one().check().unwrap_err();
+		for n in [1, 2, 8] {
+			for fingerprint in [false, true] {
+				let many = || {
+					let search = one().threads(NonZeroUsize::new(n).unwrap());
+					if fingerprint { search.fingerprint() } else { search }
+				};
+				let got = many().check().unwrap_err();
+				assert_eq!(got.rule(), expected.rule());
+				if broken == 0 {
+					let trace = got.violation().unwrap().trace();
+					assert_eq!(trace.events.len(), 3);
+					assert_eq!(trace.replay().finish().invariant(), Err("bad lane"));
+				} else {
+					let exceeded = got.exceeded().unwrap();
+					assert_eq!(exceeded.bound, Bound::States(limit));
+					assert_eq!(exceeded.stats.distinct, limit);
+					assert_eq!(exceeded.levels, [1, WIDTH as usize, WIDTH as usize, 1]);
+				}
+				let found = many().find(|s| s.depth == 3 && s.lane == broken);
+				if broken == 0 {
+					let trace = found.unwrap().unwrap();
+					assert_eq!(trace.events.len(), 3);
+					assert_eq!(trace.replay().finish().lane, 0);
+				} else {
+					assert_eq!(found.unwrap_err().bound, Bound::States(limit));
+				}
+			}
+		}
+	}
 }
 
 /// A choice between 1 and 2, listed in the opposite order on each call, so a second

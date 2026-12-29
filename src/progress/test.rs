@@ -282,7 +282,17 @@ fn stops_exactly_where_told(shard: usize) {
 				};
 				let checked = Verdict::check(many().check().map(|report| report.stats));
 				let expected = searches[0].1(one());
-				assert_eq!(unqueued(checked), unqueued(expected), "{threads} {}", context());
+				match (checked, expected) {
+					(Verdict::Violation { stem, stats, .. }, Verdict::Violation { stem: expected, .. }) => {
+						assert_eq!(stem.len(), expected.len(), "{threads} {}", context());
+						if initial {
+							assert_eq!(stats, Some(Stats::START));
+						} else {
+							assert!(stats.unwrap().distinct >= order.len(), "{threads} {}", context());
+						}
+					}
+					(checked, expected) => assert_eq!(unqueued(checked), unqueued(expected), "{threads} {}", context()),
+				}
 				let live = Verdict::check(many().live(&properties).map(|report| report.stats));
 				let expected = searches[2].1(one());
 				if let Verdict::Violation { kind, .. } = expected {

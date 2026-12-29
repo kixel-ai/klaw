@@ -212,7 +212,20 @@ fn rules_name_their_kind_and_counts() {
 		for n in [1, 4] {
 			let many = checker(init.clone()).threads(threads(n)).check();
 			let many = many.unwrap_err().into_violation().unwrap();
-			assert_eq!((many.kind, many.stats), (kind, one.stats), "{n} threads");
+			assert_eq!(many.kind, kind, "{n} threads");
+			assert_eq!(many.trace().events.len(), one.trace().events.len());
+			assert_eq!(many.trace().replay().finish().at, at);
+			let counts = many.stats.unwrap();
+			assert_eq!(counts.depth, stats.depth);
+			// The parallel search finishes the whole level, including all quiet checks.
+			assert_eq!(
+				counts.distinct,
+				match at {
+					(0, 0) => 1,
+					(2, 1) => 10 - usize::from(matches!(rule, Rule::Step | Rule::Transition)),
+					_ => 16,
+				}
+			);
 		}
 
 		let mut walk = walk(init);
@@ -527,6 +540,42 @@ fn parallel_progress_replays_a_violation_with_a_fresh_hook() {
 		.unwrap_err();
 	assert_eq!(error.rule(), Some("Invariant"));
 	assert!(phases.contains(&SearchPhase::Replay));
+}
+
+#[test]
+fn a_state_limit_restart_can_be_cancelled_while_rebuilding_the_prefix() {
+	for find in [false, true] {
+		let mut started = false;
+		let mut past_root = false;
+		// The initial two levels fit. Only one of three states at depth two fits.
+		let search = checker(grid(3, None))
+			.threads(threads(4))
+			.max_states(4)
+			.on_progress(|p| {
+				assert_eq!(p.phase, SearchPhase::Explore);
+				if p.stats.depth > 0 {
+					past_root = true;
+				} else if started {
+					assert!(past_root);
+					assert_eq!(p.levels, [1]);
+					return ControlFlow::Break(());
+				}
+				started = true;
+				ControlFlow::Continue(())
+			});
+		let stop = if find {
+			search.find(|_| false).unwrap_err()
+		} else {
+			let Err(Error::Exceeded(stop)) = search.check() else {
+				panic!("expected a stop")
+			};
+			stop
+		};
+		assert_eq!(stop.bound, Bound::Stopped);
+		assert_eq!((stop.stats.depth, stop.stats.distinct), (0, 1));
+		assert_eq!(stop.levels, [1]);
+		assert!(stop.trace.events.is_empty());
+	}
 }
 
 #[test]

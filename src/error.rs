@@ -431,8 +431,9 @@ pub struct Exceeded<P> {
 	/// wider than it shows, and under [`Stopped`](Bound::Stopped) the states already found a level
 	/// deeper are only in [`stats.distinct`](Stats::distinct).
 	pub levels: Vec<usize>,
-	/// A shortest path to the first state past the bound, which shows what keeps the search
-	/// growing. Under [`Stopped`](Bound::Stopped), to the state it would have expanded next,
+	/// A shortest path to a state past the bound, which shows what keeps the search
+	/// growing. Serial searches choose the first in offer order.
+	/// Under [`Stopped`](Bound::Stopped), to the state it would have expanded next,
 	/// or for a parallel check to a state in the interrupted level. Once every state was visited,
 	/// the path leads to the last of them.
 	pub trace: P,

@@ -6,10 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
+mod differential;
+
 use super::crew::Bell;
-use super::{Pass, Spread, active};
+use super::{Spread, active};
 use crate::coverage::Offer;
 use crate::matching::{Canonical, Exact, Matching, Wide};
+use crate::search::{Names, Search};
 use crate::{
 	Bounds, Check, Checker, Disabled, Fair, Fairness, Identity, Machine, Parallel, Property, Run, Stats, Step,
 	Symmetry, checker,
@@ -87,12 +90,17 @@ where
 		canonical,
 		mode: Check,
 	};
-	match run.pass::<K>(workers(threads), &|_, _| {}, || true, &mut crate::Hook::default()) {
-		Pass::Done(stats) => Ok(stats),
-		Pass::Stopped(stop) => {
-			assert!(stop.panic.is_none(), "a thread panicked");
-			Err(stop.stats.depth)
-		}
+	let mut nodes = Vec::new();
+	match run.parallel::<K>(
+		workers(threads),
+		&mut |_: &Offer<'_, Web>| false,
+		Names::NONE,
+		&mut nodes,
+		&mut crate::Hook::default(),
+	) {
+		Search::Done(stats) => Ok(stats),
+		Search::Hit(_, stats, _) => Err(stats.depth),
+		Search::Exceeded(_, _, _, end) => Err(crate::search::trace(init, &nodes, end).events.len() - 1),
 	}
 }
 
@@ -143,26 +151,93 @@ fn counts_match_one_thread_with_full_bins() {
 	}
 }
 
-/// The threads that expand the first wide level expand the rest.
+/// Record each source and enabled edge, including those into an already visited key.
+/// Even after stealing or delaying a bin, each step belongs to its original parent.
 #[test]
 fn threads_stay_for_the_whole_pass() {
+	#[derive(Default)]
+	struct Record {
+		workers: Mutex<HashSet<ThreadId>>,
+		states: Mutex<HashMap<u32, (usize, u32)>>,
+		edges: Mutex<Vec<(u32, usize, u32, u32)>>,
+	}
+	impl super::Observe<Web> for Record {
+		type Local = Option<ThreadId>;
+
+		fn steps(&self) -> bool {
+			true
+		}
+
+		fn offer(
+			&self,
+			local: &mut Self::Local,
+			offer: &Offer<'_, Web>,
+			depth: usize,
+			index: u32,
+			_: Option<&crate::search::At>,
+		) -> bool {
+			let id = thread::current().id();
+			assert_eq!(
+				*local.get_or_insert_with(|| {
+					assert!(self.workers.lock().unwrap().insert(id));
+					id
+				}),
+				id
+			);
+			match offer {
+				Offer::State { state, .. } => {
+					assert!(
+						self.states
+							.lock()
+							.unwrap()
+							.insert(index, (depth, state.at[0]))
+							.is_none()
+					);
+				}
+				Offer::Step { before, event, .. } => {
+					self.edges
+						.lock()
+						.unwrap()
+						.push((index, depth - 1, before.at[0], **event));
+				}
+			}
+			false
+		}
+	}
 	let web = Web::new(3_000, 3);
-	let seen = Mutex::new(HashSet::new());
-	let levels = AtomicUsize::new(0);
-	let goal = |_: &Offer<'_, Web>, depth| {
-		seen.lock().unwrap().insert(thread::current().id());
-		levels.fetch_max(depth, Ordering::Relaxed);
-	};
+	let mut record = Record::default();
+	let mut nodes = Vec::new();
 	let run = Run {
 		init: &web,
 		bounds: Bounds::default(),
 		canonical: &Identity,
 		mode: Check,
 	};
-	let pass = run.pass::<Wide>(workers(4), &goal, || false, &mut crate::Hook::default());
-	assert!(matches!(pass, Pass::Done(_)));
-	assert!(levels.into_inner() > 4);
-	assert!(seen.into_inner().unwrap().len() <= 4);
+	let pass = run.parallel::<Wide>(
+		workers(4),
+		&mut record,
+		Names::NONE,
+		&mut nodes,
+		&mut crate::Hook::default(),
+	);
+	let Search::Done(stats) = pass else {
+		panic!("incomplete search")
+	};
+	assert!(stats.depth > 4);
+	assert!(record.workers.into_inner().unwrap().len() <= 4);
+	let states = record.states.into_inner().unwrap();
+	assert_eq!(states.len(), stats.distinct);
+	for (&index, &(depth, at)) in &states {
+		let (events, state) = crate::search::path(&web, &nodes, index);
+		assert_eq!((events.len(), state.at[0]), (depth, at));
+	}
+	let edges = record.edges.into_inner().unwrap();
+	assert_eq!(edges.len(), stats.generated);
+	let mut seen = HashSet::new();
+	for (index, depth, at, event) in edges {
+		assert_eq!(states[&index], (depth, at));
+		assert!(seen.insert((index, event)));
+	}
 }
 
 #[test]

@@ -751,8 +751,7 @@ where
 	C::Key: Send,
 {
 	/// As [`live`](Checker::live) on one thread, on the [threads](Checker::threads) set, with the
-	/// same verdict, lasso, witnesses, and [`Stats`], but for the counts that a
-	/// [`quotient`](Checker::quotient) lets vary.
+	/// same verdict, shortest-stem lassos, and shortest witnesses. Ties may differ.
 	///
 	/// The threads visit the states, record the graph, and analyze it, several properties at once,
 	/// though one thread alone splits what lies on cycles. Holding a level's new states and each
@@ -800,7 +799,7 @@ where
 		let progress = std::mem::take(&mut self.progress);
 		let seen = Seen::new(&self.goals);
 		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| {
-			seen.observe(offer, depth, Some(index), at);
+			seen.observe(offer, depth, index, at);
 			false
 		};
 		let run = self.run(Check);
@@ -814,7 +813,7 @@ where
 			properties,
 			names,
 			&goal,
-			|| seen.steps(true),
+			|| seen.steps(),
 			progress
 		))?;
 		let Reaches { depths, indices } = seen.finish(stats)?;

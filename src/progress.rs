@@ -23,10 +23,11 @@ pub struct Progress<'a> {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchPhase {
-	/// Visiting new states or histories.
+	/// Exploring states or histories. Parallel exploration can restart from the
+	/// initial state when a state bound cuts a level or a speculative goal panics.
 	Explore,
-	/// Searching again, to rebuild the trace of a verdict already reached. The callback's answer
-	/// changes nothing here.
+	/// Rebuilding a trace for a verdict already reached, from recorded links or by a
+	/// second search. The callback's answer changes nothing here.
 	Replay,
 	/// Checking the properties of the state graph, now complete.
 	Analyze,

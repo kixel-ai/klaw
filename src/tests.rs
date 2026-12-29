@@ -359,7 +359,20 @@ fn parity(result: Result<Report<'_, Net>, Error<Trace<Net>>>) -> String {
 			"pass {} {} {} {} {}",
 			stats.distinct, stats.generated, stats.depth, stats.refused, stats.quiet
 		),
-		result => outcome(result),
+		Err(Error::Violation(broken)) => {
+			let at = broken.trace().replay().finish();
+			let rule = match broken.rule.as_ref() {
+				"invariant" => Rule::Invariant,
+				"transition" => Rule::Transition,
+				"step" => Rule::Step,
+				"Deadlock" => Rule::Quiet,
+				_ => unreachable!(),
+			};
+			assert!(at.breaks(rule));
+			format!("broken {}", broken.trace().events.len())
+		}
+		Err(Error::Exceeded(e)) => bound(&e),
+		Err(Error::Uncovered(_)) => unreachable!(),
 	}
 }
 
@@ -373,20 +386,25 @@ pub(crate) fn spread<M: Machine + Send + Sync, C>(
 	many
 }
 
-/// A witness, or the bound passed, with every trace step's event and state.
+fn bound(e: &Exceeded<Trace<Net>>) -> String {
+	e.trace.replay().finish();
+	format!(
+		"{:?} {:?} {:?} {}",
+		e.bound,
+		Stats { queue: 0, ..e.stats },
+		e.levels,
+		e.trace.events.len()
+	)
+}
+
 fn witness(result: Result<Option<Trace<Net>>, Box<Exceeded<Trace<Net>>>>) -> String {
-	let steps = |trace: &Trace<Net>| -> Vec<(usize, u8)> {
-		trace
-			.replay()
-			.steps()
-			.iter()
-			.map(|step| (step.event, step.state.at))
-			.collect()
-	};
 	match result {
-		Ok(Some(trace)) => format!("found {:?}", steps(&trace)),
+		Ok(Some(trace)) => {
+			trace.replay().finish();
+			format!("found {}", trace.events.len())
+		}
 		Ok(None) => "none".to_string(),
-		Err(exceeded) => format!("{:?} {:?} {:?}", exceeded.bound, exceeded.stats, steps(&exceeded.trace)),
+		Err(exceeded) => bound(&exceeded),
 	}
 }
 
@@ -442,7 +460,9 @@ fn threads_report_what_one_thread_does(shard: usize) {
 				one.bounds = bounds;
 				one
 			};
-			let expected = parity(one().check());
+			let checked = one().check();
+			let rule = checked.as_ref().err().and_then(Error::rule).map(str::to_owned);
+			let expected = parity(checked);
 			let expected_find = [
 				witness(one().find(at)),
 				witness(one().find_quiet(at)),
@@ -461,6 +481,11 @@ fn threads_report_what_one_thread_does(shard: usize) {
 			}
 			for kind in [&expected].into_iter().chain(&expected_find) {
 				let kind = kind.split([' ', '(']).next().unwrap();
+				let kind = if kind == "broken" {
+					rule.as_deref().unwrap()
+				} else {
+					kind
+				};
 				*seen.entry(kind.to_string()).or_default() += 1;
 			}
 		}
@@ -536,10 +561,13 @@ fn threads_report_a_verdict_one_thread_reaches_before_a_panic() {
 }
 
 /// On several threads, which state of a key a level keeps depends on which thread reaches
-/// it first, yet the counts are one thread's, and the trace is one thread's own.
+/// it first, yet the counts are one thread's, and each shortest trace replays.
 #[test]
 fn canonical_threads_report_what_one_thread_does() {
-	let events = |trace: &Trace<Relay>| trace.events.clone();
+	let events = |trace: &Trace<Relay>| {
+		trace.replay().finish();
+		trace.events.len()
+	};
 	let all_live = |relay: &Relay| relay.subs.iter().all(|sub| sub.live);
 	for exact in [false, true] {
 		let one = |bug| {

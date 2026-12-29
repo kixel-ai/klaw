@@ -114,9 +114,9 @@ fn searches_once_until_a_witness_is_read() {
 			.cover("ten", |r| r.at == 10)
 			.cover_step("reset", |before, event, _| before.at == 20 && *event == Move::Reset)
 	};
-	// Threads offer the events of the state they stop at once more, to name the last.
-	let runs: [(&dyn Fn() -> _, _); 2] = [(&|| one().check().unwrap(), 0), (&|| many().check().unwrap(), 1)];
-	for (run, again) in runs {
+	// Serial check searches again to the deepest witness. Workers already kept its path.
+	let runs: [(&dyn Fn() -> _, _); 2] = [(&|| one().check().unwrap(), 21), (&|| many().check().unwrap(), 0)];
+	for (run, searched) in runs {
 		let report = run();
 		assert_eq!(calls.take(), once);
 		assert_eq!(
@@ -139,7 +139,7 @@ fn searches_once_until_a_witness_is_read() {
 		assert_eq!(report.witness("ten").unwrap().events, [Move::Next; 10]);
 		// Through both steps out of the 21st state, then along each witness, one more to ask the
 		// first's goal where it ends, and through the 21st's again to find the second's last.
-		assert_eq!(calls.take(), (21 + 10 + 1 + 21 + again, 42 + 10 + 1 + 22));
+		assert_eq!(calls.take(), (searched + 10 + 1 + 21, searched * 2 + 10 + 1 + 22));
 		let reset = report.witness("reset").unwrap();
 		assert_eq!((reset.events.len(), reset.events[20]), (21, Move::Reset));
 		assert_eq!(report.witnesses().len(), 2);
@@ -370,7 +370,12 @@ fn outcome<P: Clone + Debug + Eq + Hash>(
 				queue: 0,
 				..report.stats
 			};
-			format!("{stats:?} {:?}", report.witnesses())
+			let paths: Vec<_> = report
+				.witnesses()
+				.iter()
+				.map(|w| (&w.name, w.path.events.len(), w.path.replay().finish().0))
+				.collect();
+			format!("{stats:?} {paths:?}")
 		}
 		Err(Error::Uncovered(mut uncovered)) => {
 			uncovered.stats.queue = 0;
@@ -397,7 +402,7 @@ fn goals_and_threads_come_in_any_order() {
 	for ends in [Ends::Reached, Ends::Missed, Ends::State, Ends::Step] {
 		let one = outcome(|| second(first(start(), ends)).check());
 		let expected = match ends {
-			Ends::Reached => "name: \"step 2\", path: ",
+			Ends::Reached => "(\"step 2\", 2, [1, 1])",
 			Ends::Missed => "[\"quiet\", \"step\"] [Reached { name: \"state\", depth: 4 }",
 			Ends::State => "a state",
 			Ends::Step => "a step",
@@ -667,10 +672,20 @@ macro_rules! run {
 fn ended(result: Result<Report<'_, Noted>, Error<Trace<Noted>>>) -> String {
 	match result {
 		Ok(_) => "pass".to_string(),
-		Err(Error::Violation(violation)) => format!("{} {:?}", violation.rule, violation.trace().events),
+		Err(Error::Violation(violation)) => {
+			let at = violation.trace().replay().finish();
+			assert!(at.spec.broken[at.at]);
+			format!("{} {}", violation.rule, violation.trace().events.len())
+		}
 		Err(Error::Exceeded(exceeded)) => format!(
 			"{:?} {:?} {:?} {:?}",
-			exceeded.bound, exceeded.stats, exceeded.levels, exceeded.trace.events
+			exceeded.bound,
+			Stats {
+				queue: 0,
+				..exceeded.stats
+			},
+			exceeded.levels,
+			exceeded.trace.events.len()
 		),
 		Err(Error::Uncovered(uncovered)) => {
 			let stats = Stats {

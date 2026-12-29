@@ -116,7 +116,11 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 		]
 	};
 	assert!(
-		verdicts.iter().all(|verdict| *verdict == verdicts[0]),
+		verdicts.iter().all(|verdict| match (&verdicts[0], verdict) {
+			// validate() checked the actual rule. Equal-depth failures may tie.
+			(Verdict::Broken { steps: Some(a), .. }, Verdict::Broken { steps: Some(b), .. }) => a == b,
+			_ => *verdict == verdicts[0],
+		}),
 		"modes disagree: {verdicts:?}"
 	);
 	verdicts.into_iter().next().unwrap()

@@ -11,10 +11,9 @@ use crate::coverage::Offer;
 use crate::error::Breach;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Visited};
-use crate::parallel::Pass;
 use crate::progress::Hook;
 use crate::step::Taken;
-use crate::{Bound, Error, Exceeded, Machine, Parallel, SearchPhase, Stats, Trace, ViolationKind, panic, step};
+use crate::{Bound, Error, Exceeded, Machine, SearchPhase, Stats, Trace, ViolationKind, panic, step};
 
 /// The states in a level worth another thread: with fewer, handing states over costs more than
 /// the thread saves, unless steps prove expensive.
@@ -246,91 +245,6 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Find> {
 				trace: trace(self.init, nodes, end),
 			})),
 		}
-	}
-}
-
-impl<M, C> Run<'_, M, C, Check>
-where
-	M: Machine + Send + Sync,
-	C: Canonical<M> + Sync,
-	C::Key: Send,
-{
-	/// Search keeping no way into any state, then, if that stops, again keeping them, to where
-	/// one thread reaches the verdict. `observe` is given each state or step offered, the events
-	/// to there, in the second the index of the state it is in or leaves, and, once on one thread,
-	/// where to note the goal it asks. `steps` says, before each level, whether it must be given that level's steps, in the second search if `true`.
-	pub(crate) fn check_parallel<K>(
-		self,
-		workers: Parallel,
-		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>, Option<&At>) + Sync,
-		names: Names<'_>,
-		steps: impl Fn(bool) -> bool,
-		progress: &mut Hook<'_>,
-	) -> Result<Stats, Error<Trace<M>>>
-	where
-		K: Matching<C::Key>,
-		K::Small: Send,
-		K::Shard: Send,
-	{
-		let stop = match self.pass::<K>(
-			workers,
-			&|offer, depth| observe(offer, depth, None, None),
-			|| steps(false),
-			progress,
-		) {
-			Pass::Done(stats) => return Ok(stats),
-			Pass::Stopped(stop) => stop,
-		};
-		// A speculative goal panic may still lead to fresh exploration. Only replay of
-		// a settled verdict is immune to cancellation.
-		let mut silent = Hook::default();
-		let progress = if stop.observing {
-			progress.restart();
-			progress
-		} else {
-			progress.tell(stop.stats, SearchPhase::Replay);
-			&mut silent
-		};
-		// Observe again, as one thread may reach an observer's panic before the verdict.
-		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| {
-			observe(offer, depth, Some(index), at);
-			false
-		};
-		let mut nodes = Vec::new();
-		// One thread reaches it by the level after the one that stopped: past the state bound, it
-		// still expands the states it admitted, a level deeper, for their quiet rule.
-		let run = match stop.observing {
-			// One thread may not have observed there, and so go on.
-			true => self,
-			false => self.until(
-				stop.interrupted
-					.map_or(ReplayLimit::Verdict(stop.stats.depth + 1), ReplayLimit::Stopped),
-			),
-		};
-		// The first search finished every level before the one it stopped in, so each state a step
-		// out of them reaches is within the bounds and keeps the invariant.
-		let unchecked = |depth| depth >= stop.stats.depth && steps(true);
-		let mut replay = run.record::<K>(workers, &goal, names, unchecked, &mut nodes, progress);
-		if stop.interrupted.is_some()
-			&& let Search::Exceeded(Bound::Stopped, stats, _, _) = &mut replay
-		{
-			// The replay only reconstructs a shortest path into the interrupted level.
-			*stats = stop.stats;
-		}
-		if let Search::Done(stats) = replay {
-			if stop.observing {
-				return Ok(stats);
-			}
-			if let Some(panic) = stop.panic {
-				std::panic::resume_unwind(panic);
-			}
-			panic!(
-				"a second search found no verdict where the first stopped: `events` or `step` is not \
-				 deterministic, `Hash` skips a field `Eq` compares under `fingerprint`, or states \
-				 sharing a key behave differently"
-			);
-		}
-		self.verdict(&nodes, replay)
 	}
 }
 

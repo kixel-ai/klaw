@@ -1,4 +1,4 @@
-//! A search on several threads keeping each state's way in, which ends exactly as one thread
+//! Liveness graph recording and fingerprint recall. This still ends exactly as one thread
 //! would: with the same verdict, trace, and counts.
 //!
 //! One thread visits a level's states by the first step into each, in the order of the states
@@ -45,7 +45,7 @@ use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Mint, Note, SHARDS, Visited, part};
 use crate::progress::Hook;
-use crate::search::{At, End, Level, Mode, Names, Node, Record, ReplayLimit, Run, Search};
+use crate::search::{At, End, Level, Mode, Names, Node, Record, Run, Search};
 use crate::step::Taken;
 use crate::{Bound, Machine, Parallel, Stats, ViolationKind};
 
@@ -110,19 +110,6 @@ pub(crate) trait Watch<M: Machine> {
 
 	/// As [`Record::step`].
 	fn step(&mut self, state: &M, event: &M::Event, next: &M, at: &At);
-}
-
-/// Nothing.
-impl<M: Machine, P, N> Ledger<M, P, N> for () {
-	type Stamp = ();
-	type Scribe<'l> = ();
-	type Watch<'l> = ();
-
-	fn stamp(&self, _: P) {}
-
-	fn scribe(&self) {}
-
-	fn watch(&self, _: u32) {}
 }
 
 impl<M: Machine, N> Scribe<M, N> for () {
@@ -197,30 +184,9 @@ where
 	C::Key: Send,
 	D: Mode + Sync,
 {
-	/// As [`search`](Run::search), on up to the threads of `workers`, except that `goal` is
-	/// asked of any states and steps of a level, in any order. A check asks it of the steps out of
-	/// a level at a depth `unchecked` accepts only once the states they reach are checked.
-	pub(crate) fn record<K>(
-		self,
-		workers: Parallel,
-		goal: &(impl Fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool + Sync),
-		names: Names<'_>,
-		unchecked: impl Fn(usize) -> bool,
-		nodes: &mut Vec<Node>,
-		progress: &mut Hook<'_>,
-	) -> Search<M, D::Hit>
-	where
-		K: Matching<C::Key>,
-		K::Small: Send,
-		K::Shard: Send,
-	{
-		self.record_in::<K, _>(workers, goal, unchecked, (nodes, names, progress), &(), |_, _| {})
-			.0
-	}
-
-	/// As [`record`](Run::record), keeping what `ledger` does, unless the search stops or a
-	/// thread panics: then one thread searches from that level on, keeping nothing. `placed` is
-	/// given the notes and stamps of the new states, but for the initial one, in order.
+	/// Record a liveness graph or its fingerprint stamps. On panic one thread
+	/// searches from that level on, keeping nothing. `placed` is given the notes
+	/// and stamps of the new states, but for the initial one, in order.
 	#[expect(clippy::type_complexity, reason = "a search and what it kept")]
 	pub(crate) fn record_in<'l, K, L>(
 		self,
@@ -330,7 +296,6 @@ where
 				limit: u64::MAX,
 				last: false,
 				passed: false,
-				quiet: false,
 				unchecked: false,
 				room: usize::MAX,
 			}),
@@ -356,9 +321,7 @@ where
 			let search = loop {
 				let depth = stats.depth;
 				let first = shared.read().first;
-				if self.bounds.replay == Some(ReplayLimit::Stopped(first))
-					|| progress.is_set() && progress.explore(stats, &levels)
-				{
+				if progress.is_set() && progress.explore(stats, &levels) {
 					break Search::Exceeded(Bound::Stopped, stats, levels, shared.read().end(order(first, LAST)));
 				}
 				let plan = {
@@ -369,7 +332,6 @@ where
 					plan.crew = plan.active;
 					plan.last = self.bounds.deepest(depth).is_some();
 					plan.passed = passed.is_some();
-					plan.quiet = self.bounds.replay == Some(ReplayLimit::Coverage(depth));
 					plan.unchecked = self.mode.found().is_none() && unchecked(depth);
 					plan.room = self.bounds.states.map_or(usize::MAX, |n| n - stats.distinct);
 					(plan.active, plan.first, plan.len, plan.unchecked && !plan.passed)
@@ -543,9 +505,6 @@ where
 						None => Search::Done(stats),
 					};
 				}
-				if self.bounds.replay == Some(ReplayLimit::Verdict(depth)) {
-					break Search::Done(stats);
-				}
 				stats.distinct += reached;
 				stats.depth += 1;
 				levels.push(reached);
@@ -662,8 +621,6 @@ struct Plan<M> {
 	last: bool,
 	/// Whether a level above passed a bound, leaving only quiet rules and goals on states.
 	passed: bool,
-	/// Whether only which states are quiet matters, not their steps.
-	quiet: bool,
 	/// Whether a check offers the level's steps in a turn of their own.
 	unchecked: bool,
 	/// The order before which the level's steps are settled and offered.
@@ -1189,7 +1146,7 @@ where
 				continue;
 			};
 			quiet = false;
-			if broken || plan.quiet {
+			if broken {
 				break;
 			}
 			if plan.passed {
@@ -1605,6 +1562,3 @@ where
 		}
 	}
 }
-
-#[cfg(test)]
-mod test;

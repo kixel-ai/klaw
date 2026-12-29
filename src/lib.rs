@@ -171,7 +171,7 @@
 //! report live counts and let a caller stop a search at a deadline.
 //!
 //! - **Threads.** [`parallel`](Checker::parallel) and [`threads`](Checker::threads) run `check`,
-//!   `find`, `live`, and `properties` on several threads for the same verdict and trace, given a
+//!   `find`, `live`, and `properties` on several threads for the same verdict and shortest safety depth, given a
 //!   `Send + Sync` machine; [`Histories::parallel`] and [`Histories::threads`] run history `check`,
 //!   `cover*`, and `find*` on several threads where each replay takes milliseconds.
 //! - **Symmetry.** [`canonical`](Checker::canonical) matches states by a key, visiting one state of
@@ -188,9 +188,9 @@
 //! By default the checker keeps a clone of every visited state, or its key, and tells them apart by
 //! `Eq`, so it never mistakes a new state for a visited one, even where `Hash` skips a field `Eq` compares.
 //! It expands states level by level, so the first trace it finds to a broken rule is a shortest
-//! one. A check that stops searches again to where it stopped, keeping each
-//! state's parent and which of its events led there, and replays the trace from the initial
-//! state, as TLC re-explores.
+//! one. To build a trace, klaw records each state's parent and the position of the event
+//! that led there. Searches that omit these links on a pass reconstruct them on failure.
+//! Every trace replays from the initial state.
 //!
 //! Under [`fingerprint`](Checker::fingerprint), as in TLC, "every reachable state" holds up to
 //! collisions, because the checker expands only the first state with a given fingerprint. For `n`
@@ -221,8 +221,8 @@
 //!
 //! ## WebAssembly
 //!
-//! klaw builds for `wasm32-unknown-unknown` and visits states in the same order there, for the
-//! same verdicts and traces. What differs:
+//! klaw builds for `wasm32-unknown-unknown`. Serial searches use the same offer order
+//! there. Parallel checker runs may choose different shortest paths on ties.
 //!
 //! - Without the `atomics` target feature there are no threads, so [`Checker::parallel`] and
 //!   [`Histories::parallel`] search on one, and [`Checker::threads`] and [`Histories::threads`]
@@ -364,8 +364,9 @@ pub struct Stats {
 	pub generated: usize,
 	/// The longest of the shortest paths to a state, in steps.
 	pub depth: usize,
-	/// The most states waiting to be expanded at once; for a search on
-	/// [several threads](Checker::threads) that passes, the most states in one level.
+	/// The most states waiting to be expanded at once. A [parallel](Checker::threads)
+	/// pass counts the widest level. A state limit cutting a level uses the serial
+	/// reconstruction's queue.
 	pub queue: usize,
 	/// Offered events refused: each [`step`](Machine::step), or for a
 	/// [history search](mod@crate::history) each [`replay`](crate::History::replay), that returned
@@ -517,9 +518,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 
 	/// Admit at most `n` distinct states, ending with [`Error::Exceeded`] once a step reaches
 	/// past them and every admitted state is checked, as [`Exceeded`] details. With `n` zero,
-	/// nothing is admitted or checked, and every [`Stats`] count is zero. Like any check that
-	/// stops, [`check`](Checker::check) then searches the admitted states again to build its
-	/// trace.
+	/// nothing is admitted or checked, and every [`Stats`] count is zero.
 	pub fn max_states(mut self, n: usize) -> Self {
 		self.bounds.states = Some(n);
 		self
@@ -527,8 +526,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 
 	/// Admit no state more than `d` steps from the initial one, ending with [`Error::Exceeded`]
 	/// once a step reaches past them and every admitted state is checked, as [`Exceeded`]
-	/// details. Like any check that stops, [`check`](Checker::check) then searches the admitted
-	/// states again to build its trace.
+	/// details.
 	pub fn max_depth(mut self, d: usize) -> Self {
 		self.bounds.depth = Some(d);
 		self
@@ -798,16 +796,23 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// unless [`canonical`](Checker::canonical), [`live`](Checker::live) and
 	/// [`properties`](Checker::properties).
 	///
-	/// The search expands each level of states on every thread at once, then the next.
-	/// Unless [`on_progress`](Checker::on_progress) stops it, the search
-	/// visits the same states and reports the same verdict, trace, and counts as one thread
-	/// does, except that a passing search's [`Stats::queue`] counts the largest level, and that
-	/// under a [`quotient`](Checker::quotient) its [`Stats::generated`] and [`Stats::refused`]
-	/// count the steps of whichever state sharing each key a thread reached first. A
-	/// [`check`](Checker::check) keeps no way into any state, and once it stops it searches again
-	/// to there, on these threads, to build the trace, as does reading a [`Report`]'s witnesses. A
-	/// [`find`](Checker::find) keeps them as it goes, so it never searches twice. Where the model
-	/// panics, one thread searches that level again to name the events. The machine must be
+	/// Workers finish each breadth-first level before expanding the next. Unless
+	/// [`on_progress`](Checker::on_progress) stops it, the search gives the same verdict
+	/// and visits the same distinct states on a complete pass. Safety traces and witnesses
+	/// are shortest, and fair lassos have shortest stems. Ties can differ between runs,
+	/// including which rule breaks at the same depth. Use the serial checker for offer order.
+	///
+	/// [`Stats::queue`] counts the widest level on a parallel pass. Counts at a violation
+	/// reflect the work done in its level. Under a [`quotient`](Checker::quotient),
+	/// [`Stats::generated`] and [`Stats::refused`] count the steps of whichever representative
+	/// a worker reached first. If [`max_states`](Checker::max_states) cuts a level, one
+	/// thread searches again from the initial state to admit the serial prefix. This
+	/// can cost a full serial search. Progress restarts and can still be interrupted.
+	///
+	/// A plain unbounded [`check`](Checker::check) without a progress callback omits parent
+	/// links until a failure needs a trace. A check with coverage goals, bounds or progress,
+	/// and every [`find`](Checker::find), keeps each state's parent and event position as
+	/// it goes. A worker panic can require serial replay. The machine must be
 	/// `Send + Sync`, a [`find`](Checker::find) goal and a
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) closure `Sync`, and its keys
 	/// and a [`Fair::Class`] `Send`. The threads get Rust's default
@@ -999,16 +1004,6 @@ where
 	C: Canonical<M> + Sync,
 	C::Key: Send,
 {
-	fn safety(
-		&self,
-		observe: impl Fn(&Offer<'_, M>, usize, Option<u32>, Option<&At>) + Sync,
-		names: Names<'_>,
-		steps: impl Fn(bool) -> bool,
-		progress: &mut Hook<'_>,
-	) -> Result<Stats, Error<Trace<M>>> {
-		matching!(self.fingerprint, K => self.run(Check).check_parallel::<K>(self.searches, observe, names, steps, progress))
-	}
-
 	/// As [`find`](Checker::find) on one thread, on the [threads](Checker::threads) set.
 	///
 	/// # Panics
@@ -1040,8 +1035,8 @@ where
 		let mut nodes = Vec::new();
 		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Find);
-		let goal = |offer: &Offer<'_, M>, _, _, _: Option<&At>| goal(offer);
-		let found = matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, Names::NONE, |_| false, &mut nodes, &mut progress));
+		let mut goal = goal;
+		let found = matching!(self.fingerprint, K => run.parallel::<K>(self.searches, &mut goal, Names::NONE, &mut nodes, &mut progress));
 		run.witness(&nodes, found)
 	}
 }

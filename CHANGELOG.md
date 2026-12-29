@@ -7,6 +7,10 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- Parallel checker runs may choose different shortest traces, witnesses, or rules tied at one
+  depth. Complete searches preserve the distinct reachable count. Use serial search for offer order.
+- Parallel safety checks with coverage goals record parent links during exploration. Reading
+  their witnesses now replays only the selected paths.
 - Model audits now check for equal states or keys with different hashes against a reproducible sample of up to 256
   later entries as well as the first 256. Conflicts between later entries can still go undetected.
 

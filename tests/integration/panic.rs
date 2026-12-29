@@ -167,7 +167,15 @@ fn checker_names_the_shortest_panicking_trace() {
 				catch_unwind(AssertUnwindSafe(&check)).is_err(),
 				"{fault:?} in {run} passed"
 			);
-			assert_eq!(message(check), expected, "{fault:?} in {run}");
+			let got = message(check);
+			if run.starts_with("parallel") && matches!(fault, Fault::Transition | Fault::Quiet) {
+				let other = expected
+					.replace("on Two after events [One]", "on One after events [Two]")
+					.replace("[One, Two]", "[Two, One]");
+				assert!(got == expected || got == other, "{fault:?} in {run}: {got}");
+			} else {
+				assert_eq!(got, expected, "{fault:?} in {run}");
+			}
 		}
 	}
 }
@@ -231,7 +239,13 @@ fn checker_names_a_panicking_goal() {
 		} else {
 			sought
 		};
-		assert_eq!(message(check), expected, "{run}");
+		let got = message(check);
+		if run.starts_with("parallel") {
+			let other = expected.replace("on Two after events [One]", "on One after events [Two]");
+			assert!(got == expected || got == other, "{run}: {got}");
+		} else {
+			assert_eq!(got, expected, "{run}");
+		}
 	}
 }
 

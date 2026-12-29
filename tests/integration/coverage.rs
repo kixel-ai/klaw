@@ -68,3 +68,26 @@ fn duplicate_names_compare_by_text() {
 		.cover("peer-1", |_| true)
 		.cover_quiet(format!("peer-{}", 1), |_| false);
 }
+
+#[test]
+fn tied_witnesses_replay_to_the_goal_at_shortest_depth() {
+	let init = walk(4, &[(0, 1, W), (0, 2, W), (1, 3, W), (2, 3, W)]);
+	for n in [1, 4] {
+		let report = checker(init.clone())
+			.threads(std::num::NonZeroUsize::new(n).unwrap())
+			.cover("either", |s| s.at == 1 || s.at == 2)
+			.cover_step("enter", |_, _, after| after.at == 3)
+			.cover_quiet("done", |s| s.at == 3)
+			.check()
+			.unwrap();
+		assert_eq!(report.stats.distinct, 4);
+		let either = report.witness("either").unwrap();
+		assert_eq!(either.events.len(), 1);
+		assert!(matches!(either.replay().finish().at, 1 | 2));
+		for goal in ["enter", "done"] {
+			let path = report.witness(goal).unwrap();
+			assert_eq!(path.events.len(), 2);
+			assert_eq!(path.replay().finish().at, 3);
+		}
+	}
+}

@@ -126,13 +126,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		.check()?;
 	assert_eq!(many.stats.distinct, one.stats.distinct);
 
-	// Witnesses are found the same way on any number of threads. Though states were matched by
-	// key, each is a trace the machine itself takes, so it replays.
+	// Several schedules tie for shortest. Even with symmetry reduction, the chosen
+	// events replay on the actual machine and reach the goal on the final step.
 	let witness = many.witness("overlaps_last").expect("`check` covers it");
-	assert_eq!(witness.events, one.witness("overlaps_last").expect("as above").events);
+	let shortest = one.witness("overlaps_last").expect("as above").events.len();
+	assert_eq!(witness.events.len(), shortest);
 	let mut replay = witness.replay();
+	let mut before = witness.init.clone();
 	while let Some(event) = replay.step() {
+		assert_eq!(
+			overlaps_last(&before, event, replay.state()),
+			replay.taken() == shortest
+		);
 		println!("{}. {event:?}: {:?}", replay.taken(), replay.state().workers);
+		before.clone_from(replay.state());
 	}
 
 	// `find` asks for one state, or proves that there is none.

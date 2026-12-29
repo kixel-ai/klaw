@@ -17,7 +17,7 @@ use crate::step::Taken;
 pub struct Witness<W> {
 	/// The registered name.
 	pub name: Cow<'static, str>,
-	/// The first shortest trace or event sequence in offer order.
+	/// A shortest trace or event sequence. Parallel checker runs may choose different ties.
 	pub path: W,
 }
 
@@ -147,7 +147,7 @@ impl<'a, M: Machine + 'a> Report<'a, M> {
 }
 
 impl<M: Machine> Report<'_, M> {
-	/// The first shortest trace to a goal in offer order, or `None` if no goal has the name.
+	/// A shortest trace to a goal, or `None` if no goal has the name.
 	///
 	/// # Panics
 	///
@@ -159,9 +159,10 @@ impl<M: Machine> Report<'_, M> {
 
 	/// One shortest witness per goal, in registration order.
 	///
-	/// After [`check`](Checker::check), the first call searches again, on the threads the check
-	/// ran on, up to the deepest witness. After [`live`](Checker::live) or
-	/// [`properties`](Checker::properties), it only replays each witness's events.
+	/// After a serial [`check`](Checker::check), the first call searches again up to the
+	/// deepest witness, breaking ties in offer order. After a parallel check,
+	/// [`live`](Checker::live) or [`properties`](Checker::properties), it only replays the
+	/// selected paths.
 	///
 	/// # Panics
 	///
@@ -543,16 +544,12 @@ impl<'g, P: ?Sized> First<'g, P> {
 	}
 }
 
-/// Where the goals of a check on several threads are first reached, found by two passes.
-///
-/// One thread asks no goal again once it is reached, so a goal that panics on a later state
-/// stops nothing. Threads reach a level's states in any order, so the first pass asks of the
-/// whole level each goal is reached in, and a panic there starts the second, which knows the
-/// order.
+/// Where each goal first held. All observations of a goal in one level have the
+/// same depth, since it is either a state goal or a step goal.
 pub(crate) struct Seen<'g, P: ?Sized> {
 	goals: &'g Goals<P>,
 	depths: Depths,
-	/// As [`First::indices`], in the second pass.
+	/// As [`First::indices`].
 	indices: Vec<AtomicU64>,
 }
 
@@ -586,34 +583,55 @@ impl<'g, P: ?Sized> Seen<'g, P> {
 	}
 
 	/// Whether, before a level is expanded, some goal on a step is yet to be reached, so the
-	/// level's steps must be offered: in the second pass if `again`, or else in the first.
-	pub(crate) fn steps(&self, again: bool) -> bool {
-		self.goals.1.iter().any(|&goal| match again {
-			false => self.depths[goal].get().is_none(),
-			true => self.indices[goal].load(Ordering::Relaxed) == UNSEEN,
-		})
+	/// level's steps must be offered.
+	pub(crate) fn steps(&self) -> bool {
+		self.goals.1.iter().any(|&goal| self.depths[goal].get().is_none())
 	}
 
-	/// Note each goal reached by `offer`, `depth` events in, and in the second pass in or out of
-	/// state `index`. Note in `at` each goal asked.
-	pub(crate) fn observe<M: Machine>(&self, offer: &Offer<'_, M>, depth: usize, index: Option<u32>, at: Option<&At>)
+	/// Note each goal reached by `offer` in or out of state `index`.
+	pub(crate) fn observe<M: Machine>(&self, offer: &Offer<'_, M>, depth: usize, index: u32, at: Option<&At>)
 	where
 		P: Fn(&Offer<'_, M>) -> bool,
 	{
 		let goals = self.goals.0.iter().zip(&self.depths).zip(&self.indices);
 		for (i, (((_, goal), reached), first)) in goals.enumerate() {
-			let open = match index {
-				None => reached.get().is_none_or(|&reached| reached == depth),
-				Some(index) => u64::from(index) < first.load(Ordering::Relaxed),
-			};
+			let open = u64::from(index) < first.load(Ordering::Relaxed);
 			if open && ask(i, goal, offer, at) {
-				// Another thread may have set it, in this level, so to this depth.
 				let _ = reached.set(depth);
-				if let Some(index) = index {
-					first.fetch_min(index.into(), Ordering::Relaxed);
-				}
+				first.fetch_min(index.into(), Ordering::Relaxed);
 			}
 		}
+	}
+}
+
+impl<M: Machine, P: Fn(&Offer<'_, M>) -> bool + Sync + ?Sized> crate::parallel::Observe<M> for Seen<'_, P> {
+	type Local = ();
+
+	fn empty(&self) -> bool {
+		self.goals.is_empty()
+	}
+
+	fn steps(&self) -> bool {
+		self.steps()
+	}
+
+	fn offer(&self, _: &mut (), offer: &Offer<'_, M>, depth: usize, index: u32, at: Option<&At>) -> bool {
+		if at.is_some() {
+			self.observe(offer, depth, index, at);
+			return false;
+		}
+		// Indices within this level are arbitrary. Ask throughout the level so
+		// an earlier goal panic in serial order cannot be hidden by a later hit.
+		for (((_, goal), reached), first) in self.goals.0.iter().zip(&self.depths).zip(&self.indices) {
+			if reached.get().is_none_or(|&d| d == depth) && goal(offer) && reached.set(depth).is_ok() {
+				first.store(index.into(), Ordering::Relaxed);
+			}
+		}
+		false
+	}
+
+	fn reset(&mut self) {
+		*self = Self::new(self.goals);
 	}
 }
 
@@ -624,45 +642,37 @@ where
 	C::Key: Send,
 {
 	/// As [`check`](Checker::check) on one thread, on the [threads](Checker::threads) set.
-	/// Its [`Report`] replays witnesses on them too.
+	/// With coverage goals, records a parent link per state. Reading a witness replays
+	/// only the selected paths.
 	///
 	/// # Panics
 	///
-	/// As on one thread, or if the second search finds no verdict where the first stopped,
-	/// because [`events`](Machine::events) or [`step`](Machine::step) is not
-	/// deterministic, or `Hash` skips a field that `Eq` compares under
-	/// [`fingerprint`](Checker::fingerprint). Unlike on one thread, it does
-	/// not check that the second search stops for the same reason as the first.
+	/// As on one thread. A second search can also miss a violation if states
+	/// sharing a key disagree, or if [`fingerprint`](Checker::fingerprint) merges
+	/// states whose `Hash` skips a field that `Eq` compares.
 	pub fn check(mut self) -> Result<Report<'a, M>, Error<Trace<M>>> {
 		let goals = &self.goals;
 		self.validate(true, &goals.0, None);
 		let mut progress = std::mem::take(&mut self.progress);
-		let seen = Seen::new(goals);
-		let stats = self.safety(
-			|offer, depth, index, at| seen.observe(offer, depth, index, at),
-			Names {
-				goal: &|i| &goals.0[i].0,
-				..Names::NONE
-			},
-			|again| seen.steps(again),
-			&mut progress,
-		)?;
-		let depths = seen.finish(stats)?.depths;
-		Ok(Report::new(stats, goals.names(), move || self.witnesses(&depths)))
-	}
-
-	/// As [`witnesses`](Checker::witnesses) on one thread.
-	fn witnesses(&self, depths: &[usize]) -> Vec<Trace<M>> {
-		let first = First::new(&self.goals, depths);
-		let mut nodes = Vec::new();
-		let run = self.run(Find).until(first.limit());
-		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| first.observe(offer, depth, index, at);
+		let mut seen = Seen::new(goals);
 		let names = Names {
-			goal: &|i| &self.goals.0[i].0,
+			goal: &|i| &goals.0[i].0,
 			..Names::NONE
 		};
-		matching!(self.fingerprint, K => run.record::<K>(self.searches, &goal, names, |_| false, &mut nodes, &mut Hook::default()));
-		first.traces(&self.init, &nodes)
+		let mut nodes = Vec::new();
+		let run = self.run(Check);
+		let result = matching!(self.fingerprint, K => run.parallel::<K>(
+			self.searches, &mut seen, names, &mut nodes, &mut progress
+		));
+		if let search::Search::Hit(_, stats, _) | search::Search::Exceeded(_, stats, _, _) = &result {
+			progress.tell(*stats, SearchPhase::Replay);
+		}
+		let stats = run.verdict(&nodes, result)?;
+		let Reaches { depths, indices } = seen.finish(stats)?;
+		let (init, goals) = (self.init, self.goals);
+		Ok(Report::new(stats, goals.names(), move || {
+			First::found(&goals, &depths, indices).traces(&init, &nodes)
+		}))
 	}
 }
 

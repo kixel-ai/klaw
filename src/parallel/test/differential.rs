@@ -137,18 +137,28 @@ fn caught(run: impl FnOnce() -> String) -> String {
 	}
 }
 
-/// A trace's events, and where the search kept each state from.
-fn steps(trace: &Trace<Maze>) -> Vec<(usize, u32, u32)> {
-	(trace.replay().steps().iter())
-		.map(|step| (step.event, step.state.from, step.state.at))
-		.collect()
+/// Replay every step and check the chosen concrete representative, even across merges.
+fn steps(trace: &Trace<Maze>) -> usize {
+	let mut at = 0;
+	for step in trace.replay().steps() {
+		let to = trace.init.spec.edges[at as usize][step.event].unwrap();
+		assert_eq!(step.state.at, to);
+		if to != at {
+			assert_eq!(step.state.from, at);
+		}
+		at = to;
+	}
+	trace.events.len()
 }
 
 fn exceeded(exceeded: &Exceeded<Trace<Maze>>) -> String {
 	format!(
 		"{:?} {:?} {:?} {:?}",
 		exceeded.bound,
-		exceeded.stats,
+		crate::Stats {
+			queue: 0,
+			..exceeded.stats
+		},
 		exceeded.levels,
 		steps(&exceeded.trace)
 	)
@@ -173,7 +183,17 @@ fn checked(result: Result<Report<'_, Maze>, Error<Trace<Maze>>>) -> String {
 			let witnesses = report.witnesses().iter().map(|witness| steps(&witness.path));
 			format!("pass {stats:?} {:?}", witnesses.collect::<Vec<_>>())
 		}
-		Err(Error::Violation(violation)) => format!("{} {:?}", violation.rule, steps(violation.trace())),
+		Err(Error::Violation(violation)) => {
+			let at = violation.trace().replay().finish();
+			let rule = match violation.rule.as_ref() {
+				"invariant" => Fault::Invariant,
+				"transition" => Fault::Transition,
+				"quiet" => Fault::Quiet,
+				_ => unreachable!(),
+			};
+			assert!(at.has(rule));
+			format!("broken {}", steps(violation.trace()))
+		}
 		Err(Error::Exceeded(bound)) => exceeded(&bound),
 		Err(Error::Uncovered(uncovered)) => format!("uncovered {:?} {:?}", uncovered.missing, uncovered.reached),
 	}
@@ -187,9 +207,6 @@ macro_rules! searches {
 			maze.panics(Fault::InGoal);
 			maze.at == goal
 		};
-		// A single search keeps the state one thread would, so a goal may even tell apart states
-		// that match; a check's first pass on several threads keeps any.
-		let from = move |maze: &Maze| maze.from == goal && maze.at != 0;
 		let into = move |_: &Maze, event: &usize, after: &Maze| {
 			after.panics(Fault::InGoal);
 			after.at == goal && event % 2 == 1
@@ -207,7 +224,7 @@ macro_rules! searches {
 			}),
 			caught(|| checked($checker.cover("at", at).cover_quiet("quiet", |_| true).check())),
 			caught(|| found($checker.find(at))),
-			caught(|| found($checker.find(from))),
+			caught(|| found($checker.find_step(|before, _, after| before.at == goal && after.at != 0))),
 			caught(|| found($checker.find_quiet(|_| true))),
 			caught(|| found($checker.find_step(into))),
 		]
@@ -243,7 +260,7 @@ fn maze(next: &mut impl FnMut(u64) -> u64, nodes: u64, degree: u64, faults: u64)
 
 /// Random graphs that break rules and panic, several at once and often in one level, under
 /// random bounds: on 1 to 8 threads every search ends as on one, by the same verdict, bound,
-/// counts, witnesses, or panic, naming the same events.
+/// counts, shortest paths, or panic.
 fn every_end_is_one_threads(shard: usize) {
 	let rounds = if cfg!(miri) { 4 } else { 1_500 };
 	let mut seen = HashMap::<String, usize>::new();
@@ -303,9 +320,7 @@ fn every_end_is_one_threads(shard: usize) {
 	for kind in [
 		"pass",
 		"uncovered",
-		"invariant",
-		"transition",
-		"quiet",
+		"broken",
 		"States",
 		"Depth",
 		"found",
@@ -406,26 +421,32 @@ fn wide_levels(shard: usize, bounded: bool) {
 	}
 }
 
-fn wide_levels_keep_one_threads_order(shard: usize) {
+fn wide_levels_keep_shortest_paths(shard: usize) {
 	wide_levels(shard, false);
 }
 
-shards!(wide_levels_keep_one_threads_order);
+shards!(wide_levels_keep_shortest_paths);
 
-fn wide_levels_past_a_bound_keep_one_threads_order(shard: usize) {
+fn wide_levels_keep_the_bounded_prefix(shard: usize) {
 	wide_levels(shard, true);
 }
 
-shards!(wide_levels_past_a_bound_keep_one_threads_order);
+shards!(wide_levels_keep_the_bounded_prefix);
 
-/// A search past the state bound reports one thread's counts, its longest queue included.
+/// Bounded searches agree on which states were admitted and how many steps they took.
 #[test]
-fn a_search_counts_the_queue_as_one_thread_does() {
+fn bounded_counts_match() {
 	fn same(result: Result<Option<Trace<impl Machine>>, Box<Exceeded<Trace<impl Machine>>>>) -> impl Debug + PartialEq {
 		let Err(exceeded) = result else {
 			panic!("within the bound");
 		};
-		(exceeded.stats, exceeded.levels)
+		(
+			crate::Stats {
+				queue: 0,
+				..exceeded.stats
+			},
+			exceeded.levels,
+		)
 	}
 	let mut next = random(7);
 	let init = maze(&mut next, 500, 8, 0);

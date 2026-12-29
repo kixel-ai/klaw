@@ -13,13 +13,9 @@ Move parallel `Checker::live()` and `Checker::properties()` onto the unified sin
   - Keeping dense, depth-ordered indices preserves the exact assumptions of `Levels::new`/`depth` (`src/liveness/lasso.rs`), `recover::wedged`, `deadline::missed`, `past::broken`, and `fair::split` unchanged—guaranteeing shortest traces for all graph properties as well as shortest-stem lassos—without keeping per-worker `StateGraph` copies to merge in `src/liveness/gather.rs`.
 - Keep class registration thread-safe with per-worker caches backed by a shared class table; enforce consistent weak/strong class strength and fail loud on disagreement.
 - Simplify `src/liveness/recall.rs` so `Exact` and `Wide` parallel recall work directly against the level-dense node IDs without `Stamps`/`record_in` plumbing.
-- Delete `src/parallel/record.rs`, `src/parallel/record/test.rs`, and `src/liveness/gather.rs`.
+- Delete `src/parallel/record.rs` and `src/liveness/gather.rs`.
 - Measure before/after on Linux with `bench/compare` (`SendCreditLive`, `SendCreditStreams`, `SendCreditStreams` 4-group, and `abp`): target ≥3× 8-thread liveness speedup on `SendCreditStreams` (up from 1.1×), eliminate the 8-thread slowdown on `SendCreditLive` (0.035 s vs 0.023 s on 1T), and cut 8-thread liveness peak RSS from 2–3× toward ~1.2–1.3× of 1T.
 - Verify soundness with `nix develop --command quest gate just ci`, including brute-force graph oracle tests and TLC differential tests (`tests/tlc_oracle.rs`) across 1 and N threads, exact and `.fingerprint()`, and `.quotient()`, asserting shortest trace lengths for `recoverable`, deadline, past-time, and liveness properties.
-
-## Required
-
-- [/quest/m2/unified-parallel-bfs.md](/quest/m2/unified-parallel-bfs.md) - provides the unified single-pass parallel BFS engine
 
 ## Related
 
