@@ -8,4 +8,5 @@ Keep `klaw` a fast, sound, zero-config exhaustive model checker for pure Rust st
 
 - **m0** holds urgent fixes, soundness bugs, and release blockers.
 - **m1** trims speculative surfaces (`klaw-trace`/`klaw-cli`, obsolete `bench/` harnesses), decouples `site/` from the core gate, and fixes the parallel `on_progress` panic trap.
-- **m2** cuts `0.8.0` and holds post-release work grounded in real-world Rust validation.
+- **m2** holds non-breaking `0.8.x` engine, visited-table, audit, and additive symmetry-property improvements.
+- **m3** batches breaking `0.9.0` API cleanups (`History` init+step, heterogeneous `Tasks`, unified `Report`, `&Event` in `Machine::step`, compile-time builder safety) and cuts `0.9.0`.

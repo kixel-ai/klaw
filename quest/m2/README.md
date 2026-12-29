@@ -1,5 +1,5 @@
-# m2 — 0.8.0 release and post-release validation
+# m2 — Non-breaking engine and soundness hardening
 
 ## Goal
 
-Ship `klaw 0.8.0` cleanly, then let real-world usage on `moq-dev/moq` and external Rust crates dictate any further work.
+Rework `klaw`'s internal parallel engine, visited-state storage, audit modularity, and additive symmetry support for graph properties without breaking the `0.8.x` public API while downstream `moq-dev/moq` upgrades onto `0.8.0`.
