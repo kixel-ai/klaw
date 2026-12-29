@@ -21,7 +21,7 @@ Replace `History::replay(&self, history, cx)` with an incremental session API (`
   - Preserve full `.audit()` determinism checking (re-running `init` + `step` + `events` + rules/goals and comparing).
   - Replace `distinct()`'s `O(n²)` linear scan (`src/history.rs`) with hash/set dedup when `offers.len()` exceeds a small threshold (or linear for tiny lists).
   - Reuse `crate::parallel::crew::Crew` in `src/history/threads.rs` instead of spawning a fresh `thread::scope` pool on every BFS level / `POLL` batch.
-- Update all examples (`examples/history.rs`, `examples/async_tasks.rs`), `bench/compare/models/async_sem.rs`, `site/wasm`, `eval/cold-start` tasks `04` and `05`, `README.md`, `llms.txt`, `skills/klaw/SKILL.md`, and unit/integration tests (`src/history/test.rs`, `tests/history.rs`, `tests/tasks.rs`).
+- Update all examples (`examples/history.rs`, `examples/async_tasks.rs`), `bench/compare/models/async_sem.rs`, `site/wasm`, `eval/cold-start` tasks `04` and `05`, `README.md`, `llms.txt`, `skills/klaw/SKILL.md`, and unit/integration tests (`src/history/test.rs`, `tests/integration/history.rs`, `tests/integration/tasks.rs`).
 - Verify with `nix develop --command quest gate just ci`, `just eval-check`, `just site-check`, and measure replay-count reduction and wall-time speedup on `async_sem` and `05-async-tasks`.
 
 ## Related

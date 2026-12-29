@@ -18,7 +18,7 @@ Upgrade `klaw::Tasks` (`src/tasks.rs`) so one pool holds futures with different 
   - `tasks.offer_into(out, Event::Task)` (pushes `map(TaskStep::Poll(id))` for ready tasks).
   - `tasks.offer_cancels_into(history, max_cancels, |e| match e { Event::Task(s) => Some(*s), _ => None }, Event::Task, out)` (or a cleaner predicate/extractor signature) so models with external events (`Connect`, `Packet`, `Timeout`, `Spurious`) never fall off the helper cliff.
 - Keep `Tasks` std-only with zero new dependencies.
-- Update `examples/async_tasks.rs`, `bench/compare/models/async_sem.rs`, `site/wasm`, `eval/cold-start/tasks/05-async-tasks`, `llms.txt`, `skills/klaw/SKILL.md`, and `tests/tasks.rs` (including tests verifying: (a) a legal `Vec<Waker>` primitive that wakes both old and latest wakers passes `check_stuck()` while flagging `stale_waker()`, and (b) an opt-in model checking `stale_waker()` catches a superseded wake while another task is still ready).
+- Update `examples/async_tasks.rs`, `bench/compare/models/async_sem.rs`, `site/wasm`, `eval/cold-start/tasks/05-async-tasks`, `llms.txt`, `skills/klaw/SKILL.md`, and `tests/integration/tasks.rs` (including tests verifying: (a) a legal `Vec<Waker>` primitive that wakes both old and latest wakers passes `check_stuck()` while flagging `stale_waker()`, and (b) an opt-in model checking `stale_waker()` catches a superseded wake while another task is still ready).
 - Verify with `nix develop --command quest gate just ci`, `just eval-check`, and `just site-check`.
 
 ## Related

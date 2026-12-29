@@ -1,9 +1,7 @@
 //! Safety verdicts, traces, bounds, witnesses, and canonical searches, through the public API.
 
-#[path = "common/relay.rs"]
-mod relay;
-#[path = "common/support.rs"]
-mod support;
+use crate::relay;
+use crate::support;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};

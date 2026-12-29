@@ -1,5 +1,5 @@
 //! The history search on several threads against one, however few histories a level holds, and
-//! what it does at each history a callback may stop it at. `tests/history.rs` checks the rest.
+//! what it does at each history a callback may stop it at. `tests/integration/history.rs` checks the rest.
 
 #[path = "../../tests/common/history.rs"]
 mod common;

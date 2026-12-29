@@ -1,11 +1,8 @@
 //! Deadlines against every path, and against a step counter kept beside the state.
 
-#[path = "common/liveness/mod.rs"]
-mod common;
-#[path = "common/shards.rs"]
-mod sharding;
-#[path = "common/support.rs"]
-mod support;
+use crate::liveness_common as common;
+use crate::shards as sharding;
+use crate::support;
 
 use common::deadline::{Deadline, agrees};
 use common::recover::steps;

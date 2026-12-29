@@ -1,9 +1,7 @@
 //! Properties of fair behaviors against brute force over every set of nodes one could repeat.
 
-#[path = "common/liveness/mod.rs"]
-mod common;
-#[path = "common/support.rs"]
-mod support;
+use crate::liveness_common as common;
+use crate::support;
 
 use std::cell::Cell;
 use std::hash::Hash;

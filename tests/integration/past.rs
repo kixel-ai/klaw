@@ -1,11 +1,8 @@
 //! Rules about the past against a search of the machine beside an explicit monitor of it.
 
-#[path = "common/liveness/mod.rs"]
-mod common;
-#[path = "common/shards.rs"]
-mod sharding;
-#[path = "common/support.rs"]
-mod support;
+use crate::liveness_common as common;
+use crate::shards as sharding;
+use crate::support;
 
 use common::past::{Rule, agrees};
 use common::recover::steps;

@@ -1,10 +1,6 @@
 //! A goal's registered name follows its shortest witness across search modes.
 
-#[path = "common/liveness/mod.rs"]
-mod common;
-#[path = "common/support.rs"]
-mod support;
-
+use crate::liveness_common as common;
 use std::borrow::Cow;
 
 use common::{W, walk};

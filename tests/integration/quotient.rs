@@ -2,10 +2,8 @@
 
 use std::num::NonZeroUsize;
 
-#[path = "common/liveness/mod.rs"]
-mod common;
-#[path = "common/support.rs"]
-mod support;
+use crate::liveness_common as common;
+use crate::support;
 
 use common::quotient::{Copies, Mixed, NAMES, lift, mixed, named};
 use common::{N, Promise, Prop, S, W, deadline, oracle, past, random, recover, walk};

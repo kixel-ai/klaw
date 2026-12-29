@@ -1,9 +1,7 @@
 //! Recoverability against all-pairs shortest paths, on machines with and without fairness.
 
-#[path = "common/liveness/mod.rs"]
-mod common;
-#[path = "common/support.rs"]
-mod support;
+use crate::liveness_common as common;
+use crate::support;
 
 use common::recover::{Reach, agrees, all_pairs, nearest, reach, steps};
 use common::{N, Prop, Walk, WalkStep, has, oracle, random, validate, walk};

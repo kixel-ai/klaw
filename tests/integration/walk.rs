@@ -1,8 +1,7 @@
 use klaw::{Checker, Disabled, Error, Machine, Step, Walk, WalkError, checker, walk};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-#[path = "common/schedule.rs"]
-mod schedule;
+use crate::schedule;
 use schedule::*;
 
 fn outputs(events: &[usize]) -> Vec<String> {

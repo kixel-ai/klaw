@@ -3,8 +3,7 @@
 //! whose state is the full history. Graph machines that merge equal observations or check a
 //! history twice show the comparisons catch both.
 
-#[path = "common/history.rs"]
-mod common;
+use crate::history_common as common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};

@@ -78,7 +78,8 @@ cpu_features = true
 paths = ["src/", "tests/", "examples/", "Cargo.toml", "Cargo.lock", ".cargo/", ".config/nextest.toml"]
 caches = ["mbx"]
 run = """
-cargo nextest run --locked
+cargo nextest run --locked --lib --tests
+cargo build --locked --examples
 cargo run --locked --example history
 cargo run --locked --example async_tasks
 cargo run --locked --example job_cancel
