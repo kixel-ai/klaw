@@ -238,8 +238,16 @@ def playground():
 	# Panic messages name source files, so keep this host's paths out of what we publish.
 	home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
 	sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
-	paths = {home: "/cargo", root: "/klaw", sysroot: "/rust"}
-	flags = [f"--remap-path-prefix={path}={name}" for path, name in paths.items()]
+	# rustc expands some standard-library panic locations through rust-src. Give it a
+	# sysroot inside the checkout: mbx resolves a symlink before mapping a flag, so
+	# link only lib, keeping the directory named in both flags local to the project.
+	local = root / ".tmp/klaw-sysroot"
+	local.mkdir(exist_ok=True)
+	lib = local / "lib"
+	lib.unlink(missing_ok=True)
+	lib.symlink_to(Path(sysroot) / "lib", target_is_directory=True)
+	paths = {home: "/cargo", root: "/klaw", local: "/rust"}
+	flags = [f"--sysroot={local}", *(f"--remap-path-prefix={path}={name}" for path, name in paths.items())]
 	command = ["cargo", "rustc", "--locked", "--release", "--manifest-path", str(site / "wasm/Cargo.toml")]
 	# Only the cdylib: with the rlib beside it, Cargo skips link-time optimization.
 	command += ["--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--target-dir", str(target)]
@@ -254,7 +262,7 @@ def playground():
 	wasm = staged.read_bytes()
 	if len(wasm) >= MAX_WASM:
 		raise ValueError(f"{staged.name} is {len(wasm):,} bytes, not under {MAX_WASM:,}")
-	for path in (root, Path.home()):
+	for path in (root, Path.home(), home, sysroot, "/nix/store"):
 		if str(path).encode() in wasm:
 			raise ValueError(f"{staged.name} names {path}, a path of this host")
 	print(f"{staged.name}: {len(wasm):,} bytes")

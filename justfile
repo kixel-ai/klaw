@@ -27,7 +27,10 @@ tlc-oracle:
     set -euo pipefail
     oracle=(cargo test --locked --test tlc_oracle -- --ignored --nocapture)
     if [[ -z "${TLC_JAR:-}" ]] && ! command -v tlc >/dev/null; then
-        oracle=(nix shell --inputs-from . nixpkgs#tlaplus -c "${oracle[@]}")
+        # The pinned package wraps a JRE. Fetch its jar directly and use a JDK for the batch driver.
+        TLC_JAR=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#tlaplus.src)
+        export TLC_JAR
+        oracle=(nix shell --inputs-from . nixpkgs#jdk_headless -c "${oracle[@]}")
     fi
     "${oracle[@]}"
 

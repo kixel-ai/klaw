@@ -71,12 +71,14 @@ class Grader:
 	def __init__(self, scratch, *, local):
 		self.scratch = scratch
 		self.local = local
-		self.env = dict(os.environ, CARGO_TARGET_DIR=str(scratch / "target"), CARGO_TERM_COLOR="never")
 
 	def cargo(self, crate, *args, memory=None):
 		offline = ("--offline",) if self.local else ()
 		command = ("cargo", "test", *offline, "--lib", *args)
-		return execute(command, cwd=crate, env=self.env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS, memory=memory)
+		# Reference tasks run concurrently. Only the two trees of one task should share a Cargo build lock.
+		target = (crate.parent if self.local else self.scratch) / "target"
+		env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_TERM_COLOR="never")
+		return execute(command, cwd=crate, env=env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS, memory=memory)
 
 	def tests(self, crate, prefix, log):
 		"""Run the tests under `prefix`, returning whether each passed. One that never finished is absent."""
@@ -160,7 +162,8 @@ def verify(tasks):
 		subprocess.run(("cargo", "fetch", "--locked"), cwd=ROOT, check=True)
 	grader = Grader(scratch, local=True)
 	references = [(task / "reference" / "model.rs").read_text(encoding="utf-8") for task in tasks]
-	with ThreadPoolExecutor() as pool:
+	workers = int(os.environ.get("QUEST_WORKERS", len(tasks)))
+	with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
 		graded = list(pool.map(grader.grade, tasks, references))
 	failed = False
 	for task, (scores, grades, log) in zip(tasks, graded):

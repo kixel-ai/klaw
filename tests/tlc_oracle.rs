@@ -10,10 +10,8 @@
 //! around again through another.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, thread};
 
 use klaw::{Checker, Error, Report, Trace, checker};
@@ -124,9 +122,9 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 	verdicts.into_iter().next().unwrap()
 }
 
-/// TLC's verdict on the safety rules, or on `property` alone, run in the new directory `dir`.
-fn tlc(graph: &Graph, property: Option<&str>, dir: &Path) -> Verdict {
-	fs::create_dir_all(dir).unwrap();
+/// Give TLC the safety rules or one temporal property at a time.
+fn prepare(graph: &Graph, property: Option<&str>, dir: &Path) {
+	fs::create_dir(dir).unwrap();
 	let config = match property {
 		Some(name) => format!("SPECIFICATION Live\nPROPERTY {name}\nCHECK_DEADLOCK FALSE\n"),
 		None => {
@@ -136,35 +134,95 @@ fn tlc(graph: &Graph, property: Option<&str>, dir: &Path) -> Verdict {
 	};
 	fs::write(dir.join("Case.tla"), graph.module()).unwrap();
 	fs::write(dir.join("Case.cfg"), config).unwrap();
+}
 
-	let mut command = match env::var_os("TLC_JAR") {
+const JVM_FLAGS: [&str; 3] = ["-XX:TieredStopAtLevel=1", "-XX:ParallelGCThreads=1", "-Xmx256m"];
+
+// TLC 1.7.4 retains a thread and its class loader per temporal counterexample.
+// A 256 MiB JVM ran out of heap at 78. Leave twofold headroom even if every case fails.
+const MAX_BATCH: usize = 78 / 2;
+
+/// Compile once when the jar and a JDK are available. Keep the CLI for JRE-only or wrapper-only installs.
+fn compile_batch(dir: &Path, jar: &Path) -> bool {
+	let result = Command::new("javac")
+		.arg("-cp")
+		.arg(jar)
+		.arg("-d")
+		.arg(dir)
+		.arg("tests/common/TlcBatch.java")
+		.status();
+	match result {
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+		result => {
+			assert!(result.unwrap().success(), "failed to compile the TLC batch driver");
+			true
+		}
+	}
+}
+
+fn run_cli(dir: &Path, jar: Option<&Path>) {
+	let mut command = match jar {
 		Some(jar) => {
-			let mut command = Command::new("java");
-			// TLC runs in `dir`, where a relative path would not resolve.
-			command.arg("-cp").arg(fs::canonicalize(jar).unwrap()).arg("tlc2.TLC");
-			command
+			let mut java = Command::new("java");
+			java.arg("-cp").arg(jar).arg("tlc2.TLC");
+			java
 		}
 		None => Command::new("tlc"),
 	};
-	// Each run is mostly JVM startup, one to a core.
-	command.env(
-		"JAVA_TOOL_OPTIONS",
-		"-XX:TieredStopAtLevel=1 -XX:ParallelGCThreads=1 -Xmx256m",
-	);
-	command
+	let log = fs::File::create(dir.join("log")).unwrap();
+	let status = command
+		.env("JAVA_TOOL_OPTIONS", JVM_FLAGS.join(" "))
 		.args(["-workers", "1", "-metadir", "states", "Case"])
-		.current_dir(dir);
-	let output = command
-		.output()
+		.current_dir(dir)
+		.stdout(log.try_clone().unwrap())
+		.stderr(log)
+		.status()
 		.expect("TLC starts: run `just tlc-oracle`, or set TLC_JAR");
-	let text = String::from_utf8_lossy(&output.stdout);
-	let fail = |why: &str| -> ! {
-		panic!(
-			"{why}: {}\n{text}{}",
-			output.status,
-			String::from_utf8_lossy(&output.stderr)
-		)
-	};
+	fs::write(dir.join("status"), status.code().unwrap().to_string()).unwrap();
+}
+
+/// Run every case in its own directory, leaving its log and exit code there for the same verdict checks.
+fn run_tlc(dir: &Path, count: usize) {
+	let jar = env::var_os("TLC_JAR").map(|jar| fs::canonicalize(jar).unwrap());
+	let jar = jar.as_deref();
+	let batch = jar.filter(|jar| compile_batch(dir, jar));
+	let cores = thread::available_parallelism().unwrap().get();
+	let workers = env::var("QUEST_WORKERS").map_or(cores, |n| n.parse::<usize>().unwrap().min(cores));
+	let cases: Vec<_> = (0..count).map(|i| i.to_string()).collect();
+	thread::scope(|scope| {
+		for cases in cases.chunks(count.div_ceil(workers)) {
+			scope.spawn(move || {
+				let Some(jar) = batch else {
+					for case in cases {
+						run_cli(&dir.join(case), jar);
+					}
+					return;
+				};
+				for group in cases.chunks(MAX_BATCH) {
+					let status = Command::new("java")
+						.current_dir(dir)
+						.args(JVM_FLAGS)
+						.args(["-XX:+ExitOnOutOfMemoryError", "-cp", ".", "TlcBatch"])
+						.arg(jar)
+						.args(group)
+						.status()
+						.unwrap();
+					assert!(
+						status.success(),
+						"TLC batch {group:?} failed in {}: {status}",
+						dir.display()
+					);
+				}
+			});
+		}
+	});
+}
+
+fn verdict(dir: &Path, property: Option<&str>) -> Verdict {
+	let text = fs::read_to_string(dir.join("log")).unwrap();
+	let status = fs::read_to_string(dir.join("status"))
+		.unwrap_or_else(|error| panic!("missing TLC status in {}: {error}\n{text}", dir.display()));
+	let fail = |why: &str| -> ! { panic!("{why} in {}: {status}\n{text}", dir.display()) };
 
 	let broken = |rule: &str| Verdict::Broken {
 		rule: rule.into(),
@@ -177,8 +235,8 @@ fn tlc(graph: &Graph, property: Option<&str>, dir: &Path) -> Verdict {
 		),
 	};
 	// TLC's exit status for a pass, a deadlock, and a broken rule and property.
-	match output.status.code() {
-		Some(0) if text.contains("Model checking completed. No error has been found.") => {
+	match status.parse::<i32>() {
+		Ok(0) if text.contains("Model checking completed. No error has been found.") => {
 			let found = text
 				.lines()
 				.find_map(|line| line.split_once(" distinct states found, 0 states left on queue."));
@@ -187,10 +245,10 @@ fn tlc(graph: &Graph, property: Option<&str>, dir: &Path) -> Verdict {
 				distinct: distinct.unwrap_or_else(|| fail("TLC counted no states")),
 			}
 		}
-		Some(11) if text.contains("Error: Deadlock reached.") => broken(DEADLOCK),
-		Some(12) if text.contains("Error: Invariant Invariant is violated") => broken(INVARIANT),
-		Some(12 | 13) if text.contains("Error: Action property Action is violated") => broken(ACTION),
-		Some(13) if text.contains("Error: Temporal properties were violated.") => match property {
+		Ok(11) if text.contains("Error: Deadlock reached.") => broken(DEADLOCK),
+		Ok(12) if text.contains("Error: Invariant Invariant is violated") => broken(INVARIANT),
+		Ok(12 | 13) if text.contains("Error: Action property Action is violated") => broken(ACTION),
+		Ok(13) if text.contains("Error: Temporal properties were violated.") => match property {
 			Some(name) => Verdict::Broken {
 				rule: name.into(),
 				steps: None,
@@ -274,36 +332,30 @@ fn counterexamples_hold_on_random_graphs() {
 #[ignore = "needs TLC, which `just tlc-oracle` provides"]
 fn verdicts_match_tlc() {
 	let cases = cases();
-	let dir: PathBuf = env::temp_dir().join(format!("klaw-tlc-oracle-{}", std::process::id()));
-	let next = AtomicUsize::new(0);
-	let mismatches = Mutex::new(Vec::new());
-	thread::scope(|scope| {
-		for _ in 0..thread::available_parallelism().unwrap().get() {
-			scope.spawn(|| {
-				while let Some((i, case)) =
-					Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, cases.get(i)?)))
-				{
-					let dir = dir.join(i.to_string());
-					let tlc = tlc(&case.graph, case.property, &dir);
-					let agree = match (&case.klaw, &tlc) {
-						// Where several rules are broken, which one is reported depends on the search order.
-						(Verdict::Broken { .. }, Verdict::Broken { .. })
-							if case.graph.rules() > 1 && case.property.is_none() =>
-						{
-							true
-						}
-						(klaw, tlc) => klaw == tlc,
-					};
-					if !agree {
-						let (name, klaw) = (&case.name, &case.klaw);
-						let mismatch = format!("{name}: klaw {klaw:?}, TLC {tlc:?}, in {}", dir.display());
-						mismatches.lock().unwrap().push(mismatch);
-					}
-				}
-			});
+	let dir = env::temp_dir().join(format!("klaw-tlc-oracle-{}", std::process::id()));
+	// A prematurely terminated JVM must never leave us reading a previous run's verdicts.
+	fs::create_dir(&dir).unwrap();
+	for (i, case) in cases.iter().enumerate() {
+		prepare(&case.graph, case.property, &dir.join(i.to_string()));
+	}
+	run_tlc(&dir, cases.len());
+
+	let mut mismatches = Vec::new();
+	for (i, case) in cases.iter().enumerate() {
+		let dir = dir.join(i.to_string());
+		let tlc = verdict(&dir, case.property);
+		let agree = match (&case.klaw, &tlc) {
+			// Where several rules are broken, which one is reported depends on the search order.
+			(Verdict::Broken { .. }, Verdict::Broken { .. }) if case.graph.rules() > 1 && case.property.is_none() => {
+				true
+			}
+			(klaw, tlc) => klaw == tlc,
+		};
+		if !agree {
+			let (name, klaw) = (&case.name, &case.klaw);
+			mismatches.push(format!("{name}: klaw {klaw:?}, TLC {tlc:?}, in {}", dir.display()));
 		}
-	});
-	let mismatches = mismatches.into_inner().unwrap();
+	}
 	assert!(
 		mismatches.is_empty(),
 		"{} of {} cases differ:\n{}",

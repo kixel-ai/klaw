@@ -143,7 +143,7 @@ caches = ["mbx"]
 run = """
 export CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS"
 export CARGO_TARGET_DIR=$PWD/.tmp/target-site
-cargo test --manifest-path site/wasm/Cargo.toml --locked
+cargo test --manifest-path site/wasm/Cargo.toml --locked --lib
 cargo clippy --manifest-path site/wasm/Cargo.toml --locked --all-targets -- -D warnings
 cargo clippy --manifest-path site/wasm/Cargo.toml --locked --target wasm32-unknown-unknown -- -D warnings
 just site
@@ -165,7 +165,18 @@ run = "cargo deny --locked check advisories"
 [tests.tlc-oracle]
 tier = "nightly"
 cpu_features = true
-paths = ["src/", "tests/tlc_oracle.rs", "tests/common/tlc.rs", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
+paths = [
+    "src/",
+    "tests/tlc_oracle.rs",
+    "tests/common/tlc.rs",
+    "tests/common/TlcBatch.java",
+    "justfile",
+    "flake.nix",
+    "flake.lock",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/",
+]
 caches = ["mbx"]
 run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS" just tlc-oracle'
 

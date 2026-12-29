@@ -16,6 +16,12 @@ concurrency:
 jobs:
   nightly:
     if: github.repository == 'kixel-ai/klaw' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [rust, site, tlc-oracle, eval-check]
+    env:
+      SUITE: ${{ matrix.suite }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -42,7 +48,16 @@ jobs:
       # GitHub cancels a job at its limit, which alert.yml skips. A step at its limit fails.
       - id: run
         timeout-minutes: 20
-        run: nix develop --command quest test --tier nightly --all --report "$RUNNER_TEMP/quest-report"
+        # The arm64 queue covers the three lints. Keep the Rust checks on x86_64 too,
+        # including any new tasks unless they get their own runner.
+        run: |
+          case "$SUITE" in
+            rust) args=(--tier nightly --skip lint --skip actionlint --skip quest-check
+                        --skip site --skip advisories --skip tlc-oracle --skip eval-check) ;;
+            site) args=(--only site --only advisories) ;;
+            *) args=(--only "$SUITE") ;;
+          esac
+          nix develop --command quest test --all "${args[@]}" --report "$RUNNER_TEMP/quest-report"
       - name: Post to Kixel Quest
         if: ${{ always() && steps.run.outcome != 'skipped' }}
         continue-on-error: true
@@ -51,7 +66,7 @@ jobs:
           STATUS: ${{ job.status }}
           STARTED: ${{ steps.start.outputs.at }}
         run: |
-          args=(--job nightly --status "$STATUS" --started-at "$STARTED")
+          args=(--job "nightly-$SUITE" --status "$STATUS" --started-at "$STARTED")
           # quest test writes no reports when it stops before running anything.
           if [ -d "$RUNNER_TEMP/quest-report" ]; then args+=(--report "$RUNNER_TEMP/quest-report"); fi
           nix develop --command quest ci post "${args[@]}"
