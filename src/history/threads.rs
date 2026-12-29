@@ -2,7 +2,6 @@
 //! alone decides what they mean.
 
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -164,7 +163,7 @@ where
 	}
 }
 
-impl<'a, H: History, D, S> Histories<'a, H, D, S> {
+impl<'a, H: History, D, S, G> Histories<'a, H, D, S, G> {
 	/// Run a history [check](Histories::check) or [goal search](Histories::find) on as many
 	/// threads as the host runs at once
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
@@ -172,8 +171,8 @@ impl<'a, H: History, D, S> Histories<'a, H, D, S> {
 	///
 	/// Inside `cargo test`, those threads compete with the other tests it runs at once, so they
 	/// may slow those by as much as they speed up this check.
-	pub fn parallel(self) -> Histories<'a, H, D, Parallel> {
-		self.threads(thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
+	pub fn parallel(self) -> Histories<'a, H, D, Parallel, G> {
+		self.threads(thread::available_parallelism().map_or(1, |n| n.get()))
 	}
 
 	/// Run a history check or goal search on up to `n` threads, for the result one thread returns.
@@ -210,7 +209,7 @@ impl<'a, H: History, D, S> Histories<'a, H, D, S> {
 	///         if *count > 2 { Err("AtMostTwo") } else { Ok(()) }
 	///     }
 	/// }
-	/// let threads = std::num::NonZeroUsize::new(4).unwrap();
+	/// let threads = 4usize;
 	/// let passed = klaw::history(Counter).up_to(2).threads(threads).check();
 	/// assert_eq!(passed, klaw::history(Counter).up_to(2).check());
 	/// let broken = klaw::history(Counter).up_to(5).audit().parallel().check();
@@ -219,11 +218,13 @@ impl<'a, H: History, D, S> Histories<'a, H, D, S> {
 	///
 	/// # Panics
 	///
-	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
-	pub fn threads(self, n: NonZeroUsize) -> Histories<'a, H, D, Parallel> {
+	/// If `n` is zero, or if `n` is more than one on WASM without the `atomics` target feature,
+	/// which has no threads.
+	pub fn threads(self, n: usize) -> Histories<'a, H, D, Parallel, G> {
+		assert!(n > 0, "`threads` must be greater than zero");
 		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 		assert!(
-			n.get() == 1,
+			n == 1,
 			"this WASM target cannot start threads: check on one, as `.parallel()` does here, not {n}"
 		);
 		Histories {
@@ -237,11 +238,12 @@ impl<'a, H: History, D, S> Histories<'a, H, D, S> {
 				threads: n,
 				spread: SPREAD,
 			},
+			_marker: PhantomData,
 		}
 	}
 }
 
-impl<H> Histories<'_, H, DepthPolicy, Parallel>
+impl<H, G> Histories<'_, H, DepthPolicy, Parallel, G>
 where
 	H: History + Sync,
 	H::Event: Send + Sync,
@@ -267,10 +269,10 @@ where
 			goals: &self.goals.0,
 		};
 		let outcome = thread::scope(|scope| {
-			let pool = HistoryPool::new(scope, self.searches.threads.get());
+			let pool = HistoryPool::new(scope, self.searches.threads);
 			let ahead = |level: &Level<'_, H::Event>| {
 				if level.parents.is_empty() {
-					(self.searches.threads.get() > 1)
+					(self.searches.threads > 1)
 						.then(Extended::default)
 						.into_iter()
 						.collect()
@@ -286,7 +288,13 @@ where
 			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
 		}
 	}
+}
 
+impl<H> Histories<'_, H, DepthPolicy, Parallel, crate::NoGoals>
+where
+	H: History + Sync,
+	H::Event: Send + Sync,
+{
 	/// As [`Histories::find`] on one thread, with state advancement and goal evaluation spread across threads.
 	pub fn find(self, goal: impl Fn(&H, &H::State) -> bool + Sync) -> Found<H::Event> {
 		self.seek(false, any(goal))
@@ -298,11 +306,6 @@ where
 	}
 
 	fn seek(mut self, settles: bool, goal: impl Fn(&H, &H::State, bool) -> bool + Sync) -> Found<H::Event> {
-		assert!(
-			self.goals.is_empty(),
-			"`.find*()` does not check registered `.cover*()` goals: run it on a search without \
-				them, or end this one with `.check()`"
-		);
 		let goals = [(std::borrow::Cow::Borrowed("find"), goal)];
 		let evaluator = Evaluator {
 			model: &self.model,
@@ -312,10 +315,10 @@ where
 			goals: &goals,
 		};
 		let outcome = thread::scope(|scope| {
-			let pool = HistoryPool::new(scope, self.searches.threads.get());
+			let pool = HistoryPool::new(scope, self.searches.threads);
 			let ahead = |level: &Level<'_, H::Event>| {
 				if level.parents.is_empty() {
-					(self.searches.threads.get() > 1)
+					(self.searches.threads > 1)
 						.then(Extended::default)
 						.into_iter()
 						.collect()
@@ -351,7 +354,7 @@ where
 	// A single parent over budget stays with the caller, which can poll between children.
 	let start = level.slot;
 	let before = if start == 0 { 0 } else { level.ends[start - 1] };
-	let budget = level.budget.max(POLL.saturating_mul(threads.get()));
+	let budget = level.budget.max(POLL.saturating_mul(threads));
 	let parents = if budget >= level.offers.len() + level.parents.len() {
 		level.parents.len() - start
 	} else {
@@ -361,7 +364,7 @@ where
 		}
 		end - start
 	};
-	let workers = (parents / spread).clamp(1, threads.get());
+	let workers = (parents / spread).clamp(1, threads);
 	if workers == 1 {
 		return Vec::new();
 	}

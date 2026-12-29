@@ -1,7 +1,5 @@
 //! Searches matching by a quotient key against the unreduced graph's brute force.
 
-use std::num::NonZeroUsize;
-
 use crate::liveness_common as common;
 use crate::support;
 
@@ -114,8 +112,9 @@ fn quotient_parallel_lasso_fairness_is_reproducible() {
 		copies
 			.checker()
 			.audit()
-			.threads(NonZeroUsize::new(2).unwrap())
-			.live(&[copies.prop.property()]),
+			.threads(2)
+			.property(copies.prop.property())
+			.live(),
 	);
 	assert_eq!(one.lasso_fairness(), parallel.lasso_fairness());
 	assert_eq!(one.to_string(), parallel.to_string());
@@ -189,10 +188,28 @@ fn mixed_properties_match_the_whole_graph() {
 		})] += 1;
 
 		for result in [
-			lifted.checker().assume_sound().live(&properties),
-			lifted.checker().fingerprint().assume_sound().live(&properties),
-			lifted.checker().audit().live(&properties),
-			lifted.checker().fingerprint().audit().live(&properties),
+			lifted
+				.checker()
+				.assume_sound()
+				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+				.live(),
+			lifted
+				.checker()
+				.fingerprint()
+				.assume_sound()
+				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+				.live(),
+			lifted
+				.checker()
+				.audit()
+				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+				.live(),
+			lifted
+				.checker()
+				.fingerprint()
+				.audit()
+				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+				.live(),
 		] {
 			let rule = result.as_ref().err().and_then(Error::rule);
 			assert_eq!(rule, expected.map(|i| NAMES[i]), "{mixed:?} on {:?}", init.spec.steps);
@@ -235,7 +252,8 @@ fn coverage_and_bounds_count_keys() {
 			.audit()
 			.max_states(states)
 			.cover("two", |w| w.at >= 4)
-			.live(&[ring.prop.property()])
+			.property(ring.prop.property())
+			.live()
 	};
 	let report = live(3).unwrap();
 	assert_eq!(report.stats.distinct, 3);

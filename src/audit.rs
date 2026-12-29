@@ -77,7 +77,7 @@ struct Visit<M> {
 	expand: bool,
 }
 
-impl<'a, M: Machine, S, C: matching::Reduced, A: CanAudit> Checker<'a, M, S, C, A> {
+impl<'a, M: Machine, S, C: matching::Reduced, A: CanAudit, G, P> Checker<'a, M, S, C, A, G, P> {
 	/// Audit merges across a finite reduced graph, even when concrete histories grow without bound.
 	///
 	/// Before the search, one thread expands the first state of each key in breadth-first order
@@ -105,17 +105,17 @@ impl<'a, M: Machine, S, C: matching::Reduced, A: CanAudit> Checker<'a, M, S, C, 
 	///
 	/// As [`audit`](Checker::audit) does on the states examined, including its repeated
 	/// calls to check determinism and its `Eq`, `Hash`, key and fingerprint checks.
-	pub fn audit_merges(self) -> Checker<'a, M, S, C, Audited> {
+	pub fn audit_merges(self) -> Checker<'a, M, S, C, Audited, G, P> {
 		self.audited(Audit::Merges)
 	}
 }
 
-impl<M: Machine, S, C: Canonical<M>, A: AuditReady> Checker<'_, M, S, C, A> {
+impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A, G, P> {
 	/// Audit the model if asked, and what `live` says a liveness search reads of it.
-	pub(crate) fn validate<P: Fn(&Offer<'_, M>) -> bool + ?Sized>(
+	pub(crate) fn validate<Q: Fn(&Offer<'_, M>) -> bool + ?Sized>(
 		&self,
 		rules: bool,
-		goals: &[(Cow<'static, str>, Box<P>)],
+		goals: &[(Cow<'static, str>, Box<Q>)],
 		mut live: Option<&mut dyn Temporal<M>>,
 	) {
 		let (limit, merges) = match self.audit {

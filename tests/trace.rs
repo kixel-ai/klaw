@@ -140,7 +140,9 @@ fn long_trace_formats_its_ends() {
 #[test]
 fn a_literal_property_name_needs_no_allocation() {
 	let (bytes, _property) = peak(|| klaw::Property::<Log>::eventually("Logged", |log| !log.0.is_empty()));
-	assert_eq!(bytes, 0);
+	// Cloneable properties share predicates through an `Arc`, whose allocation is the only
+	// storage needed for a capture-free closure.
+	assert_eq!(bytes, 16);
 }
 
 /// An error is a tag and a pointer however large the machine, so no caller's `Result` grows.

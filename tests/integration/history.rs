@@ -8,7 +8,6 @@ use crate::history_common as common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use crate::history_common::{ReplayHistory, ReplayRules, ReplayState, native_history};
 use common::{ALPHABET, Broken, Log, Probe, Recorded, SEEDS, Tiny, bare, broken, check, draw, judge, kind, unwrap_log};
 
-use klaw::{Bound, Disabled, Error, Exceeded, Histories, Machine, Stats, Step, Uncovered, checker};
+use klaw::history::DepthPolicy;
+use klaw::{Bound, Disabled, Error, Exceeded, Full, Histories, Machine, Stats, Step, Uncovered, WithGoals, checker};
 
 /// The rule a check without a bound broke, less its counts.
 fn broke(error: Error<Vec<u8>>) -> Broken {
@@ -739,7 +739,7 @@ fn threads_claiming_several_histories_match_the_serial_search() {
 			let (model, log) = Recorded::new(Wide { seed });
 			let many = native_history(model)
 				.up_to(4)
-				.threads(NonZeroUsize::new(threads).unwrap())
+				.threads(threads)
 				.check()
 				.map(|report| report.stats);
 			assert_eq!(
@@ -1212,7 +1212,7 @@ fn quiet_terminal_histories() {
 /// A terminal witness counts only if the rules pass, even with another goal missing.
 #[test]
 fn covered_terminal_histories() {
-	fn search(model: Ends, terminal: &[u8]) -> Histories<'_, common::NativeModel<Ends>> {
+	fn search(model: Ends, terminal: &[u8]) -> Histories<'_, common::NativeModel<Ends>, DepthPolicy, Full, WithGoals> {
 		native_history(model)
 			.up_to(2)
 			.cover("end", move |_, path| path == terminal)
@@ -1327,8 +1327,12 @@ fn error_accessors_distinguish_broken_rules_from_uncovered_goals() {
 #[test]
 fn coverage_keeps_owned_goal_names() {
 	let search = || {
-		let mut search = native_history(Ends::default()).up_to(3).audit();
-		for i in 0..=2 {
+		let mut search: Histories<'_, common::NativeModel<Ends>, DepthPolicy, Full, WithGoals> =
+			native_history(Ends::default())
+				.up_to(3)
+				.audit()
+				.cover("peer-0", |_, path| path == &[0]);
+		for i in 1..=2 {
 			search = search.cover(format!("peer-{i}"), move |_, path| path == &[i]);
 		}
 		search.cover_quiet(format!("done-{}", 2), |_, path| path == &[1, 2])
@@ -1407,11 +1411,7 @@ fn events_buffer_is_isolated_between_siblings() {
 	}
 
 	let plain = native_history(Sorting).up_to(2).check().unwrap_err();
-	let threaded = native_history(Sorting)
-		.up_to(2)
-		.threads(NonZeroUsize::new(2).unwrap())
-		.check()
-		.unwrap_err();
+	let threaded = native_history(Sorting).up_to(2).threads(2).check().unwrap_err();
 	let audited = native_history(Sorting).up_to(2).audit().check().unwrap_err();
 	assert_eq!(plain, threaded);
 	assert_eq!(plain, audited);
@@ -1585,7 +1585,7 @@ impl ReplayHistory for Turns<'_> {
 /// whatever order they are set. None is dropped: an audit replays twice, and the bounds bind.
 #[test]
 fn threads_and_bounds_come_in_any_order() {
-	let four = NonZeroUsize::new(4).unwrap();
+	let four = 4;
 	let mut ended = BTreeSet::new();
 	for (longest, depth, most) in [(4, 4, 1000), (4, 3, 1000), (4, 4, 30), (9, 5, 1000), (9, 5, 40)] {
 		macro_rules! run {
@@ -1642,11 +1642,11 @@ fn threads_allow_registered_goals_in_any_order() {
 	let before = native_history(WideGoals { depth: 1 })
 		.max_depth(1)
 		.cover_quiet("one", |_, _| true)
-		.threads(NonZeroUsize::new(4).unwrap())
+		.threads(4)
 		.check();
 	let after = native_history(WideGoals { depth: 1 })
 		.max_depth(1)
-		.threads(NonZeroUsize::new(4).unwrap())
+		.threads(4)
 		.cover_quiet("one", |_, _| true)
 		.check();
 	assert_eq!(before, serial);
@@ -1725,7 +1725,7 @@ fn threaded_cover_and_find_match_serial_results() {
 			.cover("deep", |_, seen| seen.len() == 2 && seen[1] == 7)
 			.cover_quiet("quiet", |_, seen| seen == &[0, 0])
 			.audit()
-			.threads(NonZeroUsize::new(threads).unwrap())
+			.threads(threads)
 			.check();
 		assert_eq!(parallel, serial, "threads {threads}");
 	}
@@ -1736,7 +1736,7 @@ fn threaded_cover_and_find_match_serial_results() {
 	for threads in [1, 2, 4] {
 		let threaded_find = native_history(WideGoals { depth: 2 })
 			.up_to(2)
-			.threads(NonZeroUsize::new(threads).unwrap())
+			.threads(threads)
 			.find(|_, seen| seen == &[0, 7]);
 		assert_eq!(threaded_find, find, "threads {threads}");
 	}
@@ -1747,7 +1747,7 @@ fn threaded_cover_and_find_match_serial_results() {
 	let threaded_quiet = native_history(WideGoals { depth: 2 })
 		.max_depth(2)
 		.audit()
-		.threads(NonZeroUsize::new(4).unwrap())
+		.threads(4)
 		.find_quiet(|_, seen| seen == &[0, 0]);
 	assert_eq!(threaded_quiet, quiet);
 }
@@ -1761,7 +1761,7 @@ fn threaded_find_respects_max_histories_before_goal() {
 	let parallel = native_history(WideGoals { depth: 2 })
 		.up_to(2)
 		.max_histories(16)
-		.threads(NonZeroUsize::new(4).unwrap())
+		.threads(4)
 		.find(|_, seen| seen.len() == 2);
 	assert_eq!(
 		parallel.as_ref().map_err(|error| Past::from(error.clone())),
@@ -1774,7 +1774,7 @@ fn threaded_find_respects_max_histories_before_goal() {
 		.find(|_, seen| seen.len() == 3);
 	let parallel = native_history(WideGoals { depth: 3 })
 		.max_depth(2)
-		.threads(NonZeroUsize::new(4).unwrap())
+		.threads(4)
 		.find(|_, seen| seen.len() == 3);
 	assert_eq!(
 		parallel.as_ref().map_err(|error| Past::from(error.clone())),
@@ -1791,7 +1791,7 @@ fn threaded_uncovered_goals_match_serial_error() {
 		.check();
 	let parallel = native_history(WideGoals { depth: 2 })
 		.up_to(2)
-		.threads(NonZeroUsize::new(4).unwrap())
+		.threads(4)
 		.cover("missing", |_, seen| seen == &[99])
 		.check();
 	assert_eq!(parallel, serial);
@@ -1812,7 +1812,7 @@ fn threaded_cover_ignores_a_goal_panic_after_an_earlier_hit() {
 	let parallel = native_history(WideGoals { depth: 2 })
 		.up_to(2)
 		.cover("goal", goal)
-		.threads(NonZeroUsize::new(4).unwrap())
+		.threads(4)
 		.check();
 	assert_eq!(parallel, serial);
 	assert!(parallel.is_ok());
@@ -1831,7 +1831,7 @@ fn threaded_cover_keeps_an_unreached_goal_panic() {
 					false
 				});
 			if let Some(threads) = threads {
-				search.threads(NonZeroUsize::new(threads).unwrap()).check()
+				search.threads(threads).check()
 			} else {
 				search.check()
 			}
@@ -1852,7 +1852,7 @@ fn threaded_audit_catches_goal_replay_nondeterminism() {
 			.audit()
 			.cover("goal", |_, seen| seen == &[0, 0]);
 			if let Some(threads) = threads {
-				search.threads(NonZeroUsize::new(threads).unwrap()).check()
+				search.threads(threads).check()
 			} else {
 				search.check()
 			}
@@ -1860,15 +1860,6 @@ fn threaded_audit_catches_goal_replay_nondeterminism() {
 	};
 	assert!(run(None).is_err());
 	assert!(run(Some(4)).is_err());
-}
-
-#[test]
-#[should_panic(expected = "`.find*()` does not check registered `.cover*()` goals")]
-fn find_refuses_registered_goals() {
-	let _ = native_history(Counter { limit: 2 })
-		.up_to(1)
-		.cover("one", |_, _| true)
-		.find(|_, _| true);
 }
 
 /// Every small drawn model under every `max_depth` up to two reports what enumerating one event

@@ -94,8 +94,8 @@ This repository’s tests run the snippet, so that is its exact output.
 | :--- | :--- |
 | Rules and deadlocks in every reachable state of a [`Machine`](examples/job_cancel.rs) | `klaw::checker(init).check()`, with `invariant`, `transition`, and `quiet` |
 | That a state or step is reachable, so a rule was put to the test | `.cover(name, goal)`, `.cover_quiet(name, goal)`, `.cover_step(name, goal)` |
-| [Recovery, step deadlines, and the past](examples/graph_properties.rs), with no fairness to declare | `.properties(&[..])` with `Property::recoverable`, `eventually_within`, `once`, `historically`, or `since` |
-| [Liveness](examples/liveness_fairness.rs) under the weak and strong fairness a `Fair` machine promises, whose classes may overlap | `.live(&[Property::eventually(name, goal)])` |
+| [Recovery, step deadlines, and the past](examples/graph_properties.rs), with no fairness to declare | `.property(Property::recoverable(..)).properties()` with `Property::recoverable`, `eventually_within`, `once`, `historically`, or `since` |
+| [Liveness](examples/liveness_fairness.rs) under the weak and strong fairness a `Fair` machine promises, whose classes may overlap | `.property(Property::eventually(name, goal)).live()` |
 | Code that can't be cloned, by [advancing its live history state](examples/history.rs) | `klaw::history(model).max_depth(d)` or `.up_to(d)` |
 | [Real futures](examples/async_tasks.rs) for lost wakeups, stale wakers, and cancel safety | `klaw::history` with `klaw::Tasks` |
 | One schedule, such as a counterexample kept as a regression test | `klaw::walk(init).run(events)` |

@@ -6,8 +6,14 @@ use super::*;
 fn fingerprints_match_exact_search() {
 	let small = World::<2, 1>::new(streams(None).session.shape, [None, None]);
 	let run = || klaw::checker(small);
-	let exact = run().live(&[quiets()]).unwrap().stats;
-	let hashed = run().fingerprint().audit().live(&[quiets()]).unwrap().stats;
+	let exact = run().property(quiets().clone()).live().unwrap().stats;
+	let hashed = run()
+		.fingerprint()
+		.audit()
+		.property(quiets().clone())
+		.live()
+		.unwrap()
+		.stats;
 	assert_eq!(hashed, exact);
 }
 

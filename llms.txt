@@ -2,7 +2,7 @@
 
 > An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
 
-This file describes klaw 0.9, including heterogeneous `Tasks`, unified `Report<P>`, `.canonical(key).properties(...)`, and required audit choices. Every Rust block here is compiled and run by klaw's own tests.
+This file describes klaw 0.9, including heterogeneous `Tasks`, unified `Report<P>`, `.canonical(key).property(p).properties()`, and required audit choices. Every Rust block here is compiled and run by klaw's own tests.
 
 - Install: `cargo add --dev klaw`
 - Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
@@ -22,8 +22,8 @@ This file describes klaw 0.9, including heterogeneous `Tasks`, unified `Report<P
 | What you check | Implement | Run |
 | :--- | :--- | :--- |
 | State that is `Clone + Eq + Hash + Debug` and decides all future behavior | `Machine` | `klaw::checker(init).check()` |
-| The same, plus "eventually" under fairness | `Machine` and `Fair` | `klaw::checker(init).live(&[Property::eventually(..)])` |
-| The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).properties(&[Property::recoverable(..)])`, optionally with `.canonical(key).audit()` in 0.9 |
+| The same, plus "eventually" under fairness | `Machine` and `Fair` | `klaw::checker(init).property(Property::eventually(..)).live()` |
+| The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).property(Property::recoverable(..)).properties()`, optionally with `.canonical(key).audit()` in 0.9 |
 | Code that cannot be cloned, compared, or hashed | `History` | `klaw::history(model).max_depth(d).check()` or `.up_to(d)` |
 | Real `Future`s: lost wakeups, stale wakers, cancel safety | `History` holding a `klaw::Tasks` | the same |
 | One fixed schedule, such as a counterexample kept as a test | `Machine` | `klaw::walk(init).run(events)` |
@@ -213,16 +213,17 @@ If you have already audited the same reduction and hash on a smaller instance, `
 | `.audit_limit(0)` | Panics immediately in 0.9 |
 | `checker(..).audit_merges()` before or without `.canonical(key)` or `.quotient(key)` | Does not compile (`E0599`); set a reduced key first |
 | `.canonical(key)` and `.quotient(key)` together, or either twice | Does not compile (`E0599`) |
-| `.live(..)` on a machine that is not `Fair` | Does not compile (`E0599`) |
-| `.properties(..)` given `eventually`, `settles`, `leads_to`, or `steps_settle` | Does not compile (`E0308`); those need `.live(..)` |
-| `.threads(4)` | Does not compile (`E0308`); pass `NonZeroUsize::new(4).unwrap()` |
+| `.live()` on a machine that is not `Fair` | Does not compile (`E0599`) |
+| `.properties()` after registering `eventually`, `settles`, `leads_to`, or `steps_settle` | Does not compile (`E0599`); those need `.live()` |
+| `.threads(4)` | Works, while `.threads(0)` panics immediately (or a threadless WASM target rejects more than one) |
 | `history(..)` run without `.max_depth(d)` or `.up_to(d)` | Does not compile (`E0599`) |
 | `history(..)` with `max_states`, `fingerprint`, `canonical`, `quotient`, `audit_limit`, `audit_merges`, `live`, `properties`, `cover_step`, or `find_step` | Does not compile (`E0599`); those are for `checker`. Cap a history search with `.max_histories(n)` |
 | `.cover*()`, on `checker` or `history` | Works before or after `.parallel()` or `.threads(n)`; the goal must be `Sync`, even on one thread, so it cannot capture a `Cell`, `RefCell`, or `Rc` (on one thread, the machine or model may hold one) |
 | `history(..)` with `.up_to(d)` or `.max_depth(d)` and `.parallel()` or `.threads(n)`, then `check` or `find*` | Works in any order, for a `Sync` model with `Send + Sync` events and `Sync` `find*` goals, with deterministic results matching one thread |
 | `.on_progress(f)` on `checker` or `history`, before or after `.parallel()` or `.threads(n)` | Works on any thread count. The calling thread polls `f` at level boundaries and between worker chunks. Return `ControlFlow::Break(())` to stop exploration at a deadline. Cadence and stopping point can vary with thread count. |
-| `.cover*()`, then `find*` | Compiles, then **panics**; end with `check` |
-| `.live(&[])` or `.properties(&[])` | Compiles, then **panics**; use `check` |
+| `.cover*()`, then `find*` | Does not compile (`E0599`); end with `check` |
+| `.live()` or `.properties()` before `.property(..)` or `.with_properties(..)` | Does not compile (`E0599`); register at least one property first |
+| Property predicates | Must be `Send + Sync` because live/property analysis shares them across worker threads |
 | Two `.cover*()` goals with one name | Compiles, then **panics** |
 | Calling `cx.refuse()` after `mutate`, `replace`, or `stay` | Does not compile because consuming step contexts prevent refusal after acting |
 | Returning a refusal after consuming or committing a `HistoryStep` | Does not compile because the consuming context has already been used |

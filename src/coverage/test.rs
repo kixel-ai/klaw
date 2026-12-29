@@ -160,7 +160,8 @@ fn live_replays_only_the_witness() {
 	let report = checker(init)
 		.cover("ten", |r| r.at == 10)
 		.cover_step("lap", |before, _, after| before.at == 99 && after.at == 0)
-		.live(&[Property::eventually("start", |r: &Ring| r.at == 0)])
+		.property(Property::eventually("start", |r: &Ring| r.at == 0).clone())
+		.live()
 		.unwrap();
 	// The last step was seen to be enabled, so only those before it are taken again.
 	assert_eq!(calls.take(), (100 + 10 + 99, 200 + 10 + 99));
@@ -203,10 +204,10 @@ fn one_thread_asks_each_goal_until_it_holds() {
 /// A helper need not know what its caller's goals borrow.
 #[test]
 fn a_static_helper_takes_goals_borrowing_a_local() {
-	fn base() -> Checker<'static, Ring> {
+	fn base() -> Checker<'static, Ring, Full, Identity, Exact, WithGoals> {
 		checker(ring(4)).cover("start", |r| r.at == 0)
 	}
-	fn threaded() -> Checker<'static, Ring, Parallel> {
+	fn threaded() -> Checker<'static, Ring, Parallel, Identity, Exact, WithGoals> {
 		checker(ring(4)).parallel().cover("start", |r| r.at == 0)
 	}
 	let target = 2;
@@ -216,6 +217,12 @@ fn a_static_helper_takes_goals_borrowing_a_local() {
 	assert_eq!(report.witness("target").unwrap().events.len(), 2);
 	let report = base().cover("target", |r| r.at == target).parallel().check().unwrap();
 	assert_eq!(report.witness("target").unwrap().events.len(), 2);
+}
+
+#[test]
+#[should_panic(expected = "`threads` must be greater than zero")]
+fn checker_threads_reject_zero() {
+	let _ = checker(ring(1)).threads(0);
 }
 
 /// Goals assume the invariant, so a check asks none about a state breaking it, or a step into
@@ -316,15 +323,15 @@ enum Ends {
 	Step,
 }
 
-type Climber<'a, P, S, C> = Checker<'a, Climb<P>, S, C>;
+type Climber<'a, P, S, C, G> = Checker<'a, Climb<P>, S, C, Exact, G>;
 
 /// Half of a [`Climb`]'s goals, one of each kind, on however many threads. A step into `[1, 1]`
 /// is by either side, so the witnesses say which is first.
-fn half<'a, P: Clone + Debug + Eq + Hash + 'static, S, C>(
-	checker: Climber<'a, P, S, C>,
+fn half<'a, P: Clone + Debug + Eq + Hash + 'static, S, C, G>(
+	checker: Climber<'a, P, S, C, G>,
 	names: [&'static str; 3],
 	ends: Ends,
-) -> Climber<'a, P, S, C> {
+) -> Climber<'a, P, S, C, WithGoals> {
 	checker
 		.cover(names[0], move |c| {
 			assert!(ends != Ends::State || c.0 != [2, 1], "a state");
@@ -338,13 +345,15 @@ fn half<'a, P: Clone + Debug + Eq + Hash + 'static, S, C>(
 }
 
 fn first<P: Clone + Debug + Eq + Hash + 'static, S, C>(
-	checker: Climber<'_, P, S, C>,
+	checker: Climber<'_, P, S, C, NoGoals>,
 	ends: Ends,
-) -> Climber<'_, P, S, C> {
+) -> Climber<'_, P, S, C, WithGoals> {
 	half(checker, ["state", "quiet", "step"], ends)
 }
 
-fn second<P: Clone + Debug + Eq + Hash + 'static, S, C>(checker: Climber<'_, P, S, C>) -> Climber<'_, P, S, C> {
+fn second<P: Clone + Debug + Eq + Hash + 'static, S, C>(
+	checker: Climber<'_, P, S, C, WithGoals>,
+) -> Climber<'_, P, S, C, WithGoals> {
 	half(checker, ["state 2", "quiet 2", "step 2"], Ends::Reached)
 }
 
@@ -398,7 +407,7 @@ fn goals_and_threads_come_in_any_order() {
 		};
 		assert!(one.contains(expected), "{ends:?}: {one}");
 
-		let two = NonZeroUsize::new(2).unwrap();
+		let two = 2;
 		let checks = [
 			outcome(|| second(first(spread(start(), 3), ends)).check()),
 			outcome(|| second(spread(first(start(), ends), 3)).check()),
@@ -421,11 +430,23 @@ fn goals_and_threads_come_in_any_order() {
 			assert_eq!(*many, one, "{ends:?} in order {order}");
 		}
 
-		let one = outcome(|| second(first(start(), ends)).live(&[always()]));
+		let one = outcome(|| second(first(start(), ends)).property(always().clone()).live());
 		let lives = [
-			outcome(|| second(first(spread(start(), 3), ends)).live(&[always()])),
-			outcome(|| second(spread(first(start(), ends), 3)).live(&[always()])),
-			outcome(|| spread(second(first(start(), ends)), 3).live(&[always()])),
+			outcome(|| {
+				second(first(spread(start(), 3), ends))
+					.property(always().clone())
+					.live()
+			}),
+			outcome(|| {
+				second(spread(first(start(), ends), 3))
+					.property(always().clone())
+					.live()
+			}),
+			outcome(|| {
+				spread(second(first(start(), ends)), 3)
+					.property(always().clone())
+					.live()
+			}),
 		];
 		for (order, many) in lives.iter().enumerate() {
 			assert_eq!(*many, one, "{ends:?} live in order {order}");
@@ -442,27 +463,8 @@ fn a_machine_that_is_not_sync_takes_goals() {
 	assert_eq!(report.witness("shared").unwrap().events, []);
 	assert_eq!(report.witness("step").unwrap().events, [0, 1]);
 	let ends = Property::eventually("ends", |c: &Climb<Rc<u8>>| c.0 == [3, 3]);
-	let live = covered().live(&[ends]).unwrap();
+	let live = covered().property(ends.clone()).live().unwrap();
 	assert_eq!(live.witnesses(), report.witnesses());
-}
-
-#[test]
-fn find_refuses_registered_goals() {
-	let one = || checker(ring(4)).cover("one", |r| r.at == 1);
-	let many = || checker(ring(4)).parallel().cover("one", |r| r.at == 1);
-	for message in [
-		message(|| drop(one().find(|_| true))),
-		message(|| drop(one().find_quiet(|_| true))),
-		message(|| drop(one().find_step(|_, _, _| true))),
-		message(|| drop(many().find(|_| true))),
-		message(|| drop(many().find_quiet(|_| true))),
-		message(|| drop(many().find_step(|_, _, _| true))),
-	] {
-		assert!(
-			message.contains("`.find*()` does not check registered `.cover*()` goals"),
-			"{message}"
-		);
-	}
 }
 
 #[test]
@@ -494,10 +496,20 @@ fn reports_outlive_their_goals() {
 		[
 			search().check(),
 			search().parallel().check(),
-			search().live(&live),
-			search().parallel().live(&live),
-			search().properties(&graph),
-			search().parallel().properties(&graph),
+			search()
+				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
+				.live(),
+			search()
+				.parallel()
+				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
+				.live(),
+			search()
+				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
+				.properties(),
+			search()
+				.parallel()
+				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
+				.properties(),
 		]
 	};
 	for report in reports {
@@ -690,7 +702,9 @@ impl Fair for Noted {
 macro_rules! run {
 	($checker:expr, $live:expr) => {
 		match $live {
-			true => $checker.live(&[Property::settles("true", |_: &Noted| true)]),
+			true => $checker
+				.property(Property::settles("true", |_: &Noted| true).clone())
+				.live(),
 			false => $checker.check(),
 		}
 	};
@@ -860,7 +874,7 @@ fn random_step_goals_see_only_admitted_states() {
 /// The goals missed and reached, each in the order registered, with only the counts a reader needs.
 #[test]
 fn uncovered_reads_as_a_sentence() {
-	let uncovered = |run: Checker<'_, Ring>| run.check().unwrap_err().to_string();
+	let uncovered = |run: Checker<'_, Ring, Full, Identity, Exact, WithGoals>| run.check().unwrap_err().to_string();
 	assert_eq!(
 		uncovered(checker(ring(3)).cover("never", |_| false)),
 		"uncovered goals [\"never\"] after 3 distinct (depth 2, 0 quiet)"

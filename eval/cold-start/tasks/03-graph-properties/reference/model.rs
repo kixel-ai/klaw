@@ -56,11 +56,10 @@ pub fn check() -> Result<klaw::Report<klaw::Trace<Model>>, klaw::Error<klaw::Tra
 		.audit()
 		.cover_quiet("closed", is(Phase::Closed))
 		.cover_quiet("aborted", is(Phase::Aborted))
-		.properties(&[
-			Property::once("DrainedFirst", is(Phase::Closed), is(Phase::Draining)),
-			Property::eventually_within("EndsInTime", WORST, Model::ended),
-			Property::recoverable("CanEnd", Model::ended),
-		])
+		.property(Property::once("DrainedFirst", is(Phase::Closed), is(Phase::Draining)))
+		.property(Property::eventually_within("EndsInTime", WORST, Model::ended))
+		.property(Property::recoverable("CanEnd", Model::ended))
+		.properties()
 }
 
 #[test]
@@ -71,7 +70,8 @@ fn lifecycle() {
 #[test]
 fn the_deadline_is_tight() {
 	let error = klaw::checker(init())
-		.properties(&[Property::eventually_within("EndsInTime", WORST - 1, Model::ended)])
+		.property(Property::eventually_within("EndsInTime", WORST - 1, Model::ended))
+		.properties()
 		.unwrap_err();
 	assert_eq!(error.rule(), Some("EndsInTime"));
 }

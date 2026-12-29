@@ -1,7 +1,6 @@
 //! What a step may do, and when its outputs are formatted, through the public API.
 
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -84,7 +83,7 @@ fn count(act: Act) -> Count {
 	}
 }
 
-const TWO: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+const TWO: usize = 2;
 
 #[test]
 fn find_ignores_a_step_s_broken_rule() {
@@ -113,7 +112,10 @@ fn a_passing_search_formats_no_output() {
 	run().check().unwrap();
 	run().fingerprint().assume_sound().check().unwrap();
 	run().threads(TWO).check().unwrap();
-	run().live(&[Property::settles("Any", |_| true)]).unwrap();
+	run()
+		.property(Property::settles("Any", |_| true).clone())
+		.live()
+		.unwrap();
 	let report = run().cover("three", |c| c.n == 3).check().unwrap();
 	assert_eq!(report.witness("three").expect("a goal").events, [true; 3]);
 	let trace = run().find(|c| c.n == 3).unwrap().expect("reachable");

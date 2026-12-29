@@ -65,7 +65,7 @@ where
 		stats,
 		graph,
 		&classes,
-		workers.threads.get(),
+		workers.threads,
 		|states| {
 			if K::SEARCHES {
 				progress.tell(stats, SearchPhase::Replay);
@@ -102,9 +102,7 @@ where
 			graph: StateGraph::new(properties.len()),
 			rows: Vec::new(),
 		}),
-		batches: (0..workers.threads.get().min(SHARDS))
-			.map(|_| Mutex::default())
-			.collect(),
+		batches: (0..workers.threads.min(SHARDS)).map(|_| Mutex::default()).collect(),
 	};
 	let mut nodes = Vec::new();
 	let mut visited = Visited::default();

@@ -1,5 +1,3 @@
-use std::num::NonZeroUsize;
-
 use klaw::{History, HistoryStep, Rules, Transition};
 
 use crate::outbox::Outbox;
@@ -88,10 +86,7 @@ pub fn check() -> Checked {
 }
 
 pub fn endless() -> Checked {
-	klaw::history(Model { sends: None })
-		.up_to(5)
-		.threads(NonZeroUsize::new(4).unwrap())
-		.check()
+	klaw::history(Model { sends: None }).up_to(5).threads(4).check()
 }
 
 #[test]

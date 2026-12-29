@@ -14,7 +14,7 @@ pub struct Reach {
 }
 
 impl Reach {
-	pub fn property<F>(self, name: &'static str, nodes: u8) -> Property<'static, Walk, F> {
+	pub fn property(self, name: &'static str, nodes: u8) -> Property<'static, Walk, klaw::Graph> {
 		let Self { from, target, steps } = self;
 		let every = (1 << nodes) - 1;
 		let from = move |w: &Walk| has(from, w.at);

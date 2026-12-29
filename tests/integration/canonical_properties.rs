@@ -2,7 +2,7 @@
 
 use crate::liveness_common::quotient::{Mixed, mixed};
 use crate::liveness_common::{Walk, deadline, past, random, recover};
-use klaw::{Graph, checker};
+use klaw::checker;
 
 /// Each graph predicate holds on whole sets of interchangeable copies. Check each property
 /// separately so a failure never hides the next property's counterexample.
@@ -14,15 +14,22 @@ fn canonical_properties_match_the_whole_graph() {
 		let init = &copies.init;
 		let paths = recover::all_pairs(&init.spec);
 		for kind in kinds {
-			let Some(property) = kind.graph::<Graph>("rule", init.spec.nodes) else {
+			let Some(property) = kind.graph("rule", init.spec.nodes) else {
 				continue;
 			};
 			let properties = &[property];
 			let reduced = || checker(init.clone()).canonical(|w: &Walk| copies.key(w.at)).audit();
 			for result in [
-				checker(init.clone()).properties(properties),
-				reduced().properties(properties),
-				reduced().fingerprint().properties(properties),
+				checker(init.clone())
+					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+					.properties(),
+				reduced()
+					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+					.properties(),
+				reduced()
+					.fingerprint()
+					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+					.properties(),
 			] {
 				match kind {
 					Mixed::Past(rule) => {

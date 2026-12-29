@@ -101,7 +101,7 @@ impl Copies {
 		&self,
 		checker: Checker<'a, Walk, Full, Quotient<impl Fn(&Walk) -> u8 + 'a>, impl AuditReady>,
 	) -> Result<Report<Trace<Walk>>, Error<Trace<Walk>>> {
-		checker.live(&[self.prop.property()])
+		checker.property(self.prop.property()).live()
 	}
 
 	pub fn key(&self, node: u8) -> u8 {
@@ -205,7 +205,7 @@ pub const NAMES: [&str; 4] = ["0", "1", "2", "3"];
 
 impl Mixed {
 	/// The property as either scope takes it, unless it needs fairness.
-	pub fn graph<F>(self, name: &'static str, nodes: u8) -> Option<Property<'static, Walk, F>> {
+	pub fn graph(self, name: &'static str, nodes: u8) -> Option<Property<'static, Walk, klaw::Graph>> {
 		match self {
 			Self::Fair => None,
 			Self::Past(rule) => Some(rule.property(name)),
@@ -250,11 +250,13 @@ pub fn mixed(next: &mut impl FnMut(u64) -> u64) -> (Copies, [Mixed; 4]) {
 }
 
 /// Each of `mixed`, for a `live` search of `lifted`.
-pub fn named(lifted: &Copies, mixed: &[Mixed; 4]) -> Vec<Property<'static, Walk>> {
+pub fn named(lifted: &Copies, mixed: &[Mixed; 4]) -> Vec<Property<'static, Walk, klaw::Liveness>> {
 	(mixed.iter().zip(NAMES))
 		.map(|(kind, name)| {
 			let nodes = lifted.init.spec.nodes;
-			kind.graph(name, nodes).unwrap_or_else(|| lifted.prop.named(name))
+			kind.graph(name, nodes)
+				.map(Into::into)
+				.unwrap_or_else(|| lifted.prop.named(name))
 		})
 		.collect()
 }

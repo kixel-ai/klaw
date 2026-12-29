@@ -117,7 +117,8 @@ pub fn check(link: Link) -> Result<klaw::Report<klaw::Trace<Model>>, klaw::Error
 		.cover_step("stale", |before, event, _| {
 			*event == Event::Ack { lost: false } && before.ack.is_some_and(|ack| ack + 1 < before.sender.next())
 		})
-		.live(&[Property::eventually("Acked", |model: &Model| model.sender.is_acked())])
+		.property(Property::eventually("Acked", |model: &Model| model.sender.is_acked()))
+		.live()
 }
 
 #[test]

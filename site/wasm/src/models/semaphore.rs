@@ -253,19 +253,29 @@ impl History for Contention {
 fn run(fixed: bool, driver: &Driver<'_>) -> String {
 	let model = Contention { fixed };
 	// A woken task can lose the permit and park again. Require every history to end by turn nine.
-	let mut search = klaw::history(model)
-		.max_depth(9)
-		.max_histories(MAX_HISTORIES)
-		.on_progress(driver.watch());
-	if fixed {
-		search = search
+	let result = if fixed {
+		let search = klaw::history(model)
+			.max_depth(9)
+			.max_histories(MAX_HISTORIES)
+			.on_progress(driver.watch())
 			.cover_quiet("every task finishes", |_, seen| seen.tasks.all_done())
 			.cover_quiet("a cancelled waiter passes its wakeup on", |_, seen| seen.forwarded);
-	}
-	if cfg!(test) {
-		search = search.audit();
-	}
-	let result = search.check();
+		if cfg!(test) {
+			search.audit().check()
+		} else {
+			search.check()
+		}
+	} else {
+		let search = klaw::history(model)
+			.max_depth(9)
+			.max_histories(MAX_HISTORIES)
+			.on_progress(driver.watch());
+		if cfg!(test) {
+			search.audit().check()
+		} else {
+			search.check()
+		}
+	};
 	trace::json(driver.elapsed_ms(), &result, |events| {
 		// History checks keep just the events. Advance each prefix to see the queue and tasks.
 		let observe = |prefix: &[Turn]| model.observe(prefix);

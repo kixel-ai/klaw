@@ -120,7 +120,7 @@ impl Fair for Sender {
 	}
 }
 
-fn acked() -> Property<'static, Sender> {
+fn acked() -> Property<'static, Sender, klaw::Liveness> {
 	Property::eventually("Acked", |s: &Sender| s.acked)
 }
 
@@ -129,7 +129,8 @@ fn starve(link: Link) -> Violation<Trace<Sender>> {
 	let violation = klaw::checker(Sender::new(link))
 		.quotient(Sender::key)
 		.audit_limit(100)
-		.live(&[acked()])
+		.property(acked().clone())
+		.live()
 		.expect_err("the link promises too little")
 		.into_violation()
 		.expect("the search is unbounded");
@@ -145,14 +146,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		// The audit visits the states a key merges, which here never end.
 		.audit_limit(100)
 		.cover_step("Lost", |_, event, _| *event == Event::Transmit { lost: true })
-		.live(&[
-			acked(),
-			Property::leads_to("SentIsAcked", |s: &Sender| s.in_flight, |s| s.acked),
-			Property::settles("Idles", |s: &Sender| !s.in_flight),
-			Property::steps_settle("StopsSending", |s: &Sender, next| s.seq == next.seq),
-			// A property that reads no fairness checks over the same graph.
-			Property::recoverable("CanBeAcked", |s: &Sender| s.acked),
-		])?;
+		.property(acked())
+		.property(Property::leads_to("SentIsAcked", |s: &Sender| s.in_flight, |s| s.acked))
+		.property(Property::settles("Idles", |s: &Sender| !s.in_flight))
+		.property(Property::steps_settle("StopsSending", |s: &Sender, next| {
+			s.seq == next.seq
+		}))
+		// A property that reads no fairness checks over the same graph.
+		.property(Property::recoverable("CanBeAcked", |s: &Sender| s.acked))
+		.live()?;
 	assert_eq!(report.stats.distinct, 3);
 	println!("Promised: always acknowledged, though a packet may be lost\n");
 

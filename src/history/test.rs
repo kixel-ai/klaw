@@ -7,7 +7,6 @@ mod common;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::rc::Rc;
 use std::sync::{Condvar, Mutex};
@@ -46,7 +45,7 @@ fn distinct_uses_equality_when_debug_differs() {
 
 /// `search` on `threads` threads, which share every level of two histories or more.
 fn on<H: History>(search: Histories<H>, threads: usize) -> Histories<H, DepthPolicy, Parallel> {
-	let mut many = search.threads(NonZeroUsize::new(threads).unwrap());
+	let mut many = search.threads(threads);
 	many.searches.spread = 1;
 	many
 }
@@ -88,11 +87,7 @@ fn native_history_steps_consume_non_clone_state_and_walk_checks_rules() {
 
 	let report = history(Model).up_to(2).check().unwrap();
 	assert_eq!(report.stats.distinct, 3);
-	let threaded = history(Model)
-		.up_to(2)
-		.threads(NonZeroUsize::new(2).unwrap())
-		.check()
-		.unwrap();
+	let threaded = history(Model).up_to(2).threads(2).check().unwrap();
 	assert_eq!(threaded.stats, report.stats);
 
 	let mut walk = walk_history(Model);
@@ -101,6 +96,12 @@ fn native_history_steps_consume_non_clone_state_and_walk_checks_rules() {
 	walk.run([0, 0]).unwrap();
 	assert_eq!(walk.events(), &[0, 0]);
 	walk.check_quiet().unwrap();
+}
+
+#[test]
+#[should_panic(expected = "`threads` must be greater than zero")]
+fn history_threads_reject_zero() {
+	let _ = native_history(Tiny { seed: 0 }).up_to(1).threads(0);
 }
 
 /// Every small drawn model at every depth up to four: on any count of threads, `check` returns

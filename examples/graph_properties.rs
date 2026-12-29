@@ -6,7 +6,7 @@
 //!
 //! Run with `cargo run --example graph_properties`.
 
-use klaw::{Graph, Machine, Property, Step};
+use klaw::{Machine, Property, Step};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Phase {
@@ -83,9 +83,10 @@ fn is(phase: Phase) -> impl Fn(&Connection) -> bool + Sync {
 }
 
 /// The events of a shortest trace that breaks `property`.
-fn breaks(init: Connection, property: Property<'_, Connection, Graph>) -> Vec<Event> {
+fn breaks(init: Connection, property: Property<'_, Connection, klaw::Graph>) -> Vec<Event> {
 	let violation = klaw::checker(init)
-		.properties(&[property])
+		.property(property.clone())
+		.properties()
 		.expect_err("the property is broken")
 		.into_violation()
 		.expect("a counterexample");
@@ -103,25 +104,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let stats = klaw::checker(Connection::new())
 		.audit()
 		.cover_quiet("aborted", is(Phase::Aborted))
-		.properties(&[
-			// Past: a connection closes only after it drained,
-			drained(),
-			// without ever aborting,
-			Property::historically("NeverAborted", is(Phase::Closed), |c| c.phase != Phase::Aborted),
-			// and without reopening since.
-			Property::since(
-				"NeverReopened",
-				is(Phase::Closed),
-				|c| c.phase != Phase::Open,
-				is(Phase::Draining),
-			),
-			// Deadlines: every path ends, using up its retries at worst.
-			ends_within(4),
-			drain_ends(),
-			// Recovery: some path to a clean close remains until the connection aborts.
-			Property::can_reach("CanStillClose", |c| c.phase != Phase::Aborted, is(Phase::Closed)),
-			Property::recoverable("CanEnd", Connection::ended),
-		])?
+		.property(drained())
+		.property(Property::historically("NeverAborted", is(Phase::Closed), |c| {
+			c.phase != Phase::Aborted
+		}))
+		.property(Property::since(
+			"NeverReopened",
+			is(Phase::Closed),
+			|c| c.phase != Phase::Open,
+			is(Phase::Draining),
+		))
+		.property(ends_within(4))
+		.property(drain_ends())
+		.property(Property::can_reach(
+			"CanStillClose",
+			|c| c.phase != Phase::Aborted,
+			is(Phase::Closed),
+		))
+		.property(Property::recoverable("CanEnd", Connection::ended))
+		.properties()?
 		.stats;
 	println!("every property holds over {} states\n", stats.distinct);
 
@@ -143,7 +144,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	};
 	klaw::checker(buggy.clone()).check()?;
 	// Skipping the drain also makes its deadline meaningless. No state starts the timer.
-	let error = klaw::checker(buggy.clone()).properties(&[drain_ends()]).unwrap_err();
+	let error = klaw::checker(buggy.clone())
+		.property(drain_ends().clone())
+		.properties()
+		.unwrap_err();
 	assert_eq!(error.vacuous().unwrap().properties, ["DrainEnds"]);
 	println!("{error}");
 	assert_eq!(breaks(buggy, drained()), [Event::Shutdown]);

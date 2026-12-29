@@ -186,16 +186,44 @@ fn threads_end_as_one_does(shard: usize) {
 						one
 					};
 					let expected = [
-						ended(one().$run($properties)),
-						ended(one().cover("at", at).$run($properties)),
-						ended(one().cover_step("within", within).$run($properties)),
+						ended(
+							one()
+								.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
+								.$run(),
+						),
+						ended(
+							one()
+								.cover("at", at)
+								.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
+								.$run(),
+						),
+						ended(
+							one()
+								.cover_step("within", within)
+								.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
+								.$run(),
+						),
 					];
 					for threads in 1..=4 {
 						let many = || spread(one(), threads);
 						let got = [
-							ended(many().$run($properties)),
-							ended(many().cover("at", at).$run($properties)),
-							ended(many().cover_step("within", within).$run($properties)),
+							ended(
+								many()
+									.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
+									.$run(),
+							),
+							ended(
+								many()
+									.cover("at", at)
+									.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
+									.$run(),
+							),
+							ended(
+								many()
+									.cover_step("within", within)
+									.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
+									.$run(),
+							),
 						];
 						let steps = &lifted.init.spec.steps;
 						assert_eq!(got, expected, "{} on {threads}: {mixed:?} on {steps:?}", $way);

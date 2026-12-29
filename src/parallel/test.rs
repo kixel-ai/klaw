@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
@@ -68,10 +67,7 @@ impl Machine for Web {
 }
 
 fn workers(threads: usize) -> Parallel {
-	Parallel {
-		threads: NonZeroUsize::new(threads).unwrap(),
-		spread: 1,
-	}
+	Parallel { threads, spread: 1 }
 }
 
 fn run<C, K>(init: &Web, bounds: Bounds, canonical: &C, threads: usize) -> Result<Stats, usize>
@@ -153,32 +149,51 @@ fn counts_match_one_thread_with_full_bins() {
 fn only_coverage_needs_links_on_a_pass() {
 	let web = Web::new(3_000, 3);
 	let expected = checker(web.clone()).check().unwrap().stats;
+	macro_rules! run {
+		($search:expr) => {{
+			let mut search = $search;
+			let mut progress = std::mem::take(&mut search.progress);
+			let mut seen = crate::coverage::Seen::new(&search.goals);
+			let mut nodes = Vec::new();
+			let result =
+				search
+					.run(Check)
+					.parallel::<Exact>(workers(4), &mut seen, Names::NONE, &mut nodes, &mut progress);
+			let Search::Done(stats) = result else {
+				panic!("the whole graph fits")
+			};
+			(stats, nodes.len(), nodes.capacity())
+		}};
+	}
 	for covered in [false, true] {
-		let mut search = checker(web.clone())
-			.max_states(expected.distinct)
-			.max_depth(expected.depth)
-			.on_progress(|p| {
-				assert_eq!(p.stats.depth + 1, p.levels.len());
-				std::ops::ControlFlow::Continue(())
-			});
-		if covered {
-			search = search.cover("root", |state| state.at[0] == 0);
-		}
-		let mut progress = std::mem::take(&mut search.progress);
-		let mut seen = crate::coverage::Seen::new(&search.goals);
-		let mut nodes = Vec::new();
-		let result = search
-			.run(Check)
-			.parallel::<Exact>(workers(4), &mut seen, Names::NONE, &mut nodes, &mut progress);
-		let Search::Done(stats) = result else {
-			panic!("the whole graph fits")
+		let (stats, node_len, node_capacity) = if covered {
+			run!(
+				checker(web.clone())
+					.max_states(expected.distinct)
+					.max_depth(expected.depth)
+					.cover("root", |state| state.at[0] == 0)
+					.on_progress(|p| {
+						assert_eq!(p.stats.depth + 1, p.levels.len());
+						std::ops::ControlFlow::Continue(())
+					})
+			)
+		} else {
+			run!(
+				checker(web.clone())
+					.max_states(expected.distinct)
+					.max_depth(expected.depth)
+					.on_progress(|p| {
+						assert_eq!(p.stats.depth + 1, p.levels.len());
+						std::ops::ControlFlow::Continue(())
+					})
+			)
 		};
 		assert_eq!(stats.distinct, expected.distinct);
 		if covered {
-			assert_eq!(nodes.len(), stats.distinct);
+			assert_eq!(node_len, stats.distinct);
 			assert_eq!(size_of::<super::Node>(), 8);
 		} else {
-			assert_eq!(nodes.capacity(), 0);
+			assert_eq!(node_capacity, 0);
 		}
 	}
 }
@@ -418,7 +433,7 @@ fn slow_steps_use_every_thread() {
 		("find", |many| assert!(many.find(|_| false).unwrap().is_none())),
 		("live", |many| {
 			let ends = Property::eventually("Ends", |slow: &Slow| slow.at.0 == 8);
-			many.live(&[ends]).unwrap();
+			many.property(ends.clone()).live().unwrap();
 		}),
 	];
 	for (name, search) in searches {
@@ -426,7 +441,7 @@ fn slow_steps_use_every_thread() {
 			at: (0, 0),
 			steps: Arc::default(),
 		};
-		search(checker(slow.clone()).threads(NonZeroUsize::new(4).unwrap()));
+		search(checker(slow.clone()).threads(4));
 		let steps = slow.steps.lock().unwrap();
 		assert_eq!(steps.len(), 4, "{name}: {steps:?}");
 		// The time a sleeping search takes is its busiest thread's.

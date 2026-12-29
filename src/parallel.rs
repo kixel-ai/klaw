@@ -293,7 +293,7 @@ where
 			Ok(level) => level,
 			Err(search) => return Ok(search),
 		};
-		let threads = workers.threads.get().min(SHARDS);
+		let threads = workers.threads.min(SHARDS);
 		let shared = Shared {
 			run: self,
 			engine: Engine::detect(),

@@ -378,11 +378,11 @@ fn parity(result: Result<Report<Trace<Net>>, Error<Trace<Net>>>) -> String {
 }
 
 /// `checker` on `threads` threads, each level spread over all of them.
-pub(crate) fn spread<M: Machine + Send + Sync, C, A>(
-	checker: Checker<'_, M, Full, C, A>,
+pub(crate) fn spread<M: Machine + Send + Sync, C, A, G, P>(
+	checker: Checker<'_, M, Full, C, A, G, P>,
 	threads: usize,
-) -> Checker<'_, M, Parallel, C, A> {
-	let mut many = checker.threads(NonZeroUsize::new(threads).unwrap());
+) -> Checker<'_, M, Parallel, C, A, G, P> {
+	let mut many = checker.threads(threads);
 	many.searches.spread = 1;
 	many
 }
@@ -634,7 +634,7 @@ fn errors_debug_as_they_display() {
 	);
 	let one = Property::eventually("AtOne", |c: &Colliding| c.at == 1);
 	same(
-		back().live(&[one]).unwrap_err(),
+		back().property(one.clone()).live().unwrap_err(),
 		"AtOne broken by a lasso of 0 steps that then",
 	);
 }

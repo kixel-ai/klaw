@@ -346,8 +346,19 @@ pub const SETS: [&[&str]; 4] = [
 
 macro_rules! cover {
 	($checker:expr, $names:expr) => {{
-		let mut checker = $checker;
-		for &name in $names {
+		let mut names = $names.iter();
+		let first = names.next().expect("at least one coverage goal");
+		let mut checker = match *first {
+			"root" => $checker.cover(*first, |_| true),
+			"away" => $checker.cover(*first, |s| s.at != 0),
+			"quiet" => $checker.cover_quiet(*first, |_| true),
+			"quiet two" => $checker.cover_quiet(*first, |s| s.at == 2),
+			"step" => $checker.cover_step(*first, |_, _, _| true),
+			"back" => $checker.cover_step(*first, |_, _, after| after.at == 0),
+			"bad" => $checker.cover_step(*first, |before, event, _| before.bad(*event)),
+			_ => unreachable!(),
+		};
+		for &name in names {
 			checker = match name {
 				"root" => checker.cover(name, |_| true),
 				"away" => checker.cover(name, |s| s.at != 0),

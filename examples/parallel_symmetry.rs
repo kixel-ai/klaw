@@ -7,8 +7,6 @@
 //!
 //! Run with `cargo run --example parallel_symmetry`.
 
-use std::num::NonZeroUsize;
-
 use klaw::{Machine, Step};
 
 const WORKERS: usize = 5;
@@ -123,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		.canonical(Pool::sorted)
 		.fingerprint()
 		.assume_sound()
-		.threads(NonZeroUsize::new(4).expect("4 is not zero"))
+		.threads(4)
 		.cover("exhausted", |pool| pool.permits == 0)
 		.cover_step("overlaps_last", overlaps_last)
 		.check()?;

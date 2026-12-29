@@ -5,7 +5,6 @@ mod send_credit;
 
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use klaw::{Fair, Machine, Property};
@@ -72,16 +71,21 @@ fn measure_klaw<M: Fair<Class: Send> + Debug + Send + Sync>(mode: &str, model: M
 	let start = Instant::now();
 	let checker = klaw::checker(model);
 	// Not `threads(1)`, which runs the parallel search on one thread.
-	let eight = NonZeroUsize::new(8).unwrap();
+	let eight = 8;
 	let report = match mode {
 		"klaw-exact-1" => checker.check(),
 		"klaw-exact-8" => checker.threads(eight).check(),
 		"klaw-check-1" => checker.fingerprint().assume_sound().check(),
 		"klaw-check-8" => checker.fingerprint().assume_sound().threads(eight).check(),
-		"klaw-exact-live-1" => checker.live(&[property]),
-		"klaw-exact-live-8" => checker.threads(eight).live(&[property]),
-		"klaw-live-1" => checker.fingerprint().assume_sound().live(&[property]),
-		"klaw-live-8" => checker.fingerprint().assume_sound().threads(eight).live(&[property]),
+		"klaw-exact-live-1" => checker.property(property.clone()).live(),
+		"klaw-exact-live-8" => checker.threads(eight).property(property.clone()).live(),
+		"klaw-live-1" => checker.fingerprint().assume_sound().property(property.clone()).live(),
+		"klaw-live-8" => checker
+			.fingerprint()
+			.assume_sound()
+			.threads(eight)
+			.property(property.clone())
+			.live(),
 		_ => panic!("unknown klaw mode {mode}"),
 	}
 	.unwrap();
@@ -117,7 +121,7 @@ where
 }
 
 /// Scaling uses the parallel search even for the one-thread baseline.
-fn measure_scaling(matching: &str, threads: NonZeroUsize) {
+fn measure_scaling(matching: &str, threads: usize) {
 	let model = configs::four_groups();
 	let inline_bytes = std::mem::size_of_val(&model);
 	let start = Instant::now();

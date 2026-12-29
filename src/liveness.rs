@@ -144,7 +144,7 @@ pub trait Fair: Machine {
 	///
 	/// let link = Link { drops: 0, delivered: false };
 	/// let delivers = Property::eventually("Delivers", |l: &Link| l.delivered);
-	/// klaw::checker(link).live(&[delivers]).unwrap();
+	/// klaw::checker(link).property(delivers).live().unwrap();
 	/// ```
 	fn fairness(&self, event: &Self::Event, next: &Self, out: &mut Vec<Fairness<Self::Class>>);
 }
@@ -213,8 +213,8 @@ impl<M: Machine> Scope<M> for Graph {
 	fn promise(_: &M, _: &M::Event, _: &M, _: &mut Vec<Fairness<Infallible>>) {}
 }
 
-type Predicate<'a, M> = Box<dyn Fn(&M) -> bool + Sync + 'a>;
-type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + Sync + 'a>;
+type Predicate<'a, M> = std::sync::Arc<dyn Fn(&M) -> bool + Send + Sync + 'a>;
+type StepPredicate<'a, M> = std::sync::Arc<dyn Fn(&M, &M) -> bool + Send + Sync + 'a>;
 
 /// A property of the machine's behaviors, named in a [`Violation`] as a rule is. Its scope `F`
 /// says what checks it.
@@ -228,15 +228,16 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + Sync + 'a>;
 /// [`eventually_within`](Property::eventually_within) and
 /// [`leads_to_within`](Property::leads_to_within) bound the steps of every path, fair or not, and
 /// [`once`](Property::once), [`historically`](Property::historically) and
-/// [`since`](Property::since) ask only what came before a state, so they need no fairness. Each is
-/// [`Graph`] or `Liveness`, as inferred from its use, for [`Checker::properties`] on any
-/// [`Machine`] or for `live` beside the others.
+/// [`since`](Property::since) ask only what came before a state, so they need no fairness. The
+/// fairness-dependent constructors return [`Liveness`] properties. The path and past-time
+/// constructors return [`Graph`] properties. Graph properties can also be registered in a
+/// [`Checker::live`] search beside fairness-dependent properties.
 ///
 /// Give each property in a check a unique name. A conditional property requires its first state
 /// predicate to hold in at least one reachable state, even if the target already holds there.
 /// See [`allow_vacuous`](Property::allow_vacuous) for the conditional forms and how to opt out.
 ///
-/// Its predicates must be `Sync`, so that several threads can share them, and may borrow for `'a`:
+/// Predicates must be `Send + Sync` even on one thread. They may borrow for `'a`.
 ///
 /// ```
 /// # use klaw::{Fair, Fairness, Machine, Property, Step};
@@ -265,15 +266,16 @@ type StepPredicate<'a, M> = Box<dyn Fn(&M, &M) -> bool + Sync + 'a>;
 /// # }
 /// let last = vec![3];
 /// let done = Property::settles("Done", |c: &Counter| last.contains(&c.0));
-/// klaw::checker(Counter(0)).live(&[done]).unwrap();
+/// klaw::checker(Counter(0)).property(done).live().unwrap();
 /// ```
 ///
-/// but not a `Cell`, say:
+/// For example, borrowing a `Cell` fails because it is not `Sync`.
 ///
 /// ```compile_fail,E0277
 /// let asked = std::cell::Cell::new(false);
 /// let _ = klaw::Property::<u8>::settles("Asked", |_| asked.replace(true));
 /// ```
+#[derive(Clone)]
 pub struct Property<'a, M, F = Liveness> {
 	pub(crate) name: Cow<'static, str>,
 	kind: Kind<'a, M>,
@@ -281,6 +283,41 @@ pub struct Property<'a, M, F = Liveness> {
 	scope: PhantomData<F>,
 }
 
+/// A scope-neutral property stored by a checker builder.
+pub(crate) struct PropertyData<'a, M> {
+	name: Cow<'static, str>,
+	kind: Kind<'a, M>,
+	allow_vacuous: bool,
+}
+
+impl<'a, M, F> From<Property<'a, M, F>> for PropertyData<'a, M> {
+	fn from(property: Property<'a, M, F>) -> Self {
+		Self {
+			name: property.name,
+			kind: property.kind,
+			allow_vacuous: property.allow_vacuous,
+		}
+	}
+}
+
+impl<'a, M> PropertyData<'a, M> {
+	pub(crate) fn into_property<F>(self) -> Property<'a, M, F> {
+		Property {
+			name: self.name,
+			kind: self.kind,
+			allow_vacuous: self.allow_vacuous,
+			scope: PhantomData,
+		}
+	}
+}
+
+impl<'a, M, F> Property<'a, M, F> {
+	pub(crate) fn into_data(self) -> PropertyData<'a, M> {
+		self.into()
+	}
+}
+
+#[derive(Clone)]
 enum Kind<'a, M> {
 	/// Within a number of steps, if some, rather than under fairness.
 	Eventually(Predicate<'a, M>, Option<usize>),
@@ -320,7 +357,7 @@ impl Query {
 	}
 }
 
-/// A shared [`Graph`] property, for [`Checker::live`].
+/// Convert a graph-scoped property into the builder's scope-neutral default.
 impl<'a, M> From<Property<'a, M, Graph>> for Property<'a, M> {
 	fn from(property: Property<'a, M, Graph>) -> Self {
 		Self {
@@ -332,25 +369,28 @@ impl<'a, M> From<Property<'a, M, Graph>> for Property<'a, M> {
 	}
 }
 
-impl<'a, M> Property<'a, M> {
+impl<'a, M> Property<'a, M, Liveness> {
 	/// `<>P`: every behavior reaches a state `p` holds in.
-	pub fn eventually(name: impl Into<Cow<'static, str>>, p: impl Fn(&M) -> bool + Sync + 'a) -> Self {
-		Self::new(name, Kind::Eventually(Box::new(p), None))
+	pub fn eventually(name: impl Into<Cow<'static, str>>, p: impl Fn(&M) -> bool + Send + Sync + 'a) -> Self {
+		Self::new(name, Kind::Eventually(std::sync::Arc::new(p), None))
 	}
 
 	/// `<>[]P`: every behavior reaches a point from which `p` holds in every state.
-	pub fn settles(name: impl Into<Cow<'static, str>>, p: impl Fn(&M) -> bool + Sync + 'a) -> Self {
-		Self::new(name, Kind::Settles(Box::new(p)))
+	pub fn settles(name: impl Into<Cow<'static, str>>, p: impl Fn(&M) -> bool + Send + Sync + 'a) -> Self {
+		Self::new(name, Kind::Settles(std::sync::Arc::new(p)))
 	}
 
 	/// `[](P => <>Q)`: every behavior through a state `p` holds in reaches one `q` holds in.
 	/// With `p` always true it says `q` keeps coming back (`[]<>Q`): no livelock away from it.
 	pub fn leads_to(
 		name: impl Into<Cow<'static, str>>,
-		p: impl Fn(&M) -> bool + Sync + 'a,
-		q: impl Fn(&M) -> bool + Sync + 'a,
+		p: impl Fn(&M) -> bool + Send + Sync + 'a,
+		q: impl Fn(&M) -> bool + Send + Sync + 'a,
 	) -> Self {
-		Self::new(name, Kind::LeadsTo(Box::new(p), Box::new(q), None))
+		Self::new(
+			name,
+			Kind::LeadsTo(std::sync::Arc::new(p), std::sync::Arc::new(q), None),
+		)
 	}
 
 	/// `<>[][A]_vars`: every behavior reaches a point after which `a` holds on every step from
@@ -359,8 +399,8 @@ impl<'a, M> Property<'a, M> {
 	/// A step back into the same state is a stutter that `a` never sees, whatever outputs it
 	/// emits, as in TLA+, where outputs are part of the state. A machine whose outputs must
 	/// settle too records what it emits in its state.
-	pub fn steps_settle(name: impl Into<Cow<'static, str>>, a: impl Fn(&M, &M) -> bool + Sync + 'a) -> Self {
-		Self::new(name, Kind::StepsSettle(Box::new(a)))
+	pub fn steps_settle(name: impl Into<Cow<'static, str>>, a: impl Fn(&M, &M) -> bool + Send + Sync + 'a) -> Self {
+		Self::new(name, Kind::StepsSettle(std::sync::Arc::new(a)))
 	}
 }
 
@@ -387,14 +427,16 @@ impl<'a, M, F> Property<'a, M, F> {
 		self.allow_vacuous = true;
 		self
 	}
+}
 
+impl<'a, M> Property<'a, M, Graph> {
 	/// `AG EF P`: from every reachable state, some path reaches a state `target` holds in, so
 	/// nothing the machine does leaves it wedged.
 	///
 	/// It promises that a way back remains, not that any behavior takes it, as
 	/// [`leads_to`](Property::leads_to) does under fairness. The counterexample is a shortest
 	/// trace to a state with no way to the target.
-	pub fn recoverable(name: impl Into<Cow<'static, str>>, target: impl Fn(&M) -> bool + Sync + 'a) -> Self {
+	pub fn recoverable(name: impl Into<Cow<'static, str>>, target: impl Fn(&M) -> bool + Send + Sync + 'a) -> Self {
 		Self::reaches(name, None, None, target)
 	}
 
@@ -402,10 +444,10 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// `target` holds in, as [`recoverable`](Property::recoverable) says of every state.
 	pub fn can_reach(
 		name: impl Into<Cow<'static, str>>,
-		from: impl Fn(&M) -> bool + Sync + 'a,
-		target: impl Fn(&M) -> bool + Sync + 'a,
+		from: impl Fn(&M) -> bool + Send + Sync + 'a,
+		target: impl Fn(&M) -> bool + Send + Sync + 'a,
 	) -> Self {
-		Self::reaches(name, None, Some(Box::new(from)), target)
+		Self::reaches(name, None, Some(std::sync::Arc::new(from)), target)
 	}
 
 	/// [`recoverable`](Property::recoverable) in at most `steps` steps from every state. With
@@ -415,7 +457,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	pub fn recoverable_within(
 		name: impl Into<Cow<'static, str>>,
 		steps: usize,
-		target: impl Fn(&M) -> bool + Sync + 'a,
+		target: impl Fn(&M) -> bool + Send + Sync + 'a,
 	) -> Self {
 		Self::reaches(name, Some(steps), None, target)
 	}
@@ -425,10 +467,10 @@ impl<'a, M, F> Property<'a, M, F> {
 	pub fn can_reach_within(
 		name: impl Into<Cow<'static, str>>,
 		steps: usize,
-		from: impl Fn(&M) -> bool + Sync + 'a,
-		target: impl Fn(&M) -> bool + Sync + 'a,
+		from: impl Fn(&M) -> bool + Send + Sync + 'a,
+		target: impl Fn(&M) -> bool + Send + Sync + 'a,
 	) -> Self {
-		Self::reaches(name, Some(steps), Some(Box::new(from)), target)
+		Self::reaches(name, Some(steps), Some(std::sync::Arc::new(from)), target)
 	}
 
 	/// [`eventually`](Property::eventually) in at most `steps` steps: every path from the initial
@@ -473,19 +515,19 @@ impl<'a, M, F> Property<'a, M, F> {
 	///     }
 	/// }
 	///
-	/// let drains = |steps| [Property::eventually_within("Drains", steps, |q: &Queue| q.0 == 0)];
-	/// klaw::checker(Queue(4)).properties(&drains(4)).unwrap();
+	/// let drains = |steps| Property::eventually_within("Drains", steps, |q: &Queue| q.0 == 0);
+	/// klaw::checker(Queue(4)).property(drains(4)).properties().unwrap();
 	///
 	/// // Taking pairs would do it in two, but not every path does.
-	/// let violation = klaw::checker(Queue(4)).properties(&drains(3)).unwrap_err().into_violation().unwrap();
+	/// let violation = klaw::checker(Queue(4)).property(drains(3)).properties().unwrap_err().into_violation().unwrap();
 	/// assert_eq!(violation.trace().events, [1, 1, 1]);
 	/// ```
 	pub fn eventually_within(
 		name: impl Into<Cow<'static, str>>,
 		steps: usize,
-		target: impl Fn(&M) -> bool + Sync + 'a,
+		target: impl Fn(&M) -> bool + Send + Sync + 'a,
 	) -> Self {
-		Self::new(name, Kind::Eventually(Box::new(target), Some(steps)))
+		Self::new(name, Kind::Eventually(std::sync::Arc::new(target), Some(steps)))
 	}
 
 	/// [`leads_to`](Property::leads_to) in at most `steps` steps: every path from a reachable
@@ -498,23 +540,26 @@ impl<'a, M, F> Property<'a, M, F> {
 	pub fn leads_to_within(
 		name: impl Into<Cow<'static, str>>,
 		steps: usize,
-		from: impl Fn(&M) -> bool + Sync + 'a,
-		target: impl Fn(&M) -> bool + Sync + 'a,
+		from: impl Fn(&M) -> bool + Send + Sync + 'a,
+		target: impl Fn(&M) -> bool + Send + Sync + 'a,
 	) -> Self {
-		Self::new(name, Kind::LeadsTo(Box::new(from), Box::new(target), Some(steps)))
+		Self::new(
+			name,
+			Kind::LeadsTo(std::sync::Arc::new(from), std::sync::Arc::new(target), Some(steps)),
+		)
 	}
 
 	fn reaches(
 		name: impl Into<Cow<'static, str>>,
 		steps: Option<usize>,
 		from: Option<Predicate<'a, M>>,
-		target: impl Fn(&M) -> bool + Sync + 'a,
+		target: impl Fn(&M) -> bool + Send + Sync + 'a,
 	) -> Self {
 		Self::new(
 			name,
 			Kind::Reaches {
 				from,
-				target: Box::new(target),
+				target: std::sync::Arc::new(target),
 				steps,
 			},
 		)
@@ -569,30 +614,36 @@ impl<'a, M, F> Property<'a, M, F> {
 	///
 	/// let closed = |c: &Connection| *c == Connection::Closed;
 	/// let opened = Property::once("Opened", closed, |c| *c == Connection::Open);
-	/// klaw::checker(Connection::Open).properties(&[opened]).unwrap();
+	/// klaw::checker(Connection::Open).property(opened).properties().unwrap();
 	///
 	/// // An abort skips the drain.
 	/// let drained = Property::once("Drained", closed, |c| *c == Connection::Draining);
-	/// let error = klaw::checker(Connection::Open).properties(&[drained]).unwrap_err();
+	/// let error = klaw::checker(Connection::Open).property(drained).properties().unwrap_err();
 	/// assert_eq!(error.rule(), Some("Drained"));
 	/// assert_eq!(error.into_violation().unwrap().trace().events.len(), 1);
 	/// ```
 	pub fn once(
 		name: impl Into<Cow<'static, str>>,
-		when: impl Fn(&M) -> bool + Sync + 'a,
-		earlier: impl Fn(&M) -> bool + Sync + 'a,
+		when: impl Fn(&M) -> bool + Send + Sync + 'a,
+		earlier: impl Fn(&M) -> bool + Send + Sync + 'a,
 	) -> Self {
-		Self::new(name, Kind::Once(Box::new(when), Box::new(earlier)))
+		Self::new(
+			name,
+			Kind::Once(std::sync::Arc::new(when), std::sync::Arc::new(earlier)),
+		)
 	}
 
 	/// `[](P => H Q)`: wherever `when` holds, `always_so_far` holds in that state and held in every
 	/// one before it, on every path there, checked as [`once`](Property::once) is.
 	pub fn historically(
 		name: impl Into<Cow<'static, str>>,
-		when: impl Fn(&M) -> bool + Sync + 'a,
-		always_so_far: impl Fn(&M) -> bool + Sync + 'a,
+		when: impl Fn(&M) -> bool + Send + Sync + 'a,
+		always_so_far: impl Fn(&M) -> bool + Send + Sync + 'a,
 	) -> Self {
-		Self::new(name, Kind::Historically(Box::new(when), Box::new(always_so_far)))
+		Self::new(
+			name,
+			Kind::Historically(std::sync::Arc::new(when), std::sync::Arc::new(always_so_far)),
+		)
 	}
 
 	/// `[](P => Q S R)`: wherever `when` holds, `since_when` holds in that state or held in one
@@ -603,13 +654,22 @@ impl<'a, M, F> Property<'a, M, F> {
 	/// makes up for it.
 	pub fn since(
 		name: impl Into<Cow<'static, str>>,
-		when: impl Fn(&M) -> bool + Sync + 'a,
-		kept: impl Fn(&M) -> bool + Sync + 'a,
-		since_when: impl Fn(&M) -> bool + Sync + 'a,
+		when: impl Fn(&M) -> bool + Send + Sync + 'a,
+		kept: impl Fn(&M) -> bool + Send + Sync + 'a,
+		since_when: impl Fn(&M) -> bool + Send + Sync + 'a,
 	) -> Self {
-		Self::new(name, Kind::Since(Box::new(when), Box::new(kept), Box::new(since_when)))
+		Self::new(
+			name,
+			Kind::Since(
+				std::sync::Arc::new(when),
+				std::sync::Arc::new(kept),
+				std::sync::Arc::new(since_when),
+			),
+		)
 	}
+}
 
+impl<'a, M, F> Property<'a, M, F> {
 	fn query(&self) -> Query {
 		let bounded = |form, steps: Option<usize>| match steps {
 			Some(steps) => Query::Missed(form, steps),
@@ -672,7 +732,9 @@ impl<'a, M, F> Property<'a, M, F> {
 	}
 }
 
-impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady> Checker<'a, M, crate::Full, C, A> {
+impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady, G, P: crate::LiveProperties>
+	Checker<'a, M, crate::Full, C, A, G, P>
+{
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property over every behavior the machine's fairness allows, and stop
 	/// at the first broken one with a lasso: a shortest stem and a cycle it repeats forever.
@@ -693,7 +755,7 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady> Checker<'a, M, crate:
 	///
 	/// # Panics
 	///
-	/// If `properties` is empty or two properties share a name. If
+	/// If two properties share a name. If
 	/// [`fairness`](Fair::fairness) promises one class both weak and strong fairness. If
 	/// [`step`](Machine::step) leads back to an equal state that
 	/// `Hash` or a key tells apart, or if the second search or the
@@ -757,28 +819,25 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady> Checker<'a, M, crate:
 	///     }
 	/// }
 	///
-	/// let acked = || [Property::eventually("Acked", |l: &Link| l.acked)];
+	/// let acked = || Property::eventually("Acked", |l: &Link| l.acked);
 	/// let link = |strong| Link { sent: false, acked: false, strong };
-	/// klaw::checker(link(true)).live(&acked()).unwrap();
+	/// klaw::checker(link(true)).property(acked()).live().unwrap();
 	///
 	/// // A weakly fair ack is enabled only every other step of send, drop, send, drop, ...
-	/// let Err(klaw::Error::Violation(violation)) = klaw::checker(link(false)).live(&acked()) else {
+	/// let Err(klaw::Error::Violation(violation)) = klaw::checker(link(false)).property(acked()).live() else {
 	///     panic!("expected a broken property");
 	/// };
 	/// assert_eq!(violation.rule, "Acked");
 	/// assert!(violation.trace().events.is_empty());
 	/// assert_eq!(violation.cycle().unwrap().len(), 2);
 	/// ```
-	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
-		assert!(
-			!properties.is_empty(),
-			"`live` was given no properties: use `check` to check the rules alone"
-		);
-		self.temporal(properties)
+	pub fn live(self) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
+		let (checker, properties) = self.take_properties::<Liveness>();
+		checker.temporal(&properties)
 	}
 }
 
-impl<'a, M, C, A: AuditReady> Checker<'a, M, Parallel, C, A>
+impl<'a, M, C, A: AuditReady, G, P: crate::LiveProperties> Checker<'a, M, Parallel, C, A, G, P>
 where
 	M: Fair + Send + Sync + 'a,
 	M::Class: Send,
@@ -797,16 +856,13 @@ where
 	///
 	/// As on one thread. A goal that is not deterministic, or that answers differently for states
 	/// sharing a key, can panic while witnesses are built before the report returns.
-	pub fn live(self, properties: &[Property<'_, M>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
-		assert!(
-			!properties.is_empty(),
-			"`live` was given no properties: use `check` to check the rules alone"
-		);
-		self.temporal(properties)
+	pub fn live(self) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
+		let (checker, properties) = self.take_properties::<Liveness>();
+		checker.temporal(&properties)
 	}
 }
 
-impl<'a, M, C, A: AuditReady> Checker<'a, M, Parallel, C, A>
+impl<'a, M, C, A: AuditReady, G> Checker<'a, M, Parallel, C, A, G, crate::GraphProperties>
 where
 	M: Machine + Send + Sync + 'a,
 	C: GraphCanonical<M> + Sync,
@@ -819,12 +875,9 @@ where
 	///
 	/// As on one thread. A goal that is not deterministic, or that answers differently for states
 	/// sharing a key, can panic while witnesses are built before the report returns.
-	pub fn properties(self, properties: &[Property<'_, M, Graph>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
-		assert!(
-			!properties.is_empty(),
-			"`properties` was given no properties: use `check` to check the rules alone"
-		);
-		self.temporal(properties)
+	pub fn properties(self) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
+		let (checker, properties) = self.take_properties::<Graph>();
+		checker.temporal(&properties)
 	}
 
 	fn temporal<F>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<Trace<M>>, Error<Trace<M>>>
@@ -853,7 +906,9 @@ where
 	}
 }
 
-impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, crate::Full, C, A> {
+impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady, G>
+	Checker<'a, M, crate::Full, C, A, G, crate::GraphProperties>
+{
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property of the state graph, such as that every state
 	/// [can recover](Property::recoverable), that every path meets
@@ -912,11 +967,11 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	///
 	/// let client = || klaw::checker(Client { connected: false, retries: 2 });
 	/// let retries = Property::can_reach("Retries", |c: &Client| c.retries > 0, |c| c.connected);
-	/// client().properties(&[retries]).unwrap();
+	/// client().property(retries).properties().unwrap();
 	///
 	/// // Out of retries, a second failure is for good.
 	/// let recovers = Property::recoverable("Recovers", |c: &Client| c.connected);
-	/// let violation = client().properties(&[recovers]).unwrap_err().into_violation().unwrap();
+	/// let violation = client().property(recovers).properties().unwrap_err().into_violation().unwrap();
 	/// assert_eq!(violation.rule, "Recovers");
 	/// assert!(!violation.is_lasso());
 	/// assert_eq!(violation.trace().events.len(), 4);
@@ -924,7 +979,7 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	///
 	/// A property of fair behaviors needs [`live`](Checker::live):
 	///
-	/// ```compile_fail,E0308
+	/// ```compile_fail,E0599
 	/// # use klaw::{Machine, Property, Step};
 	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
@@ -935,7 +990,7 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	/// #         cx.refuse()
 	/// #     }
 	/// # }
-	/// let _ = klaw::checker(Idle).properties(&[Property::eventually("Idle", |_: &Idle| true)]);
+	/// let _ = klaw::checker(Idle).property(Property::eventually("Idle", |_: &Idle| true)).live();
 	/// ```
 	///
 	/// On one or several threads, [`canonical`](Checker::canonical) can merge symmetric
@@ -943,7 +998,7 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	/// compares their answers on the concrete states it visits.
 	///
 	/// ```
-	/// # use klaw::{Machine, Property, Step};
+	/// # use klaw::{Graph, Machine, Property, Step};
 	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 	/// # struct Idle;
 	/// # impl Machine for Idle {
@@ -956,20 +1011,17 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, cr
 	/// #         Ok(())
 	/// #     }
 	/// # }
-	/// let idle = [Property::recoverable("Idle", |_: &Idle| true)];
-	/// klaw::checker(Idle).canonical(|_| ()).audit().properties(&idle).unwrap();
-	/// klaw::checker(Idle).parallel().canonical(|_| ()).audit().properties(&idle).unwrap();
+	/// let idle = || Property::<_, Graph>::recoverable("Idle", |_: &Idle| true);
+	/// klaw::checker(Idle).canonical(|_| ()).audit().property(idle()).properties().unwrap();
+	/// klaw::checker(Idle).parallel().canonical(|_| ()).audit().property(idle()).properties().unwrap();
 	/// ```
 	///
 	/// # Panics
 	///
-	/// If `properties` is empty or names repeat, and otherwise as [`live`](Checker::live) does, fairness aside.
-	pub fn properties(self, properties: &[Property<'_, M, Graph>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
-		assert!(
-			!properties.is_empty(),
-			"`properties` was given no properties: use `check` to check the rules alone"
-		);
-		self.temporal(properties)
+	/// If names repeat, and otherwise as [`live`](Checker::live) does, fairness aside.
+	pub fn properties(self) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
+		let (checker, properties) = self.take_properties::<Graph>();
+		checker.temporal(&properties)
 	}
 
 	fn temporal<F: Scope<M>>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {

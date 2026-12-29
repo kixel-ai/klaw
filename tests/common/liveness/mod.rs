@@ -27,10 +27,38 @@ pub fn every_mode(
 	let audited = || plain().audit();
 	let both = || audited().fingerprint();
 	[
-		(plain().properties(&graph), plain().live(&live)),
-		(hashed().properties(&graph), hashed().live(&live)),
-		(audited().properties(&graph), audited().live(&live)),
-		(both().properties(&graph), both().live(&live)),
+		(
+			plain()
+				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
+				.properties(),
+			plain()
+				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
+				.live(),
+		),
+		(
+			hashed()
+				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
+				.properties(),
+			hashed()
+				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
+				.live(),
+		),
+		(
+			audited()
+				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
+				.properties(),
+			audited()
+				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
+				.live(),
+		),
+		(
+			both()
+				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
+				.properties(),
+			both()
+				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
+				.live(),
+		),
 	]
 }
 
@@ -184,11 +212,11 @@ pub enum Prop {
 }
 
 impl Prop {
-	pub fn property(self) -> Property<'static, Walk> {
+	pub fn property(self) -> Property<'static, Walk, klaw::Liveness> {
 		self.named("prop")
 	}
 
-	pub fn named(self, name: &'static str) -> Property<'static, Walk> {
+	pub fn named(self, name: &'static str) -> Property<'static, Walk, klaw::Liveness> {
 		let property = match self {
 			Prop::Eventually(p) => Property::eventually(name, move |w: &Walk| has(p, w.at)),
 			Prop::Settles(p) => Property::settles(name, move |w: &Walk| has(p, w.at)),

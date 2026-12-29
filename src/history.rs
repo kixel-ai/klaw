@@ -491,6 +491,7 @@ pub fn history<'a, H: History>(model: H) -> Histories<'a, H, Unset> {
 		depth: Unset,
 		searches: Full,
 		goals: Goals::default(),
+		_marker: std::marker::PhantomData,
 	}
 }
 
@@ -512,11 +513,24 @@ enum Limit {
 	UpTo(usize),
 }
 
-/// A bounded history search, configured by [`history`], where `D` says whether its depth is set, and
-/// `S` on how many threads it runs. `'a` is what the goals registered by [`cover`](Histories::cover)
-/// borrow.
+/// A bounded history search, configured by [`history`], where `D` says whether its depth is set,
+/// `S` on how many threads it runs, and `G` whether coverage goals are registered. `'a` is what the
+/// goals registered by [`cover`](Histories::cover) borrow.
+///
+/// ```compile_fail,E0599
+/// # use klaw::{History, HistoryStep, Transition};
+/// # struct Model;
+/// # impl History for Model {
+/// #     type Event = ();
+/// #     type State = ();
+/// #     fn init(&self, _: &mut klaw::Rules) {}
+/// #     fn events(&self, _: &[()], _: &(), _: &mut Vec<()>) {}
+/// #     fn step(&self, _: (), _: &(), cx: HistoryStep<'_, ()>) -> Transition { cx.accept(()) }
+/// # }
+/// klaw::history(Model).up_to(1).cover("one", |_, _| true).find(|_, _| true);
+/// ```
 #[must_use = "a history search runs only when checked"]
-pub struct Histories<'a, H: History, D = DepthPolicy, S = Full> {
+pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::NoGoals> {
 	goals: Goals<Goal<'a, H>>,
 	model: H,
 	audit: bool,
@@ -526,25 +540,26 @@ pub struct Histories<'a, H: History, D = DepthPolicy, S = Full> {
 	progress: Hook<'a>,
 	depth: D,
 	searches: S,
+	_marker: std::marker::PhantomData<G>,
 }
 
-impl<'a, H: History, S> Histories<'a, H, Unset, S> {
+impl<'a, H: History, S, G> Histories<'a, H, Unset, S, G> {
 	/// Require every history to end within `d` events, so a pass covers the whole model and
 	/// checked the [quiet rule](History::quiet) at the end of every branch. If any history of `d`
 	/// events can be extended, the search ends with [`Exceeded`] once every history up to `d` is
 	/// checked without a verdict.
-	pub fn max_depth(self, d: usize) -> Histories<'a, H, DepthPolicy, S> {
+	pub fn max_depth(self, d: usize) -> Histories<'a, H, DepthPolicy, S, G> {
 		self.limit(Limit::MaxDepth(d))
 	}
 
 	/// Search only the histories of at most `d` events, leaving out longer ones. One of `d`
 	/// events is never extended, so it is never quiet, whether or not an event could extend it.
 	/// A pass proves the rules only up to `d`.
-	pub fn up_to(self, d: usize) -> Histories<'a, H, DepthPolicy, S> {
+	pub fn up_to(self, d: usize) -> Histories<'a, H, DepthPolicy, S, G> {
 		self.limit(Limit::UpTo(d))
 	}
 
-	fn limit(self, limit: Limit) -> Histories<'a, H, DepthPolicy, S> {
+	fn limit(self, limit: Limit) -> Histories<'a, H, DepthPolicy, S, G> {
 		Histories {
 			goals: self.goals,
 			model: self.model,
@@ -553,6 +568,7 @@ impl<'a, H: History, S> Histories<'a, H, Unset, S> {
 			progress: self.progress,
 			depth: DepthPolicy(limit),
 			searches: self.searches,
+			_marker: std::marker::PhantomData,
 		}
 	}
 }
@@ -583,7 +599,7 @@ fn quiet<H: History>(pred: impl Fn(&H, &H::State) -> bool) -> impl Fn(&H, &H::St
 	move |model, observation, terminal| terminal && pred(model, observation)
 }
 
-impl<'a, H: History + 'a, D, S> Histories<'a, H, D, S> {
+impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G> {
 	/// Repeat initialization, steps, offers, and rule checks, comparing acceptance and observable
 	/// rule or goal results. Differences invisible to those callbacks cannot be detected.
 	///
@@ -653,9 +669,9 @@ impl<'a, H: History + 'a, D, S> Histories<'a, H, D, S> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&H, &H::State) -> bool + Sync + 'a,
-	) -> Self {
+	) -> Histories<'a, H, D, S, crate::WithGoals> {
 		self.goals.add(name, Box::new(any(pred)));
-		self
+		self.with_goal_state()
 	}
 
 	/// As [`cover`](Histories::cover), for a terminal history: one with no accepted extension, so
@@ -665,13 +681,26 @@ impl<'a, H: History + 'a, D, S> Histories<'a, H, D, S> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&H, &H::State) -> bool + Sync + 'a,
-	) -> Self {
+	) -> Histories<'a, H, D, S, crate::WithGoals> {
 		self.goals.add(name, Box::new(quiet(pred)));
-		self
+		self.with_goal_state()
+	}
+
+	fn with_goal_state(self) -> Histories<'a, H, D, S, crate::WithGoals> {
+		Histories {
+			goals: self.goals,
+			model: self.model,
+			audit: self.audit,
+			histories: self.histories,
+			progress: self.progress,
+			depth: self.depth,
+			searches: self.searches,
+			_marker: std::marker::PhantomData,
+		}
 	}
 }
 
-impl<H: History> Histories<'_, H> {
+impl<H: History, G> Histories<'_, H, DepthPolicy, Full, G> {
 	/// Check every accepted history with at most the depth's events, breadth first, and return
 	/// a shortest one breaking a rule: one its [step](History::step) names, the
 	/// [invariant](History::invariant), or the [quiet rule](History::quiet) for a terminal
@@ -713,35 +742,21 @@ impl<H: History> Histories<'_, H> {
 			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
 		}
 	}
+}
 
-	/// A shortest accepted history with at most the depth's events whose observation `goal`
-	/// holds of, the first offered of those, `None` once every one is checked without it, or
-	/// [`Exceeded`] if a history also reaches past [`max_depth`](Histories::max_depth). `goal` is
-	/// asked once of each history, and the search returns as soon as it holds. It also receives
-	/// the model, so it can ask about any rule, broken or not: rules are not checked, so the
-	/// search goes on past a broken step rule, invariant, or quiet rule.
-	///
-	/// # Panics
-	///
-	/// As [`check`](Histories::check), or if [`cover`](Histories::cover) or
-	/// [`cover_quiet`](Histories::cover_quiet) registered a goal, which this would not check.
+impl<H: History> Histories<'_, H, DepthPolicy, Full, crate::NoGoals> {
+	/// A shortest accepted history with at most the depth's events whose observation `goal` holds
+	/// of, or `None` once every one is checked without it.
 	pub fn find(self, goal: impl Fn(&H, &H::State) -> bool) -> Found<H::Event> {
 		self.seek(false, any(goal))
 	}
 
-	/// As [`find`](Histories::find), for a terminal history, as
-	/// [`cover_quiet`](Histories::cover_quiet) defines it. It shows only that the history is
-	/// reachable, not that its [quiet rule](History::quiet) passes.
+	/// As [`find`](Histories::find), for a terminal history.
 	pub fn find_quiet(self, goal: impl Fn(&H, &H::State) -> bool) -> Found<H::Event> {
 		self.seek(true, quiet(goal))
 	}
 
 	fn seek(mut self, settles: bool, goal: impl Fn(&H, &H::State, bool) -> bool) -> Found<H::Event> {
-		assert!(
-			self.goals.is_empty(),
-			"`.find*()` does not check registered `.cover*()` goals: run it on a search without \
-			 them, or end this one with `.check()`"
-		);
 		let evaluator = Evaluator {
 			model: &self.model,
 			audit: self.audit,

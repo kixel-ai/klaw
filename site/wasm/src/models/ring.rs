@@ -193,20 +193,26 @@ fn run(fixed: bool, driver: &Driver<'_>) -> String {
 		producers: [Producer { at: Idle, pushed: 0 }; 2],
 		popping: false,
 	};
-	let mut search = klaw::checker(init).max_states(MAX_STATES).on_progress(driver.watch());
-	if fixed {
-		search = search
+	let result = if fixed {
+		let search = klaw::checker(init)
+			.max_states(MAX_STATES)
+			.on_progress(driver.watch())
 			.cover_step("a compare-and-swap fails", |ring, event, _| loses_race(ring, event))
 			.cover("the ring fills up", Ring::full)
 			.cover_step("a push wraps around", |ring, event, _| {
 				matches!(*event, WriteSlot(p) if matches!(ring.producers[p].at, Reserved(tail) if usize::from(tail) == ring.slots.len()))
 			})
 			.cover_quiet("every item is popped", Ring::drained);
-	}
-	let result = if cfg!(test) {
-		search.audit().check()
+		if cfg!(test) {
+			search.audit().check()
+		} else {
+			search.check()
+		}
 	} else {
-		search.check()
+		klaw::checker(init)
+			.max_states(MAX_STATES)
+			.on_progress(driver.watch())
+			.check()
 	};
 	trace::machine(driver.elapsed_ms(), &result, Ring::diff)
 }

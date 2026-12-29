@@ -7,7 +7,7 @@ use crate::support;
 use common::past::{Rule, agrees};
 use common::recover::steps;
 use common::{N, Prop, Walk, WalkStep, has, oracle, random, validate, walk};
-use klaw::{Error, Graph, Property, checker};
+use klaw::{Error, Property, checker};
 use sharding::{SHARDS, shards};
 use support::violation;
 
@@ -34,7 +34,9 @@ fn matches_a_monitor_on_every_small_graph(shard: usize) {
 				.collect();
 			let init = walk(nodes, &steps);
 			for &rule in &rules {
-				let result = checker(init.clone()).properties(&[rule.property("rule")]);
+				let result = checker(init.clone())
+					.property(rule.property("rule").clone())
+					.properties();
 				broken += usize::from(agrees(&init, rule, result).is_some());
 				cases += 1;
 			}
@@ -55,7 +57,7 @@ fn every_mode_matches_a_monitor() {
 		let nodes = 4 + next(5) as u8;
 		let init = walk(nodes, &steps(&mut next, nodes, 20));
 		let rule = Rule::random(&mut next, nodes);
-		for (plain, live) in common::every_mode(&init, rule.property("rule"), rule.property("rule")) {
+		for (plain, live) in common::every_mode(&init, rule.property("rule"), rule.property("rule").into()) {
 			if let Err(Error::Violation(violation)) = &plain {
 				let mut path: Vec<u8> = violation.replay().steps().iter().map(|step| step.state.at).collect();
 				path.push(0);
@@ -87,15 +89,17 @@ fn mixes_with_fair_properties() {
 				_ => Err(Rule::random(&mut next, nodes)),
 			})
 			.collect();
-		let properties: Vec<Property<'_, Walk>> = mixed
+		let properties: Vec<Property<'_, Walk, klaw::Liveness>> = mixed
 			.iter()
 			.zip(NAMES)
 			.map(|(kind, name)| match kind {
 				Ok(prop) => prop.named(name),
-				Err(rule) => rule.property::<Graph>(name).into(),
+				Err(rule) => rule.property(name).into(),
 			})
 			.collect();
-		let result = checker(init.clone()).live(&properties);
+		let result = checker(init.clone())
+			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.live();
 		let expected = mixed.iter().position(|kind| match kind {
 			Ok(prop) => oracle(&init.spec, *prop).is_some(),
 			Err(rule) => rule.shortest(&init.spec).is_some(),
@@ -143,7 +147,7 @@ fn a_quotient_matches_the_whole_graph() {
 		for fingerprint in [false, true] {
 			let checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
 			let checker = if fingerprint { checker.fingerprint() } else { checker };
-			let result = checker.properties(&[rule.property("rule")]);
+			let result = checker.property(rule.property("rule").clone()).properties();
 			broken += usize::from(agrees(&init, rule, result).is_some());
 		}
 	}
@@ -173,12 +177,23 @@ fn rules_read_as_defined() {
 	] {
 		let result = checker(line.clone())
 			.cover("end", |w| w.at == 3)
-			.properties(&[rule.property("rule")]);
+			.property(rule.property("rule").clone())
+			.properties();
 		assert_eq!(agrees(&line, rule, result), expected, "{rule:?}");
 	}
 	let kept = || [Rule::Once(0b1000, 0b0001).property("kept")];
 	let missing = checker(line.clone()).cover("nowhere", |w| w.at == 4);
-	assert!(matches!(missing.properties(&kept()), Err(Error::Uncovered(_))));
+	assert!(matches!(
+		missing
+			.with_properties(kept()[0].clone(), kept().iter().skip(1).cloned())
+			.properties(),
+		Err(Error::Uncovered(_))
+	));
 	let bounded = checker(line).max_depth(1);
-	assert!(matches!(bounded.properties(&kept()), Err(Error::Exceeded(_))));
+	assert!(matches!(
+		bounded
+			.with_properties(kept()[0].clone(), kept().iter().skip(1).cloned())
+			.properties(),
+		Err(Error::Exceeded(_))
+	));
 }

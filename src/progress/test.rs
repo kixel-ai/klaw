@@ -142,9 +142,11 @@ fn nets(seed: u64, rounds: usize) -> impl Iterator<Item = Net> {
 /// A property of each [`ViolationKind`].
 fn properties() -> [Property<'static, Net>; 5] {
 	[
-		Property::once("Past", |net: &Net| net.at == 7, |net| net.at == 1).allow_vacuous(),
-		Property::eventually_within("Deadline", 6, |net: &Net| net.at != 0),
-		Property::recoverable("Recoverability", |net: &Net| net.at < 5),
+		Property::once("Past", |net: &Net| net.at == 7, |net| net.at == 1)
+			.allow_vacuous()
+			.into(),
+		Property::eventually_within("Deadline", 6, |net: &Net| net.at != 0).into(),
+		Property::recoverable("Recoverability", |net: &Net| net.at < 5).into(),
 		Property::leads_to("Liveness", |net: &Net| net.at == 2, |net| net.at == 3).allow_vacuous(),
 		Property::eventually("Liveness too", |net: &Net| net.at >= 1),
 	]
@@ -186,7 +188,12 @@ fn stops_exactly_where_told(shard: usize) {
 					}))
 				}),
 				("live", &|checker| {
-					Verdict::check(checker.live(&properties).map(|report| report.stats))
+					Verdict::check(
+						checker
+							.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+							.live()
+							.map(|report| report.stats),
+					)
 				}),
 				("find", &|checker| Verdict::find(checker.find(goal))),
 				("find_quiet", &|checker| Verdict::find(checker.find_quiet(goal))),
@@ -297,7 +304,12 @@ fn stops_exactly_where_told(shard: usize) {
 				}
 				// The same parallel exploration counts the same work even on a
 				// partial last level, where serial offer order can stop earlier.
-				let live = Verdict::check(many().live(&properties).map(|report| report.stats));
+				let live = Verdict::check(
+					many()
+						.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+						.live()
+						.map(|report| report.stats),
+				);
 				let expected = searches[2].1(one());
 				if let Verdict::Violation { kind, .. } = expected {
 					*seen

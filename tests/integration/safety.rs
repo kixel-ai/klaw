@@ -6,7 +6,6 @@ use crate::support;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 use klaw::{
@@ -456,7 +455,7 @@ fn threads_agree_on_a_larger_machine() {
 		assert_eq!(found.replay().finish().n, [11, 10, 9, 8]);
 	}
 	for threads in [1, 8] {
-		let many = |broken| checker(counters(broken)).threads(NonZeroUsize::new(threads).unwrap());
+		let many = |broken| checker(counters(broken)).threads(threads);
 		compare(many, one, expected.len());
 		compare(|broken| many(broken).fingerprint().assume_sound(), one, expected.len());
 	}
@@ -466,11 +465,7 @@ fn threads_agree_on_a_larger_machine() {
 	let Err(Error::Exceeded(expected)) = bounded else {
 		panic!("expected the state bound exceeded");
 	};
-	let Err(Error::Exceeded(many)) = checker(counters(u16::MAX))
-		.max_states(5_000)
-		.threads(NonZeroUsize::new(4).unwrap())
-		.check()
-	else {
+	let Err(Error::Exceeded(many)) = checker(counters(u16::MAX)).max_states(5_000).threads(4).check() else {
 		panic!("expected the state bound exceeded");
 	};
 	assert_eq!(many.stats, expected.stats);
@@ -529,7 +524,7 @@ fn a_state_bound_selects_the_serial_prefix_after_parallel_levels() {
 		};
 		let expected = one().check().unwrap_err();
 		for n in [1, 2, 8] {
-			let many = || one().threads(NonZeroUsize::new(n).unwrap());
+			let many = || one().threads(n);
 			let hashed = || many().fingerprint().assume_sound();
 			let goal = |s: &Fan| s.depth == 3 && s.lane == broken;
 			for (checked, found) in [
@@ -789,7 +784,7 @@ fn error_accessors_distinguish_violations_from_other_failures() {
 		}
 	}
 	let reaches_done = Property::eventually("ReachesDone", |s: &Stuck| s.0);
-	let live_err = checker(Stuck(false)).live(&[reaches_done]).unwrap_err();
+	let live_err = checker(Stuck(false)).property(reaches_done.clone()).live().unwrap_err();
 	assert_eq!(live_err.rule(), Some("ReachesDone"));
 	assert_ne!(live_err.rule(), Some("OtherProperty"));
 	assert!(live_err.violation().unwrap().is_lasso());
@@ -814,7 +809,8 @@ fn error_accessors_distinguish_violations_from_other_failures() {
 
 	let live_exceeded = checker(Stuck(false))
 		.max_states(0)
-		.live(&[Property::eventually("ReachesDone", |s: &Stuck| s.0)])
+		.property(Property::eventually("ReachesDone", |s: &Stuck| s.0).clone())
+		.live()
 		.unwrap_err();
 	assert!(matches!(live_exceeded, Error::Exceeded(_)));
 	assert_eq!(live_exceeded.rule(), None);

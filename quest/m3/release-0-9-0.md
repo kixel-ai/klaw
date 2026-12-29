@@ -19,7 +19,3 @@ Cut, verify, and publish `klaw 0.9.0` once all `m3` breaking API and `History`/`
   - Parallel cross-thread tie-breaking relaxation and `.canonical().properties()` support from `m2`
 - Re-run `bench/compare` on Linux if numbers changed materially from `m2` parallel liveness / visited-table work, and refresh `bench/compare/results.csv`, `scaling.csv`, and `assets/charts/*.svg` via `bench/charts.py`.
 - Verify `llms.txt`, `skills/klaw/SKILL.md`, and `README.md` doctests and links, inspect `cargo package --list`, let `.github/workflows/release.yml` publish `0.9.0` on merge, redeploy `klaw.kixel.me` (`just deploy-site`), and open a follow-up upgrade issue on `moq-dev/moq` referencing [moq-dev/moq#14641](https://github.com/moq-dev/moq/issues/14641).
-
-## Required
-
-- [/quest/m3/checker-api-ergonomics.md](/quest/m3/checker-api-ergonomics.md) - ships in `0.9.0`

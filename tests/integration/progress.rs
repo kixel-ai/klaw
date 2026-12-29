@@ -1,6 +1,5 @@
 //! Progress callbacks, and the kind and counts of a violation, through the public API.
 
-use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -95,8 +94,8 @@ impl Fair for Grid {
 	}
 }
 
-fn threads(n: usize) -> NonZeroUsize {
-	NonZeroUsize::new(n).unwrap()
+fn threads(n: usize) -> usize {
+	n
 }
 
 #[test]
@@ -247,12 +246,17 @@ fn properties_name_their_kind_and_every_count() {
 	let early = |g: &Grid| g.at == (0, 0);
 	let live = |property: Property<'_, Grid>| {
 		let one = checker(grid(3, None))
-			.live(std::slice::from_ref(&property))
+			.with_properties(
+				std::slice::from_ref(&property)[0].clone(),
+				std::slice::from_ref(&property).iter().skip(1).cloned(),
+			)
+			.live()
 			.unwrap_err();
 		let one = one.into_violation().unwrap();
 		let many = checker(grid(3, None))
 			.threads(threads(3))
-			.live(&[property])
+			.property(property.clone())
+			.live()
 			.unwrap_err();
 		assert_eq!(many.violation().unwrap().stats.unwrap().generated, stats.generated);
 		assert_eq!(many.violation().unwrap().kind, one.kind);
@@ -260,18 +264,23 @@ fn properties_name_their_kind_and_every_count() {
 		one.kind
 	};
 	assert_eq!(live(Property::settles("P", early)), ViolationKind::Liveness);
-	assert_eq!(live(Property::recoverable("P", early)), ViolationKind::Recoverability);
 	assert_eq!(
-		live(Property::recoverable_within("P", 2, corner)),
+		live(Property::recoverable("P", early).into()),
 		ViolationKind::Recoverability
 	);
 	assert_eq!(
-		live(Property::eventually_within("P", 5, corner)),
+		live(Property::recoverable_within("P", 2, corner).into()),
+		ViolationKind::Recoverability
+	);
+	assert_eq!(
+		live(Property::eventually_within("P", 5, corner).into()),
 		ViolationKind::Deadline
 	);
-	assert_eq!(live(Property::once("P", corner, |_| false)), ViolationKind::Past);
+	assert_eq!(live(Property::once("P", corner, |_| false).into()), ViolationKind::Past);
 
-	let checked = checker(grid(3, None)).properties(&[Property::recoverable("P", early)]);
+	let checked = checker(grid(3, None))
+		.property(Property::recoverable("P", early).clone())
+		.properties();
 	let violation = checked.unwrap_err().into_violation().unwrap();
 	assert_eq!(
 		(violation.kind, violation.stats),
@@ -435,7 +444,15 @@ fn stops_before_the_first_state() {
 	};
 	assert_eq!(exceeded(stop().check().unwrap_err()), (Bound::Stopped, 0, 0));
 	let property = || [Property::recoverable("P", |_: &Grid| true)];
-	assert_eq!(exceeded(stop().live(&property()).unwrap_err()), (Bound::Stopped, 0, 0));
+	assert_eq!(
+		exceeded(
+			stop()
+				.with_properties(property()[0].clone(), property().iter().skip(1).cloned())
+				.live()
+				.unwrap_err()
+		),
+		(Bound::Stopped, 0, 0)
+	);
 	assert_eq!(stop().find(|_| false).unwrap_err().bound, Bound::Stopped);
 	// The initial state itself breaks a rule first.
 	let broken = checker(grid(3, Some((Rule::Invariant, (0, 0))))).on_progress(|_| ControlFlow::Break(()));
@@ -483,7 +500,13 @@ fn checker_threads_accept_a_callback_in_either_builder_order() {
 				"live" => {
 					let broken = Property::settles("P", |g: &Grid| g.at == (0, 0));
 					assert_eq!(
-						search.fingerprint().assume_sound().live(&[broken]).unwrap_err().rule(),
+						search
+							.fingerprint()
+							.assume_sound()
+							.property(broken.clone())
+							.live()
+							.unwrap_err()
+							.rule(),
 						Some("P")
 					);
 					assert_eq!(phases.pop(), Some(SearchPhase::Replay));
@@ -491,7 +514,7 @@ fn checker_threads_accept_a_callback_in_either_builder_order() {
 				}
 				_ => {
 					let holds = Property::recoverable("P", |_: &Grid| true);
-					assert_eq!(search.properties(&[holds]).unwrap().stats.distinct, 16);
+					assert_eq!(search.property(holds.clone()).properties().unwrap().stats.distinct, 16);
 					assert_eq!(phases.pop(), Some(SearchPhase::Analyze));
 				}
 			}
@@ -555,7 +578,10 @@ fn parallel_break_respects_the_phase_and_pending_verdict() {
 			ControlFlow::Continue(())
 		}
 	});
-	let Err(Error::Exceeded(stop)) = search.properties(&[Property::recoverable("P", |_: &Grid| false)]) else {
+	let Err(Error::Exceeded(stop)) = search
+		.property(Property::recoverable("P", |_: &Grid| false).clone())
+		.properties()
+	else {
 		panic!("analysis should have been stopped");
 	};
 	assert_eq!(stop.bound, Bound::Stopped);
@@ -575,7 +601,8 @@ fn parallel_break_respects_the_phase_and_pending_verdict() {
 				ControlFlow::Continue(())
 			}
 		})
-		.live(&[Property::settles("P", |_: &Grid| true)])
+		.property(Property::settles("P", |_: &Grid| true).clone())
+		.live()
 		.unwrap_err();
 	assert!(broke);
 	assert_eq!(broken.rule(), Some("Step"));
@@ -733,7 +760,9 @@ fn parallel_checker_stops_workers_inside_a_wide_level() {
 					let result = if kind == "check" {
 						search.check()
 					} else {
-						search.properties(&[Property::recoverable("P", |_: &Fan<'_>| true)])
+						search
+							.property(Property::recoverable("P", |_: &Fan<'_>| true))
+							.properties()
 					};
 					let Err(Error::Exceeded(stop)) = result else {
 						panic!("expected a stop")
@@ -811,19 +840,27 @@ fn a_callback_s_panic_ends_the_search() {
 	}
 
 	for covered in [false, true] {
-		let panic = std::panic::catch_unwind(|| {
-			let mut search = checker(Counter(0));
-			if covered {
-				search = search.cover("start", |counter| counter.0 == 0);
-			}
-			search
-				.on_progress(|progress| {
-					assert!(progress.stats.depth < 100, "out of time");
-					ControlFlow::Continue(())
-				})
-				.check()
-		})
-		.expect_err("the callback should panic");
+		let panic = if covered {
+			std::panic::catch_unwind(|| {
+				checker(Counter(0))
+					.cover("start", |counter| counter.0 == 0)
+					.on_progress(|progress| {
+						assert!(progress.stats.depth < 100, "out of time");
+						ControlFlow::Continue(())
+					})
+					.check()
+			})
+		} else {
+			std::panic::catch_unwind(|| {
+				checker(Counter(0))
+					.on_progress(|progress| {
+						assert!(progress.stats.depth < 100, "out of time");
+						ControlFlow::Continue(())
+					})
+					.check()
+			})
+		};
+		let panic = panic.expect_err("the callback should panic");
 		assert_eq!(panic.downcast_ref::<&str>(), Some(&"out of time"));
 	}
 }

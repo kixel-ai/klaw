@@ -74,7 +74,7 @@ fn tied_witnesses_replay_to_the_goal_at_shortest_depth() {
 	let init = walk(4, &[(0, 1, W), (0, 2, W), (1, 3, W), (2, 3, W)]);
 	for n in [1, 4] {
 		let report = checker(init.clone())
-			.threads(std::num::NonZeroUsize::new(n).unwrap())
+			.threads(n)
 			.cover("either", |s| s.at == 1 || s.at == 2)
 			.cover_step("enter", |_, _, after| after.at == 3)
 			.cover_quiet("done", |s| s.at == 3)

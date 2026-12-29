@@ -273,7 +273,7 @@ impl<P: ?Sized> Goals<P> {
 	}
 }
 
-impl<'a, M: Machine + 'a, S, C, A> Checker<'a, M, S, C, A> {
+impl<'a, M: Machine + 'a, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
 	/// Require a state `pred` holds in, on a [`check`](Checker::check),
 	/// [`live`](Checker::live), or [`properties`](Checker::properties) run. A broken rule, exceeded
 	/// bound, broken property or [`Error::Vacuous`] takes precedence over a missing goal.
@@ -303,16 +303,24 @@ impl<'a, M: Machine + 'a, S, C, A> Checker<'a, M, S, C, A> {
 	/// # Panics
 	///
 	/// If the name is already registered.
-	pub fn cover(mut self, name: impl Into<Cow<'static, str>>, pred: impl Fn(&M) -> bool + Sync + 'a) -> Self {
+	pub fn cover(
+		mut self,
+		name: impl Into<Cow<'static, str>>,
+		pred: impl Fn(&M) -> bool + Sync + 'a,
+	) -> Checker<'a, M, S, C, A, crate::WithGoals, P> {
 		self.goals.add(name, Box::new(state(pred)));
-		self
+		self.with_goal_state()
 	}
 
 	/// As [`cover`](Checker::cover), for a state where no event is enabled. The goal passes only
 	/// where [`quiet`](Machine::quiet) accepts such a state.
-	pub fn cover_quiet(mut self, name: impl Into<Cow<'static, str>>, pred: impl Fn(&M) -> bool + Sync + 'a) -> Self {
+	pub fn cover_quiet(
+		mut self,
+		name: impl Into<Cow<'static, str>>,
+		pred: impl Fn(&M) -> bool + Sync + 'a,
+	) -> Checker<'a, M, S, C, A, crate::WithGoals, P> {
 		self.goals.add(name, Box::new(quiet(pred)));
-		self
+		self.with_goal_state()
 	}
 
 	/// As [`cover`](Checker::cover), for an enabled step, given the state it leaves, its event,
@@ -322,9 +330,13 @@ impl<'a, M: Machine + 'a, S, C, A> Checker<'a, M, S, C, A> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&M, &M::Event, &M) -> bool + Sync + 'a,
-	) -> Self {
+	) -> Checker<'a, M, S, C, A, crate::WithGoals, P> {
 		self.goals.add_step(name, Box::new(step(pred)));
-		self
+		self.with_goal_state()
+	}
+
+	fn with_goal_state(self) -> Checker<'a, M, S, C, A, crate::WithGoals, P> {
+		self.with_markers()
 	}
 }
 
@@ -372,7 +384,7 @@ impl<'g, 'a, M: Machine> Hits<'g, 'a, M> {
 	}
 }
 
-impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady> Checker<'a, M, Full, C, A> {
+impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady, G> Checker<'a, M, Full, C, A, G, crate::NoProperties> {
 	/// Visit every reachable state, checking every rule, and stop at the first broken one.
 	/// A pass requires every [coverage goal](Checker::cover) and returns a shortest witness
 	/// for each, breaking ties in offer order.
@@ -548,7 +560,7 @@ impl<M: Machine, P: Fn(&Offer<'_, M>) -> bool + Sync + ?Sized> crate::parallel::
 	}
 }
 
-impl<'a, M, C, A: AuditReady> Checker<'a, M, Parallel, C, A>
+impl<'a, M, C, A: AuditReady, G> Checker<'a, M, Parallel, C, A, G, crate::NoProperties>
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,

@@ -108,14 +108,58 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 		let reduced = || quotient().assume_sound();
 		let reduced_fingerprint = || quotient().fingerprint().assume_sound();
 		vec![
-			klaw(graph, start(graph).live(&property)),
-			klaw(graph, fingerprint().live(&property)),
-			klaw(graph, start(graph).parallel().live(&property)),
-			klaw(graph, fingerprint().parallel().live(&property)),
-			klaw(graph, reduced().live(&property)),
-			klaw(graph, reduced_fingerprint().live(&property)),
-			klaw(graph, reduced().parallel().live(&property)),
-			klaw(graph, reduced_fingerprint().parallel().live(&property)),
+			klaw(
+				graph,
+				start(graph)
+					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
+					.live(),
+			),
+			klaw(
+				graph,
+				fingerprint()
+					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
+					.live(),
+			),
+			klaw(
+				graph,
+				start(graph)
+					.parallel()
+					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
+					.live(),
+			),
+			klaw(
+				graph,
+				fingerprint()
+					.parallel()
+					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
+					.live(),
+			),
+			klaw(
+				graph,
+				reduced()
+					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
+					.live(),
+			),
+			klaw(
+				graph,
+				reduced_fingerprint()
+					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
+					.live(),
+			),
+			klaw(
+				graph,
+				reduced()
+					.parallel()
+					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
+					.live(),
+			),
+			klaw(
+				graph,
+				reduced_fingerprint()
+					.parallel()
+					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
+					.live(),
+			),
 		]
 	} else {
 		vec![

@@ -151,20 +151,25 @@ impl Machine for Session {
 
 fn run(fixed: bool, driver: &Driver<'_>) -> String {
 	let init = Session::new(fixed);
-	let mut search = klaw::checker(init).max_states(MAX_STATES).on_progress(driver.watch());
-	if fixed {
-		search = search
+	let result = if fixed {
+		let search = klaw::checker(init)
+			.max_states(MAX_STATES)
+			.on_progress(driver.watch())
 			.cover_quiet("every group arrives", Session::delivered)
 			.cover_step(
 				"a late STOP_SENDING",
 				|session, event, _| matches!(*event, ReceiveStop(g) if session.groups[g].stop == Some(Late)),
 			);
-	}
-	// With the bug, credit grows without end past the first broken rule, where an audit goes on.
-	let result = if cfg!(test) && fixed {
-		search.audit().check()
+		if cfg!(test) {
+			search.audit().check()
+		} else {
+			search.check()
+		}
 	} else {
-		search.check()
+		klaw::checker(init)
+			.max_states(MAX_STATES)
+			.on_progress(driver.watch())
+			.check()
 	};
 	trace::machine(driver.elapsed_ms(), &result, Session::diff)
 }

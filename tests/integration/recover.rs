@@ -5,7 +5,7 @@ use crate::support;
 
 use common::recover::{Reach, agrees, all_pairs, nearest, reach, steps};
 use common::{N, Prop, Walk, WalkStep, has, oracle, random, validate, walk};
-use klaw::{Error, Graph, Machine, Property, Step, checker};
+use klaw::{Error, Machine, Property, Step, checker};
 use support::violation;
 
 /// Every graph of up to three nodes, stutters included, with every `from`, target and bound.
@@ -27,7 +27,9 @@ fn matches_all_pairs_on_every_small_graph() {
 						target: masks & ((1 << nodes) - 1),
 						steps,
 					};
-					let result = checker(init.clone()).properties(&[reach.property("reach", nodes)]);
+					let result = checker(init.clone())
+						.property(reach.property("reach", nodes).clone())
+						.properties();
 					broken += usize::from(agrees(&init, &paths, reach.wedged(&paths), result).is_some());
 					cases += 1;
 				}
@@ -48,7 +50,11 @@ fn every_mode_matches_all_pairs() {
 		let paths = all_pairs(&init.spec);
 		let reach = reach(&mut next, nodes);
 		let wedged = reach.wedged(&paths);
-		for (plain, live) in common::every_mode(&init, reach.property("reach", nodes), reach.property("reach", nodes)) {
+		for (plain, live) in common::every_mode(
+			&init,
+			reach.property("reach", nodes),
+			reach.property("reach", nodes).into(),
+		) {
 			let found = agrees(&init, &paths, wedged, plain);
 			agrees(&init, &paths, wedged, live);
 			deep += usize::from(found.is_some_and(|depth| depth >= 2));
@@ -74,16 +80,18 @@ fn mixes_with_fair_properties() {
 				_ => Err(reach(&mut next, nodes)),
 			})
 			.collect();
-		let properties: Vec<Property<'_, Walk>> = mixed
+		let properties: Vec<Property<'_, Walk, klaw::Liveness>> = mixed
 			.iter()
 			.zip(NAMES)
 			.map(|(kind, name)| match kind {
 				Ok(prop) => prop.named(name),
 				// As a helper shared with `properties` converts it.
-				Err(reach) => reach.property::<Graph>(name, nodes).into(),
+				Err(reach) => reach.property(name, nodes).into(),
 			})
 			.collect();
-		let result = checker(init.clone()).live(&properties);
+		let result = checker(init.clone())
+			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.live();
 		let expected = mixed.iter().position(|kind| match kind {
 			Ok(prop) => oracle(&init.spec, *prop).is_some(),
 			Err(reach) => nearest(&paths, reach.wedged(&paths)).is_some(),
@@ -138,7 +146,9 @@ fn a_quotient_matches_the_whole_graph() {
 		for fingerprint in [false, true] {
 			let checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
 			let checker = if fingerprint { checker.fingerprint() } else { checker };
-			let result = checker.properties(&[reach.property("reach", 2 * nodes)]);
+			let result = checker
+				.property(reach.property("reach", 2 * nodes).clone())
+				.properties();
 			broken += usize::from(agrees(&init, &paths, reach.wedged(&paths), result).is_some());
 		}
 	}
@@ -182,20 +192,52 @@ fn rules_bounds_and_coverage_come_as_in_live() {
 	let ends = || [Property::recoverable("Ends", |c: &Count| c.n == 5)];
 	let never = || [Property::recoverable("Never", |_: &Count| false)];
 
-	let report = count(5).cover("three", |c| c.n == 3).properties(&ends()).unwrap();
+	let report = count(5)
+		.cover("three", |c| c.n == 3)
+		.with_properties(ends()[0].clone(), ends().iter().skip(1).cloned())
+		.properties()
+		.unwrap();
 	assert_eq!((report.stats.distinct, report.stats.quiet), (6, 1));
 	assert_eq!(report.witness("three").unwrap().events.len(), 3);
 	// Whether a state is wedged is unknown while states are left out.
 	for bounded in [count(5).max_states(3), count(5).max_depth(2)] {
-		assert!(matches!(bounded.properties(&never()), Err(Error::Exceeded(_))));
+		assert!(matches!(
+			bounded
+				.with_properties(never()[0].clone(), never().iter().skip(1).cloned())
+				.properties(),
+			Err(Error::Exceeded(_))
+		));
 	}
-	assert_eq!(count(2).properties(&never()).unwrap_err().rule(), Some("cap"));
+	assert_eq!(
+		count(2)
+			.with_properties(never()[0].clone(), never().iter().skip(1).cloned())
+			.properties()
+			.unwrap_err()
+			.rule(),
+		Some("cap")
+	);
 	let missing = || count(5).cover("six", |c| c.n == 6);
-	assert_eq!(missing().properties(&never()).unwrap_err().rule(), Some("Never"));
-	assert!(matches!(missing().properties(&ends()), Err(Error::Uncovered(_))));
+	assert_eq!(
+		missing()
+			.with_properties(never()[0].clone(), never().iter().skip(1).cloned())
+			.properties()
+			.unwrap_err()
+			.rule(),
+		Some("Never")
+	);
+	assert!(matches!(
+		missing()
+			.with_properties(ends()[0].clone(), ends().iter().skip(1).cloned())
+			.properties(),
+		Err(Error::Uncovered(_))
+	));
 
 	let early = [Property::recoverable("Early", |c: &Count| c.n <= 2)];
-	let violation = violation(count(5).properties(&early));
+	let violation = violation(
+		count(5)
+			.with_properties(early[0].clone(), early.iter().skip(1).cloned())
+			.properties(),
+	);
 	assert!(violation.to_string().starts_with("Early broken after 3 steps:\n"));
 	assert_eq!(violation.replay().finish().n, 3);
 }

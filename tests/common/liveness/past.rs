@@ -16,7 +16,7 @@ pub enum Rule {
 }
 
 impl Rule {
-	pub fn property<F>(self, name: &'static str) -> Property<'static, Walk, F> {
+	pub fn property(self, name: &'static str) -> Property<'static, Walk, klaw::Graph> {
 		let at = |set| move |w: &Walk| has(set, w.at);
 		let property = match self {
 			Self::Once(when, earlier) => Property::once(name, at(when), at(earlier)),

@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,7 +129,7 @@ impl Fair for Model {
 	}
 }
 
-fn never() -> Property<'static, Model> {
+fn never() -> Property<'static, Model, klaw::Liveness> {
 	Property::eventually("never", |_| false)
 }
 
@@ -164,7 +163,10 @@ fn machine_contracts() {
 			.check();
 	});
 	rejects("events", || {
-		let _ = checker(Model(0, Fault::Events)).audit().live(&[never()]);
+		let _ = checker(Model(0, Fault::Events))
+			.audit()
+			.property(never().clone())
+			.live();
 	});
 	rejects("find", || {
 		let _ = checker(Model(0, Fault::None)).audit().find(|_| flip());
@@ -182,22 +184,29 @@ fn machine_contracts() {
 		let _ = checker(Model(0, Fault::None))
 			.cover("unstable", |_| flip())
 			.audit()
-			.live(&[never()]);
+			.property(never().clone())
+			.live();
 	});
 }
 
 #[test]
 fn liveness_contracts() {
 	rejects("fairness for 1 after []", || {
-		let _ = checker(Model(0, Fault::Fairness)).audit().live(&[never()]);
+		let _ = checker(Model(0, Fault::Fairness))
+			.audit()
+			.property(never().clone())
+			.live();
 	});
 	// The audit names the steps promising each strength.
 	rejects("both weak and strong fairness, by the steps to [1] and [2]", || {
-		let _ = checker(Model(0, Fault::Strength)).audit().live(&[never()]);
+		let _ = checker(Model(0, Fault::Strength))
+			.audit()
+			.property(never().clone())
+			.live();
 	});
 	// A mixed class is refused unaudited too.
 	rejects("class () both weak and strong fairness", || {
-		let _ = checker(Model(0, Fault::Strength)).live(&[never()]);
+		let _ = checker(Model(0, Fault::Strength)).property(never().clone()).live();
 	});
 	for property in [
 		Property::eventually("shaky", |_| flip()),
@@ -207,12 +216,20 @@ fn liveness_contracts() {
 	] {
 		// Every property is audited, not only the first.
 		rejects("property \"shaky\" after []", || {
-			let _ = checker(Model(0, Fault::None)).audit().live(&[never(), property]);
+			let _ = checker(Model(0, Fault::None))
+				.audit()
+				.property(never().clone())
+				.property(property.clone())
+				.live();
 		});
 	}
 	rejects("property \"shaky\" for 1 after []", || {
 		let shaky = Property::steps_settle("shaky", |_, _| flip());
-		let _ = checker(Model(0, Fault::None)).audit().live(&[never(), shaky]);
+		let _ = checker(Model(0, Fault::None))
+			.audit()
+			.property(never().clone())
+			.property(shaky.clone())
+			.live();
 	});
 	// Every state and step is audited, past the first and under coverage too.
 	rejects("property \"late\" after [2, 4]", || {
@@ -220,11 +237,12 @@ fn liveness_contracts() {
 		let _ = checker(Model(0, Fault::None))
 			.cover("any", |_| true)
 			.audit()
-			.live(&[late]);
+			.property(late.clone())
+			.live();
 	});
 	rejects("property \"late\" for 4 after [2]", || {
 		let late = Property::steps_settle("late", |s: &Model, _| s.0 != 2 || flip());
-		let _ = checker(Model(0, Fault::None)).audit().live(&[late]);
+		let _ = checker(Model(0, Fault::None)).audit().property(late.clone()).live();
 	});
 	// A limited audit covers the states and steps within it, and no more: 4 is the fifth state.
 	let state = || Property::settles("late", |s: &Model| s.0 != 4 || flip());
@@ -233,13 +251,25 @@ fn liveness_contracts() {
 		(&state as &dyn Fn() -> Property<'static, Model>, "after [2, 4]"),
 		(&step, "for 4 after [2]"),
 	] {
-		let run = |limit| drop(checker(Model(0, Fault::None)).audit_limit(limit).live(&[late()]));
+		let run = |limit| {
+			drop(
+				checker(Model(0, Fault::None))
+					.audit_limit(limit)
+					.property(late().clone())
+					.live(),
+			)
+		};
 		run(4);
 		rejects(&format!("property \"late\" {at}"), || run(5));
 	}
 	// The names of the steps show that the audit refuses the mixed class, not the search.
 	rejects("by the steps to [1] and [2]", || {
-		drop(checker(Model(0, Fault::Strength)).audit_limit(3).live(&[never()]));
+		drop(
+			checker(Model(0, Fault::Strength))
+				.audit_limit(3)
+				.property(never().clone())
+				.live(),
+		);
 	});
 }
 
@@ -257,13 +287,20 @@ fn graph_property_contracts() {
 		Property::since("shaky", |_| true, |_| true, |_| flip()),
 	] {
 		rejects("property \"shaky\" after []", || {
-			drop(checker(Model(0, Fault::None)).audit().properties(&[good(), property]));
+			drop(
+				checker(Model(0, Fault::None))
+					.audit()
+					.property(good().clone())
+					.property(property.clone())
+					.properties(),
+			);
 		});
 	}
 	// Fairness is never asked, so one that would be refused is no matter.
 	checker(Model(0, Fault::Strength))
 		.audit()
-		.properties(&[good()])
+		.property(good().clone())
+		.properties()
 		.unwrap();
 	// 1 and 2 share a key, and only one is the target.
 	rejects("quotient key 1", || {
@@ -272,26 +309,9 @@ fn graph_property_contracts() {
 			checker(Model(0, Fault::None))
 				.quotient(group)
 				.audit()
-				.properties(&[one]),
+				.property(one.clone())
+				.properties(),
 		);
-	});
-	for run in [
-		|| checker(Model(0, Fault::None)),
-		|| checker(Model(0, Fault::None)).max_states(0),
-	] {
-		rejects("`properties` was given no properties", || drop(run().properties(&[])));
-	}
-}
-
-#[test]
-fn live_needs_a_property() {
-	rejects("no properties", || drop(checker(Model(0, Fault::None)).live(&[])));
-	// Even where the search would visit nothing.
-	rejects("no properties", || {
-		drop(checker(Model(0, Fault::None)).max_states(0).live(&[]));
-	});
-	rejects("no properties", || {
-		drop(checker(Model(0, Fault::None)).cover("any", |_| true).live(&[]));
 	});
 }
 
@@ -363,8 +383,19 @@ fn preserves_results() {
 	}
 	let live = [never()];
 	assert_eq!(
-		format!("{:?}", run().live(&live)),
-		format!("{:?}", run().audit().live(&live))
+		format!(
+			"{:?}",
+			run()
+				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
+				.live()
+		),
+		format!(
+			"{:?}",
+			run()
+				.audit()
+				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
+				.live()
+		)
 	);
 	let find = |s: &Model| s.0 == 4;
 	assert_eq!(
@@ -647,7 +678,11 @@ fn canonical_audits_compare_graph_predicates() {
 			rejects(
 				r#"canonical key 1 disagrees after [0] and [1]: property "worker""#,
 				|| {
-					drop(audit.properties(&properties));
+					drop(
+						audit
+							.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+							.properties(),
+					);
 				},
 			);
 		}
@@ -703,7 +738,7 @@ fn merge_audits_check_contracts_even_at_the_frontier() {
 	rejects("goal \"find\"", || drop(twins().parallel().find(|t| t.0 == 2)));
 	rejects("property \"two\"", || {
 		let property = Property::recoverable("two", |t: &Twins| t.0 == 2);
-		drop(twins().threads(NonZeroUsize::MIN).properties(&[property]));
+		drop(twins().threads(1).property(property.clone()).properties());
 	});
 }
 
@@ -793,8 +828,19 @@ fn limit_never_changes_the_search() {
 			let live = [Property::eventually("goal", move |s: &Model| s.0 == goal)];
 			let run = || checker(Model(0, Fault::None));
 			assert_eq!(
-				format!("{:?}", run().live(&live)),
-				format!("{:?}", run().audit_limit(limit).live(&live))
+				format!(
+					"{:?}",
+					run()
+						.with_properties(live[0].clone(), live.iter().skip(1).cloned())
+						.live()
+				),
+				format!(
+					"{:?}",
+					run()
+						.audit_limit(limit)
+						.with_properties(live[0].clone(), live.iter().skip(1).cloned())
+						.live()
+				)
 			);
 		}
 	}
@@ -865,16 +911,28 @@ fn quotients_must_be_fair_bisimulations() {
 		Property::leads_to("Leaves", |t: &Twins| t.0 == 1 || t.0 == 2, |t: &Twins| t.0 == 3),
 		Property::steps_settle("Stops", |a: &Twins, b: &Twins| a.0 == b.0),
 	];
-	assert_eq!(run(Split::None).audit().live(&sound).unwrap().stats.distinct, 4);
+	assert_eq!(
+		run(Split::None)
+			.audit()
+			.with_properties(sound[0].clone(), sound.iter().skip(1).cloned())
+			.live()
+			.unwrap()
+			.stats
+			.distinct,
+		4
+	);
 
 	for split in [Split::Inner, Split::Outer, Split::Stutter, Split::Next] {
 		// Unaudited, the search visits one twin alone.
-		assert!(run(split).assume_sound().live(&[settles()]).is_ok(), "{split:?}");
+		assert!(
+			run(split).assume_sound().property(settles().clone()).live().is_ok(),
+			"{split:?}"
+		);
 		rejects("quotient key 1 disagrees after [0] and [1]", || {
-			drop(run(split).audit().live(&[settles()]));
+			drop(run(split).audit().property(settles().clone()).live());
 		});
 		rejects("quotient key 1 disagrees after [0] and [1]", || {
-			drop(run(split).audit_merges().live(&[settles()]));
+			drop(run(split).audit_merges().property(settles().clone()).live());
 		});
 	}
 	// No rule reads fairness, but one may read which keys a state steps to.
@@ -890,27 +948,44 @@ fn quotients_must_be_fair_bisimulations() {
 		Property::settles("P", |t: &Twins| t.0 != 2),
 		Property::leads_to("P", |t: &Twins| t.0 == 2, |t: &Twins| t.0 == 4),
 		Property::leads_to("P", |t: &Twins| t.0 == 1, |t: &Twins| t.0 == 2),
-		Property::eventually_within("P", 9, |t: &Twins| t.0 == 2),
-		Property::leads_to_within("P", 9, |t: &Twins| t.0 == 1, |t: &Twins| t.0 == 2),
+		Property::eventually_within("P", 9, |t: &Twins| t.0 == 2).into(),
+		Property::leads_to_within("P", 9, |t: &Twins| t.0 == 1, |t: &Twins| t.0 == 2).into(),
 		// Between the twins, then on from them.
 		Property::steps_settle("P", |a: &Twins, b: &Twins| (a.0, b.0) != (2, 1)),
 		Property::steps_settle("P", |a: &Twins, b: &Twins| (a.0, b.0) != (2, 3)),
 	] {
 		rejects("quotient key 1", || {
-			drop(run(Split::None).audit().live(&[settles(), property]));
+			drop(
+				run(Split::None)
+					.audit()
+					.property(settles().clone())
+					.property(property.clone())
+					.live(),
+			);
 		});
 	}
 	rejects("quotient key 1", || {
 		let covered = run(Split::None).cover("two", |t| t.0 == 2);
-		drop(covered.audit().live(&[settles()]));
+		drop(covered.audit().property(settles().clone()).live());
 	});
 
 	// A stutter only one twin takes matters once a goal holds of it.
 	let idle = |event| run(Split::Idle).audit().cover_step("P", move |_, e, _| *e == event);
 	assert!(idle(1).check().is_ok());
-	assert!(idle(1).live(&sound).is_ok());
+	assert!(
+		idle(1)
+			.with_properties(sound[0].clone(), sound.iter().skip(1).cloned())
+			.live()
+			.is_ok()
+	);
 	rejects("quotient key 1", || drop(idle(2).check()));
-	rejects("quotient key 1", || drop(idle(2).live(&sound)));
+	rejects("quotient key 1", || {
+		drop(
+			idle(2)
+				.with_properties(sound[0].clone(), sound.iter().skip(1).cloned())
+				.live(),
+		)
+	});
 	rejects("quotient key 1", || {
 		drop(run(Split::Idle).audit().find_step(|_, e, _| *e == 2));
 	});
@@ -926,19 +1001,48 @@ fn bounds_never_fail_a_sound_quotient() {
 			Property::steps_settle("Ticks", |a: &Clock, b: &Clock| a.now < b.now),
 		]
 	};
-	let plain = run().assume_sound().live(&ticks()).unwrap().stats;
+	let plain = run()
+		.assume_sound()
+		.with_properties(ticks()[0].clone(), ticks().iter().skip(1).cloned())
+		.live()
+		.unwrap()
+		.stats;
 	assert_eq!(plain.distinct, 3);
 	for bound in 0..10 {
-		assert_eq!(run().audit_limit(bound + 1).live(&ticks()).unwrap().stats, plain);
+		assert_eq!(
+			run()
+				.audit_limit(bound + 1)
+				.with_properties(ticks()[0].clone(), ticks().iter().skip(1).cloned())
+				.live()
+				.unwrap()
+				.stats,
+			plain
+		);
 		let deep = || run().max_depth(bound);
 		assert_eq!(
-			format!("{:?}", deep().assume_sound().live(&ticks())),
-			format!("{:?}", deep().audit().live(&ticks()))
+			format!(
+				"{:?}",
+				deep()
+					.assume_sound()
+					.with_properties(ticks()[0].clone(), ticks().iter().skip(1).cloned())
+					.live()
+			),
+			format!(
+				"{:?}",
+				deep()
+					.audit()
+					.with_properties(ticks()[0].clone(), ticks().iter().skip(1).cloned())
+					.live()
+			)
 		);
 	}
 	// The clock ticks forever, though its key settles.
 	let stops = [Property::steps_settle("Stops", |a: &Clock, b: &Clock| a.now == b.now)];
-	let Err(klaw::Error::Violation(violation)) = run().assume_sound().live(&stops) else {
+	let Err(klaw::Error::Violation(violation)) = run()
+		.assume_sound()
+		.with_properties(stops[0].clone(), stops.iter().skip(1).cloned())
+		.live()
+	else {
 		panic!("a step within a key was dropped");
 	};
 	assert_eq!(
@@ -1046,13 +1150,22 @@ fn equal_states_must_hash_alike() {
 		for fingerprint in [false, true] {
 			let run = |skips| matching(checker(Tagged::new(how, skips)).audit(), fingerprint);
 			rejects(message, || drop(run(false).check()));
-			rejects(message, || drop(run(false).live(&holds())));
+			rejects(message, || {
+				drop(
+					run(false)
+						.with_properties(holds()[0].clone(), holds().iter().skip(1).cloned())
+						.live(),
+				)
+			});
 			rejects(message, || drop(run(false).find(|_| false)));
 			// Even where the last step leads past the frontier.
 			rejects(message, || drop(run(false).max_depth(1).check()));
 			// Skipping what `Eq` skips is sound.
 			run(true).check().unwrap();
-			run(true).live(&holds()).unwrap();
+			run(true)
+				.with_properties(holds()[0].clone(), holds().iter().skip(1).cloned())
+				.live()
+				.unwrap();
 		}
 	}
 }
@@ -1066,16 +1179,42 @@ fn live_refuses_a_stutter_told_apart() {
 	) {
 		let still = || [Property::steps_settle("still", |_: &Tagged, _| false)];
 		let told_apart = "led back to an equal state that was told apart";
-		rejects(told_apart, || drop(run(false).live(&still())));
-		for threads in [1, 2].map(|n| NonZeroUsize::new(n).unwrap()) {
-			rejects(told_apart, || drop(run(false).threads(threads).live(&still())));
-			run(true).threads(threads).live(&still()).unwrap();
+		rejects(told_apart, || {
+			drop(
+				run(false)
+					.with_properties(still()[0].clone(), still().iter().skip(1).cloned())
+					.live(),
+			)
+		});
+		for threads in [1, 2].map(|n| n) {
+			rejects(told_apart, || {
+				drop(
+					run(false)
+						.threads(threads)
+						.with_properties(still()[0].clone(), still().iter().skip(1).cloned())
+						.live(),
+				)
+			});
+			run(true)
+				.threads(threads)
+				.with_properties(still()[0].clone(), still().iter().skip(1).cloned())
+				.live()
+				.unwrap();
 		}
 		// A key may tell equal states apart too.
 		rejects(told_apart, || {
-			drop(run(true).quotient(|t| t.tag).assume_sound().live(&still()))
+			drop(
+				run(true)
+					.quotient(|t| t.tag)
+					.assume_sound()
+					.with_properties(still()[0].clone(), still().iter().skip(1).cloned())
+					.live(),
+			)
 		});
-		run(true).live(&still()).unwrap();
+		run(true)
+			.with_properties(still()[0].clone(), still().iter().skip(1).cloned())
+			.live()
+			.unwrap();
 	}
 	let run = |skips| checker(Tagged::new(Tag::Back, skips));
 	check(run);
@@ -1139,7 +1278,14 @@ fn equal_states_must_share_a_key() {
 		rejects(canonical, || drop(run().canonical(tagged).find(|_| false)));
 		let quotient = "quotient returned keys that tell equal states apart after [1] and [2, 1]";
 		rejects(quotient, || drop(run().quotient(tagged).check()));
-		rejects(quotient, || drop(run().quotient(tagged).live(&holds())));
+		rejects(quotient, || {
+			drop(
+				run()
+					.quotient(tagged)
+					.with_properties(holds()[0].clone(), holds().iter().skip(1).cloned())
+					.live(),
+			)
+		});
 		// Even where the last step leads past the frontier.
 		for depth in [1, 2] {
 			rejects(canonical, || drop(run().canonical(tagged).max_depth(depth).check()));
@@ -1153,7 +1299,11 @@ fn equal_states_must_share_a_key() {
 
 		run().canonical(|t| t.at).check().unwrap();
 		run().quotient(|t| t.at).check().unwrap();
-		run().quotient(|t| t.at).live(&holds()).unwrap();
+		run()
+			.quotient(|t| t.at)
+			.with_properties(holds()[0].clone(), holds().iter().skip(1).cloned())
+			.live()
+			.unwrap();
 	}
 }
 
@@ -1529,7 +1679,15 @@ fn a_disagreement_names_fairness_and_properties() {
 			.quotient(|t: &Twins| t.0 - u8::from(t.0 == 2))
 			.audit()
 	};
-	let live = |split, properties: &[Property<'_, Twins>]| told(|| drop(run(split).live(properties)));
+	let live = |split, properties: &[Property<'_, Twins>]| {
+		told(|| {
+			drop(
+				run(split)
+					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+					.live(),
+			)
+		})
+	};
 	let twins = "quotient key 1 disagrees after [0] and [1]";
 	let within = "steps like 0 into key 1 (first reached after [0]), breaking no rule";
 	let onward = "steps like 1 into key 2 (first reached after [0, 1]), breaking no rule";
@@ -1582,7 +1740,12 @@ fn a_disagreement_names_fairness_and_properties() {
 	);
 	// A stutter is told apart by its goal alone.
 	assert_eq!(
-		told(|| drop(run(Split::Idle).cover_step("two", |_, e, _| *e == 2).live(&settles))),
+		told(|| drop(
+			run(Split::Idle)
+				.cover_step("two", |_, e, _| *e == 2)
+				.with_properties(settles[0].clone(), settles.iter().skip(1).cloned())
+				.live()
+		)),
 		format!(
 			"{twins}: steps like 2 into key 1 (first reached after [0]), breaking no rule, goal \"two\" true, \
 			 which no property reads: {second}"
@@ -1639,15 +1802,24 @@ fn nondeterminism_shows_both_answers() {
 		"goal \"find\" for 1 after [] is not deterministic: false, then true"
 	);
 	assert_eq!(
-		told(|| drop(run().live(&[Property::settles("shaky", |_| flip())]))),
+		told(|| drop(run().property(Property::settles("shaky", |_| flip()).clone()).live())),
 		"property \"shaky\" after [] is not deterministic: its predicates answer differently when asked again"
 	);
 	assert_eq!(
-		told(|| drop(run().live(&[Property::steps_settle("shaky", |_, _| flip())]))),
+		told(|| drop(
+			run()
+				.property(Property::steps_settle("shaky", |_, _| flip()).clone())
+				.live()
+		)),
 		"property \"shaky\" for 1 after [] is not deterministic: Some(false), then Some(true)"
 	);
 	assert_eq!(
-		told(|| drop(checker(Model(0, Fault::Fairness)).audit().live(&[never()]))),
+		told(|| drop(
+			checker(Model(0, Fault::Fairness))
+				.audit()
+				.property(never().clone())
+				.live()
+		)),
 		"fairness for 1 after [] is not deterministic: [], then [Weak(())]"
 	);
 	// A key that reads a flag of its own.

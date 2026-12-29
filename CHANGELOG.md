@@ -7,7 +7,7 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Added
 
-- `.canonical(key).audit().properties(...)` checks recovery, deadlines and past-time rules on one or several threads.
+- `.canonical(key).audit().property(p).properties()` checks recovery, deadlines and past-time rules on one or several threads.
 
 ### Changed
 
@@ -18,7 +18,9 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   `Tasks` and `WalkError::Disabled`.
 - Audits compare offered events by exact `Eq` and reject duplicate equal events. Mismatch messages
   include state debug output where it helps diagnose the model.
-- **Breaking** — `Checker<'a, M, S, C, A>` now tracks the audit policy in `A`. Plain searches default to `Exact`.
+- **Breaking** — Property predicates require `Send + Sync` even on one thread so parallel searches
+  can share them through `Arc`.
+- **Breaking** — `Checker<'a, M, S, C, A, G, P>` tracks the audit policy in `A`. Plain searches default to `Exact`.
   A reduction or fingerprint requires `.audit()`, `.audit_limit(n)`, `.audit_merges()` (after a key), or
   `.assume_sound()` after the last matching choice. Audits cover later matching choices too. A second audit
   choice no longer compiles and `.audit_limit(0)` panics immediately.
@@ -29,6 +31,11 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - `.live()` and `.properties()` now panic on duplicate property names and return `Error::Vacuous`
   for unreachable triggers. Inspect `error.vacuous()` or `error.into_vacuous()` for names and counts.
   Use `Property::allow_vacuous()` when a trigger may legitimately be absent.
+- **Breaking** — Register properties with `.property(p)` or `.with_properties(first, rest)`, then call
+  `.live()` or `.properties()` without a slice argument. Chain `.property(p)` to mix graph and fairness
+  properties under `.live()`. The builder tracks goals in `G` and properties in `P`. Empty property
+  checks, `.check()` or `.find*()` after registering a property, and `.find*()` after `.cover*()`
+  no longer compile. `Checker::threads` and `Histories::threads` take `usize` and reject zero.
 - Large `.fingerprint()` safety searches store full fingerprints in sharded hash tables. This trades
   increased peak memory for faster searches on the SendCreditStreams and alternating-bit benchmarks.
 - Parallel checker runs may choose different shortest traces, witnesses, or rules tied at one
@@ -211,7 +218,8 @@ fn fairness(&self, event: &Event, _next: &Self, out: &mut Vec<Fairness<Class>>) 
 }
 ```
 
-`Property` closures may borrow, and must be `Sync`. `.live(&[])` panics: `.check()` checks the rules alone.
+`Property` closures may borrow, and must be `Sync`. Register a property with `.property(..)` before
+calling `.live()` or `.properties()`.
 
 **A history search says what its depth means.** Replace `history(model, depth)` with one of:
 

@@ -8,7 +8,7 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use common::{N, Promise, Promises, Prop, S, W, Walk, WalkStep, oracle, random, validate, walk};
-use klaw::{Bound, Checker, Error, Fair, Fairness, Graph, Machine, Property, Step, checker};
+use klaw::{Bound, Checker, Error, Fair, Fairness, Machine, Property, Step, checker};
 use support::violation;
 
 /// Check `prop` on `init` with both fingerprint and exact matching, which must agree,
@@ -36,7 +36,7 @@ fn lasso(
 	init: &Walk,
 	prop: Prop,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-	let result = checker.live(&[prop.property()]);
+	let result = checker.property(prop.property().clone()).live();
 	if result.is_ok() {
 		return None;
 	}
@@ -85,7 +85,11 @@ fn strong_fairness_keeps_the_subcycle_that_never_enables_it() {
 #[test]
 fn lasso_fairness_explains_taken_and_disabled_classes() {
 	let init = walk(3, &[(0, 1, Promise::Weak(0)), (1, 0, N), (1, 2, Promise::Weak(1))]);
-	let violation = violation(checker(init).live(&[Prop::Eventually(0b100).property()]));
+	let violation = violation(
+		checker(init)
+			.property(Prop::Eventually(0b100).property().clone())
+			.live(),
+	);
 	let fairness = violation.lasso_fairness().expect("a lasso explanation");
 	assert_eq!(fairness.taken.len(), 1);
 	assert_eq!(fairness.taken[0].class, "0");
@@ -117,7 +121,11 @@ fn lasso_fairness_reports_a_strong_class_never_enabled() {
 			(3, 0, Promise::Weak(1)),
 		],
 	);
-	let violation = violation(checker(init).live(&[Prop::Eventually(0b100).property()]));
+	let violation = violation(
+		checker(init)
+			.property(Prop::Eventually(0b100).property().clone())
+			.live(),
+	);
 	let fairness = violation.lasso_fairness().expect("a lasso explanation");
 	assert_eq!(fairness.never_enabled.len(), 1);
 	assert_eq!(fairness.never_enabled[0].class, "2");
@@ -128,7 +136,11 @@ fn lasso_fairness_reports_a_strong_class_never_enabled() {
 #[test]
 fn stuttering_lasso_explains_that_no_fair_class_is_enabled() {
 	let init = walk(3, &[(0, 1, N), (1, 2, Promise::Strong(0))]);
-	let violation = violation(checker(init).live(&[Property::eventually("Never", |_: &Walk| false)]));
+	let violation = violation(
+		checker(init)
+			.property(Property::eventually("Never", |_: &Walk| false).clone())
+			.live(),
+	);
 	let fairness = violation.lasso_fairness().expect("a lasso explanation");
 	assert!(fairness.taken.is_empty());
 	assert!(fairness.disabled_weak.is_empty());
@@ -174,7 +186,11 @@ impl Fair for LongLasso {
 
 #[test]
 fn long_lasso_display_keeps_its_cycle_boundary_visible() {
-	let violation = violation(checker(LongLasso(0)).live(&[Property::eventually("Never", |_| false)]));
+	let violation = violation(
+		checker(LongLasso(0))
+			.property(Property::eventually("Never", |_| false).clone())
+			.live(),
+	);
 	let text = violation.to_string();
 	assert!(text.contains("\n80: ()\n"), "{text}");
 	assert!(
@@ -200,7 +216,9 @@ fn reported_fairness_breakdown_matches_random_cycle_edges() {
 			})
 			.collect();
 		let init = walk(nodes, &steps);
-		let result = checker(init.clone()).live(&[Property::eventually("Never", |_| false)]);
+		let result = checker(init.clone())
+			.property(Property::eventually("Never", |_| false).clone())
+			.live();
 		if let Err(error) = result {
 			let violation = violation(Err(error));
 			let Some(fairness) = violation.lasso_fairness() else {
@@ -329,9 +347,15 @@ fn fairness_reads_where_a_step_leads() {
 		let run = |outcome| {
 			let search = checker(Link { at: 0, outcome });
 			if fingerprint {
-				search.fingerprint().audit().live(&delivers())
+				search
+					.fingerprint()
+					.audit()
+					.with_properties(delivers()[0].clone(), delivers().iter().skip(1).cloned())
+					.live()
 			} else {
-				search.live(&delivers())
+				search
+					.with_properties(delivers()[0].clone(), delivers().iter().skip(1).cloned())
+					.live()
 			}
 		};
 		assert!(run(true).is_ok());
@@ -357,9 +381,14 @@ fn a_class_keeps_one_strength_on_a_step_and_across_them() {
 				let checker = checker(init.clone());
 				let properties = [Prop::Eventually(0).property()];
 				drop(if audited {
-					checker.audit().live(&properties)
+					checker
+						.audit()
+						.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+						.live()
 				} else {
-					checker.live(&properties)
+					checker
+						.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+						.live()
 				});
 			});
 			let panic = std::panic::catch_unwind(live).unwrap_err();
@@ -418,9 +447,18 @@ fn the_order_and_repeats_of_promises_say_nothing() {
 	let init = || checker(Shuffled(false, Rc::default()));
 	let never = [Property::eventually("Never", |_: &Shuffled| false)];
 	for result in [
-		init().live(&never),
-		init().audit().live(&never),
-		init().quotient(|s: &Shuffled| s.0).audit().live(&never),
+		init()
+			.with_properties(never[0].clone(), never.iter().skip(1).cloned())
+			.live(),
+		init()
+			.audit()
+			.with_properties(never[0].clone(), never.iter().skip(1).cloned())
+			.live(),
+		init()
+			.quotient(|s: &Shuffled| s.0)
+			.audit()
+			.with_properties(never[0].clone(), never.iter().skip(1).cloned())
+			.live(),
 	] {
 		assert_eq!(violation(result).cycle().map(<[_]>::len), Some(2));
 	}
@@ -510,7 +548,15 @@ fn checks_rules_before_properties() {
 		Property::steps_settle("still", move |a, b| within(a) || within(b)),
 	];
 	let run = || checker(Capped(0));
-	for result in [run().live(&properties), run().audit().live(&properties)] {
+	for result in [
+		run()
+			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.live(),
+		run()
+			.audit()
+			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.live(),
+	] {
 		let violation = violation(result);
 		assert_eq!(violation.rule, "cap");
 		assert!(!violation.is_lasso());
@@ -545,9 +591,14 @@ fn replay_names_fairness_that_changed() {
 		}
 	}
 
-	let panic =
-		std::panic::catch_unwind(|| drop(checker(Drift(false)).live(&[Property::eventually("never", |_| false)])))
-			.unwrap_err();
+	let panic = std::panic::catch_unwind(|| {
+		drop(
+			checker(Drift(false))
+				.property(Property::eventually("never", |_| false).clone())
+				.live(),
+		)
+	})
+	.unwrap_err();
 	let message = panic.downcast_ref::<String>().unwrap();
 	assert!(
 		message.contains("takes class 2, which the search never saw"),
@@ -558,7 +609,11 @@ fn replay_names_fairness_that_changed() {
 #[test]
 fn live_stops_at_a_bound() {
 	let ring = walk(3, &[(0, 1, W), (1, 2, W), (2, 0, W)]);
-	let Err(Error::Exceeded(exceeded)) = checker(ring).max_states(2).live(&[Prop::Eventually(0b100).property()]) else {
+	let Err(Error::Exceeded(exceeded)) = checker(ring)
+		.max_states(2)
+		.property(Prop::Eventually(0b100).property().clone())
+		.live()
+	else {
 		panic!("expected the bound exceeded");
 	};
 	assert_eq!(exceeded.bound, Bound::States(2));
@@ -633,8 +688,14 @@ fn finds_a_ring_past_a_long_line() {
 	];
 	let run = || checker(Line(0));
 	for result in [
-		run().fingerprint().assume_sound().live(&properties),
-		run().live(&properties),
+		run()
+			.fingerprint()
+			.assume_sound()
+			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.live(),
+		run()
+			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.live(),
 	] {
 		let violation = violation(result);
 		assert_eq!(violation.rule, "Last");
@@ -647,19 +708,19 @@ fn finds_a_ring_past_a_long_line() {
 fn coverage_uses_the_live_graph_after_checking_properties() {
 	let ring = || checker(walk(3, &[(0, 1, W), (1, 2, W), (2, 0, W)])).cover("two", |s| s.at == 2);
 	let reached = || Prop::Eventually(0b100).property();
-	let report = ring().live(&[reached()]).unwrap();
+	let report = ring().property(reached().clone()).live().unwrap();
 	assert_eq!(report.witness("two").unwrap().events, [0, 1]);
 	assert_eq!((report.stats.generated, report.stats.refused), (3, 3 * 3 - 3));
 	let missing = || ring().cover("never", |_| false);
 	assert!(matches!(
-		missing().live(&[Prop::Eventually(0).property()]),
+		missing().property(Prop::Eventually(0).property().clone()).live(),
 		Err(Error::Violation(_))
 	));
 	assert!(matches!(
-		missing().max_states(1).live(&[reached()]),
+		missing().max_states(1).property(reached().clone()).live(),
 		Err(Error::Exceeded(_))
 	));
-	let Err(Error::Uncovered(e)) = missing().live(&[reached()]) else {
+	let Err(Error::Uncovered(e)) = missing().property(reached().clone()).live() else {
 		panic!()
 	};
 	assert_eq!((e.reached[0].name.as_ref(), e.reached[0].depth), ("two", 2));
@@ -677,9 +738,18 @@ fn liveness_keeps_owned_property_names() {
 		.collect();
 	let search = || checker(init.clone());
 	let results = [
-		search().live(&properties),
-		search().parallel().live(&properties),
-		search().quotient(|s| s.at).audit().live(&properties),
+		search()
+			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.live(),
+		search()
+			.parallel()
+			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.live(),
+		search()
+			.quotient(|s| s.at)
+			.audit()
+			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.live(),
 	];
 	drop(properties);
 	for result in results {
@@ -698,5 +768,5 @@ fn threads_share_a_property_whatever_its_machine() {
 	// An `Rc` is not, so only the predicates can make these `Sync`.
 	shared(&Property::settles("States", |n: &Rc<u8>| **n == 0));
 	shared(&Property::steps_settle("Steps", |a: &Rc<u8>, b| a == b));
-	shared(&Property::<Rc<u8>, Graph>::recoverable("Graph", |n| **n == 0));
+	shared(&Property::<Rc<u8>, klaw::Graph>::recoverable("Graph", |n| **n == 0));
 }

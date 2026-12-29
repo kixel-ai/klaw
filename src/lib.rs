@@ -9,7 +9,7 @@
 //! ## Quick start
 //!
 //! ```
-//! use klaw::{Checker, Machine, Step};
+//! use klaw::{Machine, Step};
 //!
 //! /// A counter that a reset sends back to zero.
 //! #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -52,7 +52,7 @@
 //! klaw::checker(Counter { n: 0, cap: 3 }).audit().check()?;
 //!
 //! // Require goals too, so the rules are known to have been put to the test.
-//! fn search(target: &u8) -> Checker<'_, Counter> {
+//! fn search(target: &u8) -> klaw::Checker<'_, Counter, klaw::Full, klaw::Identity, klaw::Exact, klaw::WithGoals> {
 //!     klaw::checker(Counter { n: 0, cap: 3 }).cover("target", move |s| s.n == *target)
 //! }
 //! let target = 3;
@@ -111,15 +111,18 @@
 //! The rest of a builder's type is markers, which the builder's methods choose and which decide
 //! what compiles next. Name them only to store a builder or return one from a function:
 //!
-//! - [`Checker`]`<'a, M, S, C, A>`: `S` is [`Full`] on one thread or [`Parallel`] on several, and `C`
+//! - [`Checker`]`<'a, M, S, C, A, G, P>`: `S` is [`Full`] on one thread or [`Parallel`] on several, and `C`
 //!   is [`Identity`], [`Symmetry`] after [`canonical`](Checker::canonical), or [`Quotient`] after
 //!   [`quotient`](Checker::quotient). The audit policy `A` starts [`Exact`]. A reduction or
-//!   fingerprint makes it [`Unaudited`] until [`Audited`] or explicitly [`Assumed`].
+//!   fingerprint makes it [`Unaudited`] until [`Audited`] or explicitly [`Assumed`]. `G` tracks
+//!   whether coverage goals are registered, and `P` tracks whether properties are registered.
 //! - [`Property`]`<'a, M, F>`: `F` is [`Graph`] for one [`properties`](Checker::properties) can
-//!   check without fairness, or [`Liveness`] for any [`live`](Checker::live) checks. The
-//!   constructors that work with either infer it from the call.
-//! - [`Histories`]`<'a, H, D, S>`: `D` is [`history::Unset`] until a depth is set, then
-//!   [`history::DepthPolicy`], and `S` is [`Full`] or [`Parallel`] as above.
+//!   check without fairness, or [`Liveness`] for any [`live`](Checker::live) checks. Properties
+//!   registered on a builder are scope-neutral, so graph properties can join a live check without
+//!   an explicit conversion.
+//! - [`Histories`]`<'a, H, D, S, G>`: `D` is [`history::Unset`] until a depth is set, then
+//!   [`history::DepthPolicy`], `S` is [`Full`] or [`Parallel`] as above, and `G` tracks whether
+//!   coverage goals are registered.
 //!
 //! A passing search returns a [`Report`] that owns its [witnesses](Report::witnesses).
 //! A [`Checker`] returns `Report<Trace<M>>` and [`Histories::check`] returns `Report<Vec<E>>`.
@@ -300,7 +303,6 @@ use std::borrow::Cow;
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
 use coverage::{Goal, Goals, Offer, quiet, state, step};
@@ -414,6 +416,8 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 		goals: Goals::default(),
 		progress: Hook::default(),
 		canonical: Identity,
+		properties: Vec::new(),
+		_marker: PhantomData,
 	}
 }
 
@@ -425,7 +429,7 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 /// [audit](Checker::audit) or an explicit [assumption](Checker::assume_sound).
 /// `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
 #[must_use = "a checker searches only when run"]
-pub struct Checker<'a, M: Machine, S = Full, C = Identity, A = Exact> {
+pub struct Checker<'a, M: Machine, S = Full, C = Identity, A = Exact, G = NoGoals, P = NoProperties> {
 	pub(crate) goals: Goals<Goal<'a, M>>,
 	/// Called on the thread running the search.
 	pub(crate) progress: Hook<'a>,
@@ -436,6 +440,143 @@ pub struct Checker<'a, M: Machine, S = Full, C = Identity, A = Exact> {
 	pub(crate) bounds: Bounds,
 	searches: S,
 	canonical: C,
+	properties: Vec<liveness::PropertyData<'a, M>>,
+	_marker: PhantomData<(G, P)>,
+}
+
+/// A checker with no registered coverage goals. The [`find`](Checker::find) methods are available
+/// only while this marker is present.
+///
+/// ```compile_fail,E0599
+/// # use klaw::{Machine, Step};
+/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// # struct Idle;
+/// # impl Machine for Idle {
+/// #     type Event = ();
+/// #     fn events(&self, _: &mut Vec<()>) {}
+/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
+/// # }
+/// let _ = klaw::checker(Idle).cover("idle", |_| true).find(|_| true);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct NoGoals;
+
+/// A checker with at least one registered coverage goal.
+#[derive(Clone, Copy, Debug)]
+pub struct WithGoals;
+
+/// A checker with no registered properties. Register one with [`Checker::property`] or
+/// [`Checker::with_properties`] before calling a property terminal.
+///
+/// ```compile_fail,E0599
+/// # use klaw::{Machine, Step};
+/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// # struct Idle;
+/// # impl Machine for Idle {
+/// #     type Event = ();
+/// #     fn events(&self, _: &mut Vec<()>) {}
+/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
+/// # }
+/// let _ = klaw::checker(Idle).properties();
+/// let _ = klaw::checker(Idle).live();
+/// ```
+///
+/// Registering a property also removes the safety and goal-search terminals.
+///
+/// ```compile_fail,E0599
+/// # use klaw::{Machine, Property, Step};
+/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// # struct Idle;
+/// # impl Machine for Idle {
+/// #     type Event = ();
+/// #     fn events(&self, _: &mut Vec<()>) {}
+/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
+/// # }
+/// let property = Property::<_, klaw::Graph>::recoverable("Idle", |_| true);
+/// let _ = klaw::checker(Idle).property(property).check();
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct NoProperties;
+
+/// A checker with at least one registered graph-scoped property.
+#[derive(Clone, Copy, Debug)]
+pub struct GraphProperties;
+
+/// A fairness-scoped property set can only end with [`Checker::live`].
+///
+/// ```compile_fail,E0599
+/// # use klaw::{Fair, Fairness, Machine, Property, Step};
+/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// # struct Idle;
+/// # impl Machine for Idle {
+/// #     type Event = ();
+/// #     fn events(&self, _: &mut Vec<()>) {}
+/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
+/// # }
+/// # impl Fair for Idle {
+/// #     type Class = ();
+/// #     fn fairness(&self, _: &(), _: &Self, out: &mut Vec<Fairness>) { out.push(Fairness::Unfair); }
+/// # }
+/// let property = Property::eventually("Idle", |_| true);
+/// let _ = klaw::checker(Idle).property(property).properties();
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct LivenessProperties;
+
+/// A checker with both graph-scoped and fairness-scoped properties. End it with [`Checker::live`].
+///
+/// ```compile_fail,E0599
+/// # use klaw::{Fair, Fairness, Machine, Property, Step};
+/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// # struct Idle;
+/// # impl Machine for Idle {
+/// #     type Event = ();
+/// #     fn events(&self, _: &mut Vec<()>) {}
+/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
+/// # }
+/// # impl Fair for Idle {
+/// #     type Class = ();
+/// #     fn fairness(&self, _: &(), _: &Self, out: &mut Vec<Fairness>) { out.push(Fairness::Unfair); }
+/// # }
+/// let graph = Property::<_, klaw::Graph>::recoverable("Idle", |_| true);
+/// let live = Property::eventually("Eventually", |_| true);
+/// let _ = klaw::checker(Idle).property(graph).property(live).properties();
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct MixedProperties;
+
+#[doc(hidden)]
+pub trait PropertySet<F> {
+	type Output;
+}
+
+#[doc(hidden)]
+pub trait LiveProperties {}
+
+impl LiveProperties for GraphProperties {}
+impl LiveProperties for LivenessProperties {}
+impl LiveProperties for MixedProperties {}
+
+impl PropertySet<Graph> for NoProperties {
+	type Output = GraphProperties;
+}
+impl PropertySet<Liveness> for NoProperties {
+	type Output = LivenessProperties;
+}
+impl PropertySet<Graph> for GraphProperties {
+	type Output = GraphProperties;
+}
+impl PropertySet<Liveness> for GraphProperties {
+	type Output = MixedProperties;
+}
+impl PropertySet<Graph> for LivenessProperties {
+	type Output = MixedProperties;
+}
+impl PropertySet<Liveness> for LivenessProperties {
+	type Output = LivenessProperties;
+}
+impl<F> PropertySet<F> for MixedProperties {
+	type Output = MixedProperties;
 }
 
 /// A [`Checker`] or [`Histories`] that searches on one thread.
@@ -459,13 +600,13 @@ pub struct Quotient<F>(F);
 /// [`Histories::threads`].
 #[derive(Clone, Copy, Debug)]
 pub struct Parallel {
-	threads: NonZeroUsize,
+	threads: usize,
 	/// How many of a level's states or histories are worth each further thread, which tests lower
 	/// to 1.
 	spread: usize,
 }
 
-impl<'a, M: Machine, S, C, A: CanAudit> Checker<'a, M, S, C, A> {
+impl<'a, M: Machine, S, C, A: CanAudit, G, P> Checker<'a, M, S, C, A, G, P> {
 	/// Audit model contracts before the search, retaining every concrete state by equality.
 	/// A witness does not stop this extra traversal. Choose one audit per checker.
 	/// It covers reductions and fingerprints set before or after it.
@@ -490,7 +631,7 @@ impl<'a, M: Machine, S, C, A: CanAudit> Checker<'a, M, S, C, A> {
 	/// strong fairness. The audit compares offers by `Eq` and rejects duplicate equal events.
 	/// [Emitted](Commit::emit) outputs need stable `Debug` text. Repeating calls can expose nondeterminism
 	/// but cannot prove purity.
-	pub fn audit(self) -> Checker<'a, M, S, C, Audited> {
+	pub fn audit(self) -> Checker<'a, M, S, C, Audited, G, P> {
 		self.audited(Audit::Full)
 	}
 
@@ -502,27 +643,27 @@ impl<'a, M: Machine, S, C, A: CanAudit> Checker<'a, M, S, C, A> {
 	/// # Panics
 	///
 	/// If `max_concrete_states` is zero, or as [`audit`](Checker::audit) does within the limit.
-	pub fn audit_limit(self, max_concrete_states: usize) -> Checker<'a, M, S, C, Audited> {
+	pub fn audit_limit(self, max_concrete_states: usize) -> Checker<'a, M, S, C, Audited, G, P> {
 		assert!(max_concrete_states > 0, "`audit_limit` must be greater than zero");
 		self.audited(Audit::Limit(max_concrete_states))
 	}
 
-	fn audited(mut self, audit: Audit) -> Checker<'a, M, S, C, Audited> {
+	fn audited(mut self, audit: Audit) -> Checker<'a, M, S, C, Audited, G, P> {
 		self.audit = audit;
 		self.policy()
 	}
 }
 
-impl<'a, M: Machine, S, C> Checker<'a, M, S, C, Unaudited> {
+impl<'a, M: Machine, S, C, G, P> Checker<'a, M, S, C, Unaudited, G, P> {
 	/// Skip auditing for this search, for example after auditing the same reduction and
 	/// `Hash` implementation on a smaller instance. A bad key or a fingerprint collision
 	/// can hide a violation. Each further reduction or fingerprint needs a fresh choice.
-	pub fn assume_sound(self) -> Checker<'a, M, S, C, Assumed> {
+	pub fn assume_sound(self) -> Checker<'a, M, S, C, Assumed, G, P> {
 		self.policy()
 	}
 }
 
-impl<'a, M: Machine, S, C, A: WeakenAudit> Checker<'a, M, S, C, A> {
+impl<'a, M: Machine, S, C, A: WeakenAudit, G, P> Checker<'a, M, S, C, A, G, P> {
 	/// Tell visited states apart by a 128-bit fingerprint of their `Hash`, rather than by `Eq` on
 	/// a kept clone of each, for 1.8 to 2.7 times less memory on moq's largest model. A search of
 	/// tiny states whose steps cost almost nothing can take longer than by `Eq`. A
@@ -533,14 +674,14 @@ impl<'a, M: Machine, S, C, A: WeakenAudit> Checker<'a, M, S, C, A> {
 	/// merges unequal states that hash the same input, leaving all but the first unchecked.
 	/// [`audit`](Checker::audit) panics where two do. Otherwise a collision among `n` states has
 	/// a chance of about `n² / 2¹²⁹`.
-	pub fn fingerprint(mut self) -> Checker<'a, M, S, C, A::Next> {
+	pub fn fingerprint(mut self) -> Checker<'a, M, S, C, A::Next, G, P> {
 		self.fingerprint = true;
 		self.policy()
 	}
 }
 
-impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
-	fn policy<B>(self) -> Checker<'a, M, S, C, B> {
+impl<'a, M: Machine, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
+	fn with_markers<A2, G2, P2>(self) -> Checker<'a, M, S, C, A2, G2, P2> {
 		Checker {
 			init: self.init,
 			audit: self.audit,
@@ -551,7 +692,13 @@ impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
 			goals: self.goals,
 			progress: self.progress,
 			canonical: self.canonical,
+			properties: self.properties,
+			_marker: PhantomData,
 		}
+	}
+
+	fn policy<B>(self) -> Checker<'a, M, S, C, B, G, P> {
+		self.with_markers()
 	}
 
 	/// Admit at most `n` distinct states, ending with [`Error::Exceeded`] once a step reaches
@@ -569,9 +716,58 @@ impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
 		self.bounds.depth = Some(d);
 		self
 	}
+
+	fn add_property<F, Q>(mut self, property: liveness::Property<'a, M, F>) -> Checker<'a, M, S, C, A, G, Q> {
+		self.properties.push(property.into_data());
+		self.with_markers()
+	}
+
+	#[allow(
+		clippy::type_complexity,
+		reason = "the terminal fixes the property scope while consuming the builder"
+	)]
+	pub(crate) fn take_properties<F>(
+		mut self,
+	) -> (
+		Checker<'a, M, S, C, A, G, GraphProperties>,
+		Vec<liveness::Property<'a, M, F>>,
+	) {
+		let properties = std::mem::take(&mut self.properties)
+			.into_iter()
+			.map(liveness::PropertyData::into_property::<F>)
+			.collect();
+		(self.with_markers(), properties)
+	}
 }
 
-impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
+impl<'a, M: Machine, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
+	/// Add a property. Call [`properties`](Checker::properties) or [`live`](Checker::live) after
+	/// registering at least one property.
+	pub fn property<F>(self, property: Property<'a, M, F>) -> Checker<'a, M, S, C, A, G, <P as PropertySet<F>>::Output>
+	where
+		P: PropertySet<F>,
+	{
+		self.add_property(property)
+	}
+
+	/// Register a non-empty collection of properties. The first property is separate so an empty
+	/// collection cannot compile.
+	pub fn with_properties<F, I>(
+		mut self,
+		first: Property<'a, M, F>,
+		rest: I,
+	) -> Checker<'a, M, S, C, A, G, <P as PropertySet<F>>::Output>
+	where
+		P: PropertySet<F>,
+		I: IntoIterator<Item = Property<'a, M, F>>,
+	{
+		self.properties.push(first.into_data());
+		self.properties.extend(rest.into_iter().map(Property::into_data));
+		self.with_markers()
+	}
+}
+
+impl<'a, M: Machine, S, A: WeakenAudit, G, P> Checker<'a, M, S, Identity, A, G, P> {
 	/// Match visited states by the key `f` maps each to, such as the state with its
 	/// interchangeable peers sorted, so a search visits one state of each set sharing a key: a
 	/// symmetry reduction. The search still steps the states themselves, so every trace is one
@@ -628,7 +824,7 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	///     counts
 	/// };
 	/// let done = klaw::Property::recoverable("Done", |pool: &Pool| pool.0 == [2; 3]);
-	/// let stats = klaw::checker(Pool([0; 3])).canonical(sorted).audit().properties(&[done]).unwrap().stats;
+	/// let stats = klaw::checker(Pool([0; 3])).canonical(sorted).audit().property(done).properties().unwrap().stats;
 	/// assert_eq!(stats.distinct, 10);
 	/// ```
 	///
@@ -652,7 +848,8 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	/// #         out.push(Fairness::Unfair);
 	/// #     }
 	/// # }
-	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).audit().live(&[]);
+	/// let property = klaw::Property::settles("Idle", |_: &Idle| true);
+	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).audit().property(property).live();
 	/// ```
 	///
 	/// ```compile_fail,E0599
@@ -672,9 +869,10 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	/// #         out.push(Fairness::Unfair);
 	/// #     }
 	/// # }
-	/// let _ = klaw::checker(Idle).parallel().canonical(|_: &Idle| ()).audit().live(&[]);
+	/// let property = klaw::Property::settles("Idle", |_: &Idle| true);
+	/// let _ = klaw::checker(Idle).parallel().canonical(|_: &Idle| ()).audit().property(property).live();
 	/// ```
-	pub fn canonical<F, K>(self, f: F) -> Checker<'a, M, S, Symmetry<F>, A::Next>
+	pub fn canonical<F, K>(self, f: F) -> Checker<'a, M, S, Symmetry<F>, A::Next, G, P>
 	where
 		F: Fn(&M) -> K,
 		K: Clone + Eq + Hash,
@@ -757,14 +955,14 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	/// };
 	/// let fires = Property::eventually("Fires", |t: &Timer| t.fired);
 	/// // Audit merges across the five keys even though the clock keeps ticking.
-	/// let stats = timer().audit_merges().live(&[fires]).unwrap().stats;
+	/// let stats = timer().audit_merges().property(fires).live().unwrap().stats;
 	/// assert_eq!(stats.distinct, 5);
 	///
 	/// // The clock ticks on past the deadline, though the key stays the same.
 	/// let stops = Property::steps_settle("Stops", |a: &Timer, b| a.now == b.now);
-	/// assert!(timer().audit_merges().live(&[stops]).is_err());
+	/// assert!(timer().audit_merges().property(stops).live().is_err());
 	/// ```
-	pub fn quotient<F, K>(self, f: F) -> Checker<'a, M, S, Quotient<F>, A::Next>
+	pub fn quotient<F, K>(self, f: F) -> Checker<'a, M, S, Quotient<F>, A::Next, G, P>
 	where
 		F: Fn(&M) -> K,
 		K: Clone + Eq + Hash,
@@ -772,7 +970,7 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 		self.reduced(Quotient(f))
 	}
 
-	fn reduced<C>(self, canonical: C) -> Checker<'a, M, S, C, A::Next> {
+	fn reduced<C>(self, canonical: C) -> Checker<'a, M, S, C, A::Next, G, P> {
 		Checker {
 			init: self.init,
 			audit: self.audit,
@@ -783,11 +981,13 @@ impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 			goals: self.goals,
 			progress: self.progress,
 			canonical,
+			properties: self.properties,
+			_marker: PhantomData,
 		}
 	}
 }
 
-impl<'a, M: Machine + Send + Sync, S, C, A> Checker<'a, M, S, C, A> {
+impl<'a, M: Machine + Send + Sync, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
 	/// Search on as many threads as the host runs at once
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
 	/// unknown, as on WASM), as [`threads`](Checker::threads) does.
@@ -814,14 +1014,14 @@ impl<'a, M: Machine + Send + Sync, S, C, A> Checker<'a, M, S, C, A> {
 	/// # }
 	/// klaw::checker(Idle).parallel().check().unwrap();
 	/// let idle = klaw::Property::settles("Idle", |_: &Idle| true);
-	/// klaw::checker(Idle).parallel().live(&[idle]).unwrap();
+	/// klaw::checker(Idle).parallel().property(idle).live().unwrap();
 	/// ```
 	///
 	/// # Panics
 	///
 	/// As [`threads`](Checker::threads).
-	pub fn parallel(self) -> Checker<'a, M, Parallel, C, A> {
-		self.threads(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
+	pub fn parallel(self) -> Checker<'a, M, Parallel, C, A, G, P> {
+		self.threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
 	}
 
 	/// Search on `n` threads with [`check`](Checker::check), [`find`](Checker::find),
@@ -870,19 +1070,21 @@ impl<'a, M: Machine + Send + Sync, S, C, A> Checker<'a, M, S, C, A> {
 	/// #         out.push(Fairness::Unfair);
 	/// #     }
 	/// # }
-	/// let threads = std::num::NonZeroUsize::new(4).unwrap();
+	/// let threads = 4usize;
 	/// klaw::checker(Idle).threads(threads).check().unwrap();
 	/// let idle = klaw::Property::settles("Idle", |_: &Idle| true);
-	/// klaw::checker(Idle).threads(threads).live(&[idle]).unwrap();
+	/// klaw::checker(Idle).threads(threads).property(idle).live().unwrap();
 	/// ```
 	///
 	/// # Panics
 	///
-	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
-	pub fn threads(self, n: NonZeroUsize) -> Checker<'a, M, Parallel, C, A> {
+	/// If `n` is zero, or if `n` is more than one on WASM without the `atomics` target feature,
+	/// which has no threads.
+	pub fn threads(self, n: usize) -> Checker<'a, M, Parallel, C, A, G, P> {
+		assert!(n > 0, "`threads` must be greater than zero");
 		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 		assert!(
-			n.get() == 1,
+			n == 1,
 			"this WASM target cannot start threads: check on one, as `.parallel()` does here, not {n}"
 		);
 		Checker {
@@ -898,11 +1100,13 @@ impl<'a, M: Machine + Send + Sync, S, C, A> Checker<'a, M, S, C, A> {
 			goals: self.goals,
 			progress: self.progress,
 			canonical: self.canonical,
+			properties: self.properties,
+			_marker: PhantomData,
 		}
 	}
 }
 
-impl<M: Machine, S, C, A> Checker<'_, M, S, C, A> {
+impl<M: Machine, S, C, A, G, P> Checker<'_, M, S, C, A, G, P> {
 	fn run<D: Mode>(&self, mode: D) -> Run<'_, M, C, D> {
 		Run {
 			init: &self.init,
@@ -913,7 +1117,7 @@ impl<M: Machine, S, C, A> Checker<'_, M, S, C, A> {
 	}
 }
 
-impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
+impl<'a, M: Machine, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
 	/// Call `f` on the calling thread before expanding each level and every 4096 states on one
 	/// thread. Parallel searches call it at level boundaries and between worker chunks, so the
 	/// cadence and the stopping point can vary with the thread count. The callback needs neither
@@ -962,7 +1166,7 @@ impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
 	}
 }
 
-impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A> {
+impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A, NoGoals, NoProperties> {
 	/// A shortest path to a state `goal` holds in; `None` once every reachable state is visited
 	/// without one, or [`Exceeded`] once a set bound stops the search first. A witness: TLC's
 	/// expected-to-fail invariant. Rules broken on the way are ignored. A
@@ -996,7 +1200,6 @@ impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A> {
 	}
 
 	fn seek(mut self, goal: impl Fn(&Offer<'_, M>) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
-		self.goalless();
 		self.validate(false, &[(Cow::Borrowed("find"), Box::new(&goal))], None);
 		let mut nodes = Vec::new();
 		let mut progress = std::mem::take(&mut self.progress);
@@ -1009,18 +1212,7 @@ impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A> {
 	}
 }
 
-impl<M: Machine, S, C, A> Checker<'_, M, S, C, A> {
-	/// Refuse to drop registered goals silently.
-	fn goalless(&self) {
-		assert!(
-			self.goals.is_empty(),
-			"`.find*()` does not check registered `.cover*()` goals: run it on a checker without \
-			 them, or end this one with `.check()`"
-		);
-	}
-}
-
-impl<M, C, A: AuditReady> Checker<'_, M, Parallel, C, A>
+impl<M, C, A: AuditReady> Checker<'_, M, Parallel, C, A, NoGoals, NoProperties>
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
@@ -1052,7 +1244,6 @@ where
 		mut self,
 		goal: impl Fn(&Offer<'_, M>) -> bool + Sync,
 	) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
-		self.goalless();
 		self.validate(false, &[(Cow::Borrowed("find"), Box::new(&goal))], None);
 		let mut nodes = Vec::new();
 		let mut progress = std::mem::take(&mut self.progress);

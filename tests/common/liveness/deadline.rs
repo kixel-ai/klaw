@@ -17,11 +17,11 @@ pub struct Deadline {
 }
 
 impl Deadline {
-	pub fn property<F>(self) -> Property<'static, Walk, F> {
+	pub fn property(self) -> Property<'static, Walk, klaw::Graph> {
 		self.named("deadline")
 	}
 
-	pub fn named<F>(self, name: &'static str) -> Property<'static, Walk, F> {
+	pub fn named(self, name: &'static str) -> Property<'static, Walk, klaw::Graph> {
 		let Self { from, target, steps } = self;
 		let target = move |w: &Walk| has(target, w.at);
 		let property = match from {
