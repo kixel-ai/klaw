@@ -5,7 +5,7 @@ use std::fmt;
 
 use crate::trace::write_steps;
 #[cfg(doc)]
-use crate::{Checker, Histories, History, Property, ReplayCx, Step, Walk};
+use crate::{Checker, Histories, History, HistoryStep, Property, Rules, Step, Walk};
 use crate::{Machine, Replay, Stats, Trace, Uncovered};
 
 /// Why every fairness promise permits a lasso's cycle.
@@ -124,8 +124,8 @@ pub enum Counterexample<P> {
 pub enum ViolationKind {
 	/// [`Machine::invariant`] or [`History::invariant`].
 	Invariant,
-	/// A rule a step itself names, by [`Step::rule`] or [`Step::require`], or a history's replay
-	/// does, by [`ReplayCx::rule`] or [`ReplayCx::require`].
+	/// A rule a step itself names, by [`Step::rule`] or [`Step::require`], or a history names during
+	/// [`History::init`] or [`History::step`] through [`Rules`] or [`HistoryStep`].
 	StepRule,
 	/// [`Machine::transition`].
 	Transition,

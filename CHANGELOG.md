@@ -11,6 +11,9 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- **Breaking:** history models now initialize state once and consume it in `History::step`, using
+  `HistoryStep` and `Rules` for refusals and rule checks. Use `walk_history` to replay and inspect a
+  chosen history.
 - `.live()` and `.properties()` now panic on duplicate property names and return `Error::Vacuous`
   for unreachable triggers. Inspect `error.vacuous()` or `error.into_vacuous()` for names and counts.
   Use `Property::allow_vacuous()` when a trigger may legitimately be absent.

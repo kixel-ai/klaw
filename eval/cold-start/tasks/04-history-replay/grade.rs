@@ -1,4 +1,4 @@
-use klaw::{Bound, Error, History, ReplayCx};
+use klaw::{Bound, Error, walk_history};
 
 use super::model::{self, Event, Model};
 
@@ -14,13 +14,16 @@ mod buggy {
 		}
 	}
 
-	/// The delivery brings the bytes back within the window, so only a rule kept during the replay sees it.
+	/// The delivery brings the bytes back within the window, so only a rule kept during the step sees it.
 	#[test]
 	fn transient() {
-		let mut cx = ReplayCx::default();
 		let history = [Event::Send(1), Event::Send(2), Event::Deliver];
-		assert!(Model { sends: Some(3) }.replay(&history, &mut cx).is_ok());
-		assert_eq!(cx.broken(), Some("OverWindow"));
+		let mut walk = walk_history(Model { sends: Some(3) });
+		let error = match walk.run(history) {
+			Ok(_) => panic!("the transient rule violation must be reported"),
+			Err(error) => error,
+		};
+		assert_eq!(error.rule(), Some("OverWindow"));
 	}
 }
 

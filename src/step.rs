@@ -5,6 +5,19 @@ use std::fmt;
 
 use crate::{Disabled, Machine, Stats, ViolationKind};
 
+/// Proof that a machine or history event was either accepted or refused.
+///
+/// Only klaw can construct a transition. Consuming step contexts make it impossible to return a
+/// refusal after changing state or recording a rule.
+#[must_use]
+pub struct Transition(());
+
+impl Transition {
+	pub(crate) const fn accepted() -> Self {
+		Self(())
+	}
+}
+
 /// What one [`Machine::step`] does: the next state, the rules it breaks, and the outputs it emits.
 ///
 /// A step that accepts its event without calling [`mutate`](Step::mutate) or

@@ -1,4 +1,4 @@
-use klaw::{History, ReplayCx, TaskStep};
+use klaw::{History, TaskStep, walk_history};
 
 use super::model::{self, Event, Model};
 
@@ -8,12 +8,16 @@ fn is_cancel(event: &Event) -> bool {
 
 /// Whether nothing extends `history`.
 fn ended(history: &[Event]) -> bool {
-	let replay = |history: &[Event]| Model.replay(history, &mut ReplayCx::default());
+	let mut walk = walk_history(Model);
+	if walk.run(history.iter().cloned()).is_err() {
+		return false;
+	}
 	let mut offered = Vec::new();
-	Model.events(history, &replay(history).unwrap(), &mut offered);
-	offered
-		.into_iter()
-		.all(|event| replay(&[history, &[event]].concat()).is_err())
+	Model.events(history, walk.state(), &mut offered);
+	offered.into_iter().all(|event| {
+		let mut child = walk_history(Model);
+		child.run(history.iter().cloned().chain([event])).is_err()
+	})
 }
 
 mod buggy {

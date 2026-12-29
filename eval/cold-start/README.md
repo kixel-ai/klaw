@@ -9,7 +9,7 @@ asks for one file, `src/model.rs`, that checks it with klaw.
 | `01-safety-walk` | A step rule, `quiet`, step witnesses, and `klaw::walk` on a job queue |
 | `02-fairness-quotient` | Weak and strong fairness, lassos, and `.quotient()` on a sender that numbers its tries forever |
 | `03-graph-properties` | `once`, `eventually_within`, and `recoverable` on a connection, with no `Fair` or ghost state |
-| `04-history-replay` | `History` over a channel, `ReplayCx::require`, `.max_depth` against `.up_to`, and threads |
+| `04-history-replay` | `History` over a channel, `HistoryStep::commit`, `.max_depth` against `.up_to`, and threads |
 | `05-async-tasks` | Real futures in `Tasks`: a background driver, an external event, and a lost wakeup after a cancel |
 
 ## Check the eval itself

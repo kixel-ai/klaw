@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use klaw::{Disabled, History, ReplayCx, TaskId, TaskState, TaskStep, Tasks};
+use klaw::{History, HistoryStep, Rules, TaskStep, Tasks, Transition, walk_history};
 
 struct Waiter {
 	id: usize,
@@ -163,6 +163,7 @@ async fn yield_once() {
 }
 
 struct Observed {
+	sem: Semaphore,
 	tasks: Tasks<'static>,
 	permits: usize,
 	forwarded_on_cancel: bool,
@@ -174,15 +175,9 @@ struct Model {
 
 impl History for Model {
 	type Event = TaskStep;
-	type Observation = Observed;
+	type State = Observed;
 
-	fn events(&self, history: &[TaskStep], obs: &Observed, out: &mut Vec<TaskStep>) {
-		// Allow at most one cancellation per history so depth stays small while hitting every
-		// cancel point, including cancelling a waiter right after it is woken.
-		obs.tasks.offer_with_cancels(history, 1, out);
-	}
-
-	fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Observed, Disabled> {
+	fn init(&self, _: &mut Rules) -> Observed {
 		let sem = Semaphore::new(1, self.forward_on_drop);
 		let mut tasks = Tasks::new();
 		for _ in 0..3 {
@@ -192,18 +187,31 @@ impl History for Model {
 				yield_once().await;
 			});
 		}
+		Observed {
+			sem,
+			tasks,
+			permits: 1,
+			forwarded_on_cancel: false,
+		}
+	}
 
-		tasks.replay(history)?;
+	fn events(&self, history: &[TaskStep], obs: &Observed, out: &mut Vec<TaskStep>) {
+		// Allow at most one cancellation per history so depth stays small while hitting every
+		// cancel point, including cancelling a waiter right after it is woken.
+		obs.tasks.offer_with_cancels(history, 1, out);
+	}
 
+	fn step(&self, mut state: Observed, event: &TaskStep, cx: HistoryStep<'_, Observed>) -> Transition {
+		if state.tasks.apply(*event).is_err() {
+			return cx.refuse();
+		}
 		let (permits, forwarded_on_cancel) = {
-			let inner = sem.0.borrow();
+			let inner = state.sem.0.borrow();
 			(inner.permits, inner.forwarded_on_cancel)
 		};
-		Ok(Observed {
-			tasks,
-			permits,
-			forwarded_on_cancel,
-		})
+		state.permits = permits;
+		state.forwarded_on_cancel = forwarded_on_cancel;
+		cx.accept(state)
 	}
 
 	fn invariant(&self, obs: &Observed) -> Result<(), &'static str> {
@@ -257,18 +265,18 @@ fn check_semaphore() -> Result<(), Box<dyn std::error::Error>> {
 	);
 	assert_eq!(broken.trace().len(), 5);
 
-	// Double-check the witness leaves a parked task while the permit is free.
-	let obs = Model { forward_on_drop: false }
-		.replay(broken.trace(), &mut ReplayCx::default())
-		.unwrap();
-	assert_eq!(obs.permits, 1);
-	assert!(obs.tasks.is_stuck());
+	// The walk restores the last accepted prefix after reporting the broken invariant. The
+	// counterexample itself already identifies the cancellation that strands the waiter.
+	let mut walk = walk_history(Model { forward_on_drop: false });
+	let walk_error = match walk.run(broken.trace().iter().copied()) {
+		Ok(_) => panic!("the walk must report LostWakeup"),
+		Err(error) => error,
+	};
+	assert_eq!(walk_error.rule(), Some("LostWakeup"));
 	let Some(&TaskStep::Cancel(cancelled)) = broken.trace().last() else {
 		panic!("the lost wakeup must follow a cancellation");
 	};
 	assert_eq!(cancelled.index(), 1);
-	assert_eq!(obs.tasks.state(cancelled), Some(TaskState::Cancelled));
-	assert_eq!(obs.tasks.active().map(TaskId::index).collect::<Vec<_>>(), [2]);
 	Ok(())
 }
 
@@ -332,18 +340,16 @@ impl Reader {
 	const PACKETS: usize = 2;
 }
 
+struct ReaderState {
+	socket: Rc<Mailbox>,
+	tasks: Tasks<'static>,
+}
+
 impl History for Reader {
 	type Event = IoEvent;
-	type Observation = Tasks<'static>;
+	type State = ReaderState;
 
-	fn events(&self, history: &[IoEvent], tasks: &Tasks<'static>, out: &mut Vec<IoEvent>) {
-		tasks.offer_into(out, IoEvent::Task);
-		if packets(history) < Self::PACKETS {
-			out.push(IoEvent::Packet);
-		}
-	}
-
-	fn replay(&self, history: &[IoEvent], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
+	fn init(&self, _: &mut Rules) -> ReaderState {
 		let socket = Mailbox::new(true);
 		let queue = Mailbox::new(self.refresh_waker);
 		let mut tasks = Tasks::new();
@@ -361,27 +367,41 @@ impl History for Reader {
 				queue.recv().await;
 			}
 		});
-
-		for event in history {
-			match event {
-				IoEvent::Task(step) => tasks.apply(*step)?,
-				IoEvent::Packet => socket.push(),
-			}
-		}
-		Ok(tasks)
+		ReaderState { socket, tasks }
 	}
 
-	fn invariant(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
+	fn events(&self, history: &[IoEvent], state: &ReaderState, out: &mut Vec<IoEvent>) {
+		state.tasks.offer_into(out, IoEvent::Task);
+		if packets(history) < Self::PACKETS {
+			out.push(IoEvent::Packet);
+		}
+	}
+
+	fn step(&self, mut state: ReaderState, event: &IoEvent, cx: HistoryStep<'_, ReaderState>) -> Transition {
+		let result = match event {
+			IoEvent::Task(step) => state.tasks.apply(*step),
+			IoEvent::Packet => {
+				state.socket.push();
+				Ok(())
+			}
+		};
+		if result.is_err() {
+			return cx.refuse();
+		}
+		cx.accept(state)
+	}
+
+	fn invariant(&self, state: &ReaderState) -> Result<(), &'static str> {
 		// Not `check_stuck`: every task may be parked until the next packet.
-		match tasks.orphaned() {
+		match state.tasks.orphaned() {
 			Some(_) => Err("Orphaned"),
 			None => Ok(()),
 		}
 	}
 
 	/// Once every packet has arrived, the reader is done. The driver may stay parked.
-	fn quiet(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
-		tasks.check_settled()
+	fn quiet(&self, state: &ReaderState) -> Result<(), &'static str> {
+		state.tasks.check_settled()
 	}
 }
 
@@ -390,8 +410,8 @@ fn check_reader() -> Result<(), Box<dyn std::error::Error>> {
 	let report = klaw::history(Reader { refresh_waker: true })
 		.max_depth(8)
 		.audit()
-		.cover_quiet("driver_outlives_reader", |_, tasks| {
-			tasks.all_done() && tasks.active().count() == 1
+		.cover_quiet("driver_outlives_reader", |_, state| {
+			state.tasks.all_done() && state.tasks.active().count() == 1
 		})
 		.check()?;
 	println!("Reader passed {} histories", report.stats.distinct);
@@ -405,10 +425,12 @@ fn check_reader() -> Result<(), Box<dyn std::error::Error>> {
 	assert_eq!(error.rule(), Some("Orphaned"));
 	let stale = error.violation().unwrap().trace();
 	println!("Stale waker orphaned the reader after {stale:?}");
-	let tasks = Reader { refresh_waker: false }
-		.replay(stale, &mut ReplayCx::default())
-		.unwrap();
-	assert_eq!(tasks.orphaned().map(TaskId::index), Some(1));
+	let mut walk = walk_history(Reader { refresh_waker: false });
+	let error = match walk.run(stale.iter().cloned()) {
+		Ok(_) => panic!("stale trace unexpectedly passed"),
+		Err(error) => error,
+	};
+	assert_eq!(error.rule(), Some("Orphaned"));
 	assert_eq!(
 		packets(stale),
 		1,

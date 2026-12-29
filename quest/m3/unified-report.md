@@ -21,5 +21,4 @@ Unify `klaw::Report<'a, M>` (currently `!Send`, `!Clone`, lifetime-bearing, and 
 
 ## Related
 
-- [/quest/m3/incremental-history.md](/quest/m3/incremental-history.md) - returns `Report<Vec<H::Event>>` from `Histories::check`
 - [/quest/m3/release-0-9-0.md](/quest/m3/release-0-9-0.md) - ships this breaking change in `0.9.0`

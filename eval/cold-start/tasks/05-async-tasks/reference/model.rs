@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use klaw::{Disabled, History, ReplayCx, TaskHandle, TaskState, TaskStep, Tasks};
+use klaw::{History, HistoryStep, Rules, TaskHandle, TaskState, TaskStep, Tasks, Transition};
 
 use crate::pool::{Dial, Pool, drive, request};
 
@@ -16,6 +16,7 @@ pub struct Seen {
 	tasks: Tasks<'static>,
 	requests: [TaskHandle<u16>; 2],
 	connected: bool,
+	dial: Rc<Dial>,
 }
 
 impl Seen {
@@ -29,7 +30,21 @@ impl Seen {
 
 impl History for Model {
 	type Event = Event;
-	type Observation = Seen;
+	type State = Seen;
+
+	fn init(&self, _: &mut Rules) -> Seen {
+		let pool = Pool::default();
+		let dial = Rc::new(Dial::default());
+		let mut tasks = Tasks::new();
+		let requests = [(); 2].map(|()| tasks.spawn(request(pool.clone())));
+		tasks.spawn_background(drive(pool, dial.clone()));
+		Seen {
+			tasks,
+			requests,
+			connected: false,
+			dial,
+		}
+	}
 
 	fn events(&self, _: &[Event], seen: &Seen, out: &mut Vec<Event>) {
 		seen.tasks.offer_into(out, Event::Task);
@@ -47,29 +62,20 @@ impl History for Model {
 		}
 	}
 
-	fn replay(&self, history: &[Event], _: &mut ReplayCx) -> Result<Seen, Disabled> {
-		let pool = Pool::default();
-		let dial = Rc::new(Dial::default());
-		let mut tasks = Tasks::new();
-		let requests = [(); 2].map(|()| tasks.spawn(request(pool.clone())));
-		tasks.spawn_background(drive(pool, dial.clone()));
-
-		let mut connected = false;
-		for event in history {
-			match event {
-				Event::Task(step) => tasks.apply(*step)?,
-				Event::Connect if connected => return Err(Disabled),
-				Event::Connect => {
-					connected = true;
-					dial.connect();
+	fn step(&self, mut state: Seen, event: &Event, cx: HistoryStep<'_, Seen>) -> Transition {
+		match event {
+			Event::Task(step) => {
+				if state.tasks.apply(*step).is_err() {
+					return cx.refuse();
 				}
 			}
+			Event::Connect if state.connected => return cx.refuse(),
+			Event::Connect => {
+				state.connected = true;
+				state.dial.connect();
+			}
 		}
-		Ok(Seen {
-			tasks,
-			requests,
-			connected,
-		})
+		cx.accept(state)
 	}
 
 	fn invariant(&self, seen: &Seen) -> Result<(), &'static str> {

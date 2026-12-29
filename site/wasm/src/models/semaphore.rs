@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use klaw::{Disabled, History, ReplayCx, TaskStep, Tasks};
+use klaw::{History, HistoryStep, Rules, TaskStep, Tasks, Transition};
 
 use crate::catalog::Model;
 use crate::driver::{Driver, MAX_HISTORIES};
@@ -152,6 +152,7 @@ impl std::fmt::Debug for Turn {
 
 /// What every task and the semaphore are doing.
 struct Seen {
+	semaphore: Semaphore,
 	tasks: Tasks<'static>,
 	permits: usize,
 	waiting: Vec<usize>,
@@ -175,16 +176,8 @@ struct Contention {
 	fixed: bool,
 }
 
-impl History for Contention {
-	type Event = Turn;
-	type Observation = Seen;
-
-	fn events(&self, history: &[Turn], seen: &Seen, out: &mut Vec<Turn>) {
-		seen.tasks
-			.offer_cancels_into(history, 1, |turn| Some(turn.0), Turn, out);
-	}
-
-	fn replay(&self, history: &[Turn], _: &mut ReplayCx) -> Result<Seen, Disabled> {
+impl Contention {
+	fn initial(&self) -> Seen {
 		let semaphore = Semaphore(Rc::new(RefCell::new(Shared {
 			fixed: self.fixed,
 			permits: 1,
@@ -196,16 +189,51 @@ impl History for Contention {
 		for _ in 0..3 {
 			tasks.spawn(work(semaphore.clone()));
 		}
-		for turn in history {
-			tasks.apply(turn.0)?;
-		}
-		let shared = semaphore.0.borrow();
-		Ok(Seen {
+		Seen {
+			semaphore,
 			tasks,
-			permits: shared.permits,
-			waiting: shared.waiters.iter().map(|waiter| waiter.id).collect(),
-			forwarded: shared.forwarded,
-		})
+			permits: 1,
+			waiting: Vec::new(),
+			forwarded: false,
+		}
+	}
+
+	fn refresh(state: &mut Seen) {
+		let shared = state.semaphore.0.borrow();
+		state.permits = shared.permits;
+		state.waiting = shared.waiters.iter().map(|waiter| waiter.id).collect();
+		state.forwarded = shared.forwarded;
+	}
+
+	fn observe(&self, prefix: &[Turn]) -> Seen {
+		let mut state = self.initial();
+		for turn in prefix {
+			state.tasks.apply(turn.0).expect("a recorded history replays");
+			Self::refresh(&mut state);
+		}
+		state
+	}
+}
+
+impl History for Contention {
+	type Event = Turn;
+	type State = Seen;
+
+	fn init(&self, _: &mut Rules) -> Seen {
+		self.initial()
+	}
+
+	fn events(&self, history: &[Turn], seen: &Seen, out: &mut Vec<Turn>) {
+		seen.tasks
+			.offer_cancels_into(history, 1, |turn| Some(turn.0), Turn, out);
+	}
+
+	fn step(&self, mut state: Seen, event: &Turn, cx: HistoryStep<'_, Seen>) -> Transition {
+		if state.tasks.apply(event.0).is_err() {
+			return cx.refuse();
+		}
+		Self::refresh(&mut state);
+		cx.accept(state)
 	}
 
 	fn invariant(&self, seen: &Seen) -> Result<(), &'static str> {
@@ -240,12 +268,8 @@ fn run(fixed: bool, driver: &Driver<'_>) -> String {
 	let result = search.check();
 	let report = result.as_ref().map(|report| (report.stats, report.witnesses()));
 	trace::json(driver.elapsed_ms(), report, |events| {
-		// History checks keep just the events. Replay each prefix to see the queue and tasks.
-		let observe = |prefix: &[Turn]| {
-			model
-				.replay(prefix, &mut ReplayCx::default())
-				.expect("a recorded history replays")
-		};
+		// History checks keep just the events. Advance each prefix to see the queue and tasks.
+		let observe = |prefix: &[Turn]| model.observe(prefix);
 		let mut before = observe(&[]);
 		let mut steps = vec![trace::step(0, None, &[], Diff::default(), Some(&before.tasks))];
 		for (i, event) in events.iter().enumerate() {

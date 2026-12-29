@@ -4,8 +4,8 @@
 //! so shared states are checked once and cycles end. It also checks transition rules and
 //! liveness. Choose it whenever the production object can be the state.
 //!
-//! A history search, [`klaw::history()`], needs none of that. It replays each candidate sequence of
-//! events on a fresh production object and checks what that replay observed. Choose it when the
+//! A history search, [`klaw::history()`], needs none of that. It advances each candidate sequence of
+//! events through a live production object and checks the resulting state. Choose it when the
 //! object cannot be cloned or compared, such as one holding channels, tasks, or sockets, and a
 //! bound on the number of events defines the model. It never merges histories, so it replays
 //! every accepted sequence up to the depth, which means one of two things:
@@ -17,9 +17,9 @@
 //! Here the production object is a bounded standard library channel, which is neither `Clone`
 //! nor `Eq`. Run with `cargo run --example history`.
 
-use std::sync::mpsc::{TryRecvError, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 
-use klaw::{Bound, Disabled, Error, History, ReplayCx};
+use klaw::{Bound, Error, History, HistoryStep, Rules, Transition, walk_history};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Op {
@@ -27,8 +27,10 @@ enum Op {
 	Recv,
 }
 
-/// What one replay saw: the values sent, and those received, in order.
+/// What one history saw, together with the live channel it owns.
 struct Seen {
+	tx: SyncSender<u8>,
+	rx: Receiver<u8>,
 	sent: Vec<u8>,
 	received: Vec<u8>,
 }
@@ -45,7 +47,17 @@ struct Channel {
 
 impl History for Channel {
 	type Event = Op;
-	type Observation = Seen;
+	type State = Seen;
+
+	fn init(&self, _: &mut Rules) -> Seen {
+		let (tx, rx) = sync_channel(self.buffer);
+		Seen {
+			tx,
+			rx,
+			sent: Vec::new(),
+			received: Vec::new(),
+		}
+	}
 
 	fn events(&self, _: &[Op], seen: &Seen, out: &mut Vec<Op>) {
 		if self.sends.is_none_or(|sends| seen.sent.len() < sends) {
@@ -54,29 +66,22 @@ impl History for Channel {
 		out.push(Op::Recv);
 	}
 
-	fn replay(&self, history: &[Op], cx: &mut ReplayCx) -> Result<Seen, Disabled> {
-		let (tx, rx) = sync_channel(self.buffer);
-		let mut seen = Seen {
-			sent: Vec::new(),
-			received: Vec::new(),
-		};
-		for op in history {
-			match *op {
-				Op::Send(value) => match tx.try_send(value) {
-					Ok(()) => seen.sent.push(value),
-					Err(TrySendError::Full(_)) => return Err(Disabled),
-					Err(TrySendError::Disconnected(_)) => unreachable!("the receiver is alive"),
-				},
-				Op::Recv => match rx.try_recv() {
-					Ok(value) => seen.received.push(value),
-					Err(TryRecvError::Empty) => return Err(Disabled),
-					Err(TryRecvError::Disconnected) => unreachable!("the sender is alive"),
-				},
-			}
-			// Asked after every event: a later receive would hide the overflow from `invariant`.
-			cx.require(seen.sent.len() - seen.received.len() <= self.capacity, "Overfull");
+	fn step(&self, mut state: Seen, event: &Op, cx: HistoryStep<'_, Seen>) -> Transition {
+		match *event {
+			Op::Send(value) => match state.tx.try_send(value) {
+				Ok(()) => state.sent.push(value),
+				Err(TrySendError::Full(_)) => return cx.refuse(),
+				Err(TrySendError::Disconnected(_)) => unreachable!("the receiver is alive"),
+			},
+			Op::Recv => match state.rx.try_recv() {
+				Ok(value) => state.received.push(value),
+				Err(TryRecvError::Empty) => return cx.refuse(),
+				Err(TryRecvError::Disconnected) => unreachable!("the sender is alive"),
+			},
 		}
-		Ok(seen)
+		let (state, mut commit) = cx.commit(state);
+		commit.require(state.sent.len() - state.received.len() <= self.capacity, "Overfull");
+		commit.done()
 	}
 
 	/// What was received is a prefix of what was sent: in order, with nothing invented.
@@ -140,16 +145,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	println!("refilled after {refilled:?}");
 	assert_eq!(refilled.len(), 4);
 
-	// A buffer one too large breaks the rule `replay` requires, and so does replaying the trace.
+	// A buffer one too large breaks the rule `step` requires, and so does walking the trace.
 	let oversized = || Channel { buffer: 3, ..endless() };
 	let error = klaw::history(oversized()).up_to(6).check().unwrap_err();
 	assert_eq!(error.rule(), Some("Overfull"));
 	let history = error.into_violation().expect("the depth is a prefix").trace().clone();
-	let mut cx = ReplayCx::default();
-	oversized()
-		.replay(&history, &mut cx)
-		.expect("a trace only takes enabled events");
-	assert_eq!(cx.broken(), Some("Overfull"));
+	let mut walk = walk_history(oversized());
+	let walked = match walk.run(history.clone()) {
+		Ok(_) => panic!("the trace breaks Overfull"),
+		Err(error) => error,
+	};
+	assert_eq!(walked.rule(), Some("Overfull"));
 	println!("an oversized buffer is overfull after {history:?}");
 	Ok(())
 }

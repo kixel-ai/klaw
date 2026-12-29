@@ -6,9 +6,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use crate::history_common::{NativeModel, ReplayHistory, ReplayRules, ReplayState, native_history};
+
 use klaw::{
-	Bound, Checker, Disabled, Error, Fair, Fairness, History, Machine, Progress, Property, ReplayCx, SearchPhase, Step,
-	ViolationKind, checker, history, walk,
+	Bound, Checker, Disabled, Error, Fair, Fairness, Machine, Progress, Property, SearchPhase, Step, ViolationKind,
+	checker, walk,
 };
 
 /// A grid of two counters up to `cap`, each cell one state, breaking a rule at a cell.
@@ -284,7 +286,7 @@ struct Any {
 	broken: Option<(Rule, &'static [u8])>,
 }
 
-impl History for Any {
+impl ReplayHistory for Any {
 	type Event = u8;
 	type Observation = Vec<u8>;
 
@@ -294,7 +296,7 @@ impl History for Any {
 		}
 	}
 
-	fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<Vec<u8>, Disabled> {
+	fn replay(&self, history: &[u8], cx: &mut ReplayRules) -> Result<Vec<u8>, Disabled> {
 		cx.require(self.broken != Some((Rule::Step, history)), "Step");
 		Ok(history.to_vec())
 	}
@@ -327,7 +329,7 @@ fn history_rules_name_their_kind_and_counts() {
 			ends: 3,
 			broken: Some((rule, at)),
 		};
-		let search = || history(any.clone()).max_depth(3);
+		let search = || native_history(any.clone()).max_depth(3);
 		let one = search().check().unwrap_err();
 		let violation = one.violation().unwrap();
 		assert_eq!((violation.kind, &violation.trace()[..]), (kind, at));
@@ -342,7 +344,7 @@ fn history_rules_name_their_kind_and_counts() {
 fn stops_a_history_search_every_256() {
 	let mut calls = Vec::new();
 	let any = || Any { ends: 6, broken: None };
-	let report = history(any())
+	let report = native_history(any())
 		.max_depth(6)
 		.on_progress(|progress| {
 			assert_eq!(progress.levels.len(), progress.stats.depth + 1);
@@ -358,7 +360,7 @@ fn stops_a_history_search_every_256() {
 	assert_eq!(calls.iter().filter(|&&depth| depth == 6).count(), 1 + 16);
 
 	let mut replayed = 0;
-	let stopped = history(any()).on_progress(|progress| {
+	let stopped = native_history(any()).on_progress(|progress| {
 		replayed = progress.stats.generated;
 		if replayed >= 512 {
 			ControlFlow::Break(())
@@ -372,6 +374,55 @@ fn stops_a_history_search_every_256() {
 	assert_eq!((exceeded.bound, exceeded.stats.generated), (Bound::Stopped, 512));
 	assert_eq!(exceeded.levels, [1, 4, 16, 64, 256]);
 	assert_eq!(exceeded.trace.len(), 4);
+}
+
+#[test]
+fn history_progress_polls_after_a_refused_last_offer() {
+	struct Refused;
+	impl ReplayHistory for Refused {
+		type Event = u16;
+		type Observation = Vec<u16>;
+
+		fn events(&self, history: &[u16], _: &Vec<u16>, out: &mut Vec<u16>) {
+			if history.is_empty() {
+				out.extend(0..301);
+			} else if history.len() == 1 {
+				out.push(9);
+			}
+		}
+
+		fn replay(&self, history: &[u16], _: &mut ReplayRules) -> Result<Vec<u16>, Disabled> {
+			if history.len() == 2 {
+				Err(Disabled)
+			} else {
+				Ok(history.to_vec())
+			}
+		}
+
+		fn quiet(&self, _: &Vec<u16>) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let mut polls = Vec::new();
+	let report = native_history(Refused)
+		.max_depth(2)
+		.on_progress(|progress| {
+			polls.push((
+				progress.stats.depth,
+				progress.stats.generated,
+				progress.stats.refused,
+				progress.stats.quiet,
+			));
+			ControlFlow::Continue(())
+		})
+		.check()
+		.unwrap();
+	assert!(
+		polls.iter().filter(|(depth, ..)| *depth == 1).count() >= 2,
+		"polls {polls:?}"
+	);
+	assert_eq!((report.stats.refused, report.stats.quiet), (301, 301));
 }
 
 /// Stopping a search in its first call leaves the initial state alone.
@@ -460,13 +511,13 @@ fn history_threads_accept_a_callback_in_either_builder_order() {
 			};
 			let any = || Any { ends: 4, broken: None };
 			let search = if before {
-				history(any()).on_progress(poll).up_to(4).parallel()
+				native_history(any()).on_progress(poll).up_to(4).parallel()
 			} else {
-				history(any()).parallel().up_to(4).on_progress(poll)
+				native_history(any()).parallel().up_to(4).on_progress(poll)
 			};
-			let one = history(any()).up_to(4);
+			let one = native_history(any()).up_to(4);
 			if find {
-				let goal = |_: &Any, events: &Vec<u8>| events == &[2, 1, 3, 2];
+				let goal = |_: &NativeModel<Any>, events: &ReplayState<u8, Vec<u8>>| events == &[2, 1, 3, 2];
 				assert_eq!(search.find(goal), one.find(goal));
 			} else {
 				assert_eq!(search.check(), one.check());
@@ -675,13 +726,13 @@ fn parallel_checker_stops_workers_inside_a_wide_level() {
 #[test]
 fn parallel_history_drains_only_the_replayed_prefix() {
 	struct Count(AtomicUsize);
-	impl History for &Count {
+	impl ReplayHistory for &Count {
 		type Event = u8;
 		type Observation = ();
 		fn events(&self, _: &[u8], _: &(), out: &mut Vec<u8>) {
 			out.extend(0..4);
 		}
-		fn replay(&self, events: &[u8], _: &mut ReplayCx) -> Result<(), Disabled> {
+		fn replay(&self, events: &[u8], _: &mut ReplayRules) -> Result<(), Disabled> {
 			if events.len() == 6 {
 				self.0.fetch_add(1, Ordering::Relaxed);
 			}
@@ -690,7 +741,7 @@ fn parallel_history_drains_only_the_replayed_prefix() {
 	}
 	let count = Count(AtomicUsize::new(0));
 	let mut broke = false;
-	let search = history(&count)
+	let search = native_history(&count)
 		.on_progress(|p| {
 			assert!(!broke);
 			broke = p.stats.depth == 5 && count.0.load(Ordering::Relaxed) > 0;

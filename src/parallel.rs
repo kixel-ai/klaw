@@ -23,7 +23,7 @@ use crate::search::{At, End, Mode, Names, Node, ReplayLimit, Run, Search};
 use crate::step::Taken;
 use crate::{Bound, Machine, Parallel, Stats, ViolationKind};
 
-mod crew;
+pub(crate) mod crew;
 
 use crew::{Crew, Halt, Padded, lock, try_lock};
 

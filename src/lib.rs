@@ -105,7 +105,7 @@
 //! ### Core types and markers
 //!
 //! A model names the traits [`Machine`], [`Fair`], and [`History`], and the types they take:
-//! [`Step`], [`Disabled`], [`Fairness`], and [`ReplayCx`]. A test runs a [`checker`] or
+//! [`Step`], [`Transition`], [`Disabled`], [`Fairness`], [`Rules`], and [`HistoryStep`]. A test runs a [`checker`] or
 //! [`history()`], passing any [`Property`], and reads the [`Report`] or [`Error`] that comes back,
 //! or steps a [`walk()`], which returns the state reached or a [`WalkError`].
 //!
@@ -217,7 +217,7 @@
 //! [`audit_merges`](Checker::audit_merges) checks one step from each key's representative.
 //! It misses differences hidden by `Eq` or only visible deeper along a merged path.
 //!
-//! [`Histories::audit`] instead repeats `events` and `replay`
+//! [`Histories::audit`] instead repeats `init`, `step`, `events`, and the rule checks
 //! during the search and panics where acceptance or a rule or goal result differs. Neither can prove
 //! purity.
 //!
@@ -281,10 +281,12 @@ pub use error::{
 	Bound, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak, LassoFairnessNeverEnabled,
 	LassoFairnessTaken, Vacuous, Violation, ViolationKind,
 };
-pub use history::{Histories, History, ReplayCx, history};
+pub use history::{
+	Histories, History, HistoryCommit, HistoryStep, HistoryWalk, HistoryWalkError, Rules, history, walk_history,
+};
 pub use liveness::{Fair, Fairness, Graph, Liveness, Property};
 pub use progress::{Progress, SearchPhase};
-pub use step::Step;
+pub use step::{Step, Transition};
 pub use tasks::{TaskHandle, TaskId, TaskState, TaskStep, Tasks};
 pub use trace::{Replay, Trace, TraceStep};
 pub use walk::{NotQuiet, Refusal, Walk, WalkError, walk};
@@ -372,7 +374,7 @@ pub struct Stats {
 	/// reconstruction's queue.
 	pub queue: usize,
 	/// Offered events refused: each [`step`](Machine::step), or for a
-	/// [history search](mod@crate::history) each [`replay`](crate::History::replay), that returned
+	/// [history search](mod@crate::history) each [`History::step`], that returned
 	/// [`Disabled`].
 	pub refused: usize,
 	/// Quiet states reached, each with no enabled event, on which a check runs the

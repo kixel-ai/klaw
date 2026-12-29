@@ -97,7 +97,7 @@ This repository’s tests run the snippet, so that is its exact output.
 | That a state or step is reachable, so a rule was put to the test | `.cover(name, goal)`, `.cover_quiet(name, goal)`, `.cover_step(name, goal)` |
 | [Recovery, step deadlines, and the past](examples/graph_properties.rs), with no fairness to declare | `.properties(&[..])` with `Property::recoverable`, `eventually_within`, `once`, `historically`, or `since` |
 | [Liveness](examples/liveness_fairness.rs) under the weak and strong fairness a `Fair` machine promises, whose classes may overlap | `.live(&[Property::eventually(name, goal)])` |
-| Code that can't be cloned, by [replaying its events](examples/history.rs) | `klaw::history(model).max_depth(d)` or `.up_to(d)` |
+| Code that can't be cloned, by [advancing its live history state](examples/history.rs) | `klaw::history(model).max_depth(d)` or `.up_to(d)` |
 | [Real futures](examples/async_tasks.rs) for lost wakeups, stale wakers, and cancel safety | `klaw::history` with `klaw::Tasks` |
 | One schedule, such as a counterexample kept as a regression test | `klaw::walk(init).run(events)` |
 | The model itself, including determinism, `Eq`, `Hash`, and reduction keys | `.audit()` on a finite instance, `.audit_limit(n)` on a concrete prefix, or `.audit_merges()` across a finite reduced graph (checks one step per merge; pair with `.audit()` on a small instance) |
@@ -189,8 +189,8 @@ exact matching on two of the three models. Exact matching costs most where state
 ## How MoQ uses klaw
 
 [Media over QUIC](https://github.com/moq-dev/moq) checks [subscription changes][ranges] against the
-same Rust functions it ships. Its [session tests][session] replay short event histories on a fresh
-connection to check that the reader accounts for every group it’s owed.
+same Rust functions it ships. Its [session tests][session] advance short event histories through a
+fresh connection to check that the reader accounts for every group it’s owed.
 
 [ranges]: https://github.com/moq-dev/moq/blob/c0dfa0d0d4f64f553494a65218b3a376cc679d05/rs/moq-net/src/lite/bounds_tests.rs
 [session]: https://github.com/moq-dev/moq/blob/c0dfa0d0d4f64f553494a65218b3a376cc679d05/rs/moq-net/src/lite/accounting_model.rs

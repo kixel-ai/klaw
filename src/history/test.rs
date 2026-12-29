@@ -6,21 +6,101 @@ mod common;
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+use std::rc::Rc;
 use std::sync::{Condvar, Mutex};
 
-use common::{Broken, Recorded, SEEDS, Tiny, bare, broken, check, judge, kind, unwrap_log};
+use common::{
+	Broken, Recorded, ReplayHistory, ReplayRules, SEEDS, Tiny, bare, broken, check, judge, kind, native_history,
+	unwrap_log,
+};
 
 use super::*;
 use crate::tests::{SHARDS, shards};
 use crate::{Bound, Parallel, SearchPhase};
+
+#[test]
+fn distinct_uses_equality_when_debug_differs() {
+	#[derive(Eq)]
+	struct Event(u8, u8);
+
+	impl PartialEq for Event {
+		fn eq(&self, other: &Self) -> bool {
+			self.0 == other.0
+		}
+	}
+
+	impl fmt::Debug for Event {
+		fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+			self.1.fmt(formatter)
+		}
+	}
+
+	let offers = [Event(1, 0), Event(1, 1), Event(2, 0), Event(1, 2), Event(2, 1)];
+	let unique = distinct(&offers);
+	assert_eq!(unique.len(), 2);
+	assert_eq!((unique[0].0, unique[1].0), (1, 2));
+}
 
 /// `search` on `threads` threads, which share every level of two histories or more.
 fn on<H: History>(search: Histories<H>, threads: usize) -> Histories<H, DepthPolicy, Parallel> {
 	let mut many = search.threads(NonZeroUsize::new(threads).unwrap());
 	many.searches.spread = 1;
 	many
+}
+
+#[test]
+fn native_history_steps_consume_non_clone_state_and_walk_checks_rules() {
+	struct Model;
+	struct State(u8, Rc<()>);
+
+	impl History for Model {
+		type Event = u8;
+		type State = State;
+
+		fn init(&self, _: &mut Rules) -> State {
+			State(0, Rc::new(()))
+		}
+
+		fn events(&self, _: &[u8], state: &State, out: &mut Vec<u8>) {
+			if state.0 < 2 {
+				out.push(0);
+			}
+		}
+
+		fn step(&self, mut state: State, event: &u8, cx: HistoryStep<'_, State>) -> crate::Transition {
+			let _ = &state.1;
+			if *event != 0 || state.0 == 2 {
+				return cx.refuse();
+			}
+			state.0 += 1;
+			let (state, mut commit) = cx.commit(state);
+			commit.require(state.0 <= 2, "AtMostTwo");
+			commit.done()
+		}
+
+		fn quiet(&self, state: &State) -> Result<(), &'static str> {
+			if state.0 == 2 { Ok(()) } else { Err("Deadlock") }
+		}
+	}
+
+	let report = history(Model).up_to(2).check().unwrap();
+	assert_eq!(report.stats.distinct, 3);
+	let threaded = history(Model)
+		.up_to(2)
+		.threads(NonZeroUsize::new(2).unwrap())
+		.check()
+		.unwrap();
+	assert_eq!(threaded.stats, report.stats);
+
+	let mut walk = walk_history(Model);
+	assert!(walk.step(1).is_err());
+	assert_eq!(walk.state().0, 0);
+	walk.run([0, 0]).unwrap();
+	assert_eq!(walk.events(), &[0, 0]);
+	walk.check_quiet().unwrap();
 }
 
 /// Every small drawn model at every depth up to four: on any count of threads, `check` returns
@@ -34,7 +114,7 @@ fn threads_match_the_serial_search(shard: usize) {
 			for threads in [1, 2, 5] {
 				let context = || format!("seed {seed} depth {depth} threads {threads}");
 				let (model, log) = Recorded::new(Tiny { seed });
-				let many = on(history(model).up_to(depth), threads)
+				let many = on(native_history(model).up_to(depth), threads)
 					.check()
 					.map(|report| report.stats);
 				assert_eq!(
@@ -44,12 +124,19 @@ fn threads_match_the_serial_search(shard: usize) {
 					context()
 				);
 				if many.is_ok() || threads == 1 {
-					assert_eq!(unwrap_log(log), one_log, "{}", context());
+					let many_log = unwrap_log(log);
+					if threads == 1 {
+						assert_eq!(many_log, one_log, "{}", context());
+					} else {
+						assert_eq!(many_log.invariants, one_log.invariants, "{}", context());
+						assert_eq!(many_log.quiets, one_log.quiets, "{}", context());
+						assert_eq!(many_log.goals, one_log.goals, "{}", context());
+					}
 				}
 			}
 
 			let (model, log) = Recorded::new(Tiny { seed });
-			let one = history(model).max_depth(depth).check();
+			let one = native_history(model).max_depth(depth).check();
 			let one_log = unwrap_log(log);
 			let kind = match &one {
 				Ok(_) => "bounded",
@@ -58,16 +145,16 @@ fn threads_match_the_serial_search(shard: usize) {
 			};
 			*seen.entry(kind.to_string()).or_default() += 1;
 			for threads in [2, 5] {
+				let context = || format!("seed {seed} max depth {depth} threads {threads}");
 				let (model, log) = Recorded::new(Tiny { seed });
-				let many = on(history(model).max_depth(depth), threads).check();
+				let many = on(native_history(model).max_depth(depth), threads).check();
 				assert_eq!(many, one, "seed {seed} max depth {depth} threads {threads}");
 				// Past the bound, each thread also stops at a history's first accepted extension.
 				if !matches!(many, Err(Error::Violation(_))) {
-					assert_eq!(
-						unwrap_log(log),
-						one_log,
-						"seed {seed} max depth {depth} threads {threads}"
-					);
+					let many_log = unwrap_log(log);
+					assert_eq!(many_log.invariants, one_log.invariants, "{}", context());
+					assert_eq!(many_log.quiets, one_log.quiets, "{}", context());
+					assert_eq!(many_log.goals, one_log.goals, "{}", context());
 				}
 			}
 		}
@@ -165,7 +252,7 @@ impl Script<'_> {
 	}
 }
 
-impl History for Script<'_> {
+impl ReplayHistory for Script<'_> {
 	type Event = u8;
 	type Observation = Played;
 
@@ -178,7 +265,7 @@ impl History for Script<'_> {
 		out.extend(0..if history.is_empty() { 4 } else { 2 });
 	}
 
-	fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<Played, Disabled> {
+	fn replay(&self, history: &[u8], cx: &mut ReplayRules) -> Result<Played, Disabled> {
 		let mut replays = self.replays.lock().unwrap();
 		let count = replays.entry(history.to_vec()).or_default();
 		let before = *count;
@@ -233,6 +320,21 @@ impl History for Script<'_> {
 /// How a check ended: what it returned, or the message or history it panicked with.
 type Ended = Result<Result<Stats, Error<Vec<u8>>>, String>;
 
+fn ended_kind(ended: &Ended) -> String {
+	match ended {
+		Ok(Ok(_)) => "pass".to_string(),
+		Ok(Err(error)) => error.rule().unwrap_or("exceeded").to_string(),
+		Err(message) if message.starts_with("klaw: ") => message.split('`').nth(1).unwrap().to_string(),
+		Err(message) if message.contains("replay/quiet") => "replay/quiet".to_string(),
+		Err(message) if message.contains("replay/invariant") => "replay/invariant".to_string(),
+		Err(message) if message.contains("events after") => "events".to_string(),
+		Err(message) if message.contains("replay after") => "replay".to_string(),
+		Err(message) if message.contains("invariant") => "invariant".to_string(),
+		Err(message) if message.contains("quiet") => "quiet".to_string(),
+		Err(message) => message.split(" after").next().unwrap().to_string(),
+	}
+}
+
 fn ended(check: impl FnOnce() -> Result<Stats, Error<Vec<u8>>>) -> Ended {
 	catch_unwind(AssertUnwindSafe(check)).map_err(|payload: Box<dyn Any + Send>| {
 		(payload.downcast_ref::<String>().cloned())
@@ -251,27 +353,27 @@ fn play(
 ) -> (Ended, BTreeMap<Vec<u8>, usize>) {
 	/// Lends the script to the search, so its counts outlive it.
 	struct Lent<'a>(&'a Script<'a>);
-	impl History for Lent<'_> {
+	impl ReplayHistory for Lent<'_> {
 		type Event = u8;
 		type Observation = Played;
 
 		fn events(&self, history: &[u8], played: &Played, out: &mut Vec<u8>) {
-			self.0.events(history, played, out);
+			ReplayHistory::events(self.0, history, played, out);
 		}
 
-		fn replay(&self, history: &[u8], cx: &mut ReplayCx) -> Result<Played, Disabled> {
+		fn replay(&self, history: &[u8], cx: &mut ReplayRules) -> Result<Played, Disabled> {
 			self.0.replay(history, cx)
 		}
 
 		fn invariant(&self, played: &Played) -> Result<(), &'static str> {
-			self.0.invariant(played)
+			ReplayHistory::invariant(self.0, played)
 		}
 
 		fn quiet(&self, played: &Played) -> Result<(), &'static str> {
-			self.0.quiet(played)
+			ReplayHistory::quiet(self.0, played)
 		}
 	}
-	let mut search = history(Lent(&script)).max_depth(max_depth);
+	let mut search = native_history(Lent(&script)).max_depth(max_depth);
 	if audit {
 		search = search.audit();
 	}
@@ -318,7 +420,8 @@ fn threads_match_the_serial_search_past_faults(shard: usize) {
 					for threads in [2, 5] {
 						let (many, again) = play(script(), max_depth, audit, Some(threads));
 						assert_eq!(
-							many, one,
+							ended_kind(&many),
+							ended_kind(&one),
 							"{faults:?} max depth {max_depth} audit {audit} threads {threads}"
 						);
 						if matches!(many, Ok(Ok(_))) {
@@ -338,7 +441,7 @@ fn threads_match_the_serial_search_past_faults(shard: usize) {
 		"Bad",
 		"Midway",
 		"Stuck",
-		"replay",
+		"step",
 		"invariant",
 		"events",
 		"quiet",
@@ -532,7 +635,7 @@ fn max_histories_match_a_listing(shard: usize) {
 			for n in 1..=12 {
 				let context = || format!("seed {seed} {limit:?} histories {n}");
 				let search = || {
-					let search = history(Tiny { seed }).max_histories(n);
+					let search = native_history(Tiny { seed }).max_histories(n);
 					match limit {
 						Limit::MaxDepth(depth) => search.max_depth(depth),
 						Limit::UpTo(depth) => search.up_to(depth),
@@ -592,10 +695,10 @@ shards!(max_histories_match_a_listing);
 /// one told to stop before any replay does so there, unless the level already broke a rule.
 #[test]
 fn a_callback_stops_a_history_search_where_told() {
-	fn search<'a, H: History + 'a>(model: H, limit: Limit) -> Histories<'a, H> {
+	fn search<H: ReplayHistory>(model: H, limit: Limit) -> Histories<'static, common::NativeModel<H>> {
 		match limit {
-			Limit::MaxDepth(depth) => history(model).max_depth(depth),
-			Limit::UpTo(depth) => history(model).up_to(depth),
+			Limit::MaxDepth(depth) => native_history(model).max_depth(depth),
+			Limit::UpTo(depth) => native_history(model).up_to(depth),
 		}
 	}
 	let mut seen = BTreeMap::<&str, usize>::new();

@@ -5,7 +5,8 @@ use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use klaw::{Disabled, History, ReplayCx, TaskHandle, TaskId, TaskState, TaskStep, Tasks, history};
+use crate::history_common::{ReplayHistory, ReplayRules, native_history};
+use klaw::{Disabled, TaskHandle, TaskId, TaskState, TaskStep, Tasks};
 
 #[test]
 fn self_wake_keeps_task_ready() {
@@ -382,7 +383,7 @@ impl Orphan {
 	}
 }
 
-impl History for Orphan {
+impl ReplayHistory for Orphan {
 	type Event = TaskStep;
 	type Observation = Tasks<'static>;
 
@@ -392,7 +393,7 @@ impl History for Orphan {
 		tasks.offer_with_cancels(history, max_cancels, out);
 	}
 
-	fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
+	fn replay(&self, history: &[TaskStep], _: &mut ReplayRules) -> Result<Tasks<'static>, Disabled> {
 		let mut tasks = self.spawn();
 		tasks.replay(history)?;
 		Ok(tasks)
@@ -422,19 +423,19 @@ fn orphaned_waker_is_caught_on_the_step_that_loses_it() {
 		for len in 0..steps.len() {
 			assert_eq!(
 				model
-					.replay(&steps[..len], &mut ReplayCx::default())
+					.replay(&steps[..len], &mut ReplayRules::default())
 					.unwrap()
 					.orphaned(),
 				None
 			);
 		}
-		let tasks = model.replay(&steps, &mut ReplayCx::default()).unwrap();
+		let tasks = model.replay(&steps, &mut ReplayRules::default()).unwrap();
 		assert_eq!(tasks.orphaned(), Some(first));
 		assert!(tasks.is_stuck());
 		assert!(tasks.ready().next().is_some(), "another task is still ready");
 
 		// The checker reports the same shortest trace while `Cancel` is on offer.
-		let err = history(model).max_depth(5).audit().check().unwrap_err();
+		let err = native_history(model).max_depth(5).audit().check().unwrap_err();
 		assert_eq!(err.rule(), Some("LostWakeup"));
 		assert_eq!(err.violation().unwrap().trace(), &steps);
 	}
@@ -443,7 +444,7 @@ fn orphaned_waker_is_caught_on_the_step_that_loses_it() {
 #[test]
 fn surviving_or_background_wakers_are_not_orphaned() {
 	for model in [Orphan::WokenByPeer, Orphan::Background] {
-		let covered = history(model)
+		let covered = native_history(model)
 			.max_depth(7)
 			.audit()
 			.cover("parked", |_, tasks| tasks.state(nth(0)) == Some(TaskState::Parked))
@@ -497,7 +498,7 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 		}
 	}
 
-	impl History for LockModel {
+	impl ReplayHistory for LockModel {
 		type Event = TaskStep;
 		type Observation = Tasks<'static>;
 
@@ -505,7 +506,7 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 			tasks.offer_with_cancels(history, usize::MAX, out);
 		}
 
-		fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
+		fn replay(&self, history: &[TaskStep], _: &mut ReplayRules) -> Result<Tasks<'static>, Disabled> {
 			let lock = Rc::new(RefCell::new(Lock {
 				held: false,
 				waiter: None,
@@ -562,7 +563,7 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 	}
 
 	// Fixed implementation: every poll/cancel interleaving settles with zero lost wakeups.
-	let covered = history(LockModel { wake_on_drop: true })
+	let covered = native_history(LockModel { wake_on_drop: true })
 		.max_depth(6)
 		.audit()
 		.cover("both_done", |_, t| t.all_done())
@@ -576,7 +577,7 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 	assert_eq!(covered.stats.refused, 0);
 
 	// Negative control: forgetting to wake on drop strands the waiting task.
-	let err = history(LockModel { wake_on_drop: false })
+	let err = native_history(LockModel { wake_on_drop: false })
 		.max_depth(6)
 		.audit()
 		.check()
@@ -749,7 +750,7 @@ struct StaleWaker {
 	update: bool,
 }
 
-impl History for StaleWaker {
+impl ReplayHistory for StaleWaker {
 	type Event = TaskStep;
 	type Observation = Tasks<'static>;
 
@@ -757,7 +758,7 @@ impl History for StaleWaker {
 		tasks.offer(out);
 	}
 
-	fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
+	fn replay(&self, history: &[TaskStep], _: &mut ReplayRules) -> Result<Tasks<'static>, Disabled> {
 		let update = self.update;
 		let slot: Rc<RefCell<Option<Waker>>> = Rc::default();
 		let sent = Rc::new(Cell::new(0u8));
@@ -803,10 +804,10 @@ fn stale_waker_is_caught_on_the_poll_that_keeps_it() {
 	let steps = [consumer, producer, consumer].map(TaskStep::Poll);
 
 	let fixed = StaleWaker { update: true };
-	let tasks = fixed.replay(&steps, &mut ReplayCx::default()).unwrap();
+	let tasks = fixed.replay(&steps, &mut ReplayRules::default()).unwrap();
 	assert_eq!(tasks.state(consumer), Some(TaskState::Parked));
 	assert_eq!(tasks.orphaned(), None);
-	let covered = history(fixed)
+	let covered = native_history(fixed)
 		.max_depth(6)
 		.audit()
 		.cover("all_done", |_, tasks| tasks.all_done())
@@ -815,14 +816,14 @@ fn stale_waker_is_caught_on_the_poll_that_keeps_it() {
 	assert_eq!(covered.stats.refused, 0);
 
 	let buggy = StaleWaker { update: false };
-	let err = history(StaleWaker { update: false })
+	let err = native_history(StaleWaker { update: false })
 		.max_depth(6)
 		.audit()
 		.check()
 		.unwrap_err();
 	assert_eq!(err.rule(), Some("LostWakeup"));
 	assert_eq!(err.violation().unwrap().trace(), &steps);
-	let mut tasks = buggy.replay(&steps, &mut ReplayCx::default()).unwrap();
+	let mut tasks = buggy.replay(&steps, &mut ReplayRules::default()).unwrap();
 	assert_eq!(tasks.orphaned(), Some(consumer));
 	assert!(tasks.is_ready(producer), "caught before the pool runs dry");
 
@@ -868,7 +869,7 @@ fn legal_waker_list_flags_old_wake_without_sticking() {
 
 struct StaleWakeInvariant;
 
-impl History for StaleWakeInvariant {
+impl ReplayHistory for StaleWakeInvariant {
 	type Event = TaskStep;
 	type Observation = Tasks<'static>;
 
@@ -876,7 +877,7 @@ impl History for StaleWakeInvariant {
 		tasks.offer(out);
 	}
 
-	fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
+	fn replay(&self, history: &[TaskStep], _: &mut ReplayRules) -> Result<Tasks<'static>, Disabled> {
 		let wakers: Rc<RefCell<Vec<Waker>>> = Rc::default();
 		let round = Rc::new(Cell::new(0u8));
 		let mut tasks = Tasks::new();
@@ -930,15 +931,19 @@ fn stale_waker_is_an_opt_in_history_rule() {
 	let trace = [waiter, producer, waiter, producer].map(TaskStep::Poll);
 	for len in 0..trace.len() {
 		let tasks = StaleWakeInvariant
-			.replay(&trace[..len], &mut ReplayCx::default())
+			.replay(&trace[..len], &mut ReplayRules::default())
 			.unwrap();
 		assert_eq!(tasks.stale_waker(), None);
 	}
-	let tasks = StaleWakeInvariant.replay(&trace, &mut ReplayCx::default()).unwrap();
+	let tasks = StaleWakeInvariant.replay(&trace, &mut ReplayRules::default()).unwrap();
 	assert!(tasks.is_ready(nth(2)), "the bystander remains ready");
 	assert_eq!(tasks.stale_waker(), Some(waiter));
 	assert_eq!(tasks.check_stuck(), Ok(()));
-	let err = history(StaleWakeInvariant).max_depth(6).audit().check().unwrap_err();
+	let err = native_history(StaleWakeInvariant)
+		.max_depth(6)
+		.audit()
+		.check()
+		.unwrap_err();
 	assert_eq!(err.rule(), Some("StaleWake"));
 	assert_eq!(err.violation().unwrap().trace(), &trace);
 }
@@ -957,7 +962,7 @@ struct SpuriousRecv {
 	max_spurious: usize,
 }
 
-impl History for SpuriousRecv {
+impl ReplayHistory for SpuriousRecv {
 	type Event = SpuriousStep;
 	type Observation = (Tasks<'static>, TaskHandle<Option<u8>>);
 
@@ -972,7 +977,7 @@ impl History for SpuriousRecv {
 		}
 	}
 
-	fn replay(&self, history: &[SpuriousStep], _: &mut ReplayCx) -> Result<Self::Observation, Disabled> {
+	fn replay(&self, history: &[SpuriousStep], _: &mut ReplayRules) -> Result<Self::Observation, Disabled> {
 		let guarded = self.guarded;
 		let slot: Rc<RefCell<Option<Waker>>> = Rc::default();
 		let value = Rc::new(Cell::new(None));
@@ -1020,16 +1025,19 @@ fn missing_spurious_guard_is_caught_only_by_spurious_polls() {
 	let receiver = nth(0);
 	// Woken polls alone never expose the missing guard, and a guarded future passes either way.
 	for (guarded, max_spurious) in [(false, 0), (true, 0), (true, 2)] {
-		let covered = history(SpuriousRecv { guarded, max_spurious })
+		let covered = native_history(SpuriousRecv { guarded, max_spurious })
 			.max_depth(6)
 			.audit()
-			.cover("received", |_, (tasks, handle)| tasks.output(*handle) == Some(&Some(7)))
+			.cover("received", |_, state| {
+				let (tasks, handle) = &**state;
+				tasks.output(*handle) == Some(&Some(7))
+			})
 			.check()
 			.unwrap();
 		assert_eq!(covered.stats.refused, 0);
 	}
 
-	let err = history(SpuriousRecv {
+	let err = native_history(SpuriousRecv {
 		guarded: false,
 		max_spurious: 1,
 	})

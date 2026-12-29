@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use klaw::{Disabled, History, ReplayCx, TaskStep, Tasks};
+use klaw::{History, HistoryStep, Rules, TaskStep, Tasks, Transition};
 
 struct Waiter {
 	id: usize,
@@ -146,6 +146,7 @@ async fn yield_once() {
 }
 
 pub struct Observed {
+	sem: Semaphore,
 	tasks: Tasks<'static>,
 	permits: usize,
 }
@@ -155,15 +156,9 @@ pub struct Model;
 
 impl History for Model {
 	type Event = TaskStep;
-	type Observation = Observed;
+	type State = Observed;
 
-	fn events(&self, history: &[TaskStep], obs: &Observed, out: &mut Vec<TaskStep>) {
-		// Allow at most one cancellation per history so depth stays small while hitting every
-		// cancel point, including cancelling a waiter right after it is woken.
-		obs.tasks.offer_with_cancels(history, 1, out);
-	}
-
-	fn replay(&self, history: &[TaskStep], _: &mut ReplayCx) -> Result<Observed, Disabled> {
+	fn init(&self, _: &mut Rules) -> Observed {
 		let sem = Semaphore::new(1);
 		let mut tasks = Tasks::new();
 		for _ in 0..3 {
@@ -173,11 +168,21 @@ impl History for Model {
 				yield_once().await;
 			});
 		}
+		Observed { sem, tasks, permits: 1 }
+	}
 
-		tasks.replay(history)?;
+	fn events(&self, history: &[TaskStep], obs: &Observed, out: &mut Vec<TaskStep>) {
+		// Allow at most one cancellation per history so depth stays small while hitting every
+		// cancel point, including cancelling a waiter right after it is woken.
+		obs.tasks.offer_with_cancels(history, 1, out);
+	}
 
-		let permits = sem.0.borrow().permits;
-		Ok(Observed { tasks, permits })
+	fn step(&self, mut state: Observed, event: &TaskStep, cx: HistoryStep<'_, Observed>) -> Transition {
+		if state.tasks.apply(*event).is_err() {
+			return cx.refuse();
+		}
+		state.permits = state.sem.0.borrow().permits;
+		cx.accept(state)
 	}
 
 	fn invariant(&self, obs: &Observed) -> Result<(), &'static str> {

@@ -1,6 +1,6 @@
 use std::num::NonZeroUsize;
 
-use klaw::{Disabled, History, ReplayCx};
+use klaw::{History, HistoryStep, Rules, Transition};
 
 use crate::outbox::Outbox;
 
@@ -16,15 +16,23 @@ pub enum Event {
 	Deliver,
 }
 
-#[derive(Default)]
 pub struct Seen {
+	outbox: Outbox,
 	sent: usize,
 	delivered: usize,
 }
 
 impl History for Model {
 	type Event = Event;
-	type Observation = Seen;
+	type State = Seen;
+
+	fn init(&self, _: &mut Rules) -> Seen {
+		Seen {
+			outbox: Outbox::new(WINDOW),
+			sent: 0,
+			delivered: 0,
+		}
+	}
 
 	fn events(&self, _: &[Event], seen: &Seen, out: &mut Vec<Event>) {
 		if self.sends.is_none_or(|sends| seen.sent < sends) {
@@ -35,24 +43,29 @@ impl History for Model {
 		}
 	}
 
-	fn replay(&self, history: &[Event], cx: &mut ReplayCx) -> Result<Seen, Disabled> {
-		let mut outbox = Outbox::new(WINDOW);
-		let mut seen = Seen::default();
-		for event in history {
-			match event {
-				Event::Send(size) => {
-					outbox.send(*size).map_err(|_| Disabled)?;
-					seen.sent += 1;
+	fn step(&self, mut state: Seen, event: &Event, cx: HistoryStep<'_, Seen>) -> Transition {
+		match event {
+			Event::Send(size) => {
+				if state.outbox.send(*size).is_err() {
+					return cx.refuse();
 				}
-				Event::Deliver => {
-					let frame = outbox.deliver().ok_or(Disabled)?;
-					cx.require(frame.number == seen.delivered, "Reordered");
-					seen.delivered += 1;
-				}
+				state.sent += 1;
 			}
-			cx.require(outbox.in_flight() <= WINDOW, "OverWindow");
+			Event::Deliver => {
+				let Some(frame) = state.outbox.deliver() else {
+					return cx.refuse();
+				};
+				if frame.number != state.delivered {
+					let (state, mut commit) = cx.commit(state);
+					commit.require(false, "Reordered");
+					return commit.done();
+				}
+				state.delivered += 1;
+			}
 		}
-		Ok(seen)
+		let (state, mut commit) = cx.commit(state);
+		commit.require(state.outbox.in_flight() <= WINDOW, "OverWindow");
+		commit.done()
 	}
 
 	fn quiet(&self, seen: &Seen) -> Result<(), &'static str> {

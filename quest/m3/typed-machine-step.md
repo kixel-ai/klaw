@@ -39,5 +39,4 @@ Replace `Machine::step(&self, event: Self::Event, cx: &mut Step<'_, Self>) -> Re
 ## Related
 
 - [/quest/m3/checker-api-ergonomics.md](/quest/m3/checker-api-ergonomics.md) - companion `0.9.0` builder safety cleanup (moved `Machine::step` out of that quest into this one)
-- [/quest/m3/incremental-history.md](/quest/m3/incremental-history.md) - reuses `Transition` (whichever quest lands first defines `pub struct Transition`) for `History::step`
 - [/quest/m3/release-0-9-0.md](/quest/m3/release-0-9-0.md) - ships this breaking change in `0.9.0`

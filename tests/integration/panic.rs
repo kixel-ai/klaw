@@ -5,7 +5,8 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 
-use klaw::{Disabled, Fair, Fairness, History, Machine, Property, ReplayCx, Step, checker, history};
+use crate::history_common::{NativeModel, ReplayHistory, ReplayRules, ReplayState, native_history};
+use klaw::{Disabled, Fair, Fairness, Machine, Property, Step, checker};
 
 /// What a model panicked with, which must be a string.
 fn message(run: impl FnOnce()) -> String {
@@ -360,7 +361,7 @@ fn doomed(history: &[Ev]) -> bool {
 	history.ends_with(&[Ev::B, Ev::B])
 }
 
-impl History for Pair {
+impl ReplayHistory for Pair {
 	type Event = Ev;
 	type Observation = Vec<Ev>;
 
@@ -371,7 +372,7 @@ impl History for Pair {
 		}
 	}
 
-	fn replay(&self, history: &[Ev], _: &mut ReplayCx) -> Result<Vec<Ev>, Disabled> {
+	fn replay(&self, history: &[Ev], _: &mut ReplayRules) -> Result<Vec<Ev>, Disabled> {
 		match self.0 {
 			Fault::Step if doomed(history) => panic!("replay boom"),
 			Fault::Payload if doomed(history) => panic_any(Boom(7)),
@@ -391,48 +392,74 @@ impl History for Pair {
 }
 
 #[test]
-fn history_names_the_shortest_panicking_history() {
+fn history_names_the_shortest_panicking_native_history() {
 	let cases = [
 		(Fault::Step, "`replay`", "replay boom"),
 		(Fault::Invariant, "`invariant`", "invariant boom"),
 		(Fault::Quiet, "`quiet`", "quiet boom"),
 		(Fault::Events, "`events`", "events boom"),
 	];
-	let goal = |pair: &Pair, history: &Vec<Ev>| {
-		assert!(!(pair.0 == Fault::Goal && doomed(history)), "goal boom");
+	let goal = |pair: &NativeModel<Pair>, history: &ReplayState<Ev, Vec<Ev>>| {
+		assert!(!(pair.0.0 == Fault::Goal && doomed(history)), "goal boom");
 		false
 	};
 	for (fault, what, boom) in cases {
-		let expected = format!("klaw: {what} panicked after events [B, B]: {boom}");
+		let expected = format!(
+			"klaw: {} panicked{} after events [B, B]: {boom}",
+			if what == "`replay`" { "`step`" } else { what },
+			if matches!(what, "`replay`" | "`invariant`") {
+				" on B"
+			} else {
+				""
+			},
+		);
 		// At depth 3, `[B, B]` is extended, and quiet because nothing extends it.
 		let depth = 3;
-		assert_eq!(message(|| drop(history(Pair(fault)).up_to(depth).check())), expected);
 		assert_eq!(
-			message(|| drop(history(Pair(fault)).up_to(depth).audit().check())),
+			message(|| drop(native_history(Pair(fault)).up_to(depth).check())),
 			expected
+		);
+		let audited = if what == "`invariant`" {
+			expected.replace(" panicked on B after", " panicked after")
+		} else {
+			expected.clone()
+		};
+		assert_eq!(
+			message(|| drop(native_history(Pair(fault)).up_to(depth).audit().check())),
+			audited
 		);
 		if matches!(fault, Fault::Step | Fault::Events) {
 			// A search for a goal checks no rules.
-			assert_eq!(message(|| drop(history(Pair(fault)).up_to(depth).find(goal))), expected);
+			assert_eq!(
+				message(|| drop(native_history(Pair(fault)).up_to(depth).find(goal))),
+				expected
+			);
 		}
 	}
 	let expected = "klaw: goal \"find\" panicked after events [B, B]: goal boom";
 	assert_eq!(
-		message(|| drop(history(Pair(Fault::Goal)).up_to(2).find(goal))),
+		message(|| drop(native_history(Pair(Fault::Goal)).up_to(2).find(goal))),
 		expected
 	);
 	assert_eq!(
-		message(|| drop(history(Pair(Fault::Goal)).up_to(2).audit().find(goal))),
+		message(|| drop(native_history(Pair(Fault::Goal)).up_to(2).audit().find(goal))),
 		expected
 	);
 	let expected = "klaw: goal \"bb\" panicked after events [B, B]: goal boom";
-	let covered = || drop(history(Pair(Fault::Goal)).up_to(2).cover("bb".to_owned(), goal).check());
+	let covered = || {
+		drop(
+			native_history(Pair(Fault::Goal))
+				.up_to(2)
+				.cover("bb".to_owned(), goal)
+				.check(),
+		)
+	};
 	assert_eq!(message(covered), expected);
 }
 
 #[test]
 fn history_resumes_a_payload_that_is_not_a_string() {
-	let payload = catch_unwind(|| drop(history(Pair(Fault::Payload)).up_to(2).check())).unwrap_err();
+	let payload = catch_unwind(|| drop(native_history(Pair(Fault::Payload)).up_to(2).check())).unwrap_err();
 	assert_eq!(payload.downcast_ref::<Boom>(), Some(&Boom(7)));
 }
 

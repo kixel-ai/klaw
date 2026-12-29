@@ -2,7 +2,7 @@
 
 > An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
 
-This file is for klaw 0.8, with the heterogeneous `Tasks` API and `.canonical(key).properties(...)` marked for the upcoming 0.9 release. Every Rust block here is compiled and run by klaw's own tests.
+This file describes klaw 0.9, including the heterogeneous `Tasks` API and `.canonical(key).properties(...)`. Every Rust block here is compiled and run by klaw's own tests.
 
 - Install: `cargo add --dev klaw`
 - Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
@@ -124,7 +124,7 @@ use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use klaw::{Disabled, History, ReplayCx, TaskStep, Tasks};
+use klaw::{History, HistoryStep, Rules, TaskStep, Tasks, Transition};
 
 /// Production code: a flag one task waits for.
 #[derive(Default)]
@@ -136,76 +136,56 @@ struct Flag {
 impl Flag {
     fn set(&self) {
         self.set.set(true);
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
+        if let Some(waker) = self.waker.take() { waker.wake(); }
     }
-
     async fn wait(&self) {
         poll_fn(|cx| {
-            if self.set.get() {
-                return Poll::Ready(());
-            }
+            if self.set.get() { return Poll::Ready(()); }
             *self.waker.borrow_mut() = Some(cx.waker().clone());
             Poll::Pending
-        })
-        .await;
+        }).await;
     }
 }
 
-// A history event needs `Clone + Eq + Debug`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Event {
-    Task(TaskStep),
-    Set,
-}
+enum Event { Task(TaskStep), Set }
 
+struct State { tasks: Tasks<'static>, flag: Rc<Flag> }
 struct Model;
 
 impl History for Model {
     type Event = Event;
-    // Needs no `Clone`, `Eq`, or `Hash`.
-    type Observation = Tasks<'static>;
+    type State = State;
 
-    // Required: every event that may extend `history`.
-    fn events(&self, history: &[Event], tasks: &Tasks<'static>, out: &mut Vec<Event>) {
-        tasks.offer_into(out, Event::Task);
-        if !history.contains(&Event::Set) {
-            out.push(Event::Set);
-        }
-    }
-
-    // Required: rebuild everything from scratch, then apply each event.
-    fn replay(&self, history: &[Event], _: &mut ReplayCx) -> Result<Tasks<'static>, Disabled> {
+    fn init(&self, _: &mut Rules) -> State {
         let flag = Rc::new(Flag::default());
         let mut tasks = Tasks::new();
         let waiting = flag.clone();
         tasks.spawn(async move { waiting.wait().await });
-        for event in history {
-            match event {
-                Event::Task(step) => tasks.apply(*step)?,
-                Event::Set => flag.set(),
-            }
+        State { tasks, flag }
+    }
+    fn events(&self, history: &[Event], state: &State, out: &mut Vec<Event>) {
+        state.tasks.offer_into(out, Event::Task);
+        if !history.contains(&Event::Set) { out.push(Event::Set); }
+    }
+    fn step(&self, mut state: State, event: &Event, cx: HistoryStep<'_, State>) -> Transition {
+        match event {
+            Event::Task(step) if state.tasks.apply(*step).is_err() => cx.refuse(),
+            Event::Task(_) => cx.accept(state),
+            Event::Set if state.tasks.is_settled() => cx.accept(state),
+            Event::Set => { state.flag.set(); cx.accept(state) }
         }
-        Ok(tasks)
     }
-
-    // Optional: a rule for every accepted history. `Set` may still wake a parked task, so ask
-    // for orphans rather than `check_stuck()`.
-    fn invariant(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
-        if tasks.orphaned().is_some() { Err("Orphaned") } else { Ok(()) }
+    fn invariant(&self, state: &State) -> Result<(), &'static str> {
+        if state.tasks.orphaned().is_some() { Err("Orphaned") } else { Ok(()) }
     }
-
-    // Optional: a rule for a history nothing extends. The default is `Err("Deadlock")`.
-    fn quiet(&self, tasks: &Tasks<'static>) -> Result<(), &'static str> {
-        tasks.check_settled()
-    }
+    fn quiet(&self, state: &State) -> Result<(), &'static str> { state.tasks.check_settled() }
 }
 
 let report = klaw::history(Model)
     .max_depth(3)
     .audit()
-    .cover_quiet("woken", |_, tasks| tasks.all_done())
+    .cover_quiet("woken", |_, state| state.tasks.all_done())
     .check()
     .unwrap();
 assert!(report.stats.quiet > 0);
@@ -238,7 +218,8 @@ Start with `checker(init)` or `history(model)`, and end with one of `check`, `fi
 | `.cover*()`, then `find*` | Compiles, then **panics**; end with `check` |
 | `.live(&[])` or `.properties(&[])` | Compiles, then **panics**; use `check` |
 | Two `.cover*()` goals with one name | Compiles, then **panics** |
-| `Err(Disabled)` from `step` after `cx.mutate()`, `cx.replace(..)`, `cx.emit(..)`, or a broken `cx.require(..)` or `cx.rule(..)`, or from `replay` after a broken `ReplayCx` rule | Compiles, then **panics**, with or without `.audit()` |
+| Returning `Err(Disabled)` from `Machine::step` after `cx.mutate()`, `cx.replace(..)`, `cx.emit(..)`, or a broken `cx.require(..)` or `cx.rule(..)` | Compiles, then **panics**, with or without `.audit()` |
+| Returning a refusal after consuming or committing a `HistoryStep` | Does not compile because the consuming context has already been used |
 
 After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at each distinct one-step merge from one representative per key. A finite reduced graph suffices. Keep history in `Eq` and omit it only from the key so the audit sees different histories. Pair it with `.audit()` on a small finite instance for differences that appear only by continuing from a merged state.
 
