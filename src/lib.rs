@@ -413,8 +413,8 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 /// A search from an initial state, configured and then run by
 /// [`check`](Checker::check), [`find`](Checker::find), [`live`](Checker::live), or
 /// [`properties`](Checker::properties), where `S` says on how many threads, and `C` what it matches visited states by: [`Identity`],
-/// [`Symmetry`], or [`Quotient`]. Neither `live` nor `properties` runs by
-/// symmetry. `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
+/// [`Symmetry`], or [`Quotient`]. Only `live` rules out symmetry.
+/// `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
 #[must_use = "a checker searches only when run"]
 pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
 	pub(crate) goals: Goals<Goal<'a, M>>,
@@ -546,11 +546,12 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// [`max_depth`](Checker::max_depth) and [`Stats::depth`] measure the shortest path to any
 	/// state with a key.
 	///
-	/// The keys must name a symmetry of the machine, which [audit](Checker::audit) can test: a state's
-	/// [invariant](Machine::invariant), [quiet rule](Machine::quiet), and any
-	/// [`find`](Checker::find) or [`cover`](Checker::cover) goal answer the same for every state sharing its key, and
-	/// renaming a state into another with its key renames its [events](Machine::events), each
-	/// enabled where its original is, into steps reaching states that share keys and break the
+	/// The keys must name a symmetry of the machine, which [audit](Checker::audit) can test.
+	/// States sharing a key must agree on the [invariant](Machine::invariant), the
+	/// [quiet rule](Machine::quiet), every [goal](Checker::cover) or [search target](Checker::find),
+	/// and every state predicate in [graph properties](Checker::properties). Renaming one state
+	/// into another with its key must rename its [events](Machine::events), each enabled where
+	/// its original is, into steps reaching states that share keys and break the
 	/// same rules, by [`Step::rule`] or [`transition`](Machine::transition). So states sharing a key take as many steps into
 	/// each other key, and refuse as many events. A key that merges states which are not
 	/// symmetric leaves some reachable states unchecked.
@@ -590,13 +591,13 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	///     counts.sort();
 	///     counts
 	/// };
-	/// let stats = klaw::checker(Pool([0; 3])).canonical(sorted).check().unwrap().stats;
+	/// let done = klaw::Property::recoverable("Done", |pool: &Pool| pool.0 == [2; 3]);
+	/// let stats = klaw::checker(Pool([0; 3])).canonical(sorted).properties(&[done]).unwrap().stats;
 	/// assert_eq!(stats.distinct, 10);
 	/// ```
 	///
 	/// A symmetry may rename a state's fairness classes along with its parts, so
-	/// [`live`](Checker::live) is not offered. A key that renames nothing is a
-	/// [`quotient`](Checker::quotient), which it is offered for:
+	/// [`live`](Checker::live) requires an unreduced search or a [`quotient`](Checker::quotient).
 	///
 	/// ```compile_fail,E0599
 	/// # use klaw::{Disabled, Fair, Fairness, Machine, Step};
@@ -656,9 +657,8 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 
 	/// Match visited states by the key `f` maps each to, dropping what no behavior reads, such as
 	/// how far a clock is past its last deadline, so a search visits one state of each set sharing
-	/// a key. Unlike [`canonical`](Checker::canonical), [`live`](Checker::live) and
-	/// [`properties`](Checker::properties) take it too. The
-	/// key stands in for the state as it does there, and every trace is one the machine takes.
+	/// a key. Like [`canonical`](Checker::canonical), this works with [`properties`](Checker::properties)
+	/// and returns traces the machine takes. A quotient also supports [`live`](Checker::live).
 	///
 	/// The keys must be a bisimulation, which [audit](Checker::audit) can test: states sharing
 	/// one answer the same for the [invariant](Machine::invariant), the
@@ -793,9 +793,9 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 		self.threads(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
 	}
 
-	/// Search on `n` threads, running [`check`](Checker::check), [`find`](Checker::find), and,
-	/// unless [`canonical`](Checker::canonical), [`live`](Checker::live) and
-	/// [`properties`](Checker::properties).
+	/// Search on `n` threads with [`check`](Checker::check), [`find`](Checker::find),
+	/// [`properties`](Checker::properties) or [`live`](Checker::live). Only `live` rules out
+	/// [`canonical`](Checker::canonical).
 	///
 	/// Workers finish each breadth-first level before expanding the next. Unless
 	/// [`on_progress`](Checker::on_progress) stops it, the search gives the same verdict

@@ -28,6 +28,5 @@ Eliminate silent vacuous passes across all seven conditional `Property` construc
 
 ## Related
 
-- [/quest/m2/canonical-graph-properties.md](/quest/m2/canonical-graph-properties.md) - `.canonical().properties()` shares `StateGraph::marks` and benefits identically from non-vacuity checks
 - [/quest/m3/checker-api-ergonomics.md](/quest/m3/checker-api-ergonomics.md) - companion `0.9.0` property registration ergonomics
 - [/quest/m3/release-0-9-0.md](/quest/m3/release-0-9-0.md) - ships this breaking change in `0.9.0`

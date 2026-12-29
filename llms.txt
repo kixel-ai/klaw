@@ -2,7 +2,7 @@
 
 > An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
 
-This file is for klaw 0.8, with the heterogeneous `Tasks` API marked for the upcoming 0.9 release. Every Rust block here is compiled and run by klaw's own tests.
+This file is for klaw 0.8, with the heterogeneous `Tasks` API and `.canonical(key).properties(...)` marked for the upcoming 0.9 release. Every Rust block here is compiled and run by klaw's own tests.
 
 - Install: `cargo add --dev klaw`
 - Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
@@ -23,7 +23,7 @@ This file is for klaw 0.8, with the heterogeneous `Tasks` API marked for the upc
 | :--- | :--- | :--- |
 | State that is `Clone + Eq + Hash` and decides all future behavior | `Machine` | `klaw::checker(init).check()` |
 | The same, plus "eventually" under fairness | `Machine` and `Fair` | `klaw::checker(init).live(&[Property::eventually(..)])` |
-| The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).properties(&[Property::recoverable(..)])` |
+| The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).properties(&[Property::recoverable(..)])`, optionally with `.canonical(key)` in 0.9 |
 | Code that cannot be cloned, compared, or hashed | `History` | `klaw::history(model).max_depth(d).check()` or `.up_to(d)` |
 | Real `Future`s: lost wakeups, stale wakers, cancel safety | `History` holding a `klaw::Tasks` | the same |
 | One fixed schedule, such as a counterexample kept as a test | `Machine` | `klaw::walk(init).run(events)` |
@@ -223,7 +223,8 @@ Start with `checker(init)` or `history(model)`, and end with one of `check`, `fi
 | `checker(..).parallel()` or `.threads(n)`, then `check`, `find*`, `live`, or `properties` | Works, for a `Send + Sync` machine; `find*` goals and key closures must be `Sync`, and keys and `Fair::Class` `Send` |
 | `checker(..).quotient(key)`, then `check`, `find*`, `live`, or `properties` | Works, on any number of threads |
 | `checker(..).canonical(key)`, then `check` or `find*` | Works, on any number of threads |
-| `checker(..).canonical(key)`, then `live` or `properties` | Does not compile (`E0599`), on any number of threads |
+| `checker(..).canonical(key)`, then `properties` | Works in 0.9 on any number of threads. Graph property predicates must agree across a key. |
+| `checker(..).canonical(key)`, then `live` | Does not compile (`E0599`), on any number of threads |
 | `checker(..).audit_merges()` before or without `.canonical(key)` or `.quotient(key)` | Does not compile (`E0599`); set a reduced key first |
 | `.canonical(key)` and `.quotient(key)` together, or either twice | Does not compile (`E0599`) |
 | `.live(..)` on a machine that is not `Fair` | Does not compile (`E0599`) |

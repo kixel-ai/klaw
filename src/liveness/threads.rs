@@ -23,7 +23,7 @@ use super::store::Chunks;
 use super::{Classes, Fairness, Property, Recorded, Scope, TOLD_APART, broken, canonical, judges, same_strength};
 use crate::coverage::Offer;
 use crate::hash::Engine;
-use crate::matching::LiveCanonical;
+use crate::matching::GraphCanonical;
 use crate::parallel::record::{Ledger, Scribe, Watch, order};
 use crate::progress::Hook;
 use crate::search::{At, Check, Names, Node, Run, What};
@@ -46,7 +46,7 @@ where
 	M: Machine + Send + Sync,
 	F: Scope<M> + Sync,
 	F::Class: Send,
-	C: LiveCanonical<M> + Sync,
+	C: GraphCanonical<M> + Sync,
 	C::Key: Send,
 	K: Share<C::Key>,
 {
@@ -96,7 +96,7 @@ where
 	M: Machine + Send + Sync,
 	F: Scope<M> + Sync,
 	F::Class: Send,
-	C: LiveCanonical<M> + Sync,
+	C: GraphCanonical<M> + Sync,
 	C::Key: Send,
 	K: Share<C::Key>,
 {

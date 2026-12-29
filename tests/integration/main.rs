@@ -13,6 +13,8 @@ mod support;
 
 #[path = "audit.rs"]
 mod audit;
+#[path = "canonical_properties.rs"]
+mod canonical_properties;
 #[path = "coverage.rs"]
 mod coverage;
 #[path = "deadline.rs"]

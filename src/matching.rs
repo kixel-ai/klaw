@@ -39,12 +39,18 @@ pub trait Reduced {}
 impl<F> Reduced for Symmetry<F> {}
 impl<F> Reduced for Quotient<F> {}
 
-/// What a search for properties may match a state by: a key that renames no fairness class.
-pub trait LiveCanonical<M>: Canonical<M> {}
+/// What a graph-property search may match a state by.
+pub trait GraphCanonical<M>: Canonical<M> {}
 
-impl<M: Clone + Eq + Hash> LiveCanonical<M> for Identity {}
+/// What a liveness search may match a state by: a key that renames no fairness class.
+pub trait FairCanonical<M>: GraphCanonical<M> {}
 
-impl<M, K: Clone + Eq + Hash, F: Fn(&M) -> K> LiveCanonical<M> for Quotient<F> {}
+impl<M: Clone + Eq + Hash> GraphCanonical<M> for Identity {}
+impl<M: Clone + Eq + Hash> FairCanonical<M> for Identity {}
+
+impl<M, K: Clone + Eq + Hash, F: Fn(&M) -> K> GraphCanonical<M> for Quotient<F> {}
+impl<M, K: Clone + Eq + Hash, F: Fn(&M) -> K> FairCanonical<M> for Quotient<F> {}
+impl<M, K: Clone + Eq + Hash, F: Fn(&M) -> K> GraphCanonical<M> for Symmetry<F> {}
 
 impl<M: Clone + Eq + Hash> Canonical<M> for Identity {
 	const REDUCED: bool = false;

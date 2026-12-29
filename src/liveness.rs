@@ -4,8 +4,8 @@
 //! (stutter) in any state forever, and fairness is what rules that out: a [`Fair`] machine
 //! promises classes of its events weak or strong fairness, as `WF` and `SF` do. A step back
 //! into the same state is a stutter too, so it neither takes a class nor enables one. A step into
-//! another state that a [`quotient`](Checker::quotient) merges with the one it leaves is no
-//! stutter: the graph records it, leading back where it began.
+//! another state sharing its [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient)
+//! key still counts. The graph records it as a loop.
 //!
 //! [`Checker::live`] records the state graph while it searches, then finds the strongly connected
 //! components (Tarjan) of the states a counterexample may stay in, after peeling off those on no
@@ -55,7 +55,7 @@ use store::Index;
 use crate::audit::Promises;
 use crate::coverage::{First, Offer, Reaches, Seen, ask};
 use crate::hash::Engine;
-use crate::matching::{LiveCanonical, matching};
+use crate::matching::{FairCanonical, GraphCanonical, matching};
 use crate::progress::Hook;
 use crate::search::{At, Check, End, Names, Node, Record, Run, What, path, trace};
 use crate::step::Taken;
@@ -413,8 +413,8 @@ impl<'a, M, F> Property<'a, M, F> {
 	///
 	/// A deadline counts steps, not time, and reads no fairness: every path must meet it, even by
 	/// steps the environment never promises. A step back into the same state is a stutter, which
-	/// counts for nothing, but one into another state that a [`quotient`](Checker::quotient)
-	/// merges with it counts. A state short of the target that no step leaves, stutters aside,
+	/// counts for nothing. A step into a different state with the same [`canonical`](Checker::canonical)
+	/// or [`quotient`](Checker::quotient) key counts. A state short of the target with only stutters or no steps
 	/// misses the deadline however many steps remain.
 	///
 	/// So a pass says that a behavior that keeps stepping gets there in time, not that it keeps
@@ -638,7 +638,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	}
 }
 
-impl<'a, M: Fair + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
+impl<'a, M: Fair + 'a, C: FairCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property over every behavior the machine's fairness allows, and stop
 	/// at the first broken one with a lasso: a shortest stem and a cycle it repeats forever.
@@ -747,7 +747,7 @@ impl<'a, M, C> Checker<'a, M, Parallel, C>
 where
 	M: Fair + Send + Sync + 'a,
 	M::Class: Send,
-	C: LiveCanonical<M> + Sync,
+	C: FairCanonical<M> + Sync,
 	C::Key: Send,
 {
 	/// As [`live`](Checker::live) on one thread, on the [threads](Checker::threads) set, with the
@@ -773,7 +773,7 @@ where
 impl<'a, M, C> Checker<'a, M, Parallel, C>
 where
 	M: Machine + Send + Sync + 'a,
-	C: LiveCanonical<M> + Sync,
+	C: GraphCanonical<M> + Sync,
 	C::Key: Send,
 {
 	/// As [`properties`](Checker::properties) on one thread, on the [threads](Checker::threads)
@@ -824,7 +824,7 @@ where
 	}
 }
 
-impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
+impl<'a, M: Machine + 'a, C: GraphCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property of the state graph, such as that every state
 	/// [can recover](Property::recoverable), that every path meets
@@ -908,7 +908,9 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// let _ = klaw::checker(Idle).properties(&[Property::eventually("Idle", |_: &Idle| true)]);
 	/// ```
 	///
-	/// It runs on several threads too, given a `Send + Sync` machine:
+	/// On one or several threads, [`canonical`](Checker::canonical) can merge symmetric
+	/// states. Each predicate must agree across states sharing a key. [`audit`](Checker::audit)
+	/// compares their answers on the concrete states it visits.
 	///
 	/// ```
 	/// # use klaw::{Disabled, Machine, Property, Step};
@@ -924,38 +926,9 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// #         Ok(())
 	/// #     }
 	/// # }
-	/// let idle = Property::recoverable("Idle", |_: &Idle| true);
-	/// klaw::checker(Idle).parallel().properties(&[idle]).unwrap();
-	/// ```
-	///
-	/// but on any number of them matches by no [`canonical`](Checker::canonical) key:
-	///
-	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Machine, Property, Step};
-	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-	/// # struct Idle;
-	/// # impl Machine for Idle {
-	/// #     type Event = ();
-	/// #     fn events(&self, _: &mut Vec<()>) {}
-	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	/// #         Err(Disabled)
-	/// #     }
-	/// # }
-	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).properties(&[Property::recoverable("Idle", |_: &Idle| true)]);
-	/// ```
-	///
-	/// ```compile_fail,E0599
-	/// # use klaw::{Disabled, Machine, Property, Step};
-	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-	/// # struct Idle;
-	/// # impl Machine for Idle {
-	/// #     type Event = ();
-	/// #     fn events(&self, _: &mut Vec<()>) {}
-	/// #     fn step(&self, (): (), _: &mut Step<'_, Self>) -> Result<(), Disabled> {
-	/// #         Err(Disabled)
-	/// #     }
-	/// # }
-	/// let _ = klaw::checker(Idle).parallel().canonical(|_: &Idle| ()).properties(&[Property::recoverable("Idle", |_: &Idle| true)]);
+	/// let idle = [Property::recoverable("Idle", |_: &Idle| true)];
+	/// klaw::checker(Idle).canonical(|_| ()).properties(&idle).unwrap();
+	/// klaw::checker(Idle).parallel().canonical(|_| ()).properties(&idle).unwrap();
 	/// ```
 	///
 	/// # Panics
@@ -1000,7 +973,7 @@ impl<'a, M: Machine + 'a, C: LiveCanonical<M>> Checker<'a, M, crate::Full, C> {
 	}
 }
 
-fn search<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
+fn search<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
 	names: Names<'_>,
@@ -1055,7 +1028,7 @@ struct Recorded<C, V> {
 }
 
 #[expect(clippy::type_complexity, reason = "what was recorded, or a verdict")]
-fn record<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
+fn record<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
 	names: Names<'_>,
@@ -1086,7 +1059,7 @@ fn record<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
 /// key of each state given it, once the graph is freed. The analysis runs on up to `threads`
 /// threads. `stats` is what the search covered.
 #[expect(clippy::too_many_arguments, reason = "all that the search recorded")]
-fn broken<M: Machine, F: Scope<M>, C: LiveCanonical<M>, K: Recall<C::Key>>(
+fn broken<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
 	nodes: &[Node],
@@ -1490,7 +1463,7 @@ impl Replay {
 				}
 			}
 			panic!(
-				"a recorded step did not replay: `events`, `step`, `fairness`, or a step predicate is not deterministic, or a quotient key merges states that behave differently"
+				"a recorded step did not replay: `events`, `step`, `fairness`, or a step predicate is not deterministic, or a canonical or quotient key merges states that behave differently"
 			);
 		};
 		events.extend(self.stem.into_iter().map(|to| hop(&mut state, to)));

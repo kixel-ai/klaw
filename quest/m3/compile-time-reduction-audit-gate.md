@@ -19,7 +19,7 @@ Make silently running a soundness-weakening `Checker` mode (`.canonical()`, `.qu
 - Close the reduced-mode `Clone`/`Eq`/`Hash` check gap in `src/audit/agreement.rs`:
   - Check `state.clone() == state` and `hash(state.clone()) == hash(state)` for concrete states in `C::REDUCED` mode as well as `Identity` mode (`src/audit/agreement.rs:79-99` currently checks only the key's `Clone`/`Eq`/`Hash` when reduced).
 - Add compile-fail doctests (`E0599`) paired with positive checks proving the `AuditReady` gate itself (not another bound) rejects unaudited searches:
-  - Unaudited `.canonical(k).check()`, `.quotient(k).live(...)`, `.quotient(k).properties(...)`, and `.fingerprint().check()` fail to compile, paired with passing `.audit()` equivalents (and once `/quest/m2/canonical-graph-properties.md` lands, pair compile-fail `.canonical(k).properties(...)` with passing `.canonical(k).audit().properties(...)`).
+  - Unaudited `.canonical(k).check()`, `.canonical(k).properties(...)`, `.quotient(k).live(...)`, `.quotient(k).properties(...)`, and `.fingerprint().check()` fail to compile. Pair each with a passing `.audit()` equivalent.
   - `.canonical(k).assume_sound().fingerprint().check()` fails to compile (re-arming after `.assume_sound()`).
   - `.audit().audit_limit(10)` and `.canonical(k).audit_merges().audit()` fail to compile.
   - `checker(init).assume_sound()` and `checker(init).audit().assume_sound()` fail to compile.
@@ -29,6 +29,5 @@ Make silently running a soundness-weakening `Checker` mode (`.canonical()`, `.qu
 
 ## Related
 
-- [/quest/m2/canonical-graph-properties.md](/quest/m2/canonical-graph-properties.md) - `.canonical().properties()` is gated by the same `AuditReady` bound
 - [/quest/m3/checker-api-ergonomics.md](/quest/m3/checker-api-ergonomics.md) - shares `Checker` marker parameter layout (`S`, `C`, `A`, goal marker)
 - [/quest/m3/release-0-9-0.md](/quest/m3/release-0-9-0.md) - ships this breaking change in `0.9.0`

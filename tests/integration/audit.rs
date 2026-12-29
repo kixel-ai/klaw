@@ -610,6 +610,35 @@ fn sorted(pool: &Pool) -> [u8; 3] {
 	counts
 }
 
+/// The first two workers reach the same key after one step. Even a predicate that
+/// cannot change the verdict must agree, including the last predicate of a later rule.
+#[test]
+fn canonical_audits_compare_graph_predicates() {
+	let run = || checker(Pool([0; 3], None)).canonical(sorted);
+	let first = |p: &Pool| p.0[0] == 1;
+	for property in [
+		Property::recoverable("worker", first),
+		Property::can_reach("worker", first, |_| true),
+		Property::recoverable_within("worker", 1, first),
+		Property::can_reach_within("worker", 1, |_| false, first),
+		Property::eventually_within("worker", 1, first),
+		Property::leads_to_within("worker", 1, first, |_| true),
+		Property::once("worker", |_| false, first),
+		Property::historically("worker", first, |_| true),
+		Property::since("worker", |_| false, |_| true, first),
+	] {
+		let properties = [Property::recoverable("done", |p: &Pool| p.0 == [2; 3]), property];
+		for audit in [run().audit(), run().audit_limit(3), run().audit_merges()] {
+			rejects(
+				r#"canonical key 1 disagrees after [0] and [1]: property "worker""#,
+				|| {
+					drop(audit.properties(&properties));
+				},
+			);
+		}
+	}
+}
+
 #[test]
 fn merge_audits_allow_renamed_refusals() {
 	// [2, 1, 0] and [1, 2, 0] refuse different workers but the same number of events.

@@ -5,6 +5,10 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+### Added
+
+- `.canonical(key).properties(...)` checks recovery, deadlines and past-time rules on one or several threads.
+
 ### Changed
 
 - Large `.fingerprint()` safety searches store full fingerprints in sharded hash tables. This trades

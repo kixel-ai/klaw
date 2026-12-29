@@ -10,7 +10,7 @@ use super::super::lasso::{Path, Search};
 use super::super::recall::{Digest, Share};
 use super::super::threads;
 use super::*;
-use crate::matching::{Exact, LiveCanonical, Wide};
+use crate::matching::{Exact, GraphCanonical, Wide};
 use crate::search::Names;
 use crate::tests::{SHARDS, shards, spread};
 use crate::{Bounds, Checker, Full, Identity, Quotient, Report};
@@ -479,7 +479,7 @@ fn every_end(quotient: bool, shard: usize) {
 /// How many edges and sets of classes it has.
 fn same_graph<K, C>(init: &Maze, canonical: &C, properties: &[Property<'_, Maze>], threads: &[usize]) -> (usize, usize)
 where
-	C: LiveCanonical<Maze> + Sync,
+	C: GraphCanonical<Maze> + Sync,
 	C::Key: Send,
 	K: Share<C::Key>,
 {

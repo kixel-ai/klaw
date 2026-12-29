@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 #[path = "../tests/common/safety.rs"]
 mod safety;
@@ -12,6 +13,59 @@ use safety::*;
 
 use crate::tests::{SHARDS, shards, spread};
 use crate::{Bound, Counterexample, Error, Exceeded, Property, Report, Stats, Trace, checker};
+
+/// Two branches meet at 3, from which only 2 and 3 are reachable. At 1 a step
+/// swaps copies, so a deadline can expire there, replaying a renamed event on
+/// each swap. Spread the two branches over workers even on this small graph.
+#[test]
+fn canonical_properties_replay_shortest_violations() {
+	let graph = Arc::new(Graph {
+		edges: vec![(0, 1, 0), (0, 2, 0), (1, 1, 1), (1, 3, 0), (2, 3, 0), (3, 2, 0)],
+		invariant: 0,
+		quiet: 0,
+		step: false,
+		transition: false,
+		goal: 0,
+		flips: 1 << 2,
+		idle: false,
+	});
+	let at = |node| move |s: &Walk| s.at == node;
+	// Each row has just one shortest violating sequence of nodes after the root.
+	for (property, expected) in [
+		(Property::recoverable("back", at(1)), &[2][..]),
+		(Property::can_reach("return", at(2), at(1)), &[2]),
+		(Property::recoverable_within("near", 1, at(2)), &[1]),
+		(Property::can_reach_within("hop", 1, at(1), at(2)), &[1]),
+		(Property::eventually_within("join", 3, at(3)), &[1, 1, 1]),
+		(Property::leads_to_within("leave", 3, at(1), at(3)), &[1, 1, 1, 1]),
+		(Property::once("once", at(3), at(1)), &[2, 3]),
+		(Property::historically("always", at(3), |s| s.at != 2), &[2, 3]),
+		(Property::since("since", at(3), |s| s.at != 1, at(0)), &[1, 3]),
+	] {
+		let properties = &[property];
+		for fingerprint in [false, true] {
+			let plain = || {
+				let checker = checker(Walk::new(&graph));
+				if fingerprint { checker.fingerprint() } else { checker }
+			};
+			let reduced = || plain().canonical(|s: &Walk| s.at);
+			for result in [
+				plain().properties(properties),
+				spread(plain(), 2).properties(properties),
+				reduced().properties(properties),
+				spread(reduced(), 2).properties(properties),
+			] {
+				let violation = crate::tests::violation(result);
+				assert_eq!(violation.rule, properties[0].name);
+				assert!(!violation.is_lasso());
+				let trace = violation.trace();
+				walk(&graph, trace);
+				let nodes: Vec<_> = graph.taken(&trace.events).iter().map(|&e| graph.edges[e].1).collect();
+				assert_eq!(nodes, expected, "{}", violation.rule);
+			}
+		}
+	}
+}
 
 /// What a goal is asked of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
