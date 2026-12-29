@@ -3,6 +3,7 @@
 # reuses its pass for the same files. A test without `paths` reads every file.
 
 [repo]
+decisions = "orchestrator"
 # mkFlake builds the dev shell's toolchain from it.
 shell = ["rust-toolchain.toml"]
 # Hosts and queue runners share passes; only main and its protected queue candidate publish them.
