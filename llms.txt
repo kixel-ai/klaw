@@ -222,22 +222,19 @@ Start with `checker(init)` or `history(model)`, and end with one of `check`, `fi
 | `.properties(..)` given `eventually`, `settles`, `leads_to`, or `steps_settle` | Does not compile (`E0308`); those need `.live(..)` |
 | `.threads(4)` | Does not compile (`E0308`); pass `NonZeroUsize::new(4).unwrap()` |
 | `history(..)` run without `.max_depth(d)` or `.up_to(d)` | Does not compile (`E0599`) |
-| `history(..)` with `max_states`, `audit_limit`, `audit_merges`, `live`, `properties`, or `cover_step` | Does not compile (`E0599`); those are for `checker`. Cap a history search with `.max_histories(n)` |
-| `.cover*()`, on `checker` or `history` | Works; the goal must be `Sync`, even on one thread, so it cannot capture a `Cell`, `RefCell`, or `Rc`, though the machine or model may hold one |
-| `checker(..).cover*()`, before or after `.parallel()` or `.threads(n)` | Works |
-| `history(..)` with `.up_to(d)` or `.max_depth(d)` and `.threads(n)` or `.parallel()`, then `check` | Works, for a `Sync` model with `Send + Sync` events |
-| `history(..).threads(n)` or `.parallel()`, then `cover*` or `find*` | Works, for a `Sync` model with `Send + Sync` events and `Sync` goals |
-| `history(..).cover*()`, then `.parallel()` or `.threads(n)` | Works, with byte-for-byte deterministic results matching one thread |
+| `history(..)` with `max_states`, `fingerprint`, `canonical`, `quotient`, `audit_limit`, `audit_merges`, `live`, `properties`, `cover_step`, or `find_step` | Does not compile (`E0599`); those are for `checker`. Cap a history search with `.max_histories(n)` |
+| `.cover*()`, on `checker` or `history` | Works before or after `.parallel()` or `.threads(n)`; the goal must be `Sync`, even on one thread, so it cannot capture a `Cell`, `RefCell`, or `Rc` (on one thread, the machine or model may hold one) |
+| `history(..)` with `.up_to(d)` or `.max_depth(d)` and `.parallel()` or `.threads(n)`, then `check` or `find*` | Works in any order, for a `Sync` model with `Send + Sync` events and `Sync` `find*` goals, with deterministic results matching one thread |
 | `.on_progress(f)` on `checker` or `history`, before or after `.parallel()` or `.threads(n)` | Works on any thread count. The calling thread polls `f` at level boundaries and between worker chunks. Return `ControlFlow::Break(())` to stop exploration at a deadline. Cadence and stopping point can vary with thread count. |
 | `.cover*()`, then `find*` | Compiles, then **panics**; end with `check` |
 | `.live(&[])` or `.properties(&[])` | Compiles, then **panics**; use `check` |
 | Two `.cover*()` goals with one name | Compiles, then **panics** |
-| `Err(Disabled)` from `step` after `cx.mutate()`, `cx.replace(..)`, `cx.emit(..)`, or a broken `cx.require(..)` or `cx.rule(..)` | Compiles, then **panics**, with or without `.audit()` |
+| `Err(Disabled)` from `step` after `cx.mutate()`, `cx.replace(..)`, `cx.emit(..)`, or a broken `cx.require(..)` or `cx.rule(..)`, or from `replay` after a broken `ReplayCx` rule | Compiles, then **panics**, with or without `.audit()` |
 
 After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at each distinct one-step merge from one representative per key. A finite reduced graph suffices. Keep history in `Eq` and omit it only from the key so the audit sees different histories. Pair it with `.audit()` on a small finite instance for differences that appear only by continuing from a merged state.
 
 ## Results
 
-- `checker(..)`'s `check`, `live`, and `properties` return `Result<klaw::Report<M>, klaw::Error<klaw::Trace<M>>>`. `history(..)`'s `check` returns `Result<klaw::history::Report<E>, klaw::Error<Vec<E>>>`.
-- `Error` is `Violation`, `Exceeded` (a bound was passed or `.on_progress(..)` stopped it: no verdict; `bound` says which), or `Uncovered` (every rule held, but a `.cover*()` goal was never reached). Read a violation with `error.rule()` and `error.violation().unwrap().trace()`; its `kind` is a `klaw::ViolationKind`, and its `stats` what the search covered.
+- `checker(..)`'s `check`, `live`, and `properties` return `Result<klaw::Report<'a, M>, klaw::Error<klaw::Trace<M>>>`. `history(..)`'s `check` returns `Result<klaw::history::Report<E>, klaw::Error<Vec<E>>>`.
+- `Error` is `Violation`, `Exceeded` (a bound was passed or `.on_progress(..)` stopped it: no verdict; `bound` says which), or `Uncovered` (every rule held, but a `.cover*()` goal was never reached). Read a violation with `error.rule()` and `error.violation().unwrap().trace()`; for liveness lassos, `violation.cycle()` gives the cycle events and `violation.lasso_fairness()` why fairness permits it. `violation.kind` is a `klaw::ViolationKind`, and `violation.stats` what the search covered.
 - `find*` returns `Ok(Some(witness))`, `Ok(None)` when the goal is unreachable, or `Err(exceeded)`. It checks no rules.

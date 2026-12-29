@@ -164,15 +164,16 @@
 //! ## Scaling and reduction
 //!
 //! The environment bounds the search: offer events that keep the reachable states finite, such as a
-//! cap on arrivals, or the search never ends. [`max_states`](Checker::max_states) and
-//! [`max_depth`](Checker::max_depth) stop a search that outgrows what it was meant to cover with a
-//! trace into the excess and the states admitted at each depth, rather than letting it exhaust
-//! memory.
+//! cap on arrivals, or the search never ends. [`max_states`](Checker::max_states),
+//! [`max_depth`](Checker::max_depth), and [`Histories::max_histories`] stop a search that outgrows
+//! what it was meant to cover with a trace into the excess and the states admitted at each depth,
+//! rather than letting it exhaust memory. [`Checker::on_progress`] and [`Histories::on_progress`]
+//! report live counts and let a caller stop a search at a deadline.
 //!
 //! - **Threads.** [`parallel`](Checker::parallel) and [`threads`](Checker::threads) run `check`,
 //!   `find`, `live`, and `properties` on several threads for the same verdict and trace, given a
-//!   `Send + Sync` machine, and [`Histories::threads`] runs a history `check` on several where each
-//!   replay takes milliseconds.
+//!   `Send + Sync` machine; [`Histories::parallel`] and [`Histories::threads`] run history `check`,
+//!   `cover*`, and `find*` on several threads where each replay takes milliseconds.
 //! - **Symmetry.** [`canonical`](Checker::canonical) matches states by a key, visiting one state of
 //!   each set sharing it, so a machine with interchangeable parts checks one arrangement of each.
 //! - **Quotients.** [`quotient`](Checker::quotient) matches by a key that drops what no behavior
@@ -223,8 +224,9 @@
 //! klaw builds for `wasm32-unknown-unknown` and visits states in the same order there, for the
 //! same verdicts and traces. What differs:
 //!
-//! - Without the `atomics` target feature there are no threads, so [`parallel`](Checker::parallel)
-//!   searches on one, and [`threads`](Checker::threads) panics if asked for more.
+//! - Without the `atomics` target feature there are no threads, so [`Checker::parallel`] and
+//!   [`Histories::parallel`] search on one, and [`Checker::threads`] and [`Histories::threads`]
+//!   panic if asked for more.
 //! - [`fingerprint`](Checker::fingerprint) hashes with SipHash-1-3-128 rather than AES, and a
 //!   `usize` feeds it four bytes rather than eight, so fingerprints differ from another target's.
 //! - A panic aborts by default, so one in the model, or from [`audit`](Checker::audit), traps

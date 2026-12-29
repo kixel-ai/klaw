@@ -8,7 +8,7 @@ AI writes Rust faster than humans can review it; unit tests only check the order
 - **Anti-slop verification by construction.** When agents write models, the real threat is vacuous passes, hidden mutations, hash collisions, silent depth cuts, and broken reductions. Make lying models fail loud: exact `Eq` default, refusal-before-acting, explicit depth claims, reachability witnesses, auditing, and brute-force + TLC oracles.
 - **Meet Rust where it lives.** Pull protocols toward pure sans-IO state machines (`Machine` + `Fair`) where reductions and `WF`/`SF` liveness shine. Where code isn't `Clone` or hides in `Future`/`Waker` state, bounded histories and std-only `Tasks` catch ordering, stale-waker, and cancel-safety bugs with no runtime swap.
 - **Bridge bounded checking to unbounded proofs.** Lean (`kixel-ai/rind`) and Rattle (`kixel-ai/rattle2`) prove component contracts for all inputs. `klaw` checks multi-actor interleavings and fair liveness where provers stall.
-- **10× CPU/RAM engines and agent-first UX.** Push CPU BFS, liveness, and dev-build speed to hardware limits, keep `klaw.kixel.me` instant in WASM, keep trace JSON/CLI diffs lean (`publish = false` until external usage earns crates.io semver), and prove cold-start agent usability via `eval/cold-start/`.
+- **10× CPU/RAM engines and agent-first UX.** Push CPU BFS, liveness, and dev-build speed to hardware limits, keep `klaw.kixel.me` instant in WASM, keep counterexample traces and agent docs (`llms.txt`, `SKILL.md`) crisp and scannable, and prove cold-start agent usability via `eval/cold-start/`.
 
 ## Anti-goals
 

@@ -19,10 +19,17 @@ Have at least these sections:
 # Landing
 
 CI runs no checks on pull requests; `queue.yml` runs `just ci --fail-fast` on each merge candidate before landing to `main`.
-`just ci` runs `quest.toml`'s gate tests, reusing a test's cached pass when the files it reads are unchanged; `just ci --no-cache` reruns them all.
-Passes are also shared through Kixel Quest's remote task cache, which only `main` and its protected queue candidate publish to.
-`just tlc-oracle` compares klaw's verdicts with TLC's on random graphs. It is in the nightly tier, as it fetches a JVM, so run it after changing what a search or property means.
-`just site-check` and nightly CI test and lint `site/wasm/` and build the site. `just deploy-site` runs this check before uploading.
+Passes are shared through Kixel Quest's remote task cache, which only `main` and its protected queue candidate publish to.
+
+| Command | Tier | What it runs |
+| :--- | :--- | :--- |
+| `just ci` | Gate | Every gate test in `quest.toml`, skipping cached passes for unchanged inputs (`--no-cache` reruns all) |
+| `just check` / `just test` | Gate | The lint/clippy/doc or unit/integration/doctest/example subsets of `just ci` (only `just ci` also runs `wasm-check` and `bench-check`) |
+| `just fix` | Local | Formatters (`quest fmt`), `cargo shear --fix`, and `cargo sort --no-format` |
+| `just tlc-oracle` | Nightly | Compares klaw's verdicts with TLC's on random graphs (fetches a JVM); run after changing search or property semantics |
+| `just eval-check` | Nightly | Grades `eval/cold-start/`'s reference models against this checkout; run after changing public APIs or `eval/cold-start/` |
+| `just site-check` | Nightly | Tests and lints `site/wasm/` and builds `klaw.kixel.me`; `just deploy-site` runs this before uploading |
+
 Dependabot runs nothing locally, so run `just ci` on its PR's head before landing it. If it touches `site/wasm/`, also run `just site-check`.
 It opens no Rust toolchain bumps: update `rust-toolchain.toml` and `rust-overlay` (`nix flake update quest/rust-overlay`) in one PR.
 The admin bypass of `main`'s rulesets is for emergencies.
@@ -36,6 +43,7 @@ crates.io trusts only `.github/workflows/release.yml` in the `crates-io` environ
 
 Record notable changes in `CHANGELOG.md`. A release's PR bumps `Cargo.toml` and dates that version's `## [X.Y.Z]` section, and a new minor version also updates `llms.txt` and each `eval/cold-start/tasks/*/starter/Cargo.toml`; packaging fails before anything is published if the section is missing or empty.
 `site/wasm/` is a workspace of its own, so a change to klaw's version or dependencies also needs `cargo update --manifest-path site/wasm/Cargo.toml --workspace`. Run `just site-check` after that update because `just ci` does not run the nightly site test.
+Once `release.yml` has published the release, run `just deploy-site` to publish the updated docs (`llms.txt`, `SKILL.md`, `llms-full.txt`) and WASM playground to `klaw.kixel.me`.
 A fix that leaves `Cargo.toml` alone starts no release, so dispatch `release.yml` on `main` once it lands.
 
 After publishing, `attest` checks the downloaded `.crate` against the staged SHA-256, the crates.io index checksum and the clean release commit, then signs a SLSA v1 build provenance attestation.

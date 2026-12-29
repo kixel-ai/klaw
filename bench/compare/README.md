@@ -158,10 +158,10 @@ row on one thread. The process peaked at 3.2 MiB. `results.csv` counts all 985,0
 From the repository root on Linux:
 
 ```sh
-nix develop --command nix shell nixpkgs#tlaplus --command quest gate python3 bench/compare/run.py --runs 3 > bench/compare/results.csv
+nix develop --command nix shell --inputs-from . nixpkgs#tlaplus --command quest gate python3 bench/compare/run.py --runs 3 > bench/compare/results.csv
 nix develop --command quest gate python3 bench/compare/run.py --scaling --runs 3 > bench/compare/scaling.csv
 python3 bench/charts.py
 ```
 
-The first command regenerates [results.csv](results.csv) for the comparison tables. The second regenerates [scaling.csv](scaling.csv) for the scaling chart. Its one-thread rows use the parallel search, matching the 8-thread scaling comparison rather than the serial search in the comparison tables. `python3 bench/charts.py` draws all six charts from both files.
-Pass `--skip-tlc` to run only `klaw` and `stateright`, or `--case <name>` to run a single workload.
+The first command regenerates [results.csv](results.csv) for the comparison tables (`just bench` runs `bench/compare/run.py` directly, skipping TLC if `tlc` is not on `PATH`). The second regenerates [scaling.csv](scaling.csv) for the scaling chart. Its one-thread rows use the parallel search, matching the 8-thread scaling comparison rather than the serial search in the comparison tables. `python3 bench/charts.py` draws all six charts from both files.
+Pass `--skip-tlc` to run only `klaw` and `stateright`, or `--case <name>` (repeatable: `credit-live`, `credit-streams`, `credit-four`, `abp`, `async-sem`) to run specific workloads.

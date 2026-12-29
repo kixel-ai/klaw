@@ -100,26 +100,24 @@ This repository’s tests run the snippet, so that is its exact output.
 | Code that can't be cloned, by [replaying its events](examples/history.rs) | `klaw::history(model).max_depth(d)` or `.up_to(d)` |
 | [Real futures](examples/async_tasks.rs) for lost wakeups, stale wakers, and cancel safety | `klaw::history` with `klaw::Tasks` |
 | One schedule, such as a counterexample kept as a regression test | `klaw::walk(init).run(events)` |
-| The model itself, including determinism, `Eq`, `Hash` and reduction keys | `.audit()` on a finite instance, `.audit_limit(n)` on a concrete prefix, or `.audit_merges()` across the reduced graph |
-
-When a clock or replay log grows without bound, use `.quotient(key).audit_merges()` or
-`.canonical(key).audit_merges()` on a finite reduced graph. The audit expands one representative
-per key and checks the immediate behavior of each distinct state that merges in one step from
-a representative. Keep the log in `Eq` and omit it from the key so the audit can see different
-histories. It can miss differences that appear only by continuing from a merged state.
-Pair it with `.audit()` on a small finite instance.
+| The model itself, including determinism, `Eq`, `Hash`, and reduction keys | `.audit()` on a finite instance, `.audit_limit(n)` on a concrete prefix, or `.audit_merges()` across a finite reduced graph (checks one step per merge; pair with `.audit()` on a small instance) |
 
 | To search | Use |
 | :--- | :--- |
 | [Fewer states](examples/parallel_symmetry.rs), by symmetry or dropping what nothing reads | `.canonical(key)`, `.quotient(key)` |
 | On several threads, for the same verdict and trace | `.parallel()` for every core, or `.threads(n)` |
 | In less memory, matching states by a 128-bit hash | `.fingerprint()` |
-| Within a bound, failing rather than passing if the model outgrows it | `.max_states(n)`, `.max_depth(d)` |
+| Within a bound, failing rather than passing if the model outgrows it | `.max_states(n)`, `.max_depth(d)`, `.max_histories(n)` |
+| With live progress or a time deadline | `.on_progress(f)` |
 
 States are matched exactly by default, so no hash collision can hide one.
 If your code panics, such as on a `debug_assert!`, klaw names the shortest events that reach it.
 
-## Agent prompt
+## For agents
+
+Point your agent at [SKILL.md](skills/klaw/SKILL.md) for the full modeling workflow, or
+[llms.txt](https://klaw.kixel.me/llms.txt) for a one-page API reference with templates to copy
+([llms-full.txt](https://klaw.kixel.me/llms-full.txt) bundles both with the crate docs and examples).
 
 ```text
 Use klaw to check the most consequential implicit invariants in my
@@ -203,11 +201,6 @@ It covers only the events your model offers. Stateright and TLC are its closest 
 | [proptest](https://github.com/proptest-rs/proptest), fuzzing | Sampling random inputs, including spaces far too large to enumerate | Tries every event order in the model rather than a sample, so a pass covers all of them. Finds a shortest trace without shrinking, and checks deadlocks and liveness |
 | [loom](https://github.com/tokio-rs/loom), [shuttle](https://github.com/awslabs/shuttle), [turmoil](https://github.com/tokio-rs/turmoil) | Running real code under controlled schedules: loom for atomics and memory ordering, shuttle for threads, turmoil for simulated networks | Complements them. Explores every order of a model’s events, or of a future’s polls and cancellations, with no replacement for your runtime or atomic types. It doesn’t check thread interleavings or memory ordering |
 | [Kani](https://github.com/model-checking/kani), [Miri](https://github.com/rust-lang/miri), [Verus](https://github.com/verus-lang/verus) | Kani checks all values of symbolic inputs with a solver, Miri finds undefined behavior in the runs it interprets, and Verus proves annotated code for unbounded inputs | Runs compiled Rust over ordinary collections, with no solver or proof annotations, and checks protocols and liveness. Its cost grows with the number of states, and it covers only the values you enumerate |
-
-## For agents
-
-Point your agent at [SKILL.md](skills/klaw/SKILL.md) for the full modeling workflow.
-[llms.txt](https://klaw.kixel.me/llms.txt) is a one-page API reference with templates to copy.
 
 ---
 

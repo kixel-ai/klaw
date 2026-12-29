@@ -17,7 +17,8 @@ use crate::{Error, Parallel};
 const SPREAD: usize = 4;
 
 impl<'a, H: History, D, S> Histories<'a, H, D, S> {
-	/// [Check](Histories::check) on as many threads as the host runs at once
+	/// Run a history [check](Histories::check) or [goal search](Histories::find) on as many
+	/// threads as the host runs at once
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
 	/// unknown, as on WASM), as [`threads`](Histories::threads) does.
 	///
