@@ -19,8 +19,11 @@ Unify `klaw::Report<'a, M>` (currently `!Send`, `!Clone`, lifetime-bearing, and 
 - Update examples, tests, `site/wasm`, `eval/cold-start`, `README.md`, `llms.txt`, and `skills/klaw/SKILL.md` (removing the "Two `Report`s" pitfall).
 - Verify with `nix develop --command quest gate just ci`, `just eval-check`, `just site-check`, and confirm zero memory regression on goal-less `bench/compare` workloads.
 
+## Required
+
+- [/quest/m2/unified-parallel-bfs.md](/quest/m2/unified-parallel-bfs.md) - provides the unified parallel BFS engine where optional parent links live
+
 ## Related
 
-- [/quest/m2/unified-parallel-bfs.md](/quest/m2/unified-parallel-bfs.md) - unified parallel BFS engine where optional parent links live
 - [/quest/m3/incremental-history.md](/quest/m3/incremental-history.md) - returns `Report<Vec<H::Event>>` from `Histories::check`
 - [/quest/m3/release-0-9-0.md](/quest/m3/release-0-9-0.md) - ships this breaking change in `0.9.0`
