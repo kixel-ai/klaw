@@ -15,6 +15,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   increased peak memory for faster searches on the SendCreditStreams and alternating-bit benchmarks.
 - Parallel checker runs may choose different shortest traces, witnesses, or rules tied at one
   depth. Complete searches preserve the distinct reachable count. Use serial search for offer order.
+- Parallel `.live()` and `.properties()` record each level during exploration. They no longer
+  repeat steps to build the graph or merge a second copy of the graph after the search.
 - Parallel safety checks with coverage goals record parent links during exploration. Reading
   their witnesses now replays only the selected paths.
 - Model audits now check for equal states or keys with different hashes against a reproducible sample of up to 256

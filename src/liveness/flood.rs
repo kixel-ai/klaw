@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
-use super::gather::collect;
 use super::graph::StateGraph;
+use crate::chunks::collect;
 
 /// How many states a thread takes at once. A thread costs tens of microseconds to start, and a
 /// state tens of nanoseconds, so fewer are not worth another. Tests spread any two.

@@ -130,28 +130,36 @@ fn audits_accept_exactly_the_sound_quotients() {
 	assert!(shorter < broken, "{shorter} of {broken} shorter");
 }
 
-/// A verdict with each trace, cycle, and witness, and the counts every quotient fixes.
+/// Replay each path, comparing shortest lengths and the counts every quotient fixes.
 fn ended(result: Result<Report<'_, Walk>, Error<Trace<Walk>>>) -> String {
 	match result {
 		Ok(report) => {
-			let witnesses = report.witnesses().iter().map(|witness| witness.path.events.clone());
+			let witnesses = report
+				.witnesses()
+				.iter()
+				.map(|witness| witness.path.replay().steps().len());
 			let Stats {
 				distinct, depth, quiet, ..
 			} = report.stats;
 			format!("pass {distinct} {depth} {quiet} {:?}", witnesses.collect::<Vec<_>>())
 		}
 		Err(Error::Violation(violation)) => {
-			let (events, cycle) = (&violation.trace().events, violation.cycle());
-			format!("broken {} {events:?} {cycle:?}", violation.rule)
+			violation.replay().finish();
+			format!(
+				"broken {} {} {}",
+				violation.rule,
+				violation.is_lasso(),
+				violation.trace().events.len()
+			)
 		}
-		Err(Error::Uncovered(uncovered)) => format!("uncovered {uncovered:?} {:?}", uncovered.stats),
+		Err(Error::Uncovered(uncovered)) => format!("uncovered {uncovered:?} {:?}", uncovered.reached),
 		Err(Error::Exceeded(exceeded)) => panic!("unbounded, yet {exceeded:?}"),
 	}
 }
 
 /// `live` by a quotient key, and `properties` by one and by the states alone, end on 1 to 4
 /// threads as on one, which [`mixed_properties_match_the_whole_graph`] checks against brute force:
-/// by the same verdict, trace, cycle, witnesses, and counts.
+/// by the same verdict, shortest traces and stems, witness lengths, and counts.
 fn threads_end_as_one_does(shard: usize) {
 	let mut next = random(0x428a_2f98_d728_ae22);
 	let mut seen = std::collections::BTreeMap::<_, usize>::new();

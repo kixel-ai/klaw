@@ -27,8 +27,8 @@
 //! through the states short of the target finds the longest path left from each, unbounded where
 //! it can reach a cycle, and the nearest such dead end, in time that the deadline does not grow.
 //!
-//! On several threads, `threads` records what each finds as it searches, and `gather` puts those
-//! parts together as the graph one thread records, array for array.
+//! On several threads, `threads` appends each level to one graph as the parallel
+//! search numbers its frontier. Ties within a level can differ between runs.
 //!
 //! Everything past the recording is apart from the machine: `store` holds the graph's arrays,
 //! `graph` the graph, `flood` goes through it on several threads, `fair` finds its fair components,
@@ -754,9 +754,9 @@ where
 	/// same verdict, shortest-stem lassos, and shortest witnesses. Ties may differ.
 	///
 	/// The threads visit the states, record the graph, and analyze it, several properties at once,
-	/// though one thread alone splits what lies on cycles. Holding a level's new states and each
-	/// thread's part of the graph takes two to three times the memory one thread does. Where the model panics, one thread searches that level again to name the events,
-	/// as in [`check`](Checker::check).
+	/// though one thread alone splits what lies on cycles. The graph grows one level
+	/// at a time. A broken property replays against the recorded keys or fingerprints.
+	/// A model panic can require a serial search to name the events.
 	///
 	/// # Panics
 	///
@@ -797,11 +797,7 @@ where
 	{
 		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
 		let progress = std::mem::take(&mut self.progress);
-		let seen = Seen::new(&self.goals);
-		let goal = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| {
-			seen.observe(offer, depth, index, at);
-			false
-		};
+		let mut seen = Seen::new(&self.goals);
 		let run = self.run(Check);
 		let names = Names {
 			goal: &|i| &self.goals.0[i].0,
@@ -812,8 +808,7 @@ where
 			self.searches,
 			properties,
 			names,
-			&goal,
-			|| seen.steps(),
+			&mut seen,
 			progress
 		))?;
 		let Reaches { depths, indices } = seen.finish(stats)?;
@@ -980,13 +975,23 @@ fn search<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 	mut progress: Hook<'_>,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
+	let recorded = record::<M, F, C, K>(run, properties, names, observe, &mut progress)?;
+	finish::<M, F, C, K>(run, properties, recorded, progress)
+}
+
+fn finish<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
+	run: Run<'_, M, C, Check>,
+	properties: &[Property<'_, M, F>],
+	recorded: Recorded<F::Class, Index<K::Key, K::Tag>>,
+	mut progress: Hook<'_>,
+) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
 	let Recorded {
 		stats,
 		nodes,
 		graph,
 		classes,
 		visited,
-	} = record::<M, F, C, K>(run, properties, names, observe, &mut progress)?;
+	} = recorded;
 	analyze(run.init, &nodes, stats, &mut progress)?;
 	// The analysis reads the graph alone, so free the tables before it allocates.
 	let kept = K::keep(visited);
@@ -1103,7 +1108,7 @@ fn broken<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 	// The first property known to be broken. Each is begun after those before it, so all of those
 	// are searched, and only later ones, which say nothing more, are skipped.
 	let first = AtomicUsize::new(usize::MAX);
-	let paths = gather::collect(together, queries.len(), |i| {
+	let paths = crate::chunks::collect(together, queries.len(), |i| {
 		if first.load(Ordering::Relaxed) < i {
 			return None;
 		}
@@ -1499,7 +1504,6 @@ impl Replay {
 mod deadline;
 mod fair;
 mod flood;
-mod gather;
 mod graph;
 mod lasso;
 mod past;

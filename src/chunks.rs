@@ -1,6 +1,5 @@
 //! Chunked arrays for the visited tables and the state graph.
 
-use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -65,30 +64,6 @@ impl<T, const BYTES: usize> Chunks<T, BYTES> {
 
 	pub(crate) fn into_chunks(self) -> Vec<Vec<T>> {
 		self.chunks
-	}
-}
-
-impl<T> Chunks<T> {
-	/// The `len` values `fill` gives, those of any range of them in order, a chunk made at a time by
-	/// each of up to `threads` threads.
-	pub(crate) fn gather<I: Iterator<Item = T>>(
-		len: usize,
-		threads: usize,
-		fill: impl Fn(Range<usize>) -> I + Sync,
-	) -> Self
-	where
-		T: Send,
-	{
-		let size = 1 << Self::SHIFT;
-		let chunks = collect(threads, len.div_ceil(size), |i| {
-			let range = i * size..len.min((i + 1) * size);
-			let mut chunk = Vec::with_capacity(range.len());
-			let count = range.len();
-			fill(range).for_each(|value| chunk.push(value));
-			assert_eq!(chunk.len(), count, "a value for each index");
-			chunk
-		});
-		Self { chunks, len }
 	}
 }
 

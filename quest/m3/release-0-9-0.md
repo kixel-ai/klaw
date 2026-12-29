@@ -28,7 +28,3 @@ Cut, verify, and publish `klaw 0.9.0` once all `m3` breaking API and `History`/`
 - [/quest/m3/incremental-history.md](/quest/m3/incremental-history.md) - ships in `0.9.0`
 - [/quest/m3/unified-report.md](/quest/m3/unified-report.md) - ships in `0.9.0`
 - [/quest/m3/checker-api-ergonomics.md](/quest/m3/checker-api-ergonomics.md) - ships in `0.9.0`
-
-## Related
-
-- [/quest/m2/parallel-liveness-single-pass.md](/quest/m2/parallel-liveness-single-pass.md) - benchmark updates to include if landed before `0.9.0`

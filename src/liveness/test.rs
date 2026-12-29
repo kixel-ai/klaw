@@ -360,42 +360,43 @@ impl Fair for Drifting {
 
 #[test]
 fn detects_a_machine_that_drifts_before_the_replay() {
-	// The recording search takes three steps, and on several threads takes them again to settle
-	// them, a second search three more, and the replay the cycle's three.
-	let cases = [
-		(false, 3, Some("a second search visited different states")),
-		(false, 6, Some("a recorded step did not replay")),
-		(false, 9, None),
-		(true, 3, Some("a recorded step did not replay")),
-		(true, 6, None),
-	];
-	for ((exact, calls, message), threaded) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
-		let result = std::panic::catch_unwind(|| {
-			let mut checker = checker(Drifting {
-				at: 0,
-				calls: Arc::new(AtomicUsize::new(calls + if threaded { 3 } else { 0 })),
-			});
-			// No audit, whose own steps would count.
-			checker.fingerprint = !exact;
-			let never = [Property::eventually("Never", |_: &Drifting| false)];
-			let result = if threaded {
-				spread(checker, 2).live(&never)
-			} else {
-				checker.live(&never)
+	// Three steps to record and three to replay. Only serial fingerprint
+	// matching needs another three to rediscover the fingerprints.
+	for (exact, threaded) in [(false, false), (false, true), (true, false), (true, true)] {
+		let searches = !threaded && !exact;
+		for calls in [3, 6, 9] {
+			let message = match (searches, calls) {
+				(true, 3) => Some("a second search visited different states"),
+				(_, 3) | (true, 6) => Some("a recorded step did not replay"),
+				_ => None,
 			};
-			violation(result).cycle().map(<[_]>::len)
-		});
-		match (result, message) {
-			(Ok(cycle), None) => assert_eq!(cycle, Some(3)),
-			(Err(panic), Some(message)) => {
-				let text = panic
-					.downcast_ref::<String>()
-					.cloned()
-					.or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string));
-				let text = text.expect("a message");
-				assert!(text.contains(message), "{text}");
+			let result = std::panic::catch_unwind(|| {
+				let mut checker = checker(Drifting {
+					at: 0,
+					calls: Arc::new(AtomicUsize::new(calls)),
+				});
+				// No audit, whose own steps would count.
+				checker.fingerprint = !exact;
+				let never = [Property::eventually("Never", |_: &Drifting| false)];
+				let result = if threaded {
+					spread(checker, 2).live(&never)
+				} else {
+					checker.live(&never)
+				};
+				violation(result).cycle().map(<[_]>::len)
+			});
+			match (result, message) {
+				(Ok(cycle), None) => assert_eq!(cycle, Some(3)),
+				(Err(panic), Some(message)) => {
+					let text = panic
+						.downcast_ref::<String>()
+						.cloned()
+						.or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string));
+					let text = text.expect("a message");
+					assert!(text.contains(message), "{text}");
+				}
+				(result, message) => panic!("exact {exact} after {calls}: got {result:?}, not {message:?}"),
 			}
-			(result, message) => panic!("exact {exact} after {calls}: got {result:?}, not {message:?}"),
 		}
 	}
 }
@@ -439,34 +440,6 @@ fn packs_values_as_they_widen() {
 	assert_eq!((packed.width(), packed.get(99)), (0, 5));
 	packed.push(0);
 	assert_eq!((packed.width(), packed.get(99), packed.get(100)), (4, 5, 0));
-}
-
-/// Arrays gathered on several threads hold what pushing each value would, in as few bits, whatever
-/// is left over in the last chunk, block, or word.
-#[test]
-fn gathers_what_pushing_would() {
-	for len in [0, 1, 63, 64, 65, 262_144, 300_001] {
-		let chunks = Chunks::gather(len, 3, |range| range.map(|i| i as u32));
-		assert_eq!(chunks.len(), len);
-		assert!((0..len).all(|i| *chunks.get(i) == i as u32));
-		for most in [1u32, 2, 7, 200, 70_000, u32::MAX] {
-			let value = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9) % most.saturating_add(1).max(2);
-			let value = |i| if i == 0 { most } else { value(i).min(most) };
-			let packed = Packed::gather(len, most, 3, |range| range.map(value));
-			let mut pushed = Packed::new();
-			(0..len).for_each(|i| pushed.push(value(i)));
-			assert_eq!(packed.len(), len);
-			assert!((0..len).all(|i| packed.get(i) == value(i)), "{len} up to {most}");
-			assert!(len < 2 || packed.width() == pushed.width(), "{len} up to {most}");
-		}
-		assert!((0..len).all(|i| Packed::repeat(9, len).get(i) == 9));
-	}
-	#[cfg(target_pointer_width = "64")]
-	for (step, long) in [(1, false), (u32::MAX as usize, true)] {
-		let offsets = Offsets::gather(100, 99 * step, 3, |range| range.map(|i| i * step));
-		assert_eq!((offsets.len(), matches!(offsets, Offsets::Long(_))), (100, long));
-		assert!((0..100).all(|i| offsets.get(i) == i * step));
-	}
 }
 
 #[test]

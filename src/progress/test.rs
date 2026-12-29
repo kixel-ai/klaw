@@ -282,6 +282,10 @@ fn stops_exactly_where_told(shard: usize) {
 				};
 				let checked = Verdict::check(many().check().map(|report| report.stats));
 				let expected = searches[0].1(one());
+				let counts = match &checked {
+					Verdict::Pass(stats) | Verdict::Violation { stats: Some(stats), .. } => *stats,
+					_ => unreachable!("unbounded search"),
+				};
 				match (checked, expected) {
 					(Verdict::Violation { stem, stats, .. }, Verdict::Violation { stem: expected, .. }) => {
 						assert_eq!(stem.len(), expected.len(), "{threads} {}", context());
@@ -293,6 +297,8 @@ fn stops_exactly_where_told(shard: usize) {
 					}
 					(checked, expected) => assert_eq!(unqueued(checked), unqueued(expected), "{threads} {}", context()),
 				}
+				// The same parallel exploration counts the same work even on a
+				// partial last level, where serial offer order can stop earlier.
 				let live = Verdict::check(many().live(&properties).map(|report| report.stats));
 				let expected = searches[2].1(one());
 				if let Verdict::Violation { kind, .. } = expected {
@@ -306,7 +312,49 @@ fn stops_exactly_where_told(shard: usize) {
 						})
 						.or_default() += 1;
 				}
-				assert_eq!(unqueued(live), unqueued(expected), "{threads} {}", context());
+				match (live, expected) {
+					(
+						Verdict::Violation {
+							kind,
+							rule,
+							stem,
+							cycle,
+							stats: actual,
+						},
+						Verdict::Violation {
+							kind: wanted,
+							rule: name,
+							stem: shortest,
+							cycle: lasso,
+							stats,
+						},
+					) => {
+						assert_eq!(actual, Some(counts), "{threads} {}", context());
+						assert_eq!(stem.len(), shortest.len(), "{threads} {}", context());
+						assert_eq!(cycle.is_some(), lasso.is_some());
+						if properties.iter().any(|p| p.name == name) {
+							assert_eq!((kind, rule), (wanted, name));
+							assert_eq!(
+								Some(Stats {
+									queue: stats.unwrap().queue,
+									..counts
+								}),
+								stats
+							);
+						} else {
+							let broken = match kind {
+								ViolationKind::Invariant => Rule::Invariant,
+								ViolationKind::StepRule => Rule::Step,
+								ViolationKind::Transition => Rule::Transition,
+								ViolationKind::Quiet => Rule::Quiet,
+								_ => panic!("expected a safety failure"),
+							};
+							let last = stem.last().map_or(0, |&i| net.spec.edges[i].1);
+							assert!(net.spec.broken.contains(&(broken, last)));
+						}
+					}
+					(live, expected) => assert_eq!(unqueued(live), unqueued(expected), "{threads} {}", context()),
+				}
 			}
 		}
 	}

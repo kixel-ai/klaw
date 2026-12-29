@@ -63,7 +63,7 @@ pub(crate) struct Table<T, S, const BYTES: usize> {
 /// Each shard can have a partial tail. At 16 KiB this bounds their unused space to
 /// 16 MiB combined and fits 256 of the 56-byte keys in bench/compare's four-group model.
 const SHARD_BYTES: usize = 16 << 10;
-pub(crate) type Dense<M, N = ()> = Table<(M, N), Slots<u32>, SHARD_BYTES>;
+pub(crate) type Dense<M, N = (), H = u32> = Table<(M, N), Slots<H>, SHARD_BYTES>;
 pub(crate) type Index<T, H> = Table<T, Tables<Slots<H>>, CHUNK_BYTES>;
 
 impl<T, S: Default, const BYTES: usize> Default for Table<T, S, BYTES> {
@@ -120,19 +120,9 @@ impl<H: Tag> Slots<H> {
 	}
 }
 
-impl<M, N> Dense<M, N> {
+impl<M, N, H> Dense<M, N, H> {
 	pub(super) fn len(&self) -> usize {
 		self.keys.len()
-	}
-
-	/// Rehome a distinct key without cloning or comparing it.
-	pub(super) fn insert_unique(&mut self, state: M, hash: u64, note: N) {
-		let tag = hash as u32;
-		let i = u32::try_from(self.len()).expect("at most 2^32 keys per table");
-		self.keys.push((state, note));
-		self.slots
-			.0
-			.insert_unique(placement(tag), (tag, i), |&(tag, _)| placement(tag));
 	}
 
 	pub(super) fn into_states(self) -> impl Iterator<Item = (M, N)> {
@@ -141,6 +131,33 @@ impl<M, N> Dense<M, N> {
 
 	pub(super) fn into_chunks(self) -> Vec<Vec<(M, N)>> {
 		self.keys.into_chunks()
+	}
+}
+
+impl<N: Copy> Dense<[u64; 2], N, ()> {
+	pub(super) fn fingerprint(&mut self, probe: [u64; 2], note: N) -> Result<(), N> {
+		self.slots
+			.insert(
+				&mut self.keys,
+				probe[0],
+				|(key, _)| *key == probe,
+				|(key, _)| key[0],
+				|| (probe, note),
+			)
+			.map(|_| ())
+			.map_err(|i| self.keys.get(i as usize).1)
+	}
+}
+
+impl<M, N> Dense<M, N> {
+	/// Rehome a distinct key without cloning or comparing it.
+	pub(super) fn insert_unique(&mut self, state: M, hash: u64, note: N) {
+		let tag = hash as u32;
+		let i = u32::try_from(self.len()).expect("at most 2^32 keys per table");
+		self.keys.push((state, note));
+		self.slots
+			.0
+			.insert_unique(placement(tag), (tag, i), |&(tag, _)| placement(tag));
 	}
 }
 
@@ -158,7 +175,9 @@ impl<M: Clone + Eq, N: Copy> Dense<M, N> {
 			.map(|_| ())
 			.map_err(|i| self.keys.get(i as usize).1)
 	}
+}
 
+impl<M: Eq, N: Copy, H: Tag> Dense<M, N, H> {
 	pub(super) fn find(&self, state: &M, hash: u64) -> Option<N> {
 		let i = self.slots.find(&self.keys, hash, |(key, _)| key == state)?;
 		Some(self.keys.get(i as usize).1)

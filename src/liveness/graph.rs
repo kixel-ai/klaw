@@ -135,16 +135,8 @@ impl StateGraph {
 	#[cfg_attr(debug_assertions, inline(never))]
 	pub(super) fn edge(&mut self, to: u32, classes: &[usize]) {
 		self.to.push(to);
-		self.take(classes);
-	}
-
-	/// Add the classes of the next edge without them, returning its label.
-	#[cfg_attr(not(debug_assertions), inline)]
-	#[cfg_attr(debug_assertions, inline(never))]
-	pub(super) fn take(&mut self, classes: &[usize]) -> u32 {
 		let label = self.sets.label(classes, self.strong.len());
 		self.labels.push(label);
-		label
 	}
 
 	/// End the last state's edges, after which the graph is only read.
@@ -152,6 +144,7 @@ impl StateGraph {
 		self.offsets.push(self.to.len());
 	}
 
+	#[cfg(test)]
 	/// The first edge of `state`, or past the last's once ended.
 	#[inline]
 	pub(super) fn first(&self, state: usize) -> usize {

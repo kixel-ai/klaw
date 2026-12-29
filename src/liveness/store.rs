@@ -2,9 +2,7 @@
 //! none ever holds a second copy of itself, and each takes only the bits its values need.
 
 use std::num::NonZeroU32;
-use std::ops::Range;
 
-use super::gather::collect;
 pub(super) use crate::chunks::Chunks;
 pub(super) use crate::matching::{Index, Tag};
 
@@ -127,68 +125,9 @@ impl Packed {
 		}
 	}
 
-	/// `len` values, all `value`.
-	pub(super) fn repeat(value: u32, len: usize) -> Self {
-		Self {
-			first: value,
-			len,
-			..Self::new()
-		}
-	}
-
-	pub(super) fn len(&self) -> usize {
-		self.len
-	}
-
-	/// What every value is, if known to be the same.
-	pub(super) fn constant(&self) -> Option<u32> {
-		(self.width == 0).then_some(self.first)
-	}
-
-	/// What no value is above.
-	pub(super) fn most(&self) -> u32 {
-		match self.width {
-			0 => self.first,
-			width => u32::MAX >> (32 - width),
-		}
-	}
-
 	/// The bits each of several values up to `most` takes.
 	fn bits(most: u32) -> u32 {
 		(32 - most.leading_zeros()).max(1).next_power_of_two()
-	}
-
-	/// As [`Chunks::gather`], for values up to `most`.
-	pub(super) fn gather<I: Iterator<Item = u32>>(
-		len: usize,
-		most: u32,
-		threads: usize,
-		fill: impl Fn(Range<usize>) -> I + Sync,
-	) -> Self {
-		/// How many words are filled at a time, as a chunk holds too many values.
-		const WORDS: usize = 1 << 11;
-		let width = Self::bits(most);
-		let each = 64 / width as usize;
-		let block = WORDS * each;
-		let blocks = collect(threads, len.div_ceil(block), |i| {
-			let range = i * block..len.min((i + 1) * block);
-			let mut part = Self { width, ..Self::new() };
-			let count = range.len();
-			fill(range).for_each(|value| part.append(value));
-			assert_eq!(part.len, count, "a value for each index");
-			part
-		});
-		let mut whole = Self {
-			width,
-			len,
-			..Self::new()
-		};
-		for block in blocks {
-			// Only the last leaves a word open.
-			block.words.into_iter().for_each(|word| whole.words.push(word));
-			whole.open = block.open;
-		}
-		whole
 	}
 
 	#[cfg(test)]
@@ -231,24 +170,6 @@ impl Offsets {
 				}
 			},
 			Self::Long(offsets) => offsets.push(offset as u64),
-		}
-	}
-
-	/// As [`Chunks::gather`], for offsets up to `most`.
-	pub(super) fn gather<I: Iterator<Item = usize>>(
-		len: usize,
-		most: usize,
-		threads: usize,
-		fill: impl Fn(Range<usize>) -> I + Sync,
-	) -> Self {
-		if u32::try_from(most).is_ok() {
-			Self::Short(Chunks::gather(len, threads, |range| {
-				fill(range).map(|offset| offset as u32)
-			}))
-		} else {
-			Self::Long(Chunks::gather(len, threads, |range| {
-				fill(range).map(|offset| offset as u64)
-			}))
 		}
 	}
 

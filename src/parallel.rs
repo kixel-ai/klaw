@@ -1,5 +1,6 @@
-//! One breadth-first expansion per level for safety and reachability. The crew grows with the
-//! frontier. Each worker batches lookups by visited partition and keeps the states it discovers.
+//! One breadth-first expansion per level for safety, reachability and graph properties.
+//! The crew grows with the frontier. Each worker batches lookups by visited partition
+//! and keeps the states it discovers.
 //! Only the level boundary orders workers: prefix sums give their next frontiers dense indices.
 //! A parent link names a state of an earlier level, so stealing work never changes a path.
 //!
@@ -16,14 +17,13 @@ use std::time::{Duration, Instant};
 
 use crate::coverage::Offer;
 use crate::hash::Engine;
-use crate::matching::{Canonical, Matching, SHARDS, Visited, part};
+use crate::matching::{Canonical, Matching, Note, Number, SHARDS, Visited, part};
 use crate::progress::Hook;
 use crate::search::{At, End, Mode, Names, Node, ReplayLimit, Run, Search};
 use crate::step::Taken;
 use crate::{Bound, Machine, Parallel, Stats, ViolationKind};
 
 mod crew;
-pub(crate) mod record;
 
 use crew::{Crew, Halt, Padded, lock, try_lock};
 
@@ -43,6 +43,19 @@ pub(crate) trait Observe<M: Machine>: Sync {
 
 	fn steps(&self) -> bool;
 	fn offer(&self, local: &mut Self::Local, offer: &Offer<'_, M>, depth: usize, index: u32, at: Option<&At>) -> bool;
+
+	/// A graph reserves its edges in event order before their bins can be looked up
+	/// out of order. Only admitted steps fill a slot.
+	fn expand(&self, _: &mut Self::Local, _: u32, _: &M) {}
+	fn reserve(&self, _: &mut Self::Local) -> usize {
+		0
+	}
+	fn edge(&self, _: &mut Self::Local, _: usize, _: u32, _: Number, _: &Offer<'_, M>) {}
+
+	/// Exchange a worker's level buffer at the start and end of a turn. A progress
+	/// callback can split one level into several turns.
+	fn exchange(&self, _: &mut Self::Local, _: usize) {}
+	fn level(&self, _: usize, _: &[u32]) {}
 
 	/// Discard speculative observations before reconstructing serial order.
 	fn reset(&mut self) {}
@@ -114,7 +127,7 @@ enum Stop<M, H> {
 }
 
 /// A worker panic, possibly in a speculative goal, or a cut through a level.
-enum Restart {
+pub(crate) enum Restart {
 	Panic {
 		payload: Panic,
 		depth: usize,
@@ -122,6 +135,47 @@ enum Restart {
 	},
 	Boundary,
 	Trace(usize),
+}
+
+impl Restart {
+	pub(crate) fn resume<'a, 'b, 'c, M, C, D>(
+		&self,
+		run: Run<'a, M, C, D>,
+		progress: &'b mut Hook<'c>,
+		silent: &'b mut Hook<'c>,
+	) -> (Run<'a, M, C, D>, &'b mut Hook<'c>) {
+		// A model panic or a find must stop by the next level (the remaining
+		// admitted prefix at a state cap). Never search indefinitely for a panic
+		// that fails to reproduce. A coverage goal might already have been met
+		// in serial order, in which case the search can legitimately continue.
+		match *self {
+			Restart::Panic {
+				depth,
+				speculative: false,
+				..
+			} => (run.until(ReplayLimit::Verdict(depth + 1)), silent),
+			Restart::Panic { .. } | Restart::Boundary => {
+				// Still exploring: the caller can cancel even while we rebuild the prefix.
+				progress.restart();
+				(run, progress)
+			}
+			Restart::Trace(_) => unreachable!("reconstruction keeps links"),
+		}
+	}
+
+	pub(crate) fn completed(self) {
+		match self {
+			Restart::Trace(_) | Restart::Boundary => {
+				panic!("a second search did not reach the state bound: check determinism")
+			}
+			Restart::Panic {
+				payload,
+				speculative: false,
+				..
+			} => std::panic::resume_unwind(payload),
+			Restart::Panic { speculative: true, .. } => {} // A goal reached earlier wasn't asked again.
+		}
+	}
 }
 
 impl<M, C, D> Run<'_, M, C, D>
@@ -143,11 +197,12 @@ where
 		K: Matching<C::Key>,
 		K::Shard: Send,
 	{
+		let mut visited = Visited::<C::Key, K>::default();
 		let mut result =
 			if goal.empty() && !progress.is_set() && self.bounds.states.is_none() && self.bounds.depth.is_none() {
-				self.pass::<K, _>(workers, &Bare, names, nodes, progress)
+				self.pass::<K, _>(workers, &Bare, names, nodes, progress, &mut visited)
 			} else {
-				self.pass::<K, _>(workers, goal, names, nodes, progress)
+				self.pass::<K, _>(workers, goal, names, nodes, progress, &mut visited)
 			};
 		if let Err(Restart::Trace(depth)) = result {
 			// Only a plain, unbounded check can omit the tree. Reuse the same engine with
@@ -155,7 +210,7 @@ where
 			nodes.clear();
 			let mut run = self;
 			run.bounds.depth = Some(depth + 1);
-			result = run.pass::<K, _>(workers, goal, names, nodes, &mut Hook::default());
+			result = run.pass::<K, _>(workers, goal, names, nodes, &mut Hook::default(), &mut visited);
 			assert!(
 				!matches!(result, Ok(Search::Done(_) | Search::Exceeded(..))),
 				"a second search found no violation where the first stopped: check determinism, \
@@ -173,24 +228,8 @@ where
 		nodes.clear();
 		goal.reset();
 		let mut local = Default::default();
-		// A model panic or a find must stop by the next level (the remaining
-		// admitted prefix at a state cap). Never search indefinitely for a panic
-		// that fails to reproduce. A coverage goal might already have been met
-		// in serial order, in which case the search can legitimately continue.
 		let mut silent = Hook::default();
-		let (run, resumed) = match restart {
-			Restart::Panic {
-				depth,
-				speculative: false,
-				..
-			} => (self.until(ReplayLimit::Verdict(depth + 1)), &mut silent),
-			Restart::Panic { .. } | Restart::Boundary => {
-				// Still exploring: the caller can cancel even while we rebuild the prefix.
-				progress.restart();
-				(self, progress)
-			}
-			Restart::Trace(_) => unreachable!("reconstruction keeps links"),
-		};
+		let (run, resumed) = restart.resume(self, progress, &mut silent);
 		let result = run.search(
 			Some(|offer: &Offer<'_, M>, depth, index, at: Option<&At>| goal.offer(&mut local, offer, depth, index, at)),
 			names,
@@ -199,35 +238,25 @@ where
 			resumed,
 		);
 		if let Search::Done(_) = result {
-			match restart {
-				Restart::Trace(_) | Restart::Boundary => {
-					panic!("a second search did not reach the state bound: check determinism")
-				}
-				Restart::Panic {
-					payload,
-					speculative: false,
-					..
-				} => std::panic::resume_unwind(payload),
-				Restart::Panic { speculative: true, .. } => {} // A goal reached earlier wasn't asked again.
-			}
+			restart.completed();
 		}
 		result
 	}
 
-	fn pass<K, G: Observe<M>>(
+	pub(crate) fn pass<K, G: Observe<M>>(
 		self,
 		workers: Parallel,
 		goal: &G,
 		names: Names<'_>,
 		nodes: &mut Vec<Node>,
 		progress: &mut Hook<'_>,
+		visited: &mut Visited<C::Key, K>,
 	) -> Result<Search<M, D::Hit>, Restart>
 	where
 		K: Matching<C::Key>,
 		K::Shard: Send,
 	{
-		let mut visited = Visited::<C::Key, K>::default();
-		let start = match self.blame(nodes, names, |tree, at| self.start(&mut visited, tree, at)) {
+		let start = match self.blame(nodes, names, |tree, at| self.start(visited, tree, at)) {
 			Ok(level) => level,
 			Err(search) => return Ok(search),
 		};
@@ -247,7 +276,7 @@ where
 			invalid: Padded::default(),
 			panic: Mutex::new(None),
 		};
-		*lock(&shared.stations[0].visited) = visited;
+		*lock(&shared.stations[0].visited) = std::mem::take(visited);
 		*lock(&shared.stations[0].frontier[0]) = start.queue.into();
 
 		let mut stats = start.stats;
@@ -259,6 +288,7 @@ where
 			let mut spread = Spread::new(workers.spread);
 			let mut parts = 1;
 			let mut len = 1;
+			let mut offsets = Vec::new();
 			loop {
 				let before = stats.distinct;
 				if progress.is_set() && progress.explore(stats, &levels) {
@@ -309,6 +339,34 @@ where
 				stats.distinct = before + len;
 				stats.queue = stats.queue.max(len);
 				let stop = if G::LINKS { lock(&shared.stop).take() } else { None };
+				if G::LINKS && stop.is_none() {
+					offsets.clear();
+					for station in &shared.stations[..active] {
+						// Appending this block advances nodes.len() to the next worker's base.
+						if K::Note::NUMBERED {
+							offsets.push((nodes.len() - before) as u32);
+						}
+						station.first.store(nodes.len(), Ordering::Relaxed);
+						nodes.append(&mut lock(&station.parents));
+					}
+					debug_assert_eq!(nodes.len(), stats.distinct);
+					u32::try_from(stats.distinct - 1).expect("more than 2^32 states");
+					if K::Note::NUMBERED {
+						if active > 1 && len != 0 {
+							for station in &shared.stations[..active] {
+								lock(&station.visited).resolve(before, &offsets);
+							}
+						}
+						goal.level(stats.distinct, &offsets);
+						if len == 0 {
+							*visited = Visited::join(
+								shared.stations[..active]
+									.iter()
+									.map(|station| std::mem::take(&mut *lock(&station.visited))),
+							);
+						}
+					}
+				}
 				if len == 0 || stop.is_some() {
 					drop(halt);
 					for handle in handles {
@@ -324,13 +382,6 @@ where
 					};
 				}
 				if G::LINKS {
-					for station in &shared.stations[..active] {
-						// Appending this block advances nodes.len() to the next worker's base.
-						station.first.store(nodes.len(), Ordering::Relaxed);
-						nodes.append(&mut lock(&station.parents));
-					}
-					debug_assert_eq!(nodes.len(), stats.distinct);
-					u32::try_from(stats.distinct - 1).expect("more than 2^32 states");
 					levels.push(len);
 				}
 				stats.depth += 1;
@@ -422,6 +473,8 @@ struct Bin<M: Machine, C: Canonical<M>, K: Matching<C::Key>> {
 	keys: Vec<C::Key>,
 	/// The state and event of the step into each, if steps are offered, or else empty.
 	from: Vec<(Rc<M>, M::Event)>,
+	/// For graph recording only, the reserved edge and its target.
+	edges: Vec<(usize, Number)>,
 	/// A bit for each state, set if it was not visited before.
 	new: u64,
 	skip: u64,
@@ -436,6 +489,7 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 			states: Vec::with_capacity(BIN),
 			keys: Vec::new(),
 			from: Vec::new(),
+			edges: Vec::new(),
 			new: 0,
 			skip: 0,
 		}
@@ -448,6 +502,8 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 		visited: &mut Visited<C::Key, K>,
 		shared: &Shared<'_, M, C, K, D, G>,
 		last: Option<Bound>,
+		worker: usize,
+		mut next: usize,
 	) -> Result<(), Stopped> {
 		let steps = !self.from.is_empty();
 		for (i, &probe) in self.probes.iter().enumerate() {
@@ -456,21 +512,47 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 				Some(key) => Cow::Borrowed(key),
 				None => shared.run.canonical.key(state),
 			};
-			if let Some(bound) = last {
-				if !visited.contains(&key, probe) {
+			let to = if let Some(bound) = last {
+				let Some(to) = visited.find(&key, probe) else {
 					shared.past(bound, self.parents[i], state);
 					self.skip |= 1 << i;
+					continue;
+				};
+				to
+			} else {
+				let number = K::Note::new(worker, next);
+				match visited.note(&key, probe, number) {
+					Err(to) => to,
+					Ok(()) => {
+						if steps {
+							// No other thread sees the entry until we unlock. A cut
+							// through the level or an unwind must invalidate it too.
+							let pending = Unchecked(&shared.invalid);
+							shared.admit(1)?;
+							shared.keeps(state, || self.parents[i])?;
+							std::mem::forget(pending);
+						}
+						self.new |= 1 << i;
+						next += 1;
+						number
+					}
 				}
-			} else if !steps {
-				self.new |= u64::from(visited.insert(&key, probe)) << i;
-			} else if !visited.contains(&key, probe) {
-				shared.admit(1)?;
-				shared.keeps(state, || self.parents[i])?;
-				visited.insert(&key, probe);
-				self.new |= 1 << i;
+			};
+			if K::Note::NUMBERED {
+				self.edges[i].1 = to.number();
 			}
 		}
 		Ok(())
+	}
+}
+
+/// Invalidate observations before releasing the bin lock if admission panics
+/// or cuts this level partway through. Forgotten once the entry has been checked.
+struct Unchecked<'a>(&'a AtomicBool);
+
+impl Drop for Unchecked<'_> {
+	fn drop(&mut self) {
+		self.0.store(true, Ordering::Relaxed);
 	}
 }
 
@@ -489,7 +571,7 @@ struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G> {
 	counts: Option<Mutex<Stats>>,
 	crew: Crew,
 	stop: Mutex<Option<Stop<M, D::Hit>>>,
-	/// Once a failed invariant is published, no observer may see the entry as valid.
+	/// A cut or failed invariant can leave an unchecked entry. Stop offering steps.
 	invalid: Padded<AtomicBool>,
 	panic: Mutex<Option<(Panic, bool)>>,
 }
@@ -672,6 +754,8 @@ struct Worker<'s, 'a, M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode,
 
 /// What a thread needs of the level it is expanding.
 struct Turn<'v, M, K: Matching<M>> {
+	/// The previous state count plus what this worker admitted in earlier turns of this level.
+	base: usize,
 	depth: usize,
 	/// How many threads expand it.
 	active: usize,
@@ -744,6 +828,11 @@ where
 		let active = shared.level.active.load(Ordering::Relaxed);
 		let mut visited = (active == 1).then(|| lock(&station.visited));
 		let turn = &mut Turn {
+			base: if K::Note::NUMBERED {
+				shared.level.before.load(Ordering::Relaxed) + lock(&station.parents).len()
+			} else {
+				0
+			},
 			depth,
 			active,
 			last: if G::LINKS {
@@ -758,7 +847,9 @@ where
 			visited: visited.as_deref_mut(),
 		};
 		let start = self.busy.map(|_| Instant::now());
+		shared.goal.exchange(&mut self.local, self.index);
 		self.sweep(turn)?;
+		shared.goal.exchange(&mut self.local, self.index);
 		if let (Some(busy), Some(start)) = (&mut self.busy, start) {
 			*busy += start.elapsed();
 		}
@@ -783,13 +874,18 @@ where
 				if shared.crew.stopped() {
 					return Err(Stopped);
 				}
-				if G::LINKS && turn.steps {
+				shared.goal.expand(&mut self.local, index, &state);
+				if G::LINKS && (K::Note::NUMBERED || turn.steps) && turn.active > 1 {
 					// Kept until the bins its steps are in are looked up.
 					let state = Rc::new(state);
 					self.step::<true>(index, &state, Some(&state), turn)?;
 					self.release(state);
 				} else {
-					self.step::<false>(index, &state, None, turn)?;
+					if K::Note::NUMBERED || turn.steps {
+						self.step::<true>(index, &state, None, turn)?;
+					} else {
+						self.step::<false>(index, &state, None, turn)?;
+					}
 					self.reuse(state);
 				}
 			}
@@ -858,53 +954,67 @@ where
 				shared.hit(hit, index, Some(via().event), after);
 				break;
 			}
-			let mut offer = || {
+			let mut offer = |local: &mut G::Local| {
 				self.observing = true;
-				let hit = shared.goal.offer(
-					&mut self.local,
-					&Offer::step(state, &event, after),
-					turn.depth + 1,
-					index,
-					None,
-				);
+				let hit = shared
+					.goal
+					.offer(local, &Offer::step(state, &event, after), turn.depth + 1, index, None);
 				self.observing = false;
 				hit
 			};
 			if let Some(hit) = mode.found()
-				&& offer()
+				&& offer(&mut self.local)
 			{
 				shared.hit(hit, index, Some(via().event), after);
 				break;
 			}
 			let Some(next) = taken.next else {
-				if STEPS && !shared.invalid.load(Ordering::Relaxed) {
-					offer();
+				if STEPS && turn.steps && !shared.invalid.load(Ordering::Relaxed) {
+					offer(&mut self.local);
 				}
 				continue;
 			};
 			let key = shared.run.canonical.key(next);
 			let probe = K::probe(shared.engine, &key);
 			if let Some(visited) = &mut turn.visited {
-				if let Some(bound) = turn.last {
-					if !visited.contains(&key, probe) {
+				let (to, new) = if let Some(bound) = turn.last {
+					let Some(to) = visited.find(&key, probe) else {
 						shared.past(bound, via(), next);
 						continue;
+					};
+					(to, false)
+				} else {
+					let number = K::Note::new(self.index, turn.base + self.next.len());
+					match visited.note(&key, probe, number) {
+						Ok(()) => {
+							shared.admit(1)?;
+							shared.keeps(next, via)?;
+							(number, true)
+						}
+						Err(to) => (to, false),
 					}
-				} else if visited.insert(&key, probe) {
-					shared.admit(1)?;
-					shared.keeps(next, via)?;
-					drop(key);
-					if STEPS && !shared.invalid.load(Ordering::Relaxed) {
-						offer();
+				};
+				drop(key);
+				if STEPS && !shared.invalid.load(Ordering::Relaxed) {
+					if K::Note::NUMBERED {
+						let slot = shared.goal.reserve(&mut self.local);
+						shared.goal.edge(
+							&mut self.local,
+							slot,
+							index,
+							to.number(),
+							&Offer::step(state, &event, next),
+						);
 					}
+					if turn.steps {
+						offer(&mut self.local);
+					}
+				}
+				if new {
 					if G::LINKS {
 						self.parents.push(via());
 					}
 					self.next.push(self.spare.take().expect("stepped"));
-					continue;
-				}
-				if STEPS && !shared.invalid.load(Ordering::Relaxed) {
-					offer();
 				}
 				continue;
 			}
@@ -920,6 +1030,10 @@ where
 			}
 			bin.states.push(self.spare.take().expect("stepped"));
 			bin.keys.extend(key);
+			if K::Note::NUMBERED {
+				bin.edges
+					.push((shared.goal.reserve(&mut self.local), Number::default()));
+			}
 			if let Some(from) = from {
 				bin.from.push((Rc::clone(from), event));
 			}
@@ -975,9 +1089,9 @@ where
 		for i in (0..self.full.len()).rev() {
 			if let Some(mut visited) = try_lock(&shared.stations[self.full[i].part].visited) {
 				let mut bin = self.full.swap_remove(i);
-				bin.look_up(&mut visited, shared, turn.last)?;
+				bin.look_up(&mut visited, shared, turn.last, self.index, turn.base + self.next.len())?;
 				drop(visited);
-				self.keep(bin, turn.depth)?;
+				self.keep(bin, turn.depth, turn.steps)?;
 			}
 		}
 		while self.full.len() > ahead {
@@ -985,13 +1099,19 @@ where
 				return Err(Stopped);
 			}
 			let mut bin = self.full.pop().expect("more than `ahead`");
-			bin.look_up(&mut lock(&shared.stations[bin.part].visited), shared, turn.last)?;
-			self.keep(bin, turn.depth)?;
+			bin.look_up(
+				&mut lock(&shared.stations[bin.part].visited),
+				shared,
+				turn.last,
+				self.index,
+				turn.base + self.next.len(),
+			)?;
+			self.keep(bin, turn.depth, turn.steps)?;
 		}
 		Ok(())
 	}
 
-	fn keep(&mut self, mut bin: Bin<M, C, K>, depth: usize) -> Result<(), Stopped> {
+	fn keep(&mut self, mut bin: Bin<M, C, K>, depth: usize, steps: bool) -> Result<(), Stopped> {
 		let shared = self.shared;
 		let new = std::mem::take(&mut bin.new);
 		let skip = std::mem::take(&mut bin.skip);
@@ -1001,15 +1121,27 @@ where
 		}
 		for (i, ((before, event), after)) in bin.from.drain(..).zip(&bin.states).enumerate() {
 			if skip >> i & 1 == 0 && !shared.invalid.load(Ordering::Relaxed) {
-				self.observing = true;
-				shared.goal.offer(
-					&mut self.local,
-					&Offer::step(&before, &event, after),
-					depth + 1,
-					bin.parents[i].parent,
-					None,
-				);
-				self.observing = false;
+				if K::Note::NUMBERED {
+					let (slot, to) = bin.edges[i];
+					shared.goal.edge(
+						&mut self.local,
+						slot,
+						bin.parents[i].parent,
+						to,
+						&Offer::step(&before, &event, after),
+					);
+				}
+				if steps {
+					self.observing = true;
+					shared.goal.offer(
+						&mut self.local,
+						&Offer::step(&before, &event, after),
+						depth + 1,
+						bin.parents[i].parent,
+						None,
+					);
+					self.observing = false;
+				}
 			}
 			self.release(before);
 		}
@@ -1029,6 +1161,7 @@ where
 		bin.probes.clear();
 		bin.keys.clear();
 		bin.parents.clear();
+		bin.edges.clear();
 		self.idle.push(bin);
 		Ok(())
 	}

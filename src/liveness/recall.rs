@@ -6,13 +6,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
 use super::store::{Chunks, Index, Tag};
+use crate::Machine;
 use crate::coverage::Offer;
 use crate::hash::Engine;
-use crate::matching::{Canonical, Exact, Matching, Numbered, Visited, Wide};
-use crate::parallel::record::Ledger;
+use crate::matching::{Canonical, Exact, Matching, Number, Numbered, Visited, Wide};
 use crate::progress::Hook;
 use crate::search::{At, Bounds, Find, Names, Record, Run, Search};
-use crate::{Machine, Parallel};
 
 /// Matching by keys, `Q`s, each naming one state of the graph.
 pub(super) trait Recall<Q>: Matching<Q> {
@@ -225,164 +224,32 @@ impl<M: Machine, Q: Hash> Record<M, Q, Wide> for Again<Q> {
 	fn step(&mut self, _: &M, _: &M::Event, _: &M, (): (), _: &At) {}
 }
 
-/// As [`Recall`], for a search on several threads, which numbers states as it finds them.
+/// Workers can choose different ties on every run. Keep the original keys
+/// (including fingerprints) with their final numbers, freeing the hash slots.
 pub(super) trait Share<Q>: Recall<Q> {
-	type Numbered: Matching<Q, Probe = Self::Probe, Note = u32, Shard: Send>;
-	/// What is kept of a probe until its state is placed among the others.
-	type Stamp: From<Self::Probe> + Copy + Send;
-	/// What is kept of the tables, freed of all else.
-	type Tables;
-	/// As [`Kept`](Recall::Kept).
-	type Shared;
+	type Numbered: Matching<Q, Probe = Self::Probe, Note = Number, Shard: Send>;
 
-	/// Add the stamps of the next states visited to `digest`, if it is read.
-	fn log(digest: &mut Digest, stamps: &[Self::Stamp]);
+	fn share(visited: Visited<Q, Self::Numbered>) -> Vec<Vec<(Self::Key, Number)>>;
 
-	/// Free the tables.
-	fn share(visited: Visited<Q, Self::Numbered>) -> Self::Tables;
-
-	/// Keep the `numbers` of the states with what is kept by them.
-	fn with_numbers(kept: Self::Tables, numbers: Chunks<u32>) -> Self::Shared;
-
-	/// As [`recall`](Recall::recall), given the `digest` of the states but the initial one.
-	fn recall_shared<M, C, D>(
-		kept: Self::Shared,
-		digest: Digest,
-		run: Run<'_, M, C, D>,
-		workers: Parallel,
-		states: Vec<u32>,
-	) -> HashMap<u32, Self::Key>
-	where
-		M: Machine + Send + Sync,
-		C: Canonical<M, Key = Q> + Sync,
-		Q: Send;
-}
-
-/// Nothing, made of any probe.
-#[derive(Clone, Copy)]
-pub(super) struct Unstamped;
-
-impl From<u64> for Unstamped {
-	fn from(_: u64) -> Self {
-		Self
+	fn recall_shared(kept: Vec<Vec<(Self::Key, Number)>>, states: Vec<u32>) -> HashMap<u32, Self::Key> {
+		let wanted: BTreeSet<_> = states.into_iter().collect();
+		kept.into_iter()
+			.flatten()
+			.filter_map(|(key, number)| wanted.contains(&number.index).then_some((number.index, key)))
+			.collect()
 	}
 }
 
 impl<Q: Clone + Eq + Hash + Send> Share<Q> for Exact {
 	type Numbered = Numbered<Self>;
-	type Stamp = Unstamped;
-	/// Each state with its number, in no order.
-	type Tables = Vec<Vec<(Q, u32)>>;
-	/// With the number of each, in order.
-	type Shared = (Self::Tables, Chunks<u32>);
-
-	fn log(_: &mut Digest, _: &[Unstamped]) {}
-
-	fn share(visited: Visited<Q, Numbered<Self>>) -> Self::Tables {
+	fn share(visited: Visited<Q, Numbered<Self>>) -> Vec<Vec<(Q, Number)>> {
 		visited.into_chunks()
 	}
-
-	fn with_numbers(kept: Self::Tables, numbers: Chunks<u32>) -> Self::Shared {
-		(kept, numbers)
-	}
-
-	fn recall_shared<M, C, D>(
-		(kept, numbers): Self::Shared,
-		_: Digest,
-		_: Run<'_, M, C, D>,
-		_: Parallel,
-		states: Vec<u32>,
-	) -> HashMap<u32, Q>
-	where
-		M: Machine + Send + Sync,
-		C: Canonical<M, Key = Q> + Sync,
-	{
-		let number = |state: u32| (*numbers.get(state as usize), state);
-		let wanted: HashMap<u32, u32> = states.into_iter().map(number).collect();
-		(kept.into_iter().flatten())
-			.filter_map(|(key, number)| Some((*wanted.get(&number)?, key)))
-			.collect()
-	}
 }
 
-impl<Q: Clone + Hash + Send> Share<Q> for Wide {
+impl<Q: Hash> Share<Q> for Wide {
 	type Numbered = Numbered<Self>;
-	type Stamp = [u64; 2];
-	type Tables = ();
-	type Shared = ();
-
-	fn log(digest: &mut Digest, stamps: &[[u64; 2]]) {
-		stamps.iter().for_each(|&stamp| digest.add(stamp));
+	fn share(visited: Visited<Q, Numbered<Self>>) -> Vec<Vec<([u64; 2], Number)>> {
+		visited.into_chunks()
 	}
-
-	fn share(_: Visited<Q, Numbered<Self>>) {}
-
-	fn with_numbers((): (), _: Chunks<u32>) {}
-
-	fn recall_shared<M, C, D>(
-		(): (),
-		digest: Digest,
-		run: Run<'_, M, C, D>,
-		workers: Parallel,
-		states: Vec<u32>,
-	) -> HashMap<u32, [u64; 2]>
-	where
-		M: Machine + Send + Sync,
-		C: Canonical<M, Key = Q> + Sync,
-	{
-		let run = Run {
-			init: run.init,
-			bounds: run.bounds,
-			canonical: run.canonical,
-			// Every rule held of these states already.
-			mode: Find,
-		};
-		let wanted: BTreeSet<u32> = states.into_iter().collect();
-		let mut found = HashMap::new();
-		let mut again = Digest::default();
-		let mut index = 0;
-		let mut look = |stamps: &[[u64; 2]]| {
-			for &stamp in stamps {
-				if wanted.contains(&index) {
-					found.insert(index, stamp);
-				}
-				index += 1;
-			}
-		};
-		let init = run.canonical.key(run.init);
-		look(&[<Self as Matching<Q>>::probe(Engine::detect(), &init)]);
-		let (done, _) = run.record_in::<Self, _>(
-			workers,
-			&|_, _, _, _| false,
-			|_| false,
-			(&mut Vec::new(), Names::NONE, &mut Hook::default()),
-			&Stamps,
-			|_, stamps| {
-				look(stamps);
-				<Self as Share<Q>>::log(&mut again, stamps);
-			},
-		);
-		assert!(
-			matches!(done, Search::Done(_)) && again == digest,
-			"a second search visited different states: `events` or `step` is not deterministic"
-		);
-		found
-	}
-}
-
-/// Keeps each state's probe alone.
-struct Stamps;
-
-impl<M: Machine, P: Copy + Send, N> Ledger<M, P, N> for Stamps {
-	type Stamp = P;
-	type Scribe<'l> = ();
-	type Watch<'l> = ();
-
-	fn stamp(&self, probe: P) -> P {
-		probe
-	}
-
-	fn scribe(&self) {}
-
-	fn watch(&self, _: u32) {}
 }

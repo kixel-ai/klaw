@@ -106,6 +106,19 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 		vec![
 			klaw(graph, start(graph).live(&property)),
 			klaw(graph, start(graph).fingerprint().live(&property)),
+			klaw(graph, start(graph).parallel().live(&property)),
+			klaw(graph, start(graph).fingerprint().parallel().live(&property)),
+			klaw(graph, start(graph).quotient(|s| s.node).live(&property)),
+			klaw(graph, start(graph).quotient(|s| s.node).fingerprint().live(&property)),
+			klaw(graph, start(graph).quotient(|s| s.node).parallel().live(&property)),
+			klaw(
+				graph,
+				start(graph)
+					.quotient(|s| s.node)
+					.fingerprint()
+					.parallel()
+					.live(&property),
+			),
 		]
 	} else {
 		vec![
