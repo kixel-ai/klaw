@@ -1,21 +1,19 @@
 # Vision
 
-AI writes Rust faster than humans can review it; unit tests only check the orders someone thought to write. `klaw` makes TLA+-grade exhaustive model checking as routine as `cargo test` — on shipped Rust, orders of magnitude faster than TLC, written and audited cold-start by coding agents.
+AI writes Rust faster than humans can review it; unit tests only check the orders someone thought to write. `klaw` makes exhaustive model checking the default verification layer for shipped Rust — from millisecond `cargo test` checks to billion-state protocol proofs, written, audited, and scaled by coding agents.
 
 ## North star
 
-- **Kill drifting specs for Rust.** Dogfood first on `moq-dev`/`kixel-ai` protocols and work cold-start on any gnarly Rust crate — QUIC, HTTP/2, relays, async drivers, storage — wiring `klaw` into shipped code to prove safety, deadlocks, recoverability, and fair liveness across millions of interleavings, or return a shortest safety trace or a replayable shortest-stem lasso.
-- **Anti-slop verification by construction.** When agents write models, the real threat is vacuous passes, hidden mutations, hash collisions, silent depth cuts, and broken reductions. Make lying models fail loud: exact `Eq` default, refusal-before-acting, explicit depth claims, reachability witnesses, auditing, and brute-force + TLC oracles.
-- **Meet Rust where it lives.** Pull protocols toward pure sans-IO state machines (`Machine` + `Fair`) where reductions and `WF`/`SF` liveness shine. Where code isn't `Clone` or hides in `Future`/`Waker` state, bounded histories and std-only `Tasks` catch ordering, stale-waker, and cancel-safety bugs with no runtime swap.
-- **Bridge bounded checking to unbounded proofs.** Lean (`kixel-ai/rind`) and Rattle (`kixel-ai/rattle2`) prove component contracts for all inputs. `klaw` checks multi-actor interleavings and fair liveness where provers stall.
-- **10× CPU/RAM engines and agent-first UX.** Push CPU BFS, liveness, and dev-build speed to hardware limits, keep `klaw.kixel.me` instant in WASM, keep counterexample traces and agent docs (`llms.txt`, `SKILL.md`) crisp and scannable, and prove cold-start agent usability via `eval/cold-start/`.
+- **Kill drifting specs for Rust.** Wire `klaw` directly into real production crates — `moq-dev`/`kixel-ai` protocols, QUIC, HTTP/2, relays, async drivers, storage — proving safety, deadlocks, recoverability, deadlines, past-time rules, fair liveness, and refinement against abstract specs, returning shortest traces or replayable shortest-stem lassos.
+- **Anti-slop verification by construction.** Make lying or sloppy agent-written models unrepresentable at compile time and loud at runtime: exact `Eq` default, consuming transitions, explicit depth claims, non-vacuous properties, reachability witnesses, audit-gated reductions, and deep/exhaustive model audits.
+- **Prove the checker itself and compose with unbounded provers.** Back every engine algorithm with brute-force, TLC, Miri, and concurrency oracles — and formally verify `klaw`'s own core (WF/SF fair-SCC splitting, lasso soundness, quotient/symmetry preservation, graph fixed points) in Lean (`proofs/`). Use `klaw` to falsify invariants, check refinements, and lock witnesses alongside unbounded provers (Lean, Verus, Kani).
+- **Meet Rust where it lives, without hitting depth walls.** Pull protocols toward pure sans-IO `Machine` + `Fair` models where symmetry, quotient, and `WF`/`SF` liveness shine — including permutation-annotated symmetric liveness. For non-`Clone` code and real `Future`s, scale `History` + std-only `Tasks` beyond shallow replay via audited state-key deduplication and audited sleep-set partial-order reduction.
+- **Hardware-limit engines and continuous agent-proven UX.** Dominate every explicit-state Rust checker on throughput and bytes/state at every core count, scale past single-machine RAM (100M–1B+ states, in-RAM and out-of-core), keep dev-build runs fast for tight agent loops, keep `klaw.kixel.me` instant in WASM, and prove cold-start agent mastery with live automated agent evals on real Rust crates — not synthetic compiles alone.
+- **Ship the cleanest long-term design fast.** Before 1.0, break cleanly instead of carrying compat shims or patched-over engines. Ruthlessly delete dead abstractions, unconsumed surfaces, and stale docs as better architectures emerge.
 
 ## Anti-goals
 
-- **No spec DSL.** Models call shipped code directly in plain Rust without a TLA+/Quint/Spock language or codegen DSL.
-- **No GPU checker.** GPU kernels require fixed-layout languages and abandon real Rust. Steal CPU/memory tricks; leave the GPU.
-- **No unsound shortcuts.** No POR whose independence can't be proved on arbitrary Rust, no lossy-by-default hashing, no silent truncation.
-- **No temporal-logic kitchen sink.** Skip full LTL/Büchi, MDPs, SMT, AnTT temporal mechanization, and speculative refinement/assumption layers unless real models deform without them.
-- **No runtime or log parsers in core.** Don't merge with runtimes (`kio`), replace `loom`/`shuttle`/`turmoil`, or parse domain logs (qlog, NDJSON) in core.
-- **No GUI sprawl or monorepo absorption.** Keep `kixel-ai/klaw` standalone (never fold into `rattle2` or `moq`) and avoid unconsumed offline HTML viewers or dashboard bloat.
-- **No overclaiming.** State exact proof boundaries — bounds, assumptions, fairness, and what stays unchecked. Never call bounded checking unbounded, or tested glue proven.
+- **No separate spec DSL.** Models stay plain Rust calling shipped code directly — zero external specification languages or codegen that can drift from production code.
+- **No unsound shortcuts.** No silent state/depth truncation, lossy-by-default hashing, or unaudited reductions. Every reduction (symmetry, quotient, POR/sleep sets, state-key dedup) or approximation (fingerprints) must be mechanically proved, audited, or explicitly opted into.
+- **No overclaiming.** Surface exact proof boundaries — bounds, assumptions, fairness, and unchecked behavior. Never present bounded checking or sampled testing as an unbounded proof.
+- **No runtime lock-in or unconsumed surface bloat.** Stay a standalone, zero-config, minimal-runtime-dependency crate; no async runtime swaps, domain log parsers, or unconsumed wrappers/viewers.
