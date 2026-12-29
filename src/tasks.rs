@@ -1,12 +1,16 @@
 //! Single-threaded `std`-only polling harness for checking real Rust futures with [`klaw::history`](crate::history()).
 //!
-//! Each poll hands the future a fresh coalescing [`Waker`], so one that keeps an earlier poll's waker
-//! is caught. Only woken tasks can be polled, except through the opt-in [`Tasks::poll_spurious`];
+//! Each poll hands the future a fresh coalescing [`Waker`]. [`Tasks::orphaned`] detects a missing
+//! registration and [`Tasks::stale_waker`] reports wakes of older registrations.
+//! Only woken tasks can be polled, except through the opt-in [`Tasks::poll_spurious`];
 //! cancelling a task drops its future immediately so cancel-safety and lost-wakeup bugs surface
 //! under exhaustive history replay without an async runtime.
 
+use std::any::{Any, TypeId};
 use std::fmt;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +38,56 @@ impl fmt::Display for TaskId {
 	}
 }
 
+/// A typed reference to a task's eventual output.
+///
+/// Use [`TaskHandle::id`] to schedule the task and [`Tasks::output`] to read its result.
+/// Handles can be reused across replays with the same spawn order and output types.
+pub struct TaskHandle<T> {
+	id: TaskId,
+	marker: PhantomData<fn() -> T>,
+}
+
+impl<T> TaskHandle<T> {
+	/// The uniform identifier used by [`TaskStep`] and schedule methods.
+	pub fn id(self) -> TaskId {
+		self.id
+	}
+
+	/// Spawn position of this task, starting at `0`.
+	pub fn index(self) -> usize {
+		self.id.index()
+	}
+}
+
+// Deriving these traits would require them on the output too.
+impl<T> Copy for TaskHandle<T> {}
+
+impl<T> Clone for TaskHandle<T> {
+	fn clone(&self) -> Self {
+		*self
+	}
+}
+
+impl<T> fmt::Debug for TaskHandle<T> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_tuple("TaskHandle").field(&self.id).finish()
+	}
+}
+
+impl<T> PartialEq for TaskHandle<T> {
+	fn eq(&self, other: &Self) -> bool {
+		self.id == other.id
+	}
+}
+
+impl<T> Eq for TaskHandle<T> {}
+
+impl<T> Hash for TaskHandle<T> {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.id.hash(state);
+	}
+}
+
 /// One schedule choice for a [`Tasks`] pool, usable as a [`History::Event`](crate::History::Event).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TaskStep {
@@ -57,28 +111,41 @@ pub enum TaskState {
 }
 
 /// One coalescing wakeup flag shared with the [`Waker`] of a task's latest poll.
-struct Signal(AtomicBool);
+struct Signal {
+	ready: AtomicBool,
+	superseded: AtomicBool,
+	// Shared across polls without keeping any previous Signal alive.
+	stale: Arc<AtomicBool>,
+}
 
 impl Signal {
 	/// A fresh flag and the only [`Waker`] that sets it.
-	fn new(ready: bool) -> (Arc<Self>, Waker) {
-		let signal = Arc::new(Self(AtomicBool::new(ready)));
+	fn new(ready: bool, stale: Arc<AtomicBool>) -> (Arc<Self>, Waker) {
+		let signal = Arc::new(Self {
+			ready: AtomicBool::new(ready),
+			superseded: AtomicBool::new(false),
+			stale,
+		});
 		let waker = Waker::from(Arc::clone(&signal));
 		(signal, waker)
 	}
 
 	fn is_ready(&self) -> bool {
-		self.0.load(Ordering::Acquire)
+		self.ready.load(Ordering::Acquire)
 	}
 }
 
 impl Wake for Signal {
 	fn wake(self: Arc<Self>) {
-		self.0.store(true, Ordering::Release);
+		self.wake_by_ref();
 	}
 
 	fn wake_by_ref(self: &Arc<Self>) {
-		self.0.store(true, Ordering::Release);
+		if self.superseded.load(Ordering::Acquire) {
+			self.stale.store(true, Ordering::Release);
+		} else {
+			self.ready.store(true, Ordering::Release);
+		}
 	}
 }
 
@@ -90,29 +157,31 @@ enum Role {
 	Background,
 }
 
-struct Task<'a, T> {
+struct Task<'a> {
 	role: Role,
-	slot: Slot<'a, T>,
+	stale: Arc<AtomicBool>,
+	output_type: TypeId,
+	slot: Slot<'a>,
 }
 
-impl<T> Task<'_, T> {
+impl Task<'_> {
 	/// Whether this is a foreground task that [`Slot::is_orphaned`].
 	fn is_orphaned(&self) -> bool {
 		self.role == Role::Foreground && self.slot.is_orphaned()
 	}
 }
 
-enum Slot<'a, T> {
+enum Slot<'a> {
 	Active {
-		future: Pin<Box<dyn Future<Output = T> + 'a>>,
+		future: Pin<Box<dyn Future<Output = Box<dyn Any>> + 'a>>,
 		signal: Arc<Signal>,
 		waker: Waker,
 	},
-	Done(T),
+	Done(Box<dyn Any>),
 	Cancelled,
 }
 
-impl<T> Slot<'_, T> {
+impl Slot<'_> {
 	fn state(&self) -> TaskState {
 		match self {
 			Self::Active { signal, .. } if signal.is_ready() => TaskState::Ready,
@@ -133,7 +202,8 @@ impl<T> Slot<'_, T> {
 ///
 /// Spawned tasks start [`TaskState::Ready`] and transition between [`TaskState::Ready`],
 /// [`TaskState::Parked`], [`TaskState::Done`], and [`TaskState::Cancelled`] as the model polls
-/// or cancels them. Futures need not be `Send`.
+/// or cancels them. Futures can borrow for `'a` and need not be `Send`. Each can return a
+/// different `'static` type, stored via [`Any`] and read through its [`TaskHandle`].
 ///
 /// Tasks from [`Tasks::spawn_background`] (such as connection drivers parked on I/O) are polled and
 /// cancelled like any other, but only foreground tasks from [`Tasks::spawn`] must finish for
@@ -144,24 +214,26 @@ impl<T> Slot<'_, T> {
 /// use klaw::tasks::{TaskState, Tasks};
 ///
 /// let mut tasks = Tasks::new();
-/// let id = tasks.spawn(async { 42u32 });
-/// assert_eq!(tasks.state(id), Some(TaskState::Ready));
-/// assert_eq!(tasks.poll(id), Ok(Poll::Ready(&42)));
-/// assert_eq!(tasks.state(id), Some(TaskState::Done));
-/// assert_eq!(tasks.output(id), Some(&42));
+/// let answer = tasks.spawn(async { 42u32 });
+/// let message = tasks.spawn(async { "done" });
+/// assert_eq!(tasks.state(answer.id()), Some(TaskState::Ready));
+/// assert_eq!(tasks.poll_handle(answer), Ok(Poll::Ready(&42)));
+/// assert_eq!(tasks.state(answer.id()), Some(TaskState::Done));
+/// assert_eq!(tasks.poll(message.id()), Ok(Poll::Ready(())));
+/// assert_eq!(tasks.output(message), Some(&"done"));
 /// assert!(tasks.all_done());
 /// ```
-pub struct Tasks<'a, T = ()> {
-	tasks: Vec<Task<'a, T>>,
+pub struct Tasks<'a> {
+	tasks: Vec<Task<'a>>,
 }
 
-impl<T> Default for Tasks<'_, T> {
+impl Default for Tasks<'_> {
 	fn default() -> Self {
 		Self::new()
 	}
 }
 
-impl<T> fmt::Debug for Tasks<'_, T> {
+impl fmt::Debug for Tasks<'_> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		let mut map = f.debug_map();
 		for (index, task) in self.tasks.iter().enumerate() {
@@ -171,46 +243,65 @@ impl<T> fmt::Debug for Tasks<'_, T> {
 	}
 }
 
-impl<'a, T> Tasks<'a, T> {
+impl<'a> Tasks<'a> {
 	/// Create an empty task pool.
 	pub fn new() -> Self {
 		Self { tasks: Vec::new() }
 	}
 
 	/// Pin a foreground `future` in the pool, marked [`TaskState::Ready`] for its initial poll.
-	pub fn spawn(&mut self, future: impl Future<Output = T> + 'a) -> TaskId {
-		self.insert(Role::Foreground, Box::pin(future))
+	pub fn spawn<F>(&mut self, future: F) -> TaskHandle<F::Output>
+	where
+		F: Future + 'a,
+		F::Output: Any,
+	{
+		self.insert(Role::Foreground, future)
 	}
 
 	/// Pin a background `future` that may stay parked forever, such as a connection driver.
 	///
 	/// It is polled and cancelled like a [`Tasks::spawn`] task and counts as ready for
 	/// [`Tasks::is_stuck`], but [`Tasks::is_settled`] and [`Tasks::all_done`] ignore it.
-	pub fn spawn_background(&mut self, future: impl Future<Output = T> + 'a) -> TaskId {
-		self.insert(Role::Background, Box::pin(future))
+	pub fn spawn_background<F>(&mut self, future: F) -> TaskHandle<F::Output>
+	where
+		F: Future + 'a,
+		F::Output: Any,
+	{
+		self.insert(Role::Background, future)
 	}
 
-	fn insert(&mut self, role: Role, future: Pin<Box<dyn Future<Output = T> + 'a>>) -> TaskId {
+	fn insert<F>(&mut self, role: Role, future: F) -> TaskHandle<F::Output>
+	where
+		F: Future + 'a,
+		F::Output: Any,
+	{
 		let id = TaskId(self.tasks.len());
-		let (signal, waker) = Signal::new(true);
+		let stale = Arc::new(AtomicBool::new(false));
+		let (signal, waker) = Signal::new(true, Arc::clone(&stale));
+		let future = Box::pin(async move { Box::new(future.await) as Box<dyn Any> });
 		self.tasks.push(Task {
 			role,
+			stale,
+			output_type: TypeId::of::<F::Output>(),
 			slot: Slot::Active { future, signal, waker },
 		});
-		id
+		TaskHandle {
+			id,
+			marker: PhantomData,
+		}
 	}
 
-	fn slot(&self, id: TaskId) -> Option<&Slot<'a, T>> {
+	fn slot(&self, id: TaskId) -> Option<&Slot<'a>> {
 		self.tasks.get(id.0).map(|task| &task.slot)
 	}
 
 	/// Panics on an unspawned `id`: a model bug must not pass as a refused step.
-	fn slot_mut(&mut self, id: TaskId) -> &mut Slot<'a, T> {
+	fn slot_mut(&mut self, id: TaskId) -> &mut Slot<'a> {
 		assert!(id.0 < self.tasks.len(), "{id} was not spawned in this pool");
 		&mut self.tasks[id.0].slot
 	}
 
-	fn foreground(&self) -> impl Iterator<Item = &Slot<'a, T>> {
+	fn foreground(&self) -> impl Iterator<Item = &Slot<'a>> {
 		self.tasks
 			.iter()
 			.filter(|task| task.role == Role::Foreground)
@@ -228,11 +319,23 @@ impl<'a, T> Tasks<'a, T> {
 	/// # Panics
 	///
 	/// Panics if `id` was not spawned in this pool.
-	pub fn poll(&mut self, id: TaskId) -> Result<Poll<&T>, Disabled> {
+	pub fn poll(&mut self, id: TaskId) -> Result<Poll<()>, Disabled> {
 		if self.slot_mut(id).state() != TaskState::Ready {
 			return Err(Disabled);
 		}
 		self.poll_spurious(id)
+	}
+
+	/// [`Tasks::poll`] with a typed handle, returning the output on completion.
+	///
+	/// # Panics
+	///
+	/// Panics if this pool has no task at that position or its output type is not `T`.
+	pub fn poll_handle<T: Any>(&mut self, handle: TaskHandle<T>) -> Result<Poll<&T>, Disabled> {
+		self.assert_output_type(handle);
+		Ok(self
+			.poll(handle.id())?
+			.map(|()| self.output(handle).expect("just completed")))
 	}
 
 	/// [`Tasks::poll`], but also polls a [`TaskState::Parked`] task that nothing woke.
@@ -247,20 +350,18 @@ impl<'a, T> Tasks<'a, T> {
 	/// # Panics
 	///
 	/// Panics if `id` was not spawned in this pool.
-	pub fn poll_spurious(&mut self, id: TaskId) -> Result<Poll<&T>, Disabled> {
+	pub fn poll_spurious(&mut self, id: TaskId) -> Result<Poll<()>, Disabled> {
 		let slot = self.slot_mut(id);
 		let Slot::Active { future, signal, waker } = slot else {
 			return Err(Disabled);
 		};
-		(*signal, *waker) = Signal::new(false);
+		signal.superseded.store(true, Ordering::Release);
+		(*signal, *waker) = Signal::new(false, Arc::clone(&signal.stale));
 		match future.as_mut().poll(&mut Context::from_waker(waker)) {
 			Poll::Pending => Ok(Poll::Pending),
 			Poll::Ready(output) => {
 				*slot = Slot::Done(output);
-				let Slot::Done(output) = slot else {
-					unreachable!("slot was just set to Done");
-				};
-				Ok(Poll::Ready(output))
+				Ok(Poll::Ready(()))
 			}
 		}
 	}
@@ -298,33 +399,90 @@ impl<'a, T> Tasks<'a, T> {
 
 	/// Push a [`TaskStep::Poll`] for every [`Tasks::ready`] task.
 	pub fn offer(&self, out: &mut Vec<TaskStep>) {
-		out.extend(self.ready().map(TaskStep::Poll));
+		self.offer_into(out, |step| step);
+	}
+
+	/// Push a mapped [`TaskStep::Poll`] for every [`Tasks::ready`] task.
+	pub fn offer_into<E>(&self, out: &mut Vec<E>, map: impl Fn(TaskStep) -> E) {
+		out.extend(self.ready().map(|id| map(TaskStep::Poll(id))));
 	}
 
 	/// [`Tasks::offer`], plus a [`TaskStep::Cancel`] for every [`Tasks::active`] task while
 	/// `history` holds fewer than `max_cancels` cancellations.
 	pub fn offer_with_cancels(&self, history: &[TaskStep], max_cancels: usize, out: &mut Vec<TaskStep>) {
-		self.offer(out);
+		self.offer_cancels_into(history, max_cancels, |step| Some(*step), |step| step, out);
+	}
+
+	/// [`Tasks::offer_into`], plus mapped cancellation steps while `history` has fewer than
+	/// `max_cancels` cancellations. The extractor returns the task step represented by each event.
+	pub fn offer_cancels_into<E>(
+		&self,
+		history: &[E],
+		max_cancels: usize,
+		extract: impl Fn(&E) -> Option<TaskStep>,
+		map: impl Fn(TaskStep) -> E,
+		out: &mut Vec<E>,
+	) {
+		self.offer_into(out, &map);
 		let cancels = history
 			.iter()
+			.filter_map(extract)
 			.filter(|step| matches!(step, TaskStep::Cancel(_)))
 			.count();
 		if cancels < max_cancels {
-			out.extend(self.active().map(TaskStep::Cancel));
+			out.extend(self.active().map(|id| map(TaskStep::Cancel(id))));
 		}
 	}
 
 	/// Current lifecycle state of `id`, or `None` if `id` was not spawned in this pool.
 	pub fn state(&self, id: TaskId) -> Option<TaskState> {
-		self.slot(id).map(Slot::state)
+		self.tasks.get(id.0).map(|task| task.slot.state())
 	}
 
-	/// Output of a [`TaskState::Done`] task.
-	pub fn output(&self, id: TaskId) -> Option<&T> {
-		match self.slot(id) {
-			Some(Slot::Done(output)) => Some(output),
+	/// Output of a [`TaskState::Done`] task, or `None` if unfinished, cancelled or unspawned.
+	///
+	/// # Panics
+	///
+	/// Panics if `handle` came from a task at this spawn position with a different output type.
+	pub fn output<T: Any>(&self, handle: TaskHandle<T>) -> Option<&T> {
+		self.assert_output_type(handle);
+		match self.slot(handle.id) {
+			Some(Slot::Done(output)) => Some(output.downcast_ref::<T>().expect("validated task output type")),
 			_ => None,
 		}
+	}
+
+	fn assert_output_type<T: Any>(&self, handle: TaskHandle<T>) {
+		if let Some(task) = self.tasks.get(handle.id.0) {
+			assert_eq!(
+				task.output_type,
+				TypeId::of::<T>(),
+				"{id} output type mismatch",
+				id = handle.id,
+			);
+		}
+	}
+
+	/// First task in spawn order whose waker was woken after a later poll replaced it.
+	///
+	/// This includes background tasks and persists after completion or cancellation. A wake of
+	/// the last waker after completion or cancellation alone does not count.
+	///
+	/// A notify list may legally wake both earlier wakers and the latest one. Only the latest
+	/// can make the task ready. [`Tasks::check_stuck`] ignores this diagnostic. Check it in
+	/// [`History::invariant`](crate::History::invariant) to enforce a stricter registration policy.
+	pub fn stale_waker(&self) -> Option<TaskId> {
+		self.tasks
+			.iter()
+			.position(|task| task.stale.load(Ordering::Acquire))
+			.map(TaskId)
+	}
+
+	/// Whether `id` has ever received a [superseded wake](Tasks::stale_waker) in this pool.
+	pub fn is_stale_waker(&self, id: TaskId) -> bool {
+		self.tasks
+			.get(id.index())
+			.is_some_and(|task| task.stale.load(Ordering::Acquire))
 	}
 
 	/// Total number of tasks spawned into this pool.

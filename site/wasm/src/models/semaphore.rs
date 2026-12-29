@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use klaw::{Disabled, History, ReplayCx, TaskId, Tasks};
+use klaw::{Disabled, History, ReplayCx, TaskStep, Tasks};
 
 use crate::catalog::Model;
 use crate::driver::{Driver, MAX_HISTORIES};
@@ -139,16 +139,13 @@ async fn yield_now() {
 
 /// What the executor, or whatever cancels a task, does next.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Turn {
-	Poll(TaskId),
-	Cancel(TaskId),
-}
+struct Turn(TaskStep);
 
 impl std::fmt::Debug for Turn {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			Self::Poll(id) => write!(f, "poll {id}"),
-			Self::Cancel(id) => write!(f, "cancel {id}"),
+		match self.0 {
+			TaskStep::Poll(id) => write!(f, "poll {id}"),
+			TaskStep::Cancel(id) => write!(f, "cancel {id}"),
 		}
 	}
 }
@@ -183,10 +180,8 @@ impl History for Contention {
 	type Observation = Seen;
 
 	fn events(&self, history: &[Turn], seen: &Seen, out: &mut Vec<Turn>) {
-		out.extend(seen.tasks.ready().map(Turn::Poll));
-		if !history.iter().any(|turn| matches!(turn, Turn::Cancel(_))) {
-			out.extend(seen.tasks.active().map(Turn::Cancel));
-		}
+		seen.tasks
+			.offer_cancels_into(history, 1, |turn| Some(turn.0), Turn, out);
 	}
 
 	fn replay(&self, history: &[Turn], _: &mut ReplayCx) -> Result<Seen, Disabled> {
@@ -202,10 +197,7 @@ impl History for Contention {
 			tasks.spawn(work(semaphore.clone()));
 		}
 		for turn in history {
-			match *turn {
-				Turn::Poll(id) => drop(tasks.poll(id)?),
-				Turn::Cancel(id) => tasks.cancel(id)?,
-			}
+			tasks.apply(turn.0)?;
 		}
 		let shared = semaphore.0.borrow();
 		Ok(Seen {

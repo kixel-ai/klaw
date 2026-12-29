@@ -184,6 +184,10 @@ impl History for Model {
 		if obs.permits > 1 {
 			return Err("PermitOverflow");
 		}
+		// Each waiter has exactly one queue entry, refreshed on every poll.
+		if obs.tasks.stale_waker().is_some() {
+			return Err("StaleWaker");
+		}
 		// No external event can wake a parked task here, so a stuck pool is a lost wakeup.
 		obs.tasks.check_stuck()
 	}

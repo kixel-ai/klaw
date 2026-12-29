@@ -282,7 +282,7 @@ pub use history::{Histories, History, ReplayCx, history};
 pub use liveness::{Fair, Fairness, Graph, Liveness, Property};
 pub use progress::{Progress, SearchPhase};
 pub use step::Step;
-pub use tasks::{TaskId, TaskState, TaskStep, Tasks};
+pub use tasks::{TaskHandle, TaskId, TaskState, TaskStep, Tasks};
 pub use trace::{Replay, Trace, TraceStep};
 pub use walk::{NotQuiet, Refusal, Walk, WalkError, walk};
 

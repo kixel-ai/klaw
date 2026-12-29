@@ -2,7 +2,7 @@
 
 > An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
 
-This file is for klaw 0.8. Every Rust block here is compiled and run by klaw's own tests.
+This file is for klaw 0.8, with the heterogeneous `Tasks` API marked for the upcoming 0.9 release. Every Rust block here is compiled and run by klaw's own tests.
 
 - Install: `cargo add --dev klaw`
 - Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
@@ -112,6 +112,12 @@ fn fairness(&self, event: &Self::Event, next: &Self, out: &mut Vec<Fairness<Self
 
 ## Bounded history, polling real futures
 
+The heterogeneous `Tasks` API in this section targets klaw 0.9.
+
+One `Tasks<'_>` can poll futures with different `'static` output types. Futures may borrow for the pool lifetime. Save the `TaskHandle<T>` returned by `spawn` or `spawn_background` to read `tasks.output(handle)` or `tasks.poll_handle(handle)`. Use `handle.id()` to schedule a task. For mixed events, `offer_into` maps ready polls and `offer_cancels_into` also offers bounded cancellations of all active tasks.
+
+Each poll gets a fresh waker. A parked foreground task with no surviving copy of its latest waker is orphaned. Use `tasks.stale_waker()` in an invariant only if your model forbids waking older registrations. A notify list can legally wake both old and current wakers.
+
 ```rust
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
@@ -163,7 +169,7 @@ impl History for Model {
 
     // Required: every event that may extend `history`.
     fn events(&self, history: &[Event], tasks: &Tasks<'static>, out: &mut Vec<Event>) {
-        out.extend(tasks.ready().map(|id| Event::Task(TaskStep::Poll(id))));
+        tasks.offer_into(out, Event::Task);
         if !history.contains(&Event::Set) {
             out.push(Event::Set);
         }

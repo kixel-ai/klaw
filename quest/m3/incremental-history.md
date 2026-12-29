@@ -31,6 +31,5 @@ Replace `History::replay(&self, history, cx)` with an incremental session API (`
 ## Related
 
 - [/quest/m3/typed-machine-step.md](/quest/m3/typed-machine-step.md) - shares the `Transition` proof token vocabulary with `Machine::step`
-- [/quest/m3/tasks-heterogeneous-and-stale-wakes.md](/quest/m3/tasks-heterogeneous-and-stale-wakes.md) - pairs cleanly with incremental `History` for async future checking
 - [/quest/m3/unified-report.md](/quest/m3/unified-report.md) - unifies `history::Report` with `klaw::Report`
 - [/quest/m3/release-0-9-0.md](/quest/m3/release-0-9-0.md) - ships this breaking change in `0.9.0`

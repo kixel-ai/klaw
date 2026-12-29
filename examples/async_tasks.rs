@@ -337,7 +337,7 @@ impl History for Reader {
 	type Observation = Tasks<'static>;
 
 	fn events(&self, history: &[IoEvent], tasks: &Tasks<'static>, out: &mut Vec<IoEvent>) {
-		out.extend(tasks.ready().map(|id| IoEvent::Task(TaskStep::Poll(id))));
+		tasks.offer_into(out, IoEvent::Task);
 		if packets(history) < Self::PACKETS {
 			out.push(IoEvent::Packet);
 		}

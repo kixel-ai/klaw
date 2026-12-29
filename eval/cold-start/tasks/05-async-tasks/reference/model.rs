@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use klaw::{Disabled, History, ReplayCx, TaskId, TaskState, TaskStep, Tasks};
+use klaw::{Disabled, History, ReplayCx, TaskHandle, TaskState, TaskStep, Tasks};
 
 use crate::pool::{Dial, Pool, drive, request};
 
@@ -14,7 +14,7 @@ pub enum Event {
 
 pub struct Seen {
 	tasks: Tasks<'static>,
-	requests: [TaskId; 2],
+	requests: [TaskHandle<u16>; 2],
 	connected: bool,
 }
 
@@ -22,7 +22,7 @@ impl Seen {
 	fn count(&self, state: TaskState) -> usize {
 		self.requests
 			.iter()
-			.filter(|id| self.tasks.state(**id) == Some(state))
+			.filter(|request| self.tasks.state(request.id()) == Some(state))
 			.count()
 	}
 }
@@ -32,9 +32,14 @@ impl History for Model {
 	type Observation = Seen;
 
 	fn events(&self, _: &[Event], seen: &Seen, out: &mut Vec<Event>) {
-		out.extend(seen.tasks.ready().map(|id| Event::Task(TaskStep::Poll(id))));
+		seen.tasks.offer_into(out, Event::Task);
+		// Only requests can be cancelled. The driver must keep running.
 		if seen.count(TaskState::Cancelled) == 0 {
-			let active = seen.requests.into_iter().filter(|id| seen.tasks.is_active(*id));
+			let active = seen
+				.requests
+				.into_iter()
+				.map(TaskHandle::id)
+				.filter(|id| seen.tasks.is_active(*id));
 			out.extend(active.map(|id| Event::Task(TaskStep::Cancel(id))));
 		}
 		if !seen.connected {
@@ -46,11 +51,7 @@ impl History for Model {
 		let pool = Pool::default();
 		let dial = Rc::new(Dial::default());
 		let mut tasks = Tasks::new();
-		let requests = [(); 2].map(|()| {
-			let pool = pool.clone();
-			// The driver returns nothing, and every task returns the same type.
-			tasks.spawn(async move { assert_eq!(request(pool).await, 200) })
-		});
+		let requests = [(); 2].map(|()| tasks.spawn(request(pool.clone())));
 		tasks.spawn_background(drive(pool, dial.clone()));
 
 		let mut connected = false;
@@ -72,6 +73,11 @@ impl History for Model {
 	}
 
 	fn invariant(&self, seen: &Seen) -> Result<(), &'static str> {
+		for request in seen.requests {
+			if seen.tasks.output(request).is_some_and(|&status| status != 200) {
+				return Err("BadResponse");
+			}
+		}
 		if seen.connected {
 			seen.tasks.check_stuck()
 		} else if seen.tasks.orphaned().is_some() {
