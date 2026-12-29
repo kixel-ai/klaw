@@ -20,4 +20,3 @@ Move parallel `Checker::live()` and `Checker::properties()` onto the unified sin
 ## Related
 
 - [/quest/m2/parallel-sf-scc.md](/quest/m2/parallel-sf-scc.md) - profiles remaining `abp` SCC time once parallel recording overhead is gone
-- [/quest/m2/consolidate-visited-tables.md](/quest/m2/consolidate-visited-tables.md) - unifies the numbered visited tables used here

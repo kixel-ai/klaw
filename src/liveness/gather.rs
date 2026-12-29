@@ -3,11 +3,11 @@
 //! from every thread's graph before the next is gathered.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::graph::{self, Sets, StateGraph};
 use super::store::{Chunks, Offsets, Packed};
+pub(super) use crate::chunks::collect;
 
 /// What one thread wrote.
 pub(super) struct Page {
@@ -233,30 +233,3 @@ fn take<T>(pages: &mut [Page], take: impl Fn(&mut StateGraph) -> T) -> Vec<T> {
 
 /// How many values a thread takes at once where any number will do.
 const BLOCK: usize = 1 << 16;
-
-/// Each `make(i)`, for `i` below `count`, in order, on up to `threads` threads.
-pub(super) fn collect<T: Send>(threads: usize, count: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
-	let threads = threads.min(count);
-	if threads <= 1 {
-		return (0..count).map(make).collect();
-	}
-	let next = AtomicUsize::new(0);
-	let work = || {
-		std::iter::from_fn(|| Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&i| i < count))
-			.map(|i| (i, make(i)))
-			.collect::<Vec<_>>()
-	};
-	let mut made = thread::scope(|scope| {
-		let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
-		let mut made = work();
-		for other in others {
-			match other.join() {
-				Ok(other) => made.extend(other),
-				Err(panic) => std::panic::resume_unwind(panic),
-			}
-		}
-		made
-	});
-	made.sort_unstable_by_key(|&(i, _)| i);
-	made.into_iter().map(|(_, value)| value).collect()
-}

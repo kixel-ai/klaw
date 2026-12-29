@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Exact, Matching, Mint, Note, Numbered, SPLIT, Small, Tables, Visited, Wide, part};
+use super::{Exact, Matching, Mint, Note, Numbered, SPLIT, Tables, Visited, Wide, part};
 use crate::hash::Engine;
 
 /// A state sharing its hash with three others, which `Eq` tells apart.
@@ -124,8 +124,8 @@ fn visited_matches_a_set_of_states_with_equal_hashes() {
 
 #[test]
 fn every_bit_of_a_fingerprint_counts() {
-	// In shards, as one table compares whole fingerprints.
-	let shards = <Wide as Matching<()>>::shards(Tables::One(Small::default()));
+	// Exercise both shard selection and comparisons within a shard.
+	let shards = <Wide as Matching<()>>::shards(Tables::default());
 	let mut seen = Visited::<(), Wide>(Tables::Sharded(shards));
 	let fingerprint = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
 	assert!(seen.insert(&(), fingerprint));

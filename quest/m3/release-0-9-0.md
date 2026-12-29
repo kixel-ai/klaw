@@ -32,4 +32,3 @@ Cut, verify, and publish `klaw 0.9.0` once all `m3` breaking API and `History`/`
 ## Related
 
 - [/quest/m2/parallel-liveness-single-pass.md](/quest/m2/parallel-liveness-single-pass.md) - benchmark updates to include if landed before `0.9.0`
-- [/quest/m2/consolidate-visited-tables.md](/quest/m2/consolidate-visited-tables.md) - benchmark updates to include if landed before `0.9.0`

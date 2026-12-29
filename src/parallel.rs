@@ -141,7 +141,6 @@ where
 	) -> Search<M, D::Hit>
 	where
 		K: Matching<C::Key>,
-		K::Small: Send,
 		K::Shard: Send,
 	{
 		let mut result =
@@ -225,7 +224,6 @@ where
 	) -> Result<Search<M, D::Hit>, Restart>
 	where
 		K: Matching<C::Key>,
-		K::Small: Send,
 		K::Shard: Send,
 	{
 		let mut visited = Visited::<C::Key, K>::default();

@@ -227,7 +227,7 @@ impl<M: Machine, Q: Hash> Record<M, Q, Wide> for Again<Q> {
 
 /// As [`Recall`], for a search on several threads, which numbers states as it finds them.
 pub(super) trait Share<Q>: Recall<Q> {
-	type Numbered: Matching<Q, Probe = Self::Probe, Note = u32, Small: Send, Shard: Send>;
+	type Numbered: Matching<Q, Probe = Self::Probe, Note = u32, Shard: Send>;
 	/// What is kept of a probe until its state is placed among the others.
 	type Stamp: From<Self::Probe> + Copy + Send;
 	/// What is kept of the tables, freed of all else.

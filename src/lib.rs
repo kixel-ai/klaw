@@ -241,6 +241,7 @@
 #![warn(missing_docs)]
 
 mod audit;
+mod chunks;
 mod coverage;
 mod error;
 mod hash;

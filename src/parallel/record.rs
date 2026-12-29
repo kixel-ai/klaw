@@ -202,7 +202,6 @@ where
 	)
 	where
 		K: Matching<C::Key>,
-		K::Small: Send,
 		K::Shard: Send,
 		L: Ledger<M, K::Probe, K::Note>,
 	{
@@ -266,7 +265,6 @@ where
 	>
 	where
 		K: Matching<C::Key>,
-		K::Small: Send,
 		K::Shard: Send,
 		L: Ledger<M, K::Probe, K::Note>,
 	{

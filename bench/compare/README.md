@@ -165,3 +165,13 @@ python3 bench/charts.py
 
 The first command regenerates [results.csv](results.csv) for the comparison tables (`just bench` runs `bench/compare/run.py` directly, skipping TLC if `tlc` is not on `PATH`). The second regenerates [scaling.csv](scaling.csv) for the scaling chart. Its one-thread rows use the parallel search, matching the 8-thread scaling comparison rather than the serial search in the comparison tables. `python3 bench/charts.py` draws all six charts from both files.
 Pass `--skip-tlc` to run only `klaw` and `stateright`, or `--case <name>` (repeatable: `credit-live`, `credit-streams`, `credit-four`, `abp`, `async-sem`) to run specific workloads.
+
+### Fingerprint matching ROI
+
+`quotient-roi.csv` records the controlled five-run alternating comparison used by the visited-table
+consolidation quest. It runs the quotient filter and a plain `HashTable<[u64; 2]>` in fresh processes
+for the 4-group SendCreditStreams and ABP workloads, in release and dev-opt-klaw builds, with one and
+eight search threads. Every run returned the expected state count. RSS is process `VmHWM` and throughput
+is distinct states per search second. The five-run medians are recorded in the PR body. The quotient
+filter saves less than 20% peak RSS in the eight-thread runs and is slower in every workload, so the
+plain table is retained.

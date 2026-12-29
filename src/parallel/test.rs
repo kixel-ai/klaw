@@ -81,7 +81,6 @@ where
 	C: Canonical<Web> + Sync,
 	C::Key: Send,
 	K: Matching<C::Key>,
-	K::Small: Send,
 	K::Shard: Send,
 {
 	let run = Run {

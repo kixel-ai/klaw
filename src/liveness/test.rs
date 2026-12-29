@@ -473,7 +473,7 @@ fn gathers_what_pushing_would() {
 fn chunks_keep_every_value() {
 	// Past two chunks of each, one of them a value a chunk.
 	fn keeps<T: Clone + PartialEq + fmt::Debug>(n: usize, value: impl Fn(usize) -> T) {
-		let mut chunks = Chunks::new();
+		let mut chunks = Chunks::<T>::new();
 		for i in 0..n {
 			assert_eq!(chunks.len(), i);
 			chunks.push(value(i));

@@ -4,10 +4,9 @@
 use std::num::NonZeroU32;
 use std::ops::Range;
 
-use hashbrown::HashTable;
-use hashbrown::hash_table::Entry;
-
 use super::gather::collect;
+pub(super) use crate::chunks::Chunks;
+pub(super) use crate::matching::{Index, Tag};
 
 /// A `u32` below `u32::MAX`, so an `Option` of one takes 4 bytes too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,95 +24,6 @@ impl Id {
 	#[inline]
 	pub(super) fn get(self) -> u32 {
 		!self.0.get()
-	}
-}
-
-/// A vector in chunks of about 1 MiB, which growing never moves; the first grows as a `Vec`
-/// does, so a small one stays small.
-pub(super) struct Chunks<T> {
-	chunks: Vec<Vec<T>>,
-	len: usize,
-}
-
-impl<T> Chunks<T> {
-	/// The binary logarithm of how many values a full chunk holds, at least one.
-	const SHIFT: u32 = {
-		let size = if size_of::<T>() == 0 { 1 } else { size_of::<T>() };
-		let count = (1 << 20) / size;
-		if count == 0 { 0 } else { count.ilog2() }
-	};
-
-	pub(super) fn new() -> Self {
-		Self {
-			chunks: Vec::new(),
-			len: 0,
-		}
-	}
-
-	#[inline]
-	pub(super) fn len(&self) -> usize {
-		self.len
-	}
-
-	#[inline]
-	pub(super) fn push(&mut self, value: T) {
-		if self.len >> Self::SHIFT == self.chunks.len() {
-			self.begin();
-		}
-		self.chunks[self.len >> Self::SHIFT].push(value);
-		self.len += 1;
-	}
-
-	#[cold]
-	fn begin(&mut self) {
-		let room = if self.len == 0 { 0 } else { 1 << Self::SHIFT };
-		self.chunks.push(Vec::with_capacity(room));
-	}
-
-	#[inline]
-	pub(super) fn get(&self, index: usize) -> &T {
-		&self.chunks[index >> Self::SHIFT][index & ((1 << Self::SHIFT) - 1)]
-	}
-
-	#[inline]
-	pub(super) fn get_mut(&mut self, index: usize) -> &mut T {
-		&mut self.chunks[index >> Self::SHIFT][index & ((1 << Self::SHIFT) - 1)]
-	}
-
-	pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
-		self.chunks.iter().flatten()
-	}
-
-	/// The `len` values `fill` gives, those of any range of them in order, a chunk made at a time by
-	/// each of up to `threads` threads.
-	pub(super) fn gather<I: Iterator<Item = T>>(
-		len: usize,
-		threads: usize,
-		fill: impl Fn(Range<usize>) -> I + Sync,
-	) -> Self
-	where
-		T: Send,
-	{
-		let size = 1 << Self::SHIFT;
-		let chunks = collect(threads, len.div_ceil(size), |i| {
-			let range = i * size..len.min((i + 1) * size);
-			let mut chunk = Vec::with_capacity(range.len());
-			let count = range.len();
-			fill(range).for_each(|value| chunk.push(value));
-			assert_eq!(chunk.len(), count, "a value for each index");
-			chunk
-		});
-		Self { chunks, len }
-	}
-}
-
-/// Its values in order, freeing each chunk once past it.
-impl<T> IntoIterator for Chunks<T> {
-	type Item = T;
-	type IntoIter = std::iter::Flatten<std::vec::IntoIter<Vec<T>>>;
-
-	fn into_iter(self) -> Self::IntoIter {
-		self.chunks.into_iter().flatten()
 	}
 }
 
@@ -348,128 +258,6 @@ impl Offsets {
 			Self::Short(offsets) => *offsets.get(index) as usize,
 			// Pushed as a `usize`.
 			Self::Long(offsets) => *offsets.get(index) as usize,
-		}
-	}
-}
-
-/// How many keys an [`Index`] looks up in one table before splitting it into shards.
-const SPLIT: usize = 1 << 14;
-
-/// How many shards it splits into, a power of two.
-const SHARDS: usize = 1 << 10;
-
-/// What a table keeps of a key's hash beside its number.
-pub(super) trait Tag: Copy + PartialEq {
-	fn new(hash: u64) -> Self;
-
-	/// Where a table places the key tagged so, whose whole hash is `hash`.
-	fn place(self, hash: impl FnOnce() -> u64) -> u64;
-}
-
-/// Nothing, for a key whose hash is quick to read again.
-impl Tag for () {
-	#[inline]
-	fn new(_: u64) {}
-
-	#[inline]
-	fn place(self, hash: impl FnOnce() -> u64) -> u64 {
-		hash()
-	}
-}
-
-/// Its low half, so that a growing table hashes no key again, and a lookup compares few.
-impl Tag for u32 {
-	#[inline]
-	fn new(hash: u64) -> Self {
-		hash as u32
-	}
-
-	#[inline]
-	fn place(self, _: impl FnOnce() -> u64) -> u64 {
-		// A table finds a slot by the low bits and tells slots apart by the high ones.
-		u64::from(self) << 32 | u64::from(self)
-	}
-}
-
-/// Distinct keys numbered in the order inserted, kept densely apart from the tables finding
-/// them. Each shard grows on its own.
-pub(super) struct Index<T, H> {
-	pub(super) keys: Chunks<T>,
-	/// One table, or one per shard, of each key's tag and number.
-	tables: Vec<HashTable<(H, u32)>>,
-}
-
-impl<T, H: Tag> Index<T, H> {
-	pub(super) fn new() -> Self {
-		Self {
-			keys: Chunks::new(),
-			tables: vec![HashTable::new()],
-		}
-	}
-
-	/// The table whose shard is the top bits of `shard`.
-	#[inline]
-	fn table(&self, shard: u64) -> usize {
-		if self.tables.len() == 1 {
-			0
-		} else {
-			(shard >> (64 - SHARDS.trailing_zeros())) as usize
-		}
-	}
-
-	/// The number of the key found at `hash`, in `shard`, that `matches` holds of.
-	pub(super) fn find(&self, hash: u64, shard: u64, matches: impl Fn(&T) -> bool) -> Option<u32> {
-		let tag = H::new(hash);
-		self.tables[self.table(shard)]
-			.find(tag.place(|| hash), |&(other, i)| {
-				other == tag && matches(self.keys.get(i as usize))
-			})
-			.map(|&(_, i)| i)
-	}
-
-	/// Insert the key `key` makes and return its number, unless `matches` holds of one already
-	/// there, whose number is the `Err`. `rehash` is a kept key's hash, and `reshard` its shard.
-	#[inline]
-	pub(super) fn insert(
-		&mut self,
-		hash: u64,
-		shard: u64,
-		matches: impl Fn(&T) -> bool,
-		rehash: impl Fn(&T) -> u64,
-		reshard: impl Fn(&T) -> u64,
-		key: impl FnOnce() -> T,
-	) -> Result<u32, u32> {
-		if self.tables.len() == 1 && self.keys.len() == SPLIT {
-			self.split(&rehash, reshard);
-		}
-		let tag = H::new(hash);
-		let table = self.table(shard);
-		let keys = &self.keys;
-		let entry = self.tables[table].entry(
-			tag.place(|| hash),
-			|&(other, i)| other == tag && matches(keys.get(i as usize)),
-			|&(tag, i)| tag.place(|| rehash(keys.get(i as usize))),
-		);
-		match entry {
-			Entry::Occupied(entry) => Err(entry.get().1),
-			Entry::Vacant(entry) => {
-				let number = u32::try_from(keys.len()).expect("fewer than 2^32 keys");
-				entry.insert((tag, number));
-				self.keys.push(key());
-				Ok(number)
-			}
-		}
-	}
-
-	#[cold]
-	#[inline(never)]
-	fn split(&mut self, rehash: impl Fn(&T) -> u64, reshard: impl Fn(&T) -> u64) {
-		let one = std::mem::replace(&mut self.tables, (0..SHARDS).map(|_| HashTable::new()).collect());
-		let keys = &self.keys;
-		let place = |&(tag, i): &(H, u32)| tag.place(|| rehash(keys.get(i as usize)));
-		for slot in one.into_iter().flatten() {
-			let table = self.table(reshard(keys.get(slot.1 as usize)));
-			self.tables[table].insert_unique(place(&slot), slot, place);
 		}
 	}
 }

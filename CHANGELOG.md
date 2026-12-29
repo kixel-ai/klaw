@@ -7,6 +7,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- Large `.fingerprint()` safety searches store full fingerprints in sharded hash tables. This trades
+  increased peak memory for faster searches on the SendCreditStreams and alternating-bit benchmarks.
 - Parallel checker runs may choose different shortest traces, witnesses, or rules tied at one
   depth. Complete searches preserve the distinct reachable count. Use serial search for offer order.
 - Parallel safety checks with coverage goals record parent links during exploration. Reading
