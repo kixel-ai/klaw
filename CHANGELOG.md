@@ -3,6 +3,13 @@
 Notable changes to klaw, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- Model audits now check for equal states or keys with different hashes against a reproducible sample of up to 256
+  later entries as well as the first 256. Conflicts between later entries can still go undetected.
+
 ## [0.8.0] - 2026-12-27
 
 Searches report their progress and stop on demand, a multi-threaded history search does all that one thread does, and a

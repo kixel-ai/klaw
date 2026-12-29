@@ -13,7 +13,3 @@ Unlock `Checker::canonical(key).properties(&[...])` on one and several threads s
 - Add differential oracle tests (`src/oracle.rs` and `tests/`) verifying that `.canonical(key).properties(...)` matches unreduced `properties(...)` on 1 and N threads, exact and `.fingerprint()`, for every `Graph` property kind—including shortest counterexample trace lengths and replay validity.
 - Update compile-fail doctests in `src/liveness.rs`, plus `llms.txt`, `skills/klaw/SKILL.md`, and rustdoc to document `.canonical(key).properties(...)` support while keeping `.canonical(key).live(...)` compile-fail (`E0599`).
 - Verify with `nix develop --command quest gate just ci`.
-
-## Related
-
-- [/quest/m2/modular-audit.md](/quest/m2/modular-audit.md) - refactors `src/audit.rs` where symmetry/property checks live

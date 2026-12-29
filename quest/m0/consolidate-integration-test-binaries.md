@@ -13,7 +13,7 @@ Cut per-edit compile time, linker RAM, and `target/`/`mbx` disk footprint by mer
   - `tests/tlc_oracle.rs` (invoked directly by `just tlc-oracle` via `--test tlc_oracle`).
   - `tests/site_graph.rs` (invoked directly by `site/build.py` via `--test site_graph`).
 - In `quest.toml`'s `test` task, pass `--lib --tests` to `cargo nextest run --locked` and run `cargo build --locked --examples` once before executing the 6 examples so `nextest` and example compilation stay explicit and clean.
-- Update file-path references to the moved `tests/*.rs` suites in `src/history/test.rs:2` and open quests (`/quest/m2/unified-parallel-bfs.md`, `/quest/m2/modular-audit.md`, `/quest/m3/incremental-history.md`, `/quest/m3/tasks-heterogeneous-and-stale-wakes.md`, and `/quest/m0/bound-ci-and-test-concurrency.md` if still open) so subsequent quests do not look for deleted top-level `tests/*.rs` targets.
+- Update file-path references to the moved `tests/*.rs` suites in `src/history/test.rs:2` and open quests (`/quest/m2/unified-parallel-bfs.md`, `/quest/m3/incremental-history.md`, `/quest/m3/tasks-heterogeneous-and-stale-wakes.md`, and `/quest/m0/bound-ci-and-test-concurrency.md` if still open) so subsequent quests do not look for deleted top-level `tests/*.rs` targets.
 - Verify with `nix develop --command quest gate just ci`, `just site-check`, and `cargo test --locked --test tlc_oracle` (non-ignored klaw half), reporting before/after compiled unit count, `test` build time, and `mbx` local bytes stored.
 
 ## Related

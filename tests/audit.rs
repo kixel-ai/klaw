@@ -1665,3 +1665,78 @@ fn a_state_must_equal_itself() {
 		 `Clone` must keep all that `Eq` compares"
 	);
 }
+
+/// Each event leads to its own leaf. The last leaf compares equal to a chosen
+/// earlier one, even though its event still feeds the hash.
+#[derive(Clone, Debug)]
+struct Fan {
+	event: u16,
+	last_equals: u16,
+}
+
+impl Fan {
+	const LAST: u16 = 1024;
+
+	fn value(&self) -> u16 {
+		if self.event == Self::LAST {
+			self.last_equals
+		} else {
+			self.event
+		}
+	}
+}
+
+impl PartialEq for Fan {
+	fn eq(&self, other: &Self) -> bool {
+		self.value() == other.value()
+	}
+}
+
+impl Eq for Fan {}
+
+impl Hash for Fan {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.event.hash(state);
+	}
+}
+
+impl Machine for Fan {
+	type Event = u16;
+
+	fn events(&self, out: &mut Vec<u16>) {
+		if self.event == 0 {
+			out.extend(1..=Self::LAST);
+		}
+	}
+
+	fn step(&self, event: u16, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		cx.mutate().event = event;
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+#[test]
+fn equal_states_and_keys_beyond_the_prefix() {
+	let run = |last_equals| checker(Fan { event: 0, last_equals });
+	// 255 ends the fixed prefix. The reservoir has already filled when 704
+	// arrives, and the fixed seed keeps it until the last event.
+	for prior in [255, 704] {
+		let conflict = format!("of unequal `Hash` after [{prior}] and [1024]");
+		rejects(&format!("equal states {conflict}"), || drop(run(prior).audit().check()));
+		// Give the concrete leaves distinct identities and break only the key.
+		let key = |leaf: &Fan| Fan {
+			last_equals: prior,
+			..*leaf
+		};
+		rejects(&format!("canonical returned equal keys {conflict}"), || {
+			drop(run(Fan::LAST).canonical(key).audit_merges().check());
+		});
+		rejects(&format!("quotient returned equal keys {conflict}"), || {
+			drop(run(Fan::LAST).quotient(key).audit_limit(1).check());
+		});
+	}
+}

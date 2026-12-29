@@ -467,8 +467,10 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	///
 	/// On inconsistent events, steps, rules or goals, differing behavior among states sharing a
 	/// key, equal states with unequal keys, or, under [`fingerprint`](Checker::fingerprint),
-	/// unequal states sharing one. On equal states, or keys, that feed `Hash` different input, comparing each only with those a step
-	/// apart and the first 256. Under
+	/// unequal states sharing one. On equal states or keys found to feed `Hash` different input.
+	/// For both states and keys, the audit checks pairs a step apart and compares new entries
+	/// with the first 256 and a fixed-seed sample of up to 256 later entries. Conflicts between
+	/// later entries can go undetected. Under
 	/// [`live`](Checker::live) or [`properties`](Checker::properties), also on inconsistent property
 	/// predicates, and under `live` on inconsistent fairness or a class promised both weak and strong fairness. Events and [emitted](Step::emit) outputs
 	/// need stable Debug output for comparison. Repeating calls can expose nondeterminism
