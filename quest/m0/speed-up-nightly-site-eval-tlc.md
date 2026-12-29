@@ -20,7 +20,3 @@ Eliminate the biggest non-gate CPU, cache, and wall-clock wastes across `site`, 
   - Keep x86_64 `clippy`, `doc`, `test`, `doctest`, and `bench-check` running on Nightly so `#[cfg(target_arch = "x86_64")]` code in `src/hash/aes.rs` keeps full x86_64 lint, rustdoc, and runtime coverage (which the arm64 queue runner does not check).
   - Split Nightly into parallel jobs (e.g., x86_64 gate checks vs. `site` + `advisories` vs. `tlc-oracle` vs. `eval-check`) and skip only genuinely arch-independent checks already verified on `main` (`lint`, `actionlint`, `quest-check`) so `tlc-oracle` no longer stalls `eval-check` behind `quest gate` CPU pressure on one 4-core runner.
 - Verify with `nix develop --command quest gate just ci`, `just site-check`, `just eval-check`, and `just tlc-oracle`, reporting before/after wall time and `mbx` cache hit behavior.
-
-## Related
-
-- [/quest/m0/bound-ci-and-test-concurrency.md](/quest/m0/bound-ci-and-test-concurrency.md) - adds `CARGO_PROFILE_DEV_DEBUG=0` / `[profile.dev] debug = 0` that also removes 3.8 GiB debuginfo churn in Nightly `test`

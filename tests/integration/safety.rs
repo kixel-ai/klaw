@@ -475,7 +475,11 @@ fn threads_agree_on_a_larger_machine() {
 	let Err(Error::Exceeded(expected)) = bounded else {
 		panic!("expected the state bound exceeded");
 	};
-	let Err(Error::Exceeded(many)) = checker(counters(u16::MAX)).max_states(5_000).parallel().check() else {
+	let Err(Error::Exceeded(many)) = checker(counters(u16::MAX))
+		.max_states(5_000)
+		.threads(NonZeroUsize::new(4).unwrap())
+		.check()
+	else {
 		panic!("expected the state bound exceeded");
 	};
 	assert_eq!(many.stats, expected.stats);

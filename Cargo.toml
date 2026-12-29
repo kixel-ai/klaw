@@ -35,6 +35,9 @@ exclude = ["site/wasm"]
 # `inline-more` keeps the visited-set lookup, taken once a step, inlined however rustc divides the crate.
 hashbrown = { version = "0.17.2", default-features = false, features = ["inline-more"] }
 
+[profile.dev]
+debug = 0
+
 [lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"

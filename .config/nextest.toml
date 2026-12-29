@@ -3,3 +3,8 @@
 # `cargo test` harness waits forever. `terminate-after` counts periods, so a test is reported
 # SLOW at 30s and killed at a minute.
 slow-timeout = { period = "30s", terminate-after = 2 }
+
+# Reserve the peak pool size for the heavy searches. Leave other shards at one slot.
+[[profile.default.overrides]]
+filter = 'test(a_large_graph_is_one_threads) | test(counts_match_one_thread_with_full_bins) | test(wide_levels_)'
+threads-required = 8

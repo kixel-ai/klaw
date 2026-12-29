@@ -395,7 +395,7 @@ fn wide_levels(shard: usize, bounded: bool) {
 				one
 			};
 			let expected = searches!(one(), goal);
-			for threads in [1, 2, 7, 16] {
+			for threads in [1, 2, 7, 8] {
 				let got = searches!(spread(one(), threads), goal);
 				assert!(
 					got == expected,

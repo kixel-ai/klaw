@@ -105,7 +105,7 @@ fn counts_match_one_thread_with_full_bins() {
 		let web = Web::new(nodes, degree);
 		let one = checker(web.clone()).check().unwrap().stats;
 		let key = Symmetry(|web: &Web| web.at.clone());
-		for threads in [1, 2, 7, 16] {
+		for threads in [1, 2, 7, 8] {
 			let all = |bounds, web: &Web| {
 				let results = [
 					run::<_, Wide>(web, bounds, &Identity, threads),
