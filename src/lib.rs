@@ -112,9 +112,10 @@
 //! The rest of a builder's type is markers, which the builder's methods choose and which decide
 //! what compiles next. Name them only to store a builder or return one from a function:
 //!
-//! - [`Checker`]`<'a, M, S, C>`: `S` is [`Full`] on one thread or [`Parallel`] on several, and `C`
+//! - [`Checker`]`<'a, M, S, C, A>`: `S` is [`Full`] on one thread or [`Parallel`] on several, and `C`
 //!   is [`Identity`], [`Symmetry`] after [`canonical`](Checker::canonical), or [`Quotient`] after
-//!   [`quotient`](Checker::quotient).
+//!   [`quotient`](Checker::quotient). The audit policy `A` starts [`Exact`]. A reduction or
+//!   fingerprint makes it [`Unaudited`] until [`Audited`] or explicitly [`Assumed`].
 //! - [`Property`]`<'a, M, F>`: `F` is [`Graph`] for one [`properties`](Checker::properties) can
 //!   check without fairness, or [`Liveness`] for any [`live`](Checker::live) checks. The
 //!   constructors that work with either infer it from the call.
@@ -207,6 +208,11 @@
 //! wide, so all but the first go unchecked. In either mode `Eq` must compare every field that
 //! steps or rules read: neither can tell apart states the machine calls equal.
 //!
+//! A [`canonical`](Checker::canonical), [`quotient`](Checker::quotient), or
+//! [`fingerprint`](Checker::fingerprint) search requires an audit or an explicit
+//! [`assume_sound`](Checker::assume_sound) after the last such choice. An audit can
+//! also be set first and covers all subsequent choices.
+//!
 //! [`audit`](Checker::audit) checks the model's side of the bargain before the
 //! search: it repeats `events`, `step`, rules, goals, fairness and properties, and panics where
 //! they disagree, where unequal states share a fingerprint, where it finds equal states that
@@ -276,6 +282,7 @@ mod docs {
 #[cfg(test)]
 extern crate self as klaw;
 
+pub use audit::policy::{Assumed, AuditReady, Audited, CanAudit, Exact, Unaudited, WeakenAudit};
 pub use coverage::{Reached, Report, Uncovered, Witness};
 pub use error::{
 	Bound, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak, LassoFairnessNeverEnabled,
@@ -294,6 +301,7 @@ pub use walk::{NotQuiet, Refusal, Walk, WalkError, walk};
 use std::borrow::Cow;
 use std::fmt;
 use std::hash::Hash;
+use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
@@ -405,6 +413,7 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 	Checker {
 		init,
 		audit: Audit::Off,
+		policy: PhantomData,
 		fingerprint: false,
 		bounds: Bounds::default(),
 		searches: Full,
@@ -418,14 +427,17 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 /// [`check`](Checker::check), [`find`](Checker::find), [`live`](Checker::live), or
 /// [`properties`](Checker::properties), where `S` says on how many threads, and `C` what it matches visited states by: [`Identity`],
 /// [`Symmetry`], or [`Quotient`]. Only `live` rules out symmetry.
+/// `A` is the [audit policy](AuditReady). A search by key or fingerprint needs an
+/// [audit](Checker::audit) or an explicit [assumption](Checker::assume_sound).
 /// `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
 #[must_use = "a checker searches only when run"]
-pub struct Checker<'a, M: Machine, S = Full, C = Identity> {
+pub struct Checker<'a, M: Machine, S = Full, C = Identity, A = Exact> {
 	pub(crate) goals: Goals<Goal<'a, M>>,
 	/// Called on the thread running the search.
 	pub(crate) progress: Hook<'a>,
 	pub(crate) init: M,
 	audit: Audit,
+	policy: PhantomData<A>,
 	pub(crate) fingerprint: bool,
 	pub(crate) bounds: Bounds,
 	searches: S,
@@ -459,9 +471,10 @@ pub struct Parallel {
 	spread: usize,
 }
 
-impl<M: Machine, S, C> Checker<'_, M, S, C> {
+impl<'a, M: Machine, S, C, A: CanAudit> Checker<'a, M, S, C, A> {
 	/// Audit model contracts before the search, retaining every concrete state by equality.
-	/// A witness does not stop this extra traversal.
+	/// A witness does not stop this extra traversal. Choose one audit per checker.
+	/// It covers reductions and fingerprints set before or after it.
 	///
 	/// [`max_depth`](Checker::max_depth) bounds every concrete state audited, but
 	/// [`max_states`](Checker::max_states) counts [`canonical`](Checker::canonical) or
@@ -473,7 +486,8 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	///
 	/// On inconsistent events, steps, rules or goals, differing behavior among states sharing a
 	/// key, equal states with unequal keys, or, under [`fingerprint`](Checker::fingerprint),
-	/// unequal states sharing one. On equal states or keys found to feed `Hash` different input.
+	/// unequal states sharing one. On a concrete state whose clone compares or hashes
+	/// differently, even under a reduction, or equal states or keys found to feed `Hash` different input.
 	/// For both states and keys, the audit checks pairs a step apart and compares new entries
 	/// with the first 256 and a fixed-seed sample of up to 256 later entries. Conflicts between
 	/// later entries can go undetected. Under
@@ -481,29 +495,39 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	/// predicates, and under `live` on inconsistent fairness or a class promised both weak and strong fairness. Events and [emitted](Step::emit) outputs
 	/// need stable Debug output for comparison. Repeating calls can expose nondeterminism
 	/// but cannot prove purity.
-	pub fn audit(self) -> Self {
-		Self {
-			audit: Audit::Full,
-			..self
-		}
+	pub fn audit(self) -> Checker<'a, M, S, C, Audited> {
+		self.audited(Audit::Full)
 	}
 
 	/// [`audit`](Checker::audit) only the first `max_concrete_states` states breadth-first,
 	/// counting each concrete state rather than its key,
 	/// and leave the search that follows unbounded. This keeps a large model's audit cheap
-	/// enough to leave on, but says nothing of the states past the limit. With zero, nothing
-	/// is audited. The last audit setting wins.
+	/// enough to leave on, but says nothing of the states past the limit.
 	///
 	/// # Panics
 	///
-	/// As [`audit`](Checker::audit) does, within the limit.
-	pub fn audit_limit(self, max_concrete_states: usize) -> Self {
-		Self {
-			audit: Audit::Limit(max_concrete_states),
-			..self
-		}
+	/// If `max_concrete_states` is zero, or as [`audit`](Checker::audit) does within the limit.
+	pub fn audit_limit(self, max_concrete_states: usize) -> Checker<'a, M, S, C, Audited> {
+		assert!(max_concrete_states > 0, "`audit_limit` must be greater than zero");
+		self.audited(Audit::Limit(max_concrete_states))
 	}
 
+	fn audited(mut self, audit: Audit) -> Checker<'a, M, S, C, Audited> {
+		self.audit = audit;
+		self.policy()
+	}
+}
+
+impl<'a, M: Machine, S, C> Checker<'a, M, S, C, Unaudited> {
+	/// Skip auditing for this search, for example after auditing the same reduction and
+	/// `Hash` implementation on a smaller instance. A bad key or a fingerprint collision
+	/// can hide a violation. Each further reduction or fingerprint needs a fresh choice.
+	pub fn assume_sound(self) -> Checker<'a, M, S, C, Assumed> {
+		self.policy()
+	}
+}
+
+impl<'a, M: Machine, S, C, A: WeakenAudit> Checker<'a, M, S, C, A> {
 	/// Tell visited states apart by a 128-bit fingerprint of their `Hash`, rather than by `Eq` on
 	/// a kept clone of each, for 1.8 to 2.7 times less memory on moq's largest model. A search of
 	/// tiny states whose steps cost almost nothing can take longer than by `Eq`. A
@@ -514,10 +538,24 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	/// merges unequal states that hash the same input, leaving all but the first unchecked.
 	/// [`audit`](Checker::audit) panics where two do. Otherwise a collision among `n` states has
 	/// a chance of about `n² / 2¹²⁹`.
-	pub fn fingerprint(self) -> Self {
-		Self {
-			fingerprint: true,
-			..self
+	pub fn fingerprint(mut self) -> Checker<'a, M, S, C, A::Next> {
+		self.fingerprint = true;
+		self.policy()
+	}
+}
+
+impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
+	fn policy<B>(self) -> Checker<'a, M, S, C, B> {
+		Checker {
+			init: self.init,
+			audit: self.audit,
+			policy: PhantomData,
+			fingerprint: self.fingerprint,
+			bounds: self.bounds,
+			searches: self.searches,
+			goals: self.goals,
+			progress: self.progress,
+			canonical: self.canonical,
 		}
 	}
 
@@ -538,7 +576,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	}
 }
 
-impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
+impl<'a, M: Machine, S, A: WeakenAudit> Checker<'a, M, S, Identity, A> {
 	/// Match visited states by the key `f` maps each to, such as the state with its
 	/// interchangeable peers sorted, so a search visits one state of each set sharing a key: a
 	/// symmetry reduction. The search still steps the states themselves, so every trace is one
@@ -596,7 +634,7 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	///     counts
 	/// };
 	/// let done = klaw::Property::recoverable("Done", |pool: &Pool| pool.0 == [2; 3]);
-	/// let stats = klaw::checker(Pool([0; 3])).canonical(sorted).properties(&[done]).unwrap().stats;
+	/// let stats = klaw::checker(Pool([0; 3])).canonical(sorted).audit().properties(&[done]).unwrap().stats;
 	/// assert_eq!(stats.distinct, 10);
 	/// ```
 	///
@@ -620,7 +658,7 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// #         out.push(Fairness::Unfair);
 	/// #     }
 	/// # }
-	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).live(&[]);
+	/// let _ = klaw::checker(Idle).canonical(|_: &Idle| ()).audit().live(&[]);
 	/// ```
 	///
 	/// ```compile_fail,E0599
@@ -640,23 +678,14 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	/// #         out.push(Fairness::Unfair);
 	/// #     }
 	/// # }
-	/// let _ = klaw::checker(Idle).parallel().canonical(|_: &Idle| ()).live(&[]);
+	/// let _ = klaw::checker(Idle).parallel().canonical(|_: &Idle| ()).audit().live(&[]);
 	/// ```
-	pub fn canonical<F, K>(self, f: F) -> Checker<'a, M, S, Symmetry<F>>
+	pub fn canonical<F, K>(self, f: F) -> Checker<'a, M, S, Symmetry<F>, A::Next>
 	where
 		F: Fn(&M) -> K,
 		K: Clone + Eq + Hash,
 	{
-		Checker {
-			init: self.init,
-			audit: self.audit,
-			fingerprint: self.fingerprint,
-			bounds: self.bounds,
-			searches: self.searches,
-			goals: self.goals,
-			progress: self.progress,
-			canonical: Symmetry(f),
-		}
+		self.reduced(Symmetry(f))
 	}
 
 	/// Match visited states by the key `f` maps each to, dropping what no behavior reads, such as
@@ -740,27 +769,32 @@ impl<'a, M: Machine, S> Checker<'a, M, S, Identity> {
 	///
 	/// // The clock ticks on past the deadline, though the key stays the same.
 	/// let stops = Property::steps_settle("Stops", |a: &Timer, b| a.now == b.now);
-	/// assert!(timer().live(&[stops]).is_err());
+	/// assert!(timer().audit_merges().live(&[stops]).is_err());
 	/// ```
-	pub fn quotient<F, K>(self, f: F) -> Checker<'a, M, S, Quotient<F>>
+	pub fn quotient<F, K>(self, f: F) -> Checker<'a, M, S, Quotient<F>, A::Next>
 	where
 		F: Fn(&M) -> K,
 		K: Clone + Eq + Hash,
 	{
+		self.reduced(Quotient(f))
+	}
+
+	fn reduced<C>(self, canonical: C) -> Checker<'a, M, S, C, A::Next> {
 		Checker {
 			init: self.init,
 			audit: self.audit,
+			policy: PhantomData,
 			fingerprint: self.fingerprint,
 			bounds: self.bounds,
 			searches: self.searches,
 			goals: self.goals,
 			progress: self.progress,
-			canonical: Quotient(f),
+			canonical,
 		}
 	}
 }
 
-impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
+impl<'a, M: Machine + Send + Sync, S, C, A> Checker<'a, M, S, C, A> {
 	/// Search on as many threads as the host runs at once
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
 	/// unknown, as on WASM), as [`threads`](Checker::threads) does.
@@ -793,7 +827,7 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// # Panics
 	///
 	/// As [`threads`](Checker::threads).
-	pub fn parallel(self) -> Checker<'a, M, Parallel, C> {
+	pub fn parallel(self) -> Checker<'a, M, Parallel, C, A> {
 		self.threads(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
 	}
 
@@ -852,7 +886,7 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	/// # Panics
 	///
 	/// If `n` is more than one on WASM without the `atomics` target feature, which has no threads.
-	pub fn threads(self, n: NonZeroUsize) -> Checker<'a, M, Parallel, C> {
+	pub fn threads(self, n: NonZeroUsize) -> Checker<'a, M, Parallel, C, A> {
 		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 		assert!(
 			n.get() == 1,
@@ -861,6 +895,7 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 		Checker {
 			init: self.init,
 			audit: self.audit,
+			policy: self.policy,
 			fingerprint: self.fingerprint,
 			bounds: self.bounds,
 			searches: Parallel {
@@ -874,7 +909,7 @@ impl<'a, M: Machine + Send + Sync, S, C> Checker<'a, M, S, C> {
 	}
 }
 
-impl<M: Machine, S, C> Checker<'_, M, S, C> {
+impl<M: Machine, S, C, A> Checker<'_, M, S, C, A> {
 	fn run<D: Mode>(&self, mode: D) -> Run<'_, M, C, D> {
 		Run {
 			init: &self.init,
@@ -885,7 +920,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	}
 }
 
-impl<'a, M: Machine, S, C> Checker<'a, M, S, C> {
+impl<'a, M: Machine, S, C, A> Checker<'a, M, S, C, A> {
 	/// Call `f` on the calling thread before expanding each level and every 4096 states on one
 	/// thread. Parallel searches call it at level boundaries and between worker chunks, so the
 	/// cadence and the stopping point can vary with the thread count. The callback needs neither
@@ -935,7 +970,7 @@ impl<'a, M: Machine, S, C> Checker<'a, M, S, C> {
 	}
 }
 
-impl<M: Machine, C: Canonical<M>> Checker<'_, M, Full, C> {
+impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A> {
 	fn safety(
 		&self,
 		observe: Option<impl Fn(&Offer<'_, M>, usize, Option<&At>)>,
@@ -992,7 +1027,7 @@ impl<M: Machine, C: Canonical<M>> Checker<'_, M, Full, C> {
 	}
 }
 
-impl<M: Machine, S, C> Checker<'_, M, S, C> {
+impl<M: Machine, S, C, A> Checker<'_, M, S, C, A> {
 	/// Refuse to drop registered goals silently.
 	fn goalless(&self) {
 		assert!(
@@ -1003,7 +1038,7 @@ impl<M: Machine, S, C> Checker<'_, M, S, C> {
 	}
 }
 
-impl<M, C> Checker<'_, M, Parallel, C>
+impl<M, C, A: AuditReady> Checker<'_, M, Parallel, C, A>
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,

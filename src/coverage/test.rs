@@ -416,8 +416,17 @@ fn goals_and_threads_come_in_any_order() {
 			outcome(|| spread(second(first(start(), ends)), 3).check()),
 			outcome(|| second(first(start(), ends)).parallel().check()),
 			outcome(|| second(first(start(), ends).threads(two)).threads(two).check()),
-			outcome(|| spread(second(first(start(), ends)).canonical(key), 3).check()),
-			outcome(|| spread(second(first(start(), ends)), 3).quotient(key).check()),
+			outcome(|| {
+				spread(second(first(start(), ends)).canonical(key), 3)
+					.assume_sound()
+					.check()
+			}),
+			outcome(|| {
+				spread(second(first(start(), ends)), 3)
+					.quotient(key)
+					.assume_sound()
+					.check()
+			}),
 		];
 		for (order, many) in checks.iter().enumerate() {
 			assert_eq!(*many, one, "{ends:?} in order {order}");

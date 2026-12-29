@@ -291,7 +291,7 @@ fn every_end_is_one_threads(shard: usize) {
 		};
 		let threads = 1 + round % 8;
 		let expected = if canonical {
-			searches!(one().canonical(key), goal)
+			searches!(one().canonical(key).assume_sound(), goal)
 		} else {
 			searches!(one(), goal)
 		};
@@ -305,7 +305,7 @@ fn every_end_is_one_threads(shard: usize) {
 			*seen.entry(kind).or_default() += 1;
 		}
 		let got = if canonical {
-			searches!(spread(one().canonical(key), threads), goal)
+			searches!(spread(one().canonical(key).assume_sound(), threads), goal)
 		} else {
 			searches!(spread(one(), threads), goal)
 		};

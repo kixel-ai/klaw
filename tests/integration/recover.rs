@@ -5,7 +5,7 @@ use crate::support;
 
 use common::recover::{Reach, agrees, all_pairs, nearest, reach, steps};
 use common::{N, Prop, Walk, WalkStep, has, oracle, random, validate, walk};
-use klaw::{Checker, Disabled, Error, Graph, Machine, Property, Step, checker};
+use klaw::{Disabled, Error, Graph, Machine, Property, Step, checker};
 use support::violation;
 
 /// Every graph of up to three nodes, stutters included, with every `from`, target and bound.
@@ -48,15 +48,8 @@ fn every_mode_matches_all_pairs() {
 		let paths = all_pairs(&init.spec);
 		let reach = reach(&mut next, nodes);
 		let wedged = reach.wedged(&paths);
-		for run in [
-			|c: Checker<'static, Walk>| c,
-			|c: Checker<'static, Walk>| c.fingerprint(),
-			|c: Checker<'static, Walk>| c.audit(),
-			|c: Checker<'static, Walk>| c.fingerprint().audit(),
-		] {
-			let plain = run(checker(init.clone())).properties(&[reach.property("reach", nodes)]);
+		for (plain, live) in common::every_mode(&init, reach.property("reach", nodes), reach.property("reach", nodes)) {
 			let found = agrees(&init, &paths, wedged, plain);
-			let live = run(checker(init.clone())).live(&[reach.property("reach", nodes)]);
 			agrees(&init, &paths, wedged, live);
 			deep += usize::from(found.is_some_and(|depth| depth >= 2));
 		}

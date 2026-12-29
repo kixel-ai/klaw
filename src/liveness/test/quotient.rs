@@ -207,8 +207,13 @@ fn threads_end_as_one_does(shard: usize) {
 				}
 			};
 		}
-		same!("quotient live", lifted.checker(), live, &live);
-		same!("quotient properties", lifted.checker(), properties, &graph);
+		same!("quotient live", lifted.checker().assume_sound(), live, &live);
+		same!(
+			"quotient properties",
+			lifted.checker().assume_sound(),
+			properties,
+			&graph
+		);
 		same!("properties", checker(lifted.init.clone()), properties, &graph);
 	}
 	assert!(

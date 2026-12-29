@@ -60,7 +60,7 @@ use crate::progress::Hook;
 use crate::search::{At, Check, End, Names, Node, Record, Run, What, path, trace};
 use crate::step::Taken;
 use crate::{
-	Bound, Checker, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak,
+	AuditReady, Bound, Checker, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak,
 	LassoFairnessNeverEnabled, LassoFairnessTaken, Machine, Parallel, Report, SearchPhase, Stats, Trace, Vacuous,
 	Violation, ViolationKind,
 };
@@ -673,7 +673,7 @@ impl<'a, M, F> Property<'a, M, F> {
 	}
 }
 
-impl<'a, M: Fair + 'a, C: FairCanonical<M>> Checker<'a, M, crate::Full, C> {
+impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady> Checker<'a, M, crate::Full, C, A> {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property over every behavior the machine's fairness allows, and stop
 	/// at the first broken one with a lasso: a shortest stem and a cycle it repeats forever.
@@ -780,7 +780,7 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>> Checker<'a, M, crate::Full, C> {
 	}
 }
 
-impl<'a, M, C> Checker<'a, M, Parallel, C>
+impl<'a, M, C, A: AuditReady> Checker<'a, M, Parallel, C, A>
 where
 	M: Fair + Send + Sync + 'a,
 	M::Class: Send,
@@ -807,7 +807,7 @@ where
 	}
 }
 
-impl<'a, M, C> Checker<'a, M, Parallel, C>
+impl<'a, M, C, A: AuditReady> Checker<'a, M, Parallel, C, A>
 where
 	M: Machine + Send + Sync + 'a,
 	C: GraphCanonical<M> + Sync,
@@ -857,7 +857,7 @@ where
 	}
 }
 
-impl<'a, M: Machine + 'a, C: GraphCanonical<M>> Checker<'a, M, crate::Full, C> {
+impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady> Checker<'a, M, crate::Full, C, A> {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property of the state graph, such as that every state
 	/// [can recover](Property::recoverable), that every path meets
@@ -961,8 +961,8 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>> Checker<'a, M, crate::Full, C> {
 	/// #     }
 	/// # }
 	/// let idle = [Property::recoverable("Idle", |_: &Idle| true)];
-	/// klaw::checker(Idle).canonical(|_| ()).properties(&idle).unwrap();
-	/// klaw::checker(Idle).parallel().canonical(|_| ()).properties(&idle).unwrap();
+	/// klaw::checker(Idle).canonical(|_| ()).audit().properties(&idle).unwrap();
+	/// klaw::checker(Idle).parallel().canonical(|_| ()).audit().properties(&idle).unwrap();
 	/// ```
 	///
 	/// # Panics

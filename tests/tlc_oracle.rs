@@ -103,29 +103,26 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 		// klaw checks the rules before any property, so leave them out, as TLC's configuration does.
 		let graph = &graph.lawful();
 		let property = [tlc::property(name)];
+		let fingerprint = || start(graph).fingerprint().assume_sound();
+		let quotient = || start(graph).quotient(|s| s.node);
+		let reduced = || quotient().assume_sound();
+		let reduced_fingerprint = || quotient().fingerprint().assume_sound();
 		vec![
 			klaw(graph, start(graph).live(&property)),
-			klaw(graph, start(graph).fingerprint().live(&property)),
+			klaw(graph, fingerprint().live(&property)),
 			klaw(graph, start(graph).parallel().live(&property)),
-			klaw(graph, start(graph).fingerprint().parallel().live(&property)),
-			klaw(graph, start(graph).quotient(|s| s.node).live(&property)),
-			klaw(graph, start(graph).quotient(|s| s.node).fingerprint().live(&property)),
-			klaw(graph, start(graph).quotient(|s| s.node).parallel().live(&property)),
-			klaw(
-				graph,
-				start(graph)
-					.quotient(|s| s.node)
-					.fingerprint()
-					.parallel()
-					.live(&property),
-			),
+			klaw(graph, fingerprint().parallel().live(&property)),
+			klaw(graph, reduced().live(&property)),
+			klaw(graph, reduced_fingerprint().live(&property)),
+			klaw(graph, reduced().parallel().live(&property)),
+			klaw(graph, reduced_fingerprint().parallel().live(&property)),
 		]
 	} else {
 		vec![
 			klaw(graph, start(graph).check()),
-			klaw(graph, start(graph).fingerprint().check()),
+			klaw(graph, start(graph).fingerprint().assume_sound().check()),
 			klaw(graph, start(graph).parallel().check()),
-			klaw(graph, start(graph).fingerprint().parallel().check()),
+			klaw(graph, start(graph).fingerprint().assume_sound().parallel().check()),
 		]
 	};
 	assert!(

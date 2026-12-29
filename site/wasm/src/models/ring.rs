@@ -200,9 +200,10 @@ fn run(fixed: bool, driver: &Driver<'_>) -> String {
 			})
 			.cover_quiet("every item is popped", Ring::drained);
 	}
-	if cfg!(test) {
-		search = search.audit();
-	}
-	let result = search.check();
+	let result = if cfg!(test) {
+		search.audit().check()
+	} else {
+		search.check()
+	};
 	trace::machine(driver.elapsed_ms(), &result, Ring::diff)
 }

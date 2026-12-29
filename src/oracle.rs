@@ -45,7 +45,7 @@ fn canonical_properties_replay_shortest_violations() {
 		let properties = &[property];
 		for fingerprint in [false, true] {
 			let plain = || {
-				let checker = checker(Walk::new(&graph));
+				let checker = checker(Walk::new(&graph)).audit();
 				if fingerprint { checker.fingerprint() } else { checker }
 			};
 			let reduced = || plain().canonical(|s: &Walk| s.at);
@@ -607,15 +607,19 @@ fn safety_verdicts(shape: Shape, shard: usize) {
 					(Shape::Plain, None) => compare_all!(one(), false, finds),
 					(Shape::Plain, Some(n)) => compare_all!(spread(one(), n), true, finds),
 					(Shape::Mirrored, None) => {
-						compare_all!(one().canonical(node), false, finds);
+						compare_all!(one().canonical(node).assume_sound(), false, finds);
 						compare_all!(one().canonical(node).audit(), false, finds);
 					}
-					(Shape::Mirrored, Some(n)) => compare_all!(spread(one().canonical(node), n), true, finds),
+					(Shape::Mirrored, Some(n)) => {
+						compare_all!(spread(one().canonical(node).assume_sound(), n), true, finds)
+					}
 					(Shape::Idling, None) => {
-						compare_all!(one().quotient(node), false, finds);
+						compare_all!(one().quotient(node).assume_sound(), false, finds);
 						compare_all!(one().quotient(node).audit(), false, finds);
 					}
-					(Shape::Idling, Some(n)) => compare_all!(spread(one().quotient(node), n), true, finds),
+					(Shape::Idling, Some(n)) => {
+						compare_all!(spread(one().quotient(node).assume_sound(), n), true, finds)
+					}
 				}
 			};
 			for threads in [None, Some(1), Some(3)] {
@@ -712,11 +716,20 @@ fn coverage_matches_offer_order(shard: usize) {
 			let passes = || [Property::eventually("root", |s: &Walk| s.at == 0)];
 			let serial = [
 				(&graph, cover!(one(), names).max_depth(2).max_states(3).check()),
-				(&mirrored, cover!(copies(), names).canonical(|s: &Walk| s.at).check()),
+				(
+					&mirrored,
+					cover!(copies(), names)
+						.canonical(|s: &Walk| s.at)
+						.assume_sound()
+						.check(),
+				),
 				(&graph, cover!(one(), names).live(&passes())),
 				(
 					&mirrored,
-					cover!(copies(), names).quotient(|s: &Walk| s.at).live(&passes()),
+					cover!(copies(), names)
+						.quotient(|s: &Walk| s.at)
+						.assume_sound()
+						.live(&passes()),
 				),
 			];
 			let mut results = vec![
@@ -728,7 +741,7 @@ fn coverage_matches_offer_order(shard: usize) {
 				results.push(if (turn / 4).is_multiple_of(2) {
 					(&graph, cover!(spread(one(), 3), names).check())
 				} else {
-					let copies = spread(copies(), 3).canonical(|s: &Walk| s.at);
+					let copies = spread(copies(), 3).canonical(|s: &Walk| s.at).assume_sound();
 					(&mirrored, cover!(copies, names).check())
 				});
 				results.push((&graph, cover!(spread(one(), 3), names).live(&passes())));

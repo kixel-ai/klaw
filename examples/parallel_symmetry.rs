@@ -106,6 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// on a small instance.
 	let one = klaw::checker(Pool::new())
 		.canonical(Pool::sorted)
+		.fingerprint()
 		.audit()
 		.cover("exhausted", |pool| pool.permits == 0)
 		.cover_step("overlaps_last", overlaps_last)
@@ -116,10 +117,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	);
 	assert_eq!((exact.distinct, one.stats.distinct), (192, 15));
 
-	// `.parallel()` picks as many threads as the host has.
+	// Reuse the matching choices audited above without repeating the audit.
 	let many = klaw::checker(Pool::new())
 		.canonical(Pool::sorted)
 		.fingerprint()
+		.assume_sound()
 		.threads(NonZeroUsize::new(4).expect("4 is not zero"))
 		.cover("exhausted", |pool| pool.permits == 0)
 		.cover_step("overlaps_last", overlaps_last)
@@ -145,6 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// `find` asks for one state, or proves that there is none.
 	let greedy = klaw::checker(Pool::new())
 		.canonical(Pool::sorted)
+		.audit()
 		.parallel()
 		.find(|pool| pool.count(Worker::Working) > PERMITS)?;
 	assert!(greedy.is_none(), "no more than {PERMITS} workers work at once");

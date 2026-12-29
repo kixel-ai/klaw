@@ -110,10 +110,11 @@ fn quotient_parallel_lasso_fairness_is_reproducible() {
 		key: [0, 0, 1, 0, 0, 0, 0, 0],
 		prop: Prop::Eventually(0b100),
 	};
-	let one = violation(copies.live(copies.checker()));
+	let one = violation(copies.live(copies.checker().audit()));
 	let parallel = violation(
 		copies
 			.checker()
+			.audit()
 			.threads(NonZeroUsize::new(2).unwrap())
 			.live(&[copies.prop.property()]),
 	);
@@ -188,13 +189,12 @@ fn mixed_properties_match_the_whole_graph() {
 			Mixed::Recover(_) => 3,
 		})] += 1;
 
-		for checker in [
-			lifted.checker(),
-			lifted.checker().fingerprint(),
-			lifted.checker().audit(),
-			lifted.checker().fingerprint().audit(),
+		for result in [
+			lifted.checker().assume_sound().live(&properties),
+			lifted.checker().fingerprint().assume_sound().live(&properties),
+			lifted.checker().audit().live(&properties),
+			lifted.checker().fingerprint().audit().live(&properties),
 		] {
-			let result = checker.live(&properties);
 			let rule = result.as_ref().err().and_then(Error::rule);
 			assert_eq!(rule, expected.map(|i| NAMES[i]), "{mixed:?} on {:?}", init.spec.steps);
 			let Some(i) = expected else {
@@ -233,6 +233,7 @@ fn coverage_and_bounds_count_keys() {
 	);
 	let live = |states| {
 		ring.checker()
+			.audit()
 			.max_states(states)
 			.cover("two", |w| w.at >= 4)
 			.live(&[ring.prop.property()])

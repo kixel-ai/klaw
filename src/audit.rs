@@ -13,6 +13,7 @@ use crate::panic::{MATCHING, blame, context};
 mod agreement;
 mod behavior;
 mod determinism;
+pub(super) mod policy;
 mod reduction;
 mod sample;
 
@@ -76,7 +77,7 @@ struct Visit<M> {
 	expand: bool,
 }
 
-impl<M: Machine, S, C: matching::Reduced> Checker<'_, M, S, C> {
+impl<'a, M: Machine, S, C: matching::Reduced, A: CanAudit> Checker<'a, M, S, C, A> {
 	/// Audit merges across a finite reduced graph, even when concrete histories grow without bound.
 	///
 	/// Before the search, one thread expands the first state of each key in breadth-first order
@@ -92,8 +93,7 @@ impl<M: Machine, S, C: matching::Reduced> Checker<'_, M, S, C> {
 	/// from a merge target whose children this audit did not examine. Keep history in `Eq`
 	/// and project it away in the key so the audit can see different histories. A
 	/// difference visible only by continuing from a merged target can still go unnoticed.
-	/// Pair this with [`audit`](Checker::audit) on a small finite instance. The last audit
-	/// setting wins.
+	/// Pair this with a separate [`audit`](Checker::audit) on a small finite instance.
 	///
 	/// ```compile_fail,E0599
 	/// fn exact<M: klaw::Machine>(init: M) {
@@ -105,13 +105,12 @@ impl<M: Machine, S, C: matching::Reduced> Checker<'_, M, S, C> {
 	///
 	/// As [`audit`](Checker::audit) does on the states examined, including its repeated
 	/// calls to check determinism and its `Eq`, `Hash`, key and fingerprint checks.
-	pub fn audit_merges(mut self) -> Self {
-		self.audit = Audit::Merges;
-		self
+	pub fn audit_merges(self) -> Checker<'a, M, S, C, Audited> {
+		self.audited(Audit::Merges)
 	}
 }
 
-impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
+impl<M: Machine, S, C: Canonical<M>, A: AuditReady> Checker<'_, M, S, C, A> {
 	/// Audit the model if asked, and what `live` says a liveness search reads of it.
 	pub(crate) fn validate<P: Fn(&Offer<'_, M>) -> bool + ?Sized>(
 		&self,
@@ -125,7 +124,7 @@ impl<M: Machine, S, C: Canonical<M>> Checker<'_, M, S, C> {
 			Audit::Limit(n) => (Some(n), false),
 			Audit::Merges => (None, true),
 		};
-		if limit == Some(0) || self.bounds.states == Some(0) {
+		if self.bounds.states == Some(0) {
 			return;
 		}
 		let checks = Checks { rules, goals };

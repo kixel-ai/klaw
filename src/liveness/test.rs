@@ -99,8 +99,14 @@ fn vacuity_agrees_across_threads_and_reductions() {
 	let property = || Property::<_, Graph>::once("never", |_| false, |_| false);
 	let exact = checker(idle()).properties(&[property()]);
 	let parallel = crate::tests::spread(checker(idle()), 2).properties(&[property()]);
-	let quotient = checker(idle()).quotient(|_: &Walk| ()).properties(&[property()]);
-	let canonical = checker(idle()).canonical(|_: &Walk| ()).properties(&[property()]);
+	let quotient = checker(idle())
+		.quotient(|_: &Walk| ())
+		.audit()
+		.properties(&[property()]);
+	let canonical = checker(idle())
+		.canonical(|_: &Walk| ())
+		.audit()
+		.properties(&[property()]);
 	for result in [exact, parallel, quotient, canonical] {
 		let Err(Error::Vacuous(vacuous)) = result else {
 			panic!("expected vacuity");
@@ -125,7 +131,7 @@ fn exact_matching_finds_a_cycle_through_a_hash_collision() {
 	assert_eq!(states, [2, 0]);
 
 	// A fingerprint merges 2 into 1, so the cycle through 2 goes unseen.
-	let stats = checker(init).fingerprint().live(&at_one).unwrap().stats;
+	let stats = checker(init).fingerprint().assume_sound().live(&at_one).unwrap().stats;
 	assert_eq!(stats.distinct, 2);
 }
 

@@ -7,7 +7,7 @@ use crate::support;
 use common::past::{Rule, agrees};
 use common::recover::steps;
 use common::{N, Prop, Walk, WalkStep, has, oracle, random, validate, walk};
-use klaw::{Checker, Error, Graph, Property, checker};
+use klaw::{Error, Graph, Property, checker};
 use sharding::{SHARDS, shards};
 use support::violation;
 
@@ -55,13 +55,7 @@ fn every_mode_matches_a_monitor() {
 		let nodes = 4 + next(5) as u8;
 		let init = walk(nodes, &steps(&mut next, nodes, 20));
 		let rule = Rule::random(&mut next, nodes);
-		for run in [
-			|c: Checker<'static, Walk>| c,
-			|c: Checker<'static, Walk>| c.fingerprint(),
-			|c: Checker<'static, Walk>| c.audit(),
-			|c: Checker<'static, Walk>| c.fingerprint().audit(),
-		] {
-			let plain = run(checker(init.clone())).properties(&[rule.property("rule")]);
+		for (plain, live) in common::every_mode(&init, rule.property("rule"), rule.property("rule")) {
 			if let Err(Error::Violation(violation)) = &plain {
 				let mut path: Vec<u8> = violation.replay().steps().iter().map(|step| step.state.at).collect();
 				path.push(0);
@@ -69,7 +63,6 @@ fn every_mode_matches_a_monitor() {
 				twice += usize::from(path.windows(2).any(|pair| pair[0] == pair[1]));
 			}
 			let found = agrees(&init, rule, plain);
-			let live = run(checker(init.clone())).live(&[rule.property("rule")]);
 			agrees(&init, rule, live);
 			deep += usize::from(found.is_some_and(|depth| depth >= 3));
 		}

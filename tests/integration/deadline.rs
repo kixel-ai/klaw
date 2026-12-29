@@ -85,15 +85,8 @@ fn every_mode_matches_a_step_counter() {
 		let expected = deadline.counted(&init.spec);
 		deep += usize::from(expected.is_some_and(|length| length >= 3));
 		met += usize::from(expected.is_none());
-		for run in [
-			|c: Checker<'static, Walk>| c,
-			|c: Checker<'static, Walk>| c.fingerprint(),
-			|c: Checker<'static, Walk>| c.audit(),
-			|c: Checker<'static, Walk>| c.fingerprint().audit(),
-		] {
-			let plain = run(checker(init.clone())).properties(&[deadline.property()]);
+		for (plain, live) in common::every_mode(&init, deadline.property(), deadline.property()) {
 			agrees(&init, deadline, expected, plain);
-			let live = run(checker(init.clone())).live(&[deadline.property()]);
 			agrees(&init, deadline, expected, live);
 		}
 	}

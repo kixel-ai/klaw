@@ -9,6 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::history_common::{ReplayHistory, ReplayRules, native_history};
 use klaw::{Disabled, Fair, Fairness, Machine, Property, Step, checker};
 
+type Audited<M> = klaw::Checker<'static, M, klaw::Full, klaw::Identity, klaw::Audited>;
+
+fn matching<M: Machine>(search: Audited<M>, fingerprint: bool) -> Audited<M> {
+	if fingerprint { search.fingerprint() } else { search }
+}
+
 fn rejects(operation: &str, run: impl FnOnce()) {
 	let error = catch_unwind(AssertUnwindSafe(run)).expect_err("audit accepted a broken model");
 	let message = error
@@ -296,9 +302,12 @@ fn every_concrete_member_matters() {
 		Fault::AsymmetricQuiet,
 		Fault::AsymmetricNext,
 	] {
-		assert!(checker(Model(0, fault)).canonical(group).check().is_ok());
+		assert!(checker(Model(0, fault)).canonical(group).assume_sound().check().is_ok());
 		rejects("canonical key", || {
 			let _ = checker(Model(0, fault)).canonical(group).audit().check();
+		});
+		rejects("canonical key", || {
+			let _ = checker(Model(0, fault)).audit().canonical(group).check();
 		});
 	}
 	let run = || checker(Model(0, Fault::None)).audit().canonical(group);
@@ -335,7 +344,7 @@ fn preserves_results() {
 	let run = || checker(Model(0, Fault::Hash));
 	assert_eq!(run().check().unwrap().stats, run().audit().check().unwrap().stats);
 	let covered = || run().parallel().cover_quiet("leaf", |_| true).canonical(group);
-	let plain = covered().check().unwrap();
+	let plain = covered().assume_sound().check().unwrap();
 	let audited = covered().audit().check().unwrap();
 	assert_eq!(plain.stats, audited.stats);
 	assert_eq!(audited.stats.distinct, 3);
@@ -542,7 +551,7 @@ fn horizon(clock: &Clock) -> u64 {
 #[test]
 fn bounds_infinite_fibers() {
 	let run = |clock| checker(clock).canonical(horizon);
-	let plain = format!("{:?}", run(Clock::new(Fault::None)).check().unwrap());
+	let plain = format!("{:?}", run(Clock::new(Fault::None)).assume_sound().check().unwrap());
 	for audited in [
 		run(Clock::new(Fault::None)).max_depth(3).audit().check(),
 		run(Clock::new(Fault::None)).audit_limit(10).check(),
@@ -551,19 +560,20 @@ fn bounds_infinite_fibers() {
 	}
 
 	for bound in [
-		(|c| c.max_depth(3).audit()) as fn(klaw::Checker<Clock>) -> klaw::Checker<Clock>,
-		|c| c.audit_limit(10),
+		(|c| checker(c).max_depth(3).audit()) as fn(Clock) -> Audited<Clock>,
+		|c| checker(c).audit_limit(10),
 	] {
 		rejects("unequal states", || {
-			let _ = bound(checker(Clock::new(Fault::Next))).canonical(horizon).check();
+			let _ = bound(Clock::new(Fault::Next)).canonical(horizon).check();
 		});
 		rejects("Hash collision", || {
-			let _ = bound(checker(Clock::new(Fault::None)).fingerprint())
+			let _ = bound(Clock::new(Fault::None))
+				.fingerprint()
 				.canonical(|c| Model(horizon(c) as u8, Fault::Hash))
 				.check();
 		});
 		rejects("canonical key", || {
-			let _ = bound(checker(Clock::odd(3))).canonical(horizon).check();
+			let _ = bound(Clock::odd(3)).canonical(horizon).check();
 		});
 	}
 
@@ -578,7 +588,12 @@ fn bounds_infinite_fibers() {
 		rejects("canonical key", || _ = limit(bound));
 		assert!(limit(bound + 1));
 	}
-	assert!(run(Clock::odd(3)).audit_limit(0).check().is_ok());
+}
+
+#[test]
+#[should_panic(expected = "`audit_limit` must be greater than zero")]
+fn zero_audit_limit_is_rejected_before_search() {
+	let _ = checker(Clock::odd(3)).canonical(horizon).audit_limit(0);
 }
 
 /// Three interchangeable workers counting to two, but for a rule only the given state breaks.
@@ -709,14 +724,14 @@ fn max_states_counts_keys() {
 
 	// Five steps in, so past the tenth concrete state, and not the member the search visits.
 	let late = || checker(Pool([0; 3], Some([1, 2, 2]))).canonical(sorted).max_states(10);
-	assert!(late().check().is_ok());
+	assert!(late().assume_sound().check().is_ok());
 	rejects("canonical key", || drop(late().audit().check()));
 }
 
 #[test]
 fn limit_never_changes_the_search() {
 	let bounds = [(None, None), (Some(4), None), (None, Some(2))];
-	for limit in 0..=28 {
+	for limit in 1..=28 {
 		for (states, depth) in bounds {
 			for odd in [None, Some([1, 2, 2]), Some([2, 1, 0])] {
 				let run = || {
@@ -739,13 +754,37 @@ fn limit_never_changes_the_search() {
 					format!("{:?}", run().find(find)),
 					format!("{:?}", run().audit_limit(limit).find(find))
 				);
-				assert_eq!(
-					format!("{:?}", run().parallel().check()),
-					format!("{:?}", run().parallel().audit_limit(limit).check())
-				);
+				// Parallel ties can choose different paths. Every worker step adds one,
+				// so the sum of the counters gives the shortest depth to any target.
+				let plain = run().parallel().check();
+				let audited = run().parallel().audit_limit(limit).check();
+				if states.is_some() || depth.is_some() {
+					let a = plain.unwrap_err().into_exceeded().unwrap();
+					let b = audited.unwrap_err().into_exceeded().unwrap();
+					assert_eq!((a.bound, a.stats, a.levels), (b.bound, b.stats, b.levels));
+					for trace in [a.trace, b.trace] {
+						assert_eq!(trace.init, Pool([0; 3], odd));
+						assert_eq!(trace.events.len(), depth.unwrap_or(1) + 1);
+						assert_eq!(
+							usize::from(trace.replay().finish().0.iter().sum::<u8>()),
+							trace.events.len()
+						);
+					}
+				} else if let Some(target) = odd {
+					for result in [plain, audited] {
+						let broken = result.unwrap_err().into_violation().unwrap();
+						assert_eq!(broken.kind, klaw::ViolationKind::Invariant);
+						assert_eq!(broken.rule, "odd");
+						assert_eq!(broken.trace().init, Pool([0; 3], odd));
+						assert_eq!(broken.trace().replay().finish(), Pool(target, odd));
+						assert_eq!(broken.trace().events.len(), usize::from(target.iter().sum::<u8>()));
+					}
+				} else {
+					assert_eq!(plain.unwrap().stats, audited.unwrap().stats);
+				}
 				if odd.is_none() {
 					assert_eq!(
-						format!("{:?}", run().canonical(sorted).check()),
+						format!("{:?}", run().canonical(sorted).assume_sound().check()),
 						format!("{:?}", run().canonical(sorted).audit_limit(limit).check())
 					);
 				}
@@ -832,7 +871,7 @@ fn quotients_must_be_fair_bisimulations() {
 
 	for split in [Split::Inner, Split::Outer, Split::Stutter, Split::Next] {
 		// Unaudited, the search visits one twin alone.
-		assert!(run(split).live(&[settles()]).is_ok(), "{split:?}");
+		assert!(run(split).assume_sound().live(&[settles()]).is_ok(), "{split:?}");
 		rejects("quotient key 1 disagrees after [0] and [1]", || {
 			drop(run(split).audit().live(&[settles()]));
 		});
@@ -889,16 +928,19 @@ fn bounds_never_fail_a_sound_quotient() {
 			Property::steps_settle("Ticks", |a: &Clock, b: &Clock| a.now < b.now),
 		]
 	};
-	let plain = run().live(&ticks()).unwrap().stats;
+	let plain = run().assume_sound().live(&ticks()).unwrap().stats;
 	assert_eq!(plain.distinct, 3);
 	for bound in 0..10 {
-		assert_eq!(run().audit_limit(bound).live(&ticks()).unwrap().stats, plain);
-		let deep = |run: klaw::Checker<'_, Clock, klaw::Full, _>| format!("{:?}", run.max_depth(bound).live(&ticks()));
-		assert_eq!(deep(run()), deep(run().audit()));
+		assert_eq!(run().audit_limit(bound + 1).live(&ticks()).unwrap().stats, plain);
+		let deep = || run().max_depth(bound);
+		assert_eq!(
+			format!("{:?}", deep().assume_sound().live(&ticks())),
+			format!("{:?}", deep().audit().live(&ticks()))
+		);
 	}
 	// The clock ticks forever, though its key settles.
 	let stops = [Property::steps_settle("Stops", |a: &Clock, b: &Clock| a.now == b.now)];
-	let Err(klaw::Error::Violation(violation)) = run().live(&stops) else {
+	let Err(klaw::Error::Violation(violation)) = run().assume_sound().live(&stops) else {
 		panic!("a step within a key was dropped");
 	};
 	assert_eq!(
@@ -1004,18 +1046,15 @@ fn equal_states_must_hash_alike() {
 		),
 	] {
 		for fingerprint in [false, true] {
-			let run = |skips| {
-				let run = checker(Tagged::new(how, skips));
-				if fingerprint { run.fingerprint() } else { run }
-			};
-			rejects(message, || drop(run(false).audit().check()));
-			rejects(message, || drop(run(false).audit().live(&holds())));
-			rejects(message, || drop(run(false).audit().find(|_| false)));
+			let run = |skips| matching(checker(Tagged::new(how, skips)).audit(), fingerprint);
+			rejects(message, || drop(run(false).check()));
+			rejects(message, || drop(run(false).live(&holds())));
+			rejects(message, || drop(run(false).find(|_| false)));
 			// Even where the last step leads past the frontier.
-			rejects(message, || drop(run(false).max_depth(1).audit().check()));
+			rejects(message, || drop(run(false).max_depth(1).check()));
 			// Skipping what `Eq` skips is sound.
-			run(true).audit().check().unwrap();
-			run(true).audit().live(&holds()).unwrap();
+			run(true).check().unwrap();
+			run(true).live(&holds()).unwrap();
 		}
 	}
 }
@@ -1024,22 +1063,25 @@ fn equal_states_must_hash_alike() {
 #[test]
 fn live_refuses_a_stutter_told_apart() {
 	// Every state is at 0, so no step settles or fails to: told apart, a fake edge would.
-	let still = || [Property::steps_settle("still", |_: &Tagged, _| false)];
-	let told_apart = "led back to an equal state that was told apart";
-	for fingerprint in [false, true] {
-		let run = |skips| {
-			let run = checker(Tagged::new(Tag::Back, skips));
-			if fingerprint { run.fingerprint() } else { run }
-		};
+	fn check<A: klaw::AuditReady + klaw::WeakenAudit<Next = klaw::Unaudited>>(
+		run: impl Fn(bool) -> klaw::Checker<'static, Tagged, klaw::Full, klaw::Identity, A>,
+	) {
+		let still = || [Property::steps_settle("still", |_: &Tagged, _| false)];
+		let told_apart = "led back to an equal state that was told apart";
 		rejects(told_apart, || drop(run(false).live(&still())));
 		for threads in [1, 2].map(|n| NonZeroUsize::new(n).unwrap()) {
 			rejects(told_apart, || drop(run(false).threads(threads).live(&still())));
 			run(true).threads(threads).live(&still()).unwrap();
 		}
 		// A key may tell equal states apart too.
-		rejects(told_apart, || drop(run(true).quotient(|t| t.tag).live(&still())));
+		rejects(told_apart, || {
+			drop(run(true).quotient(|t| t.tag).assume_sound().live(&still()))
+		});
 		run(true).live(&still()).unwrap();
 	}
+	let run = |skips| checker(Tagged::new(Tag::Back, skips));
+	check(run);
+	check(|skips| run(skips).fingerprint().assume_sound());
 	rejects("led back to an equal state of an unequal quotient key", || {
 		drop(
 			checker(Tagged::new(Tag::Back, true))
@@ -1075,9 +1117,9 @@ fn equal_keys_must_hash_alike() {
 			key(at, tag)
 		};
 		for fingerprint in [false, true] {
-			let run = || if fingerprint { run().fingerprint() } else { run() };
-			rejects(&message("canonical"), || drop(run().canonical(keyed).audit().check()));
-			rejects(&message("quotient"), || drop(run().quotient(keyed).audit().check()));
+			let run = || matching(run().audit(), fingerprint);
+			rejects(&message("canonical"), || drop(run().canonical(keyed).check()));
+			rejects(&message("quotient"), || drop(run().quotient(keyed).check()));
 		}
 	}
 	rejects("canonical returned equal keys of unequal `Hash`", || {
@@ -1091,34 +1133,29 @@ fn equal_states_must_share_a_key() {
 	let holds = || [Property::settles("holds", |_: &Tagged| true)];
 	let tagged = |t: &Tagged| (t.at, t.tag);
 	for fingerprint in [false, true] {
-		let run = || {
-			let run = checker(Tagged::new(Tag::Apart, true));
-			if fingerprint { run.fingerprint() } else { run }
-		};
+		let base = || checker(Tagged::new(Tag::Apart, true));
+		let run = || matching(base().audit(), fingerprint);
+		let limited = |n| matching(base().audit_limit(n), fingerprint);
 		let canonical = "canonical returned keys that tell equal states apart after [1] and [2, 1]";
-		rejects(canonical, || drop(run().canonical(tagged).audit().check()));
-		rejects(canonical, || drop(run().canonical(tagged).audit().find(|_| false)));
+		rejects(canonical, || drop(run().canonical(tagged).check()));
+		rejects(canonical, || drop(run().canonical(tagged).find(|_| false)));
 		let quotient = "quotient returned keys that tell equal states apart after [1] and [2, 1]";
-		rejects(quotient, || drop(run().quotient(tagged).audit().check()));
-		rejects(quotient, || drop(run().quotient(tagged).audit().live(&holds())));
+		rejects(quotient, || drop(run().quotient(tagged).check()));
+		rejects(quotient, || drop(run().quotient(tagged).live(&holds())));
 		// Even where the last step leads past the frontier.
 		for depth in [1, 2] {
-			rejects(canonical, || {
-				drop(run().canonical(tagged).max_depth(depth).audit().check())
-			});
-			rejects(quotient, || {
-				drop(run().quotient(tagged).max_depth(depth).audit().check())
-			});
+			rejects(canonical, || drop(run().canonical(tagged).max_depth(depth).check()));
+			rejects(quotient, || drop(run().quotient(tagged).max_depth(depth).check()));
 		}
-		rejects(canonical, || drop(run().canonical(tagged).audit_limit(3).check()));
-		rejects(quotient, || drop(run().quotient(tagged).audit_limit(3).check()));
+		rejects(canonical, || drop(limited(3).canonical(tagged).check()));
+		rejects(quotient, || drop(limited(3).quotient(tagged).check()));
 		// The audit never takes the second step to 1.
-		run().canonical(tagged).max_depth(0).audit().check().unwrap_err();
-		run().quotient(tagged).audit_limit(2).check().unwrap();
+		run().canonical(tagged).max_depth(0).check().unwrap_err();
+		limited(2).quotient(tagged).check().unwrap();
 
-		run().canonical(|t| t.at).audit().check().unwrap();
-		run().quotient(|t| t.at).audit().check().unwrap();
-		run().quotient(|t| t.at).audit().live(&holds()).unwrap();
+		run().canonical(|t| t.at).check().unwrap();
+		run().quotient(|t| t.at).check().unwrap();
+		run().quotient(|t| t.at).live(&holds()).unwrap();
 	}
 }
 
@@ -1307,15 +1344,14 @@ impl Machine for Chance {
 #[test]
 fn found_equals_must_hash_alike() {
 	for fingerprint in [false, true] {
-		let run = || {
-			let run = checker(Chance { at: 0, tag: 0 });
-			if fingerprint { run.fingerprint() } else { run }
-		};
+		let base = || checker(Chance { at: 0, tag: 0 });
+		let run = || matching(base().audit(), fingerprint);
+		let limited = |n| matching(base().audit_limit(n), fingerprint);
 		let states = "equal states of unequal `Hash` after [1] and [2, 1]";
-		rejects(states, || drop(run().audit().check()));
+		rejects(states, || drop(run().check()));
 		// Told apart only by a step past the frontier.
-		rejects(states, || drop(run().max_depth(1).audit().check()));
-		rejects(states, || drop(run().audit_limit(3).check()));
+		rejects(states, || drop(run().max_depth(1).check()));
+		rejects(states, || drop(limited(3).check()));
 
 		// 1 and 2 share a key, with no step between them that the audit takes first.
 		let keyed = |s: &Chance| Chance {
@@ -1324,11 +1360,11 @@ fn found_equals_must_hash_alike() {
 		};
 		let canonical = "canonical returned equal keys of unequal `Hash` after [1] and [2]";
 		let quotient = "quotient returned equal keys of unequal `Hash` after [1] and [2]";
-		rejects(canonical, || drop(run().canonical(keyed).audit().check()));
-		rejects(quotient, || drop(run().quotient(keyed).audit().check()));
+		rejects(canonical, || drop(run().canonical(keyed).check()));
+		rejects(quotient, || drop(run().quotient(keyed).check()));
 		// The audit keeps neither state.
-		rejects(canonical, || drop(run().canonical(keyed).max_depth(0).audit().check()));
-		rejects(quotient, || drop(run().quotient(keyed).audit_limit(1).check()));
+		rejects(canonical, || drop(run().canonical(keyed).max_depth(0).check()));
+		rejects(quotient, || drop(limited(1).quotient(keyed).check()));
 	}
 }
 
@@ -1379,7 +1415,7 @@ fn canonical_keys_count_steps_and_refusals() {
 	for uneven in [Uneven::Steps, Uneven::Refusals] {
 		let run = || checker(Lopsided(0, uneven));
 		let key = |s: &Lopsided| if s.0 == 2 { 1 } else { s.0 };
-		run().canonical(key).check().unwrap();
+		run().canonical(key).assume_sound().check().unwrap();
 		rejects("canonical key 1 disagrees after [0] and [1]", || {
 			drop(run().canonical(key).audit().check());
 		});
@@ -1694,6 +1730,71 @@ fn a_state_must_equal_itself() {
 		"klaw: `Hash` or `Eq` panicked after events []: a state is unequal to its clone: it must equal itself, and \
 		 `Clone` must keep all that `Eq` compares"
 	);
+}
+
+/// The key is stable even when cloning a concrete state changes its value or just its hash.
+#[test]
+fn reductions_check_concrete_clones_at_the_root_and_past_the_frontier() {
+	struct Broken {
+		at: u8,
+		break_at: u8,
+		hash_only: bool,
+	}
+
+	impl Clone for Broken {
+		fn clone(&self) -> Self {
+			Self {
+				at: self.at + u8::from(self.at == self.break_at),
+				..*self
+			}
+		}
+	}
+
+	impl PartialEq for Broken {
+		fn eq(&self, other: &Self) -> bool {
+			self.hash_only || self.at == other.at
+		}
+	}
+	impl Eq for Broken {}
+
+	impl Hash for Broken {
+		fn hash<H: Hasher>(&self, state: &mut H) {
+			self.at.hash(state);
+		}
+	}
+
+	impl Machine for Broken {
+		type Event = ();
+
+		fn events(&self, out: &mut Vec<()>) {
+			out.push(());
+		}
+
+		fn step(&self, (): (), cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+			cx.mutate().at = 1;
+			Ok(())
+		}
+	}
+
+	for break_at in [0, 1] {
+		for (hash_only, message) in [
+			(false, "a state is unequal to its clone"),
+			(true, "a state and its clone are equal but of unequal `Hash`"),
+		] {
+			let run = || {
+				checker(Broken {
+					at: 0,
+					break_at,
+					hash_only,
+				})
+				.max_depth(0)
+			};
+			let expected = told(|| drop(run().audit().check()));
+			assert!(expected.contains(message), "{expected}");
+			assert_eq!(told(|| drop(run().canonical(|_| ()).audit().check())), expected);
+			assert_eq!(told(|| drop(run().quotient(|_| ()).audit_merges().check())), expected);
+		}
+	}
 }
 
 /// Each event leads to its own leaf. The last leaf compares equal to a chosen

@@ -14,7 +14,7 @@ use support::violation;
 /// Check `prop` on `init` with both fingerprint and exact matching, which must agree,
 /// validating any lasso, and return its stem and cycle as nodes.
 fn run(init: &Walk, prop: Prop) -> Option<(Vec<u8>, Vec<u8>)> {
-	let fingerprint = lasso(checker(init.clone()).fingerprint(), init, prop);
+	let fingerprint = lasso(checker(init.clone()).fingerprint().assume_sound(), init, prop);
 	let exact = lasso(checker(init.clone()), init, prop);
 	assert_eq!(exact, fingerprint, "exact matching disagrees on {prop:?}");
 	for audited in [
@@ -31,7 +31,11 @@ fn run(init: &Walk, prop: Prop) -> Option<(Vec<u8>, Vec<u8>)> {
 	fingerprint
 }
 
-fn lasso(checker: Checker<Walk>, init: &Walk, prop: Prop) -> Option<(Vec<u8>, Vec<u8>)> {
+fn lasso(
+	checker: Checker<'_, Walk, klaw::Full, klaw::Identity, impl klaw::AuditReady>,
+	init: &Walk,
+	prop: Prop,
+) -> Option<(Vec<u8>, Vec<u8>)> {
 	let result = checker.live(&[prop.property()]);
 	if result.is_ok() {
 		return None;
@@ -321,13 +325,18 @@ fn fairness_reads_where_a_step_leads() {
 	}
 
 	let delivers = || [Property::eventually("Delivers", |l: &Link| l.at == 2)];
-	for run in [
-		|c: Checker<'static, Link>| c,
-		|c: Checker<'static, Link>| c.fingerprint().audit(),
-	] {
-		assert!(run(checker(Link { at: 0, outcome: true })).live(&delivers()).is_ok());
+	for fingerprint in [false, true] {
+		let run = |outcome| {
+			let search = checker(Link { at: 0, outcome });
+			if fingerprint {
+				search.fingerprint().audit().live(&delivers())
+			} else {
+				search.live(&delivers())
+			}
+		};
+		assert!(run(true).is_ok());
 		// Promised by the event alone, a drop takes the class too, so drops may go on forever.
-		let violation = violation(run(checker(Link { at: 0, outcome: false })).live(&delivers()));
+		let violation = violation(run(false));
 		assert_eq!(violation.cycle(), Some(&[Event::Recv, Event::Send][..]));
 	}
 }
@@ -344,11 +353,15 @@ fn a_class_keeps_one_strength_on_a_step_and_across_them() {
 	];
 	for init in steps {
 		for audited in [false, true] {
-			let mut checker = checker(init.clone());
-			if audited {
-				checker = checker.audit();
-			}
-			let live = std::panic::AssertUnwindSafe(|| drop(checker.live(&[Prop::Eventually(0).property()])));
+			let live = std::panic::AssertUnwindSafe(|| {
+				let checker = checker(init.clone());
+				let properties = [Prop::Eventually(0).property()];
+				drop(if audited {
+					checker.audit().live(&properties)
+				} else {
+					checker.live(&properties)
+				});
+			});
 			let panic = std::panic::catch_unwind(live).unwrap_err();
 			let message = panic.downcast_ref::<String>().expect("a message");
 			assert!(
@@ -498,8 +511,9 @@ fn checks_rules_before_properties() {
 		Property::eventually("never", within),
 		Property::steps_settle("still", move |a, b| within(a) || within(b)),
 	];
-	for run in [checker(Capped(0)), checker(Capped(0)).audit()] {
-		let violation = violation(run.live(&properties));
+	let run = || checker(Capped(0));
+	for result in [run().live(&properties), run().audit().live(&properties)] {
+		let violation = violation(result);
 		assert_eq!(violation.rule, "cap");
 		assert!(!violation.is_lasso());
 	}
@@ -616,13 +630,16 @@ impl Fair for Line {
 
 #[test]
 fn finds_a_ring_past_a_long_line() {
-	for exact in [false, true] {
-		let checker = checker(Line(0));
-		let checker = if exact { checker } else { checker.fingerprint() };
-		let violation = violation(checker.live(&[
-			Property::eventually("Ring", |l: &Line| l.0 == Line::RING),
-			Property::settles("Last", |l: &Line| l.0 + 1 == Line::LEN),
-		]));
+	let properties = [
+		Property::eventually("Ring", |l: &Line| l.0 == Line::RING),
+		Property::settles("Last", |l: &Line| l.0 + 1 == Line::LEN),
+	];
+	let run = || checker(Line(0));
+	for result in [
+		run().fingerprint().assume_sound().live(&properties),
+		run().live(&properties),
+	] {
+		let violation = violation(result);
 		assert_eq!(violation.rule, "Last");
 		assert_eq!(violation.trace().events.len(), Line::RING as usize);
 		assert_eq!(violation.cycle().unwrap().len(), 10);

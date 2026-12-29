@@ -335,7 +335,7 @@ impl<P: ?Sized> Goals<P> {
 	}
 }
 
-impl<'a, M: Machine + 'a, S, C> Checker<'a, M, S, C> {
+impl<'a, M: Machine + 'a, S, C, A> Checker<'a, M, S, C, A> {
 	/// Require a state `pred` holds in, on a [`check`](Checker::check),
 	/// [`live`](Checker::live), or [`properties`](Checker::properties) run. A broken rule, exceeded
 	/// bound, broken property or [`Error::Vacuous`] takes precedence over a missing goal.
@@ -390,7 +390,7 @@ impl<'a, M: Machine + 'a, S, C> Checker<'a, M, S, C> {
 	}
 }
 
-impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
+impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady> Checker<'a, M, Full, C, A> {
 	/// Visit every reachable state, checking every rule, and stop at the first broken one.
 	/// A pass also requires every [`cover`](Checker::cover) goal, and its [`Report`] replays
 	/// their witnesses only if asked.
@@ -426,9 +426,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 			.require(stats, depths.iter().map(|depth| depth.get().copied()))?;
 		Ok(Report::new(stats, self.goals.names(), move || self.witnesses(&depths)))
 	}
-}
 
-impl<'a, M: Machine + 'a, C: Canonical<M> + 'a> Checker<'a, M, Full, C> {
 	/// Search again for each goal's witness, given the events in each.
 	fn witnesses(&self, depths: &[usize]) -> Vec<Trace<M>> {
 		let first = First::new(&self.goals, depths);
@@ -635,7 +633,7 @@ impl<M: Machine, P: Fn(&Offer<'_, M>) -> bool + Sync + ?Sized> crate::parallel::
 	}
 }
 
-impl<'a, M, C> Checker<'a, M, Parallel, C>
+impl<'a, M, C, A: AuditReady> Checker<'a, M, Parallel, C, A>
 where
 	M: Machine + Send + Sync + 'a,
 	C: Canonical<M> + Sync + 'a,

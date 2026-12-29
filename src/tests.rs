@@ -69,11 +69,12 @@ fn matches_exactly_unless_told_to_fingerprint() {
 	assert!(checker(back.clone()).find(|c| c.at == 2).unwrap().is_some());
 
 	// A fingerprint, however wide, merges 2 into 1, never expanding it.
-	let stats = checker(exit).fingerprint().check().unwrap().stats;
+	let stats = checker(exit).fingerprint().assume_sound().check().unwrap().stats;
 	assert_eq!((stats.distinct, stats.generated), (2, 2));
 	assert!(
 		checker(back.clone())
 			.fingerprint()
+			.assume_sound()
 			.find(|c| c.at == 2)
 			.unwrap()
 			.is_none()
@@ -377,10 +378,10 @@ fn parity(result: Result<Report<'_, Net>, Error<Trace<Net>>>) -> String {
 }
 
 /// `checker` on `threads` threads, each level spread over all of them.
-pub(crate) fn spread<M: Machine + Send + Sync, C>(
-	checker: Checker<'_, M, Full, C>,
+pub(crate) fn spread<M: Machine + Send + Sync, C, A>(
+	checker: Checker<'_, M, Full, C, A>,
 	threads: usize,
-) -> Checker<'_, M, Parallel, C> {
+) -> Checker<'_, M, Parallel, C, A> {
 	let mut many = checker.threads(NonZeroUsize::new(threads).unwrap());
 	many.searches.spread = 1;
 	many
@@ -572,7 +573,7 @@ fn canonical_threads_report_what_one_thread_does() {
 	for exact in [false, true] {
 		let one = |bug| {
 			let checker = checker(Relay::new(bug)).canonical(Relay::canonical);
-			if exact { checker } else { checker.fingerprint() }
+			if exact { checker } else { checker.fingerprint() }.assume_sound()
 		};
 		let many = |bug, threads| spread(one(bug), threads);
 		let expected = one(Bug::None).check().unwrap().stats;

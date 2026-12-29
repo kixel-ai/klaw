@@ -338,11 +338,11 @@ fn live_names_panicking_fairness_and_properties() {
 #[test]
 fn checker_resumes_a_payload_that_is_not_a_string() {
 	for audit in [false, true] {
-		let mut run = checker(Counter(0, Fault::Payload));
-		if audit {
-			run = run.audit();
-		}
-		let payload = catch_unwind(AssertUnwindSafe(|| drop(run.check()))).unwrap_err();
+		let run = checker(Counter(0, Fault::Payload));
+		let payload = catch_unwind(AssertUnwindSafe(|| {
+			drop(if audit { run.audit().check() } else { run.check() })
+		}))
+		.unwrap_err();
 		assert_eq!(payload.downcast_ref::<Boom>(), Some(&Boom(2)), "audit {audit}");
 	}
 }
@@ -550,7 +550,7 @@ fn checker_names_a_panicking_hash_or_eq() {
 	// The key's own are still the key's.
 	let keyed = || checker(Brittle { at: 0, hash: true }).canonical(Brittle::clone);
 	assert_eq!(
-		message(|| drop(keyed().check())),
+		message(|| drop(keyed().assume_sound().check())),
 		"klaw: the canonical key panicked on Two after events []: hash boom"
 	);
 }

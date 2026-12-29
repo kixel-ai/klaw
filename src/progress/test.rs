@@ -168,15 +168,12 @@ fn stops_exactly_where_told(shard: usize) {
 		for exact in [false, true] {
 			let context = || format!("{:?} {:?} exact {exact}", net.spec.edges, net.spec.broken);
 			let one = || {
-				if exact {
-					checker(net.clone())
-				} else {
-					checker(net.clone()).fingerprint()
-				}
+				let run = checker(net.clone()).audit();
+				if exact { run } else { run.fingerprint() }
 			};
 			let goal = |net: &Net| net.at == 4;
 			let into = |_: &Net, _: &usize, net: &Net| net.at == 4;
-			type Search<'a> = &'a dyn Fn(Checker<'_, Net, Full>) -> Verdict;
+			type Search<'a> = &'a dyn Fn(Checker<'_, Net, Full, crate::Identity, crate::Audited>) -> Verdict;
 			let searches: [(&str, Search<'_>); 6] = [
 				("check", &|checker| {
 					Verdict::check(checker.check().map(|report| report.stats))

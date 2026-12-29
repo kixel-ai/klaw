@@ -452,25 +452,27 @@ fn threads_agree_on_a_larger_machine() {
 	};
 	let expected = trace(checker(counters(40)).check());
 	assert_eq!(expected.len(), 40);
+	fn compare<A: klaw::AuditReady>(
+		many: impl Fn(u16) -> Checker<'static, Counters, klaw::Parallel, klaw::Identity, A>,
+		one: Stats,
+		length: usize,
+	) {
+		let stats = many(u16::MAX).check().unwrap().stats;
+		assert_eq!(
+			(stats.distinct, stats.generated, stats.depth, stats.refused, stats.quiet),
+			(one.distinct, one.generated, one.depth, one.refused, one.quiet)
+		);
+		let broken = violation(many(40).check());
+		assert_eq!(broken.trace().events.len(), length);
+		assert_eq!(broken.trace().replay().finish().invariant(), Err("Sum"));
+		let found = many(u16::MAX).find(|c| c.n == [11, 10, 9, 8]).unwrap().unwrap();
+		assert_eq!(found.events.len(), 38);
+		assert_eq!(found.replay().finish().n, [11, 10, 9, 8]);
+	}
 	for threads in [1, 8] {
-		let threads = NonZeroUsize::new(threads).unwrap();
-		for exact in [false, true] {
-			let many = |broken| {
-				let checker = checker(counters(broken)).threads(threads);
-				if exact { checker } else { checker.fingerprint() }
-			};
-			let stats = many(u16::MAX).check().unwrap().stats;
-			assert_eq!(
-				(stats.distinct, stats.generated, stats.depth, stats.refused, stats.quiet),
-				(one.distinct, one.generated, one.depth, one.refused, one.quiet)
-			);
-			let broken = violation(many(40).check());
-			assert_eq!(broken.trace().events.len(), expected.len());
-			assert_eq!(broken.trace().replay().finish().invariant(), Err("Sum"));
-			let found = many(u16::MAX).find(|c| c.n == [11, 10, 9, 8]).unwrap().unwrap();
-			assert_eq!(found.events.len(), 38);
-			assert_eq!(found.replay().finish().n, [11, 10, 9, 8]);
-		}
+		let many = |broken| checker(counters(broken)).threads(NonZeroUsize::new(threads).unwrap());
+		compare(many, one, expected.len());
+		compare(|broken| many(broken).fingerprint().assume_sound(), one, expected.len());
 	}
 	// The bound falls inside a level, whose states the threads reach in any order, yet they
 	// admit those one thread does.
@@ -540,12 +542,14 @@ fn a_state_bound_selects_the_serial_prefix_after_parallel_levels() {
 		};
 		let expected = one().check().unwrap_err();
 		for n in [1, 2, 8] {
-			for fingerprint in [false, true] {
-				let many = || {
-					let search = one().threads(NonZeroUsize::new(n).unwrap());
-					if fingerprint { search.fingerprint() } else { search }
-				};
-				let got = many().check().unwrap_err();
+			let many = || one().threads(NonZeroUsize::new(n).unwrap());
+			let hashed = || many().fingerprint().assume_sound();
+			let goal = |s: &Fan| s.depth == 3 && s.lane == broken;
+			for (checked, found) in [
+				(many().check(), many().find(goal)),
+				(hashed().check(), hashed().find(goal)),
+			] {
+				let got = checked.unwrap_err();
 				assert_eq!(got.rule(), expected.rule());
 				if broken == 0 {
 					let trace = got.violation().unwrap().trace();
@@ -557,7 +561,6 @@ fn a_state_bound_selects_the_serial_prefix_after_parallel_levels() {
 					assert_eq!(exceeded.stats.distinct, limit);
 					assert_eq!(exceeded.levels, [1, WIDTH as usize, WIDTH as usize, 1]);
 				}
-				let found = many().find(|s| s.depth == 3 && s.lane == broken);
 				if broken == 0 {
 					let trace = found.unwrap().unwrap();
 					assert_eq!(trace.events.len(), 3);
@@ -643,9 +646,9 @@ fn find_panics_where_events_are_not_deterministic() {
 // A canonical search on one thread asks nothing of the machine's threads, so an `Rc`
 // machine runs it.
 type CheckRc = fn(
-	Checker<'static, Fickle, Full, Symmetry<fn(&Fickle) -> u8>>,
+	Checker<'static, Fickle, Full, Symmetry<fn(&Fickle) -> u8>, klaw::Audited>,
 ) -> Result<Report<'static, Fickle>, Error<Trace<Fickle>>>;
-const _: CheckRc = Checker::<_, Full, _>::check;
+const _: CheckRc = Checker::<_, Full, _, _>::check;
 
 /// Every state reachable from `init`, by a search sharing nothing with the checker's.
 fn reachable(init: &Relay) -> HashSet<Relay> {
@@ -687,7 +690,7 @@ fn canonical_visits_one_state_per_key() {
 	for exact in [false, true] {
 		let reduced = checker(init.clone()).canonical(Relay::canonical);
 		let reduced = if exact { reduced } else { reduced.fingerprint() };
-		let stats = reduced.check().unwrap().stats;
+		let stats = reduced.assume_sound().check().unwrap().stats;
 		assert_eq!(stats.distinct, classes.len());
 		assert_eq!(stats.depth, full.depth);
 		// Each class steps out of whichever state the search kept as many times as any other.
@@ -716,7 +719,8 @@ fn canonical_reports_what_a_full_search_does() {
 		let full = violation(checker(Relay::new(bug)).check());
 		for exact in [false, true] {
 			let reduced = checker(Relay::new(bug)).canonical(Relay::canonical);
-			let reduced = violation(if exact { reduced } else { reduced.fingerprint() }.check());
+			let reduced = if exact { reduced } else { reduced.fingerprint() };
+			let reduced = violation(reduced.assume_sound().check());
 			assert_eq!((reduced.rule.as_ref(), full.rule.as_ref()), (rule, rule));
 			assert_eq!(reduced.trace().events.len(), full.trace().events.len());
 			let last = replays(reduced.trace());
@@ -738,6 +742,7 @@ fn canonical_reports_what_a_full_search_does() {
 	let full = checker(Relay::new(Bug::None)).find(all_live).unwrap().unwrap();
 	let reduced = checker(Relay::new(Bug::None))
 		.canonical(Relay::canonical)
+		.assume_sound()
 		.find(all_live)
 		.unwrap()
 		.unwrap();
@@ -746,6 +751,7 @@ fn canonical_reports_what_a_full_search_does() {
 	let full = checker(Relay::new(Bug::None)).find_step(cancels).unwrap().unwrap();
 	let reduced = checker(Relay::new(Bug::None))
 		.canonical(Relay::canonical)
+		.assume_sound()
 		.find_step(cancels)
 		.unwrap()
 		.unwrap();
@@ -755,6 +761,7 @@ fn canonical_reports_what_a_full_search_does() {
 	assert!(
 		checker(Relay::new(Bug::None))
 			.canonical(Relay::canonical)
+			.assume_sound()
 			.find(never)
 			.unwrap()
 			.is_none()

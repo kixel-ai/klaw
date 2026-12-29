@@ -2,7 +2,7 @@
 
 > An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
 
-This file describes klaw 0.9, including the heterogeneous `Tasks` API and `.canonical(key).properties(...)`. Every Rust block here is compiled and run by klaw's own tests.
+This file describes klaw 0.9, including the heterogeneous `Tasks` API, canonical graph properties, and required audit choices. Every Rust block here is compiled and run by klaw's own tests.
 
 - Install: `cargo add --dev klaw`
 - Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
@@ -23,7 +23,7 @@ This file describes klaw 0.9, including the heterogeneous `Tasks` API and `.cano
 | :--- | :--- | :--- |
 | State that is `Clone + Eq + Hash` and decides all future behavior | `Machine` | `klaw::checker(init).check()` |
 | The same, plus "eventually" under fairness | `Machine` and `Fair` | `klaw::checker(init).live(&[Property::eventually(..)])` |
-| The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).properties(&[Property::recoverable(..)])`, optionally with `.canonical(key)` in 0.9 |
+| The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).properties(&[Property::recoverable(..)])`, optionally with `.canonical(key).audit()` in 0.9 |
 | Code that cannot be cloned, compared, or hashed | `History` | `klaw::history(model).max_depth(d).check()` or `.up_to(d)` |
 | Real `Future`s: lost wakeups, stale wakers, cancel safety | `History` holding a `klaw::Tasks` | the same |
 | One fixed schedule, such as a counterexample kept as a test | `Machine` | `klaw::walk(init).run(events)` |
@@ -198,13 +198,19 @@ Parallel checker runs preserve the verdict, distinct reachable count on a comple
 
 Start with `checker(init)` or `history(model)`, and end with one of `check`, `find*`, `live`, or `properties`. What goes between, such as `.parallel()` or `.threads(n)`, `.canonical(key)` or `.quotient(key)`, `.cover*()`, the bounds, and the audit, goes in any order, except as below.
 
+**In 0.9**, plain `checker(init).check()` still works. A key or fingerprint requires an audit choice before any search, including `find*`. Pick one of `.audit()`, `.audit_limit(n)` for a positive number of concrete states, or `.audit_merges()` after setting a key. Audits check that concrete clones compare and hash like their originals even under a reduction. An audit covers later matching choices too.
+
+If you have already audited the same reduction and hash on a smaller instance, `.assume_sound()` skips the audit. Put it last among matching choices. For example, `.canonical(key).fingerprint().assume_sound().check()` compiles, but moving the assumption before `.fingerprint()` requires another choice. A bad key or collision can hide a violation.
+
 | Call | Result |
 | :--- | :--- |
 | `checker(..).parallel()` or `.threads(n)`, then `check`, `find*`, `live`, or `properties` | Works, for a `Send + Sync` machine; `find*` goals and key closures must be `Sync`, and keys and `Fair::Class` `Send` |
-| `checker(..).quotient(key)`, then `check`, `find*`, `live`, or `properties` | Works, on any number of threads |
-| `checker(..).canonical(key)`, then `check` or `find*` | Works, on any number of threads |
-| `checker(..).canonical(key)`, then `properties` | Works in 0.9 on any number of threads. Graph property predicates must agree across a key. |
-| `checker(..).canonical(key)`, then `live` | Does not compile (`E0599`), on any number of threads |
+| `checker(..).quotient(key).audit_merges()`, then `check`, `find*`, `live`, or `properties` | Works, on any number of threads |
+| `checker(..).canonical(key).audit()`, then `check` or `find*` | Works, on any number of threads |
+| `checker(..).canonical(key).audit()`, then `properties` | Works in 0.9 on any number of threads. Graph property predicates must agree across a key. |
+| `checker(..).canonical(key).audit()`, then `live` | Does not compile (`E0599`), on any number of threads |
+| `checker(..)` with a second audit choice, or `.assume_sound()` without a pending matching choice | Does not compile in 0.9 (`E0599`) |
+| `.audit_limit(0)` | Panics immediately in 0.9 |
 | `checker(..).audit_merges()` before or without `.canonical(key)` or `.quotient(key)` | Does not compile (`E0599`); set a reduced key first |
 | `.canonical(key)` and `.quotient(key)` together, or either twice | Does not compile (`E0599`) |
 | `.live(..)` on a machine that is not `Fair` | Does not compile (`E0599`) |

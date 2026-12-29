@@ -1,6 +1,8 @@
 //! Graphs whose nodes are copies of a smaller graph's, to search by which node each copies.
 
-use klaw::{Checker, Counterexample, Error, Full, Property, Quotient, Report, Trace, Violation, checker};
+use klaw::{
+	AuditReady, Checker, Counterexample, Error, Full, Property, Quotient, Report, Trace, Unaudited, Violation, checker,
+};
 
 use super::super::support::violation;
 use super::deadline::Deadline;
@@ -90,14 +92,14 @@ pub fn edges(next: &mut impl FnMut(u64) -> u64, nodes: u8, copies: u8) -> Vec<Ed
 pub type Shape = (u8, Vec<(u16, bool)>, bool);
 
 impl Copies {
-	pub fn checker(&self) -> Checker<'static, Walk, Full, Quotient<impl Fn(&Walk) -> u8 + use<>>> {
+	pub fn checker(&self) -> Checker<'static, Walk, Full, Quotient<impl Fn(&Walk) -> u8 + use<>>, Unaudited> {
 		let key = self.key;
 		checker(self.init.clone()).quotient(move |w: &Walk| key[w.at as usize])
 	}
 
 	pub fn live<'a>(
 		&self,
-		checker: Checker<'a, Walk, Full, Quotient<impl Fn(&Walk) -> u8 + 'a>>,
+		checker: Checker<'a, Walk, Full, Quotient<impl Fn(&Walk) -> u8 + 'a>, impl AuditReady>,
 	) -> Result<Report<'a, Walk>, Error<Trace<Walk>>> {
 		checker.live(&[self.prop.property()])
 	}
@@ -165,13 +167,12 @@ impl Copies {
 	pub fn run(&self) -> Option<(usize, bool)> {
 		let context = || format!("{:?} on {:?} by {:?}", self.prop, self.init.spec.steps, self.key);
 		let mut found = Vec::new();
-		for checker in [
-			self.checker(),
-			self.checker().fingerprint(),
-			self.checker().audit(),
-			self.checker().fingerprint().audit(),
+		for result in [
+			self.live(self.checker().assume_sound()),
+			self.live(self.checker().fingerprint().assume_sound()),
+			self.live(self.checker().audit()),
+			self.live(self.checker().fingerprint().audit()),
 		] {
-			let result = self.live(checker);
 			if result.is_ok() {
 				found.push(None);
 				continue;

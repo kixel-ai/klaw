@@ -11,7 +11,30 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use klaw::{Counterexample, Disabled, Fair, Fairness, Machine, Property, Step, Trace, Violation};
+use klaw::{
+	Counterexample, Disabled, Error, Fair, Fairness, Graph, Machine, Property, Report, Step, Trace, Violation, checker,
+};
+
+type Outcome = Result<Report<'static, Walk>, Error<Trace<Walk>>>;
+
+/// Run the same property with and without fairness, in each matching and audit mode.
+pub fn every_mode(
+	init: &Walk,
+	graph: Property<'static, Walk, Graph>,
+	live: Property<'static, Walk>,
+) -> [(Outcome, Outcome); 4] {
+	let (graph, live) = ([graph], [live]);
+	let plain = || checker(init.clone());
+	let hashed = || plain().fingerprint().assume_sound();
+	let audited = || plain().audit();
+	let both = || audited().fingerprint();
+	[
+		(plain().properties(&graph), plain().live(&live)),
+		(hashed().properties(&graph), hashed().live(&live)),
+		(audited().properties(&graph), audited().live(&live)),
+		(both().properties(&graph), both().live(&live)),
+	]
+}
 
 /// What a [`Walk`] step is promised, by numbered class.
 pub type Promise = Fairness<u16>;

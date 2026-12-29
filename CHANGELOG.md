@@ -7,10 +7,15 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Added
 
-- `.canonical(key).properties(...)` checks recovery, deadlines and past-time rules on one or several threads.
+- `.canonical(key).audit().properties(...)` checks recovery, deadlines and past-time rules on one or several threads.
 
 ### Changed
 
+- **Breaking** — `Checker<'a, M, S, C, A>` now tracks the audit policy in `A`. Plain searches default to `Exact`.
+  A reduction or fingerprint requires `.audit()`, `.audit_limit(n)`, `.audit_merges()` (after a key), or
+  `.assume_sound()` after the last matching choice. Audits cover later matching choices too. A second audit
+  choice no longer compiles and `.audit_limit(0)` panics immediately.
+- Reduced audits check that a concrete state and its clone compare equal and hash alike.
 - **Breaking:** history models now initialize state once and consume it in `History::step`, using
   `HistoryStep` and `Rules` for refusals and rule checks. Use `walk_history` to replay and inspect a
   chosen history.

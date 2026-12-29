@@ -58,8 +58,8 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 			fingerprints: fingerprint.then(HashMap::new),
 		};
 		let root = || path::<M::Event>(&[], 0, None);
-		let initial = audit.key(init, root, None);
 		let hash = guard(MATCHING, root, None, || Wide::probe(engine, init));
+		let initial = audit.key(init, hash, root, None);
 		audit.sampled.keep(init, hash, 0);
 		if let Some(fingerprints) = &mut audit.fingerprints {
 			fingerprints.insert(initial.hash, (initial.value.clone(), 0));
@@ -75,33 +75,53 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 		(audit, initial)
 	}
 
-	fn key(&self, state: &M, here: impl FnOnce() -> String, event: Option<&dyn fmt::Debug>) -> Key<C::Key> {
-		guard(&self.keying, here, event, || {
+	fn key(
+		&self,
+		state: &M,
+		state_hash: Digest,
+		here: impl Fn() -> String,
+		event: Option<&dyn fmt::Debug>,
+	) -> Key<C::Key> {
+		let key = guard(&self.keying, &here, event, || {
 			let kind = self.kind;
 			let first = self.canonical.key(state).into_owned();
-			let second = self.canonical.key(state);
-			let (hash, rehash) = (Wide::probe(self.engine, &first), Wide::probe(self.engine, &*second));
+			let hash = Wide::probe(self.engine, &first);
 			if C::REDUCED {
+				let second = self.canonical.key(state);
 				assert!(
 					first == *second,
 					"{kind} is not deterministic: it returned unequal keys for one state"
 				);
-				assert!(hash == rehash, "{kind} returned equal keys of unequal `Hash`");
-			} else {
-				// The key is the state itself, compared with its clone.
 				assert!(
-					first == *second,
-					"a state is unequal to its clone: it must equal itself, and `Clone` must keep all that `Eq` compares"
+					hash == Wide::probe(self.engine, &*second),
+					"{kind} returned equal keys of unequal `Hash`"
 				);
-				assert!(hash == rehash, "a state and its clone are equal but of unequal `Hash`");
 			}
 			Key { value: first, hash }
-		})
+		});
+		guard(MATCHING, here, event, || {
+			let (equal, clone_hash) = if C::REDUCED {
+				let clone = state.clone();
+				(clone == *state, Wide::probe(self.engine, &clone))
+			} else {
+				// The identity key already owns a clone of the concrete state.
+				(key.value == *self.canonical.key(state), key.hash)
+			};
+			assert!(
+				equal,
+				"a state is unequal to its clone: it must equal itself, and `Clone` must keep all that `Eq` compares"
+			);
+			assert!(
+				state_hash == clone_hash,
+				"a state and its clone are equal but of unequal `Hash`"
+			);
+		});
+		key
 	}
 
 	pub(super) fn source<'s>(&self, state: &'s M, here: &dyn Fn() -> String) -> Source<'s, M, C::Key> {
 		let hash = guard(MATCHING, here, None, || Wide::probe(self.engine, state));
-		let own = C::REDUCED.then(|| self.key(state, here, None));
+		let own = C::REDUCED.then(|| self.key(state, hash, here, None));
 		Source { state, hash, own }
 	}
 
@@ -114,7 +134,7 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 	) -> Target<C::Key> {
 		let event = edge.event;
 		let kind = self.kind;
-		let key = self.key(next, || edge.here(), Some(event));
+		let key = self.key(next, hash, || edge.here(), Some(event));
 		let stutter = guard(MATCHING, || edge.here(), Some(event), || next == source.state);
 		assert!(
 			!stutter || hash == source.hash,

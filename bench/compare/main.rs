@@ -76,12 +76,12 @@ fn measure_klaw<M: Fair<Class: Send> + Debug + Send + Sync>(mode: &str, model: M
 	let report = match mode {
 		"klaw-exact-1" => checker.check(),
 		"klaw-exact-8" => checker.threads(eight).check(),
-		"klaw-check-1" => checker.fingerprint().check(),
-		"klaw-check-8" => checker.fingerprint().threads(eight).check(),
+		"klaw-check-1" => checker.fingerprint().assume_sound().check(),
+		"klaw-check-8" => checker.fingerprint().assume_sound().threads(eight).check(),
 		"klaw-exact-live-1" => checker.live(&[property]),
 		"klaw-exact-live-8" => checker.threads(eight).live(&[property]),
-		"klaw-live-1" => checker.fingerprint().live(&[property]),
-		"klaw-live-8" => checker.fingerprint().threads(eight).live(&[property]),
+		"klaw-live-1" => checker.fingerprint().assume_sound().live(&[property]),
+		"klaw-live-8" => checker.fingerprint().assume_sound().threads(eight).live(&[property]),
 		_ => panic!("unknown klaw mode {mode}"),
 	}
 	.unwrap();
@@ -124,7 +124,7 @@ fn measure_scaling(matching: &str, threads: NonZeroUsize) {
 	let checker = klaw::checker(model).threads(threads);
 	let stats = match matching {
 		"exact" => checker.check(),
-		"128" => checker.fingerprint().check(),
+		"128" => checker.fingerprint().assume_sound().check(),
 		_ => panic!("unknown matching strategy {matching}"),
 	}
 	.unwrap()

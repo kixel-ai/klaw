@@ -1,6 +1,16 @@
 use super::configs::*;
 use super::*;
 
+/// Audit the benchmark's fingerprint matching on the same session with one group per subscription.
+#[test]
+fn fingerprints_match_exact_search() {
+	let small = World::<2, 1>::new(streams(None).session.shape, [None, None]);
+	let run = || klaw::checker(small);
+	let exact = run().live(&[quiets()]).unwrap().stats;
+	let hashed = run().fingerprint().audit().live(&[quiets()]).unwrap().stats;
+	assert_eq!(hashed, exact);
+}
+
 /// Each config visits exactly the states TLC finds in `SendCredit.tla` (TLC 1.7.4's distinct
 /// states), so the machine and its environment are the model, step for step.
 #[test]

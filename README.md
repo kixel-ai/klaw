@@ -117,6 +117,12 @@ if the model never makes a request. To catch that, `.live()` and `.properties()`
 | With live progress or a time deadline | `.on_progress(f)` |
 
 States are matched exactly by default, so no hash collision can hide one.
+In 0.9, `.canonical(key)`, `.quotient(key)`, and `.fingerprint()` require an explicit choice before any search.
+Use `.audit()` on a finite model, `.audit_limit(n)` for a positive number of concrete states, or
+`.audit_merges()` after setting a key. One audit covers the whole builder, even choices made later.
+If you already audited the same key and hash on a smaller instance, you can skip that work with
+`.assume_sound()` after the last reduction or fingerprint. A bad key or collision can then hide a violation.
+
 If your code panics, such as on a `debug_assert!`, klaw names the shortest events that reach it.
 
 ## For agents

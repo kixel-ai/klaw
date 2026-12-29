@@ -410,7 +410,7 @@ fn every_end(quotient: bool, shard: usize) {
 		};
 		let graph = graph_properties(graph_seed);
 		let key = move |maze: &Maze| maze.at ^ mask;
-		let quotiented = || one().quotient(key);
+		let quotiented = || one().quotient(key).assume_sound();
 		let threads = 1 + round % 8;
 		let ends = if quotient {
 			[
@@ -661,7 +661,7 @@ fn shortest_counterexamples_match_brute_force() {
 					}};
 				}
 				check!(start());
-				check!(start().quotient(|w| w.at));
+				check!(start().quotient(|w| w.at).assume_sound());
 			}
 		}
 	}
@@ -989,14 +989,21 @@ fn a_stutter_is_told_by_its_key() {
 			one.fingerprint = fingerprint;
 			one
 		};
-		let expected = one().quotient(|_| ()).properties(&recovers).unwrap().stats;
+		let expected = one()
+			.quotient(|_| ())
+			.assume_sound()
+			.properties(&recovers)
+			.unwrap()
+			.stats;
 		for threads in 1..=4 {
-			let report = spread(one().quotient(|_| ()), threads).properties(&recovers).unwrap();
+			let report = spread(one().quotient(|_| ()).assume_sound(), threads)
+				.properties(&recovers)
+				.unwrap();
 			assert_eq!((report.stats, report.stats.distinct), (expected, 1));
 			let end = caught(|| format!("{:?}", spread(one(), threads).properties(&recovers).is_ok()));
 			assert!(end.contains(TOLD_APART), "{end}");
 			let end = caught(|| {
-				let apart = one().quotient(|turning: &Turning| turning.0);
+				let apart = one().quotient(|turning: &Turning| turning.0).assume_sound();
 				format!("{:?}", spread(apart, threads).properties(&recovers).is_ok())
 			});
 			assert!(end.contains(TOLD_APART), "{end}");
@@ -1062,7 +1069,7 @@ fn a_stutter_check_panic_survives_a_successful_replay() {
 			breaks_invariant,
 			panic: Arc::new(AtomicBool::new(true)),
 		};
-		checker(init).parallel().quotient(|state| state.at)
+		checker(init).parallel().quotient(|state| state.at).assume_sound()
 	};
 	let recovers = [Property::recoverable("recovers", |_| true)];
 	let settles = [Property::settles("settles", |_| true)];

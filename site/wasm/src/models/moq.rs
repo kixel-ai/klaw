@@ -167,9 +167,10 @@ fn run(fixed: bool, driver: &Driver<'_>) -> String {
 			);
 	}
 	// With the bug, credit grows without end past the first broken rule, where an audit goes on.
-	if cfg!(test) && fixed {
-		search = search.audit();
-	}
-	let result = search.check();
+	let result = if cfg!(test) && fixed {
+		search.audit().check()
+	} else {
+		search.check()
+	};
 	trace::machine(driver.elapsed_ms(), &result, Session::diff)
 }
