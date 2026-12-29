@@ -4,10 +4,10 @@
 //! Each link's sender repeats its current message until the receiver's acknowledgment carries
 //! the same bit, then sends the next. The environment may lose any message or acknowledgment
 //! in flight, so receiving is only strongly fair: losses can disable it infinitely often, and
-//! with weakly fair receives the receiver can starve. Checking that the receiver keeps
-//! advancing removes the states enabling a starved class and splits what remains, 20 times
-//! before the property holds. The channels live on the heap, as a production machine's queues
-//! do, so cloning a state allocates.
+//! with weakly fair receives the receiver can starve. To check that the receiver keeps
+//! advancing, klaw removes states enabling a starved strong class and splits any nonempty
+//! remainder. The channels live on the heap, as a production machine's queues do, so cloning
+//! a state allocates.
 
 use klaw::{Disabled, Fair, Fairness, Machine};
 

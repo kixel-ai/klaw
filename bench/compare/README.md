@@ -15,8 +15,9 @@ Matching counts alone cannot establish that two graphs have the same states and 
   3 to 4 groups per subscription (56 inline bytes per state, 35.2M generated transitions).
 - **Alternating bit** (`810,000` distinct states): two independent links over lossy, heap-backed
   4-slot FIFO channels ([`models/abp.rs`](models/abp.rs)). Its state graph is
-  cyclic, most offered events are refused, and its liveness property requires strong fairness
-  (21 Tarjan SCC passes).
+  cyclic, most offered events are refused, and its liveness property requires strong fairness.
+  The first Tarjan pass finds 20 components that starve a strongly fair class. Removing states
+  that enable a starved class empties 16 components and leaves four for another pass each.
 - **Async semaphore** (`985` histories): three real `async` tasks contend on a one-permit
   semaphore, one of which may be cancelled at any await ([`async_sem.rs`](models/async_sem.rs)).
   `klaw::history` replays every schedule of polls and cancellations through `klaw::Tasks`. Neither
