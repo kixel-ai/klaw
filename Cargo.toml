@@ -38,6 +38,10 @@ hashbrown = { version = "0.17.2", default-features = false, features = ["inline-
 [profile.dev]
 debug = 0
 
+[lints.rust]
+unsafe_code = "deny"
+
 [lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
-allow_attributes_without_reason = "warn"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"

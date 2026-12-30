@@ -1,5 +1,10 @@
 //! The AES hash on the CPU's AES instructions.
 
+#![allow(
+	unsafe_code,
+	reason = "CPU-detected AES SIMD intrinsics with verified safety preconditions"
+)]
+
 use std::hash::{Hash, Hasher};
 
 use super::{BATCH, Block, Buffer, Core};

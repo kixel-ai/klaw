@@ -3,7 +3,7 @@
 # Core Invariants
 
 - **Soundness and anti-misuse ergonomics first.** Make invalid model/builder states unrepresentable at compile time and loud at runtime. Never silently skip states, drop fairness obligations, accept a broken model, or overclaim proof boundaries.
-- **Prove semantics and concurrency, never inspect.** Back every engine or semantic change with differential oracles (brute-force graph checks, trace/lasso replay, and `just tlc-oracle`). Never weaken, skip, or discard existing oracle or differential assertions to make a refactor pass.
+- **Prove semantics and concurrency, never inspect.** Back every engine or semantic change with differential oracles (brute-force graph checks, trace/lasso replay, and the TLC gate). Never weaken, skip, or discard existing oracle or differential assertions to make a refactor pass.
 - **No unverified `unsafe`.** Keep `src/` safe Rust except isolated SIMD intrinsics (`src/hash/aes.rs`); any `unsafe` or lock-free concurrency change requires unwind-safety analysis and the native concurrency stress and differential tests.
 - **Rewrite and prune ruthlessly (pre-1.0).** Prefer the cleanest long-term architecture shipped in a clean breaking minor release over compat shims, duplicate engines, or incremental patchwork. Delete dead code, unconsumed surfaces, and version-archaeology prose (`"In 0.9..."`).
 - **Lean runtime crate, heavy verification.** Keep published `[dependencies]` minimal (`hashbrown` only, no feature flags); spend compute freely on formal proofs, oracles, fuzzers, benchmarks, and live cold-start agent evals.
@@ -13,8 +13,7 @@
 - PRs target `main` (PRs run no CI; `queue.yml` gates merges via `just ci --fail-fast`).
 - Run `just fix` to format/sort/shear, and `just ci` (`nix develop --command quest gate just ci` where Nix is) before pushing.
 - Also run nightly/perf checks whenever touching their blast radius:
-  - Search, matching, audit, or property/liveness semantics: `just tlc-oracle`
-  - Public API, `llms.txt`, `SKILL.md`, or `eval/cold-start/`: `just eval-check` and `just site-check`
+  - Public API, `llms.txt`, `SKILL.md`, or `eval/cold-start/`: `just site-check`
   - Hot-path search, liveness, or matching code: paired `bench/compare` throughput + peak RSS check
   - Unsafe or lock-free concurrency: `just miri` and `just tsan`
 

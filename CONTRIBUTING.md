@@ -24,11 +24,11 @@ Passes are shared through Kixel Quest's remote task cache, which only `main` and
 | Command | Tier | What it runs |
 | :--- | :--- | :--- |
 | `just ci` | Gate | Every gate test in `quest.toml`, skipping cached passes for unchanged inputs (`--no-cache` reruns all) |
-| `just check` / `just test` | Gate | The lint/clippy/doc or unit/integration/doctest/example subsets of `just ci` (only `just ci` also runs `wasm-check` and `bench-check`) |
+| `just check` / `just test` | Gate | The lint, manifest, Clippy and doc checks or the unit, integration, doctest and example suites |
+| `just eval-check` | Gate | Grades `eval/cold-start/`'s reference models against this checkout |
+| `just tlc-oracle` | Gate | Compares klaw's verdicts with TLC's on random graphs (fetches a JVM) |
 | `just fix` | Local | Formatters (`quest fmt`), `cargo shear --fix`, and `cargo sort --no-format` |
-| `just tlc-oracle` | Nightly | Compares klaw's verdicts with TLC's on random graphs (fetches a JVM); run after changing search or property semantics |
 | `just fuzz-smoke` | Nightly | Replays configurable graph, History, Tasks, progress, and panic cases; run after changing search, liveness, History, or Tasks semantics |
-| `just eval-check` | Nightly | Grades `eval/cold-start/`'s reference models against this checkout; run after changing public APIs or `eval/cold-start/` |
 | `just site-check` | Nightly | Tests and lints `site/wasm/` and builds the staged `klaw.kixel.me` assets |
 | `just site-browser-check` | Nightly | Serves the staged assets in headless Chromium, checks every playground model and the JavaScript-disabled fallback, and verifies same-origin requests |
 | `just miri` | Nightly | Runs the selected strict-provenance concurrency tests and deterministic preemption seed sweep; run after changing lock-free or unsafe concurrency code |
@@ -45,7 +45,9 @@ The unprivileged `package` job runs `cargo-semver-checks` against crates.io. Bef
 The `publish` job stages and hashes the `.crate` before uploading it. Both Cargo commands use `--no-verify` so build scripts never run beside the OIDC token.
 crates.io trusts only `.github/workflows/release.yml` in the `crates-io` environment, which only `main` may deploy to.
 
-Record notable changes in `CHANGELOG.md`. A release's PR bumps `Cargo.toml` and dates that version's `## [X.Y.Z]` section, and a new minor version also updates `llms.txt` and each `eval/cold-start/tasks/*/starter/Cargo.toml`; packaging fails before anything is published if the section is missing or empty.
+Record notable changes in `CHANGELOG.md`. A release's PR bumps `Cargo.toml` and dates that version's `## [X.Y.Z]` section. Packaging fails if the section is missing or empty.
+A new minor version also updates `llms.txt` and each `eval/cold-start/tasks/*/starter/Cargo.toml`.
+`just ci` checks that each starter requires klaw's major.minor version and that `site/wasm/Cargo.lock` records the exact version from the root manifest.
 `site/wasm/` is a workspace of its own, so a change to klaw's version or dependencies also needs `cargo update --manifest-path site/wasm/Cargo.toml --workspace`. Run `just site-check` after that update because `just ci` does not run the nightly site test.
 After publishing a release, `.github/workflows/release.yml` runs `just site-check` and `just site-browser-check`, uploads the staged docs and WASM playground to `klaw.kixel.me`, and reads back the live endpoints with the same Chromium verifier. To redeploy a release that includes this workflow, dispatch it with that release's `tag` input. For a local explicit upload, `just deploy-site` runs both checks before Wrangler uploads.
 A fix that leaves `Cargo.toml` alone starts no release, so dispatch `release.yml` on `main` once it lands.

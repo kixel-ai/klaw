@@ -46,6 +46,12 @@ actionlint
 zizmor --offline --quiet .github
 """
 
+[tests.manifest-check]
+tier = "gate"
+phase = "fast"
+paths = [".github/scripts/manifests.py", "Cargo.toml", "eval/cold-start/tasks/", "site/wasm/Cargo.lock"]
+run = "python3 .github/scripts/manifests.py"
+
 # Queries no live database (only crates.io for crates not yet cached); advisories runs in the nightly tier.
 [tests.deny]
 tier = "gate"
@@ -172,7 +178,7 @@ run = "cargo deny --locked check advisories"
 
 # klaw's verdicts against TLC's, which `just tlc-oracle` fetches from the locked nixpkgs, so the dev shell needs no JVM.
 [tests.tlc-oracle]
-tier = "nightly"
+tier = "gate"
 cpu_features = true
 paths = [
     "src/",
@@ -210,8 +216,8 @@ run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS" just
 
 # The cold-start agent eval's reference solutions and grader against this checkout. No agent runs.
 [tests.eval-check]
-tier = "nightly"
-paths = ["src/", "Cargo.toml", "Cargo.lock", "eval/cold-start/"]
+tier = "gate"
+paths = ["src/", "Cargo.toml", "Cargo.lock", ".cargo/", "justfile", "eval/cold-start/"]
 caches = ["mbx"]
 run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS" CARGO_PROFILE_DEV_DEBUG=0 just eval-check'
 

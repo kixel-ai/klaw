@@ -23,6 +23,7 @@ fn record(bytes: isize) {
 	});
 }
 
+#[allow(unsafe_code, reason = "counting GlobalAlloc test harness")]
 // SAFETY: every call forwards its layout and pointer contract to `System` unchanged, and only
 // counts bytes besides.
 unsafe impl GlobalAlloc for Counting {
