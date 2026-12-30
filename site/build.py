@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from html import escape
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -18,6 +19,16 @@ out = root / ".tmp/klaw-site"
 if out.exists():
 	shutil.rmtree(out)
 out.mkdir(parents=True)
+
+# Keep the deployed asset self-describing. The release workflow checks this readback against
+# the commit and package version it just published, while local checks can diagnose stale output.
+version = tomllib.loads((root / "Cargo.toml").read_text())["package"]["version"]
+commit = os.environ.get("KLAW_SITE_COMMIT")
+if not commit:
+	commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+if not commit:
+	raise ValueError("git returned an empty commit for the site deployment metadata")
+(out / "deploy.json").write_text(json.dumps({"commit": commit, "version": version}, sort_keys=True) + "\n")
 
 # Only publish the assets we ship, even when the checkout has local files.
 for name in ("site.js", "worker.js", "style.css", "night.png", "og.png", "robots.txt", "sitemap.xml"):

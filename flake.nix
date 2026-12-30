@@ -29,13 +29,19 @@
       perSystem =
         { pkgs, ... }:
         {
-          shell.packages = with pkgs; [
-            # bench/compare/run.py is Python.
-            python3
-            ruff
-            # `wasm-opt`, for site/build.py.
-            binaryen
-          ];
+          shell.packages =
+            with pkgs;
+            [
+              # bench/compare/run.py and site/verify_browser.py are Python.
+              (python3.withPackages (pythonPackages: [ pythonPackages.playwright ]))
+              ruff
+              # `wasm-opt`, for site/build.py.
+              binaryen
+            ]
+            ++ lib.optionals stdenv.hostPlatform.isLinux [
+              # Headless Chromium for `just site-browser-check` on Linux CI and hosts.
+              chromium
+            ];
         };
     };
 }

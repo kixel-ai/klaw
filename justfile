@@ -51,8 +51,13 @@ site:
 site-check:
     quest test --all --only site --no-cache
 
+# Exercise every playground model and verify the static fallback in headless Chromium. Run
+# `just site-check` first so `.tmp/klaw-site` is the exact directory that will be uploaded.
+site-browser-check:
+    python3 site/verify_browser.py
+
 # Publish the static site to its Cloudflare custom domain.
-deploy-site: site-check
+deploy-site: site-check site-browser-check
     nix shell --inputs-from . nixpkgs#wrangler -c wrangler deploy
 
 # Redirect the old domain only after the new site is live.

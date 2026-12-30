@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [rust, site, tlc-oracle, eval-check, fuzz-smoke]
+        suite: [rust, site, advisories, tlc-oracle, eval-check, fuzz-smoke]
     env:
       SUITE: ${{ matrix.suite }}
     runs-on: ubuntu-latest
@@ -55,10 +55,14 @@ jobs:
             rust) args=(--tier nightly --skip lint --skip actionlint --skip quest-check
                         --skip site --skip advisories --skip tlc-oracle --skip eval-check
                         --skip fuzz-smoke) ;;
-            site) args=(--only site --only advisories) ;;
+            # Chromium needs the staged files for this commit, even on a cached pass.
+            site) args=(--only site --no-cache) ;;
             *) args=(--only "$SUITE") ;;
           esac
           nix develop --command quest test --all "${args[@]}" --report "$RUNNER_TEMP/quest-report"
+      - name: Verify the site in headless Chromium
+        if: ${{ matrix.suite == 'site' && steps.run.outcome == 'success' }}
+        run: nix develop --command just site-browser-check
       - name: Post to Kixel Quest
         if: ${{ always() && steps.run.outcome != 'skipped' }}
         continue-on-error: true

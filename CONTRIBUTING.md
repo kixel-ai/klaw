@@ -29,7 +29,8 @@ Passes are shared through Kixel Quest's remote task cache, which only `main` and
 | `just tlc-oracle` | Nightly | Compares klaw's verdicts with TLC's on random graphs (fetches a JVM); run after changing search or property semantics |
 | `just fuzz-smoke` | Nightly | Replays configurable graph, History, Tasks, progress, and panic cases; run after changing search, liveness, History, or Tasks semantics |
 | `just eval-check` | Nightly | Grades `eval/cold-start/`'s reference models against this checkout; run after changing public APIs or `eval/cold-start/` |
-| `just site-check` | Nightly | Tests and lints `site/wasm/` and builds `klaw.kixel.me`; `just deploy-site` runs this before uploading |
+| `just site-check` | Nightly | Tests and lints `site/wasm/` and builds the staged `klaw.kixel.me` assets |
+| `just site-browser-check` | Nightly | Serves the staged assets in headless Chromium, checks every playground model and the JavaScript-disabled fallback, and verifies same-origin requests |
 
 Dependabot runs nothing locally, so run `just ci` on its PR's head before landing it. If it touches `site/wasm/`, also run `just site-check`.
 It opens no Rust toolchain bumps: update `rust-toolchain.toml` and `rust-overlay` (`nix flake update quest/rust-overlay`) in one PR.
@@ -44,7 +45,7 @@ crates.io trusts only `.github/workflows/release.yml` in the `crates-io` environ
 
 Record notable changes in `CHANGELOG.md`. A release's PR bumps `Cargo.toml` and dates that version's `## [X.Y.Z]` section, and a new minor version also updates `llms.txt` and each `eval/cold-start/tasks/*/starter/Cargo.toml`; packaging fails before anything is published if the section is missing or empty.
 `site/wasm/` is a workspace of its own, so a change to klaw's version or dependencies also needs `cargo update --manifest-path site/wasm/Cargo.toml --workspace`. Run `just site-check` after that update because `just ci` does not run the nightly site test.
-Once `release.yml` has published the release, run `just deploy-site` to publish the updated docs (`llms.txt`, `SKILL.md`, `llms-full.txt`) and WASM playground to `klaw.kixel.me`.
+After publishing a release, `.github/workflows/release.yml` runs `just site-check` and `just site-browser-check`, uploads the staged docs and WASM playground to `klaw.kixel.me`, and reads back the live endpoints with the same Chromium verifier. To redeploy a release that includes this workflow, dispatch it with that release's `tag` input. For a local explicit upload, `just deploy-site` runs both checks before Wrangler uploads.
 A fix that leaves `Cargo.toml` alone starts no release, so dispatch `release.yml` on `main` once it lands.
 
 After publishing, `attest` checks the downloaded `.crate` against the staged SHA-256, the crates.io index checksum and the clean release commit, then signs a SLSA v1 build provenance attestation.
