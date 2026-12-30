@@ -86,7 +86,8 @@ This repository’s tests run the snippet, so that is its exact output.
 [liveness and fairness](examples/liveness_fairness.rs) ·
 [threads, symmetry, and fingerprints](examples/parallel_symmetry.rs) ·
 [bounded histories](examples/history.rs) ·
-[async tasks](examples/async_tasks.rs)
+[async tasks](examples/async_tasks.rs) ·
+[refinement](examples/refinement.rs)
 
 ## What klaw checks
 
@@ -96,6 +97,7 @@ This repository’s tests run the snippet, so that is its exact output.
 | That a state or step is reachable, so a rule was put to the test | `.cover(name, goal)`, `.cover_quiet(name, goal)`, `.cover_step(name, goal)` |
 | [Recovery, step deadlines, and the past](examples/graph_properties.rs), with no fairness to declare | `.property(Property::recoverable(..)).properties()` with `Property::recoverable`, `eventually_within`, `once`, `historically`, or `since` |
 | [Liveness](examples/liveness_fairness.rs) under the weak and strong fairness a `Fair` machine promises, whose classes may overlap | `.property(Property::eventually(name, goal)).live()` |
+| A concrete protocol stutter-simulates an abstract protocol | `klaw::refinement(concrete, abstract_init, project)` |
 | Code that can't be cloned, by [advancing its live history state](examples/history.rs) | `klaw::history(model).max_depth(d)` or `.up_to(d)` |
 | [Real futures](examples/async_tasks.rs) for lost wakeups, stale wakers, and cancel safety | `klaw::history` with `klaw::Tasks` |
 | One schedule, such as a counterexample kept as a regression test | `klaw::walk(init).run(events)` |
@@ -130,6 +132,24 @@ Symmetric peers can use `.quotient(canonical_key).audit().property(property).liv
 goals, properties, and fairness classes are invariant, including a global `WF(Next)` promise.
 
 If your code panics, such as on a `debug_assert!`, klaw names the shortest events that reach it.
+
+## Refinement checking
+
+`klaw::refinement(concrete, abstract_init, project)` wraps a concrete `Machine` as another
+`Machine`. A concrete step may stutter when its projection is unchanged. Otherwise the adapter
+requires one enabled abstract step to reach the projected target, including the abstract step rule
+and invariant. The default existential matching tries every abstract event. Use
+`.map_event(|concrete, event, next| ...)` when a direct event mapping avoids trying every candidate abstract step.
+
+The initial projection and abstract invariant are checked at construction. A concrete terminal
+state also requires the projected abstract state to be quiet and, by default, to have no enabled
+abstract event. Call `.allow_early_quiet()` only for an abstract specification that intentionally
+allows stopping before all optional events are disabled. The adapter retains only the concrete
+state in equality, hashing, and traces, so cycles returning to the concrete root do not split.
+All checker terminals, audits, reductions, parallel searches, and `walk` work on the adapter.
+Predicates receive the adapter state, so reach the concrete value with `state.concrete()`. The
+adapter does not inherit abstract fairness or prove abstract progress. Express projected progress
+with a property over the adapter and call `.live()`.
 
 ## For agents
 

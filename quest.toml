@@ -90,6 +90,7 @@ cargo run --locked --example job_cancel
 cargo run --locked --example liveness_fairness
 cargo run --locked --example graph_properties
 cargo run --locked --example parallel_symmetry
+cargo run --locked --example refinement
 """
 
 # Broken intra-doc links and other rustdoc warnings, which docs.rs would publish silently.

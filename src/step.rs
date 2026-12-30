@@ -50,6 +50,10 @@ struct Outcome {
 }
 
 impl<'a, M: Machine> Step<'a, M> {
+	pub(crate) fn outputs(&mut self) -> Option<&mut Vec<String>> {
+		self.commit.outputs.as_deref_mut()
+	}
+
 	/// Refuse the event without cloning the state.
 	pub fn refuse(self) -> Transition {
 		Transition(())

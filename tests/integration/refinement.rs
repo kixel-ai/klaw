@@ -1,0 +1,1096 @@
+use klaw::{Error, Fair, Fairness, Machine, Property, Step, checker, refinement, walk};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Abstract(u8);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AbstractEvent {
+	Inc,
+}
+
+impl Machine for Abstract {
+	type Event = AbstractEvent;
+
+	fn events(&self, out: &mut Vec<Self::Event>) {
+		if self.0 < 2 {
+			out.push(AbstractEvent::Inc);
+		}
+	}
+
+	fn step(&self, event: &Self::Event, cx: Step<'_, Self>) -> klaw::Transition {
+		match event {
+			AbstractEvent::Inc if self.0 < 2 => cx.update(|next| next.0 += 1),
+			_ => cx.refuse(),
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Concrete {
+	value: u8,
+	phase: bool,
+	bad_step: bool,
+	allow_leap: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConcreteEvent {
+	Tick,
+	Inc,
+	Leap,
+}
+
+impl Machine for Concrete {
+	type Event = ConcreteEvent;
+
+	fn events(&self, out: &mut Vec<Self::Event>) {
+		out.extend([ConcreteEvent::Tick, ConcreteEvent::Inc, ConcreteEvent::Leap]);
+	}
+
+	fn step(&self, event: &Self::Event, cx: Step<'_, Self>) -> klaw::Transition {
+		match event {
+			ConcreteEvent::Tick if !self.phase => cx.update(|next| next.phase = true),
+			ConcreteEvent::Inc if self.value < 2 => {
+				let (next, mut commit) = cx.mutate();
+				next.value += 1;
+				if self.bad_step {
+					next.value += 1;
+				}
+				commit.emit(|| "inc");
+				commit.done()
+			}
+			ConcreteEvent::Leap if self.allow_leap && self.value == 2 => cx.update(|next| next.value += 1),
+			_ => cx.refuse(),
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.value == 2 {
+			Ok(())
+		} else {
+			Err("ConcreteDeadlock")
+		}
+	}
+}
+
+fn project(concrete: &Concrete) -> Abstract {
+	Abstract(concrete.value)
+}
+
+fn make(bad_step: bool) -> klaw::Refinement<Concrete, Abstract, fn(&Concrete) -> Abstract> {
+	refinement(
+		Concrete {
+			value: 0,
+			phase: false,
+			bad_step,
+			allow_leap: false,
+		},
+		Abstract(0),
+		project,
+	)
+}
+
+#[test]
+fn checks_stutter_steps_and_reuses_checker_capabilities() {
+	let one = checker(make(false)).audit().check().unwrap();
+	let many = checker(make(false)).audit().threads(2).check().unwrap();
+	assert_eq!(
+		(one.stats.distinct, one.stats.generated),
+		(many.stats.distinct, many.stats.generated)
+	);
+	assert_eq!(one.stats.distinct, 6);
+
+	let mut cursor = walk(make(false));
+	cursor
+		.run([ConcreteEvent::Tick, ConcreteEvent::Inc, ConcreteEvent::Inc])
+		.unwrap();
+	assert_eq!(cursor.state().concrete().value, 2);
+	cursor.check_quiet().unwrap();
+
+	let mut cursor = walk(make(false));
+	cursor.run([ConcreteEvent::Inc]).unwrap();
+	assert_eq!(cursor.outputs(), [r#""inc""#]);
+}
+
+#[test]
+fn rejects_a_concrete_step_without_an_abstract_match() {
+	let error = checker(make(true)).check().unwrap_err();
+	let Error::Violation(violation) = error else {
+		panic!("expected violation");
+	};
+	assert_eq!(violation.rule, "RefinementStep");
+	assert_eq!(violation.trace().events, [ConcreteEvent::Inc]);
+}
+
+#[test]
+fn validates_initial_projection_and_early_quiet_opt_out() {
+	let bad = refinement(
+		Concrete {
+			value: 0,
+			phase: false,
+			bad_step: false,
+			allow_leap: false,
+		},
+		Abstract(1),
+		|concrete| Abstract(concrete.value),
+	);
+	let Error::Violation(violation) = checker(bad).check().unwrap_err() else {
+		panic!("expected violation");
+	};
+	assert_eq!(violation.rule, "RefinementInit");
+
+	let strict = refinement(
+		Concrete {
+			value: 0,
+			phase: false,
+			bad_step: false,
+			allow_leap: false,
+		},
+		Abstract(0),
+		|_| Abstract(0),
+	);
+	let Error::Violation(violation) = checker(strict).check().unwrap_err() else {
+		panic!("expected violation");
+	};
+	assert_eq!(violation.rule, "RefinementQuiet");
+
+	let early = refinement(
+		Concrete {
+			value: 0,
+			phase: false,
+			bad_step: false,
+			allow_leap: false,
+		},
+		Abstract(0),
+		|_| Abstract(0),
+	)
+	.allow_early_quiet();
+	checker(early).check().unwrap();
+}
+
+#[test]
+fn explicit_event_mapping_is_checked() {
+	let mapped = make(false).map_event(|_, event, _| match event {
+		ConcreteEvent::Tick => None,
+		ConcreteEvent::Inc => Some(AbstractEvent::Inc),
+		ConcreteEvent::Leap => None,
+	});
+	assert_eq!(checker(mapped).audit().check().unwrap().stats.distinct, 6);
+}
+
+#[test]
+fn explicit_mapping_requires_an_offered_abstract_event() {
+	let mapped = refinement(
+		Concrete {
+			value: 0,
+			phase: false,
+			bad_step: false,
+			allow_leap: true,
+		},
+		Abstract(0),
+		project,
+	)
+	.map_event(|_, event, _| match event {
+		ConcreteEvent::Leap => Some(AbstractEvent::Inc),
+		ConcreteEvent::Tick | ConcreteEvent::Inc => Some(AbstractEvent::Inc),
+	});
+	let Error::Violation(violation) = checker(mapped).check().unwrap_err() else {
+		panic!("expected violation");
+	};
+	assert_eq!(violation.rule, "RefinementStep");
+	assert_eq!(
+		violation.trace().events,
+		[ConcreteEvent::Inc, ConcreteEvent::Inc, ConcreteEvent::Leap]
+	);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RuleConcrete {
+	value: u8,
+	kind: u8,
+}
+
+impl Machine for RuleConcrete {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		if self.value == 0 {
+			out.push(());
+		}
+	}
+
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		cx.update(|next| next.value = 1)
+	}
+
+	fn transition(&self, _: &(), _: &Self) -> Result<(), &'static str> {
+		if self.kind == 1 {
+			Err("ConcreteTransition")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		if self.kind == 2 && self.value == 1 {
+			Err("ConcreteInvariant")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.value == 1 { Ok(()) } else { Err("Deadlock") }
+	}
+}
+
+fn rule_project(concrete: &RuleConcrete) -> Abstract {
+	Abstract(concrete.value)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StepRuleConcrete;
+
+impl Machine for StepRuleConcrete {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		let (_, mut commit) = cx.mutate();
+		commit.require(false, "ConcreteStepRule");
+		commit.done()
+	}
+
+	fn transition(&self, _: &(), _: &Self) -> Result<(), &'static str> {
+		panic!("transition must not run after a failed step rule");
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+#[test]
+fn preserves_a_concrete_step_rule_before_transition() {
+	let error = checker(refinement(StepRuleConcrete, Abstract(0), |_| Abstract(0)))
+		.check()
+		.unwrap_err();
+	let Error::Violation(violation) = error else {
+		panic!("expected violation");
+	};
+	assert_eq!(
+		(violation.rule.as_ref(), violation.kind),
+		("ConcreteStepRule", klaw::ViolationKind::StepRule)
+	);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AbstractRule {
+	value: u8,
+	break_transition: bool,
+	break_invariant: bool,
+}
+
+impl Machine for AbstractRule {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		if self.value == 0 {
+			out.push(());
+		}
+	}
+
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		cx.update(|next| next.value = 1)
+	}
+
+	fn transition(&self, _: &(), _: &Self) -> Result<(), &'static str> {
+		if self.break_transition {
+			Err("AbstractTransition")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		if self.break_invariant && self.value == 1 {
+			Err("AbstractInvariant")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.value == 1 { Ok(()) } else { Err("Deadlock") }
+	}
+}
+
+fn abstract_transition_project(concrete: &RuleConcrete) -> AbstractRule {
+	AbstractRule {
+		value: concrete.value,
+		break_transition: true,
+		break_invariant: false,
+	}
+}
+
+fn abstract_invariant_project(concrete: &RuleConcrete) -> AbstractRule {
+	AbstractRule {
+		value: concrete.value,
+		break_transition: false,
+		break_invariant: true,
+	}
+}
+
+#[test]
+fn preserves_concrete_transition_and_invariant_kinds() {
+	let transition = checker(refinement(
+		RuleConcrete { value: 0, kind: 1 },
+		Abstract(0),
+		rule_project,
+	))
+	.check()
+	.unwrap_err();
+	let Error::Violation(transition) = transition else {
+		panic!("expected violation");
+	};
+	assert_eq!(
+		(transition.rule.as_ref(), transition.kind),
+		("ConcreteTransition", klaw::ViolationKind::Transition)
+	);
+
+	let invariant = checker(refinement(
+		RuleConcrete { value: 0, kind: 2 },
+		Abstract(0),
+		rule_project,
+	))
+	.check()
+	.unwrap_err();
+	let Error::Violation(invariant) = invariant else {
+		panic!("expected violation");
+	};
+	assert_eq!(
+		(invariant.rule.as_ref(), invariant.kind),
+		("ConcreteInvariant", klaw::ViolationKind::Invariant)
+	);
+
+	let invariant_before_refinement = checker(refinement(
+		RuleConcrete { value: 0, kind: 2 },
+		AbstractRule {
+			value: 0,
+			break_transition: false,
+			break_invariant: true,
+		},
+		abstract_invariant_project,
+	))
+	.check()
+	.unwrap_err();
+	let Error::Violation(invariant_before_refinement) = invariant_before_refinement else {
+		panic!("expected violation");
+	};
+	assert_eq!(
+		(
+			invariant_before_refinement.rule.as_ref(),
+			invariant_before_refinement.kind
+		),
+		("ConcreteInvariant", klaw::ViolationKind::Invariant)
+	);
+}
+
+#[test]
+fn reports_abstract_transition_and_invariant_rules() {
+	let transition = checker(refinement(
+		RuleConcrete { value: 0, kind: 0 },
+		AbstractRule {
+			value: 0,
+			break_transition: true,
+			break_invariant: false,
+		},
+		abstract_transition_project,
+	))
+	.check()
+	.unwrap_err();
+	let Error::Violation(transition) = transition else {
+		panic!("expected violation");
+	};
+	assert_eq!(transition.rule, "AbstractTransition");
+
+	let invariant = checker(refinement(
+		RuleConcrete { value: 0, kind: 0 },
+		AbstractRule {
+			value: 0,
+			break_transition: false,
+			break_invariant: true,
+		},
+		abstract_invariant_project,
+	))
+	.check()
+	.unwrap_err();
+	let Error::Violation(invariant) = invariant else {
+		panic!("expected violation");
+	};
+	assert_eq!(invariant.rule, "AbstractInvariant");
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FairConcrete {
+	done: bool,
+}
+
+impl Machine for FairConcrete {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		if !self.done {
+			out.push(());
+		}
+	}
+
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		if self.done {
+			cx.refuse()
+		} else {
+			cx.update(|next| next.done = true)
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.done { Ok(()) } else { Err("Deadlock") }
+	}
+}
+
+impl Fair for FairConcrete {
+	type Class = ();
+
+	fn fairness(&self, _: &(), _: &Self, out: &mut Vec<Fairness>) {
+		out.push(Fairness::Weak(()));
+	}
+}
+
+fn fair_project(concrete: &FairConcrete) -> Abstract {
+	Abstract(if concrete.done { 2 } else { 1 })
+}
+
+#[test]
+fn forwards_concrete_fairness_to_liveness() {
+	let property = Property::eventually(
+		"done",
+		|state: &klaw::Refinement<FairConcrete, Abstract, fn(&FairConcrete) -> Abstract>| state.concrete().done,
+	);
+	checker(refinement(
+		FairConcrete { done: false },
+		Abstract(1),
+		fair_project as fn(&FairConcrete) -> Abstract,
+	))
+	.property(property)
+	.live()
+	.unwrap();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Cycle(bool);
+
+impl Machine for Cycle {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		cx.update(|next| next.0 = !next.0)
+	}
+}
+
+#[test]
+fn concrete_cycles_do_not_split_the_root() {
+	let report = checker(refinement(Cycle(false), Abstract(0), |_| Abstract(0)))
+		.check()
+		.unwrap();
+	assert_eq!(report.stats.distinct, 2);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GraphConcrete {
+	node: u8,
+	edges: Vec<Vec<u8>>,
+	abstract_edges: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GraphAbstract {
+	node: u8,
+	edges: Vec<Vec<u8>>,
+}
+
+impl Machine for GraphConcrete {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		out.extend(0..self.edges.len() as u8);
+	}
+
+	fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		if self.edges[self.node as usize].contains(event) {
+			cx.update(|next| next.node = *event)
+		} else {
+			cx.refuse()
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.edges[self.node as usize].is_empty() {
+			Ok(())
+		} else {
+			Err("ConcreteDeadlock")
+		}
+	}
+}
+
+impl Machine for GraphAbstract {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		out.extend(0..self.edges.len() as u8);
+	}
+
+	fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		if self.edges[self.node as usize].contains(event) {
+			cx.update(|next| next.node = *event)
+		} else {
+			cx.refuse()
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+fn graph_project(concrete: &GraphConcrete) -> GraphAbstract {
+	GraphAbstract {
+		node: concrete.node,
+		edges: concrete.abstract_edges.clone(),
+	}
+}
+
+fn graph_oracle(concrete: &[Vec<u8>], abstract_edges: &[Vec<u8>], early_quiet: bool) -> Option<(&'static str, usize)> {
+	use std::collections::VecDeque;
+
+	let mut seen = vec![false; concrete.len()];
+	let mut queue = VecDeque::from([(0u8, 0usize)]);
+	seen[0] = true;
+	while let Some((node, depth)) = queue.pop_front() {
+		for &target in &concrete[node as usize] {
+			let next_depth = depth + 1;
+			if target != node && !abstract_edges[node as usize].contains(&target) {
+				return Some(("RefinementStep", next_depth));
+			}
+			if !seen[target as usize] {
+				seen[target as usize] = true;
+				queue.push_back((target, next_depth));
+			}
+		}
+		if concrete[node as usize].is_empty() && !early_quiet && !abstract_edges[node as usize].is_empty() {
+			return Some(("RefinementQuiet", depth));
+		}
+	}
+	None
+}
+
+fn lcg(seed: &mut u32) -> u32 {
+	*seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+	*seed
+}
+
+fn observed_verdict<M: Machine>(
+	result: Result<klaw::Report<klaw::Trace<M>>, Error<klaw::Trace<M>>>,
+) -> Option<(String, usize)> {
+	match result {
+		Ok(_) => None,
+		Err(Error::Violation(violation)) => Some((violation.rule.to_string(), violation.trace().events.len())),
+		Err(error) => panic!("unexpected refinement oracle error: {error}"),
+	}
+}
+
+#[test]
+fn random_graph_oracle_matches_refinement_modes() {
+	for seed in 0..128 {
+		let mut state = seed;
+		let nodes = 2 + (lcg(&mut state) % 4) as usize;
+		let make_edges = |state: &mut u32| {
+			(0..nodes)
+				.map(|_| {
+					(0..nodes)
+						.filter(|_| lcg(state) % 3 == 0)
+						.map(|target| target as u8)
+						.collect::<Vec<_>>()
+				})
+				.collect::<Vec<_>>()
+		};
+		let concrete_edges = make_edges(&mut state);
+		let abstract_edges = make_edges(&mut state);
+		for early in [false, true] {
+			let init = GraphConcrete {
+				node: 0,
+				edges: concrete_edges.clone(),
+				abstract_edges: abstract_edges.clone(),
+			};
+			let expected =
+				graph_oracle(&concrete_edges, &abstract_edges, early).map(|(rule, depth)| (rule.to_owned(), depth));
+			let build = || {
+				refinement(
+					init.clone(),
+					GraphAbstract {
+						node: 0,
+						edges: abstract_edges.clone(),
+					},
+					graph_project,
+				)
+			};
+			let observed = if early {
+				observed_verdict(checker(build().allow_early_quiet()).check())
+			} else {
+				observed_verdict(checker(build()).check())
+			};
+			assert_eq!(observed, expected, "seed {seed}, early {early}");
+			if seed % 16 == 0 {
+				let observed = if early {
+					observed_verdict(checker(build().allow_early_quiet()).threads(2).check())
+				} else {
+					observed_verdict(checker(build()).threads(2).check())
+				};
+				assert_eq!(observed, expected, "parallel seed {seed}, early {early}");
+				let observed = if early {
+					observed_verdict(checker(build().allow_early_quiet()).audit().check())
+				} else {
+					observed_verdict(checker(build()).audit().check())
+				};
+				assert_eq!(observed, expected, "audit seed {seed}, early {early}");
+			}
+		}
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RichConcreteEdge {
+	label: u8,
+	target: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RichAbstractEdge {
+	label: u8,
+	target: u8,
+	step_rule: bool,
+	transition_rule: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RichConcrete {
+	node: u8,
+	edges: Vec<Vec<RichConcreteEdge>>,
+	projection: Vec<u8>,
+	abstract_edges: Vec<Vec<RichAbstractEdge>>,
+	abstract_invariant_bad: Vec<bool>,
+	mapping: Vec<Vec<Option<u8>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RichAbstract {
+	node: u8,
+	edges: Vec<Vec<RichAbstractEdge>>,
+	invariant_bad: Vec<bool>,
+}
+
+impl Machine for RichConcrete {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<Self::Event>) {
+		out.extend(self.edges[self.node as usize].iter().map(|edge| edge.label));
+	}
+
+	fn step(&self, event: &Self::Event, cx: Step<'_, Self>) -> klaw::Transition {
+		let Some(edge) = self.edges[self.node as usize].iter().find(|edge| edge.label == *event) else {
+			return cx.refuse();
+		};
+		cx.update(|next| next.node = edge.target)
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.edges[self.node as usize].is_empty() {
+			Ok(())
+		} else {
+			Err("RichConcreteDeadlock")
+		}
+	}
+}
+
+impl Machine for RichAbstract {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<Self::Event>) {
+		out.extend(self.edges[self.node as usize].iter().map(|edge| edge.label));
+	}
+
+	fn step(&self, event: &Self::Event, cx: Step<'_, Self>) -> klaw::Transition {
+		let Some(edge) = self.edges[self.node as usize].iter().find(|edge| edge.label == *event) else {
+			return cx.refuse();
+		};
+		let (next, mut commit) = cx.mutate();
+		next.node = edge.target;
+		commit.require(!edge.step_rule, "RichAbstractStepRule");
+		commit.done()
+	}
+
+	fn transition(&self, event: &Self::Event, _: &Self) -> Result<(), &'static str> {
+		let edge = self.edges[self.node as usize]
+			.iter()
+			.find(|edge| edge.label == *event)
+			.expect("abstract event was offered");
+		if edge.transition_rule {
+			Err("RichAbstractTransitionRule")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		if self.invariant_bad[self.node as usize] {
+			Err("RichAbstractInvariantRule")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+fn rich_project(concrete: &RichConcrete) -> RichAbstract {
+	RichAbstract {
+		node: concrete.projection[concrete.node as usize],
+		edges: concrete.abstract_edges.clone(),
+		invariant_bad: concrete.abstract_invariant_bad.clone(),
+	}
+}
+
+fn rich_candidate_rule(edge: &RichAbstractEdge, invariant_bad: &[bool]) -> Option<&'static str> {
+	if edge.step_rule {
+		Some("RichAbstractStepRule")
+	} else if edge.transition_rule {
+		Some("RichAbstractTransitionRule")
+	} else if invariant_bad[edge.target as usize] {
+		Some("RichAbstractInvariantRule")
+	} else {
+		None
+	}
+}
+
+fn rich_oracle(init: &RichConcrete, early_quiet: bool, explicit: bool) -> Option<(String, usize)> {
+	let mut seen = vec![false; init.edges.len()];
+	let mut level = vec![0u8];
+	seen[0] = true;
+	let mut depth = 0;
+	while !level.is_empty() {
+		let mut next_level = Vec::new();
+		let mut deferred = None;
+		for node in level {
+			let before = init.projection[node as usize];
+			let mut quiet = true;
+			for edge in &init.edges[node as usize] {
+				quiet = false;
+				let after = init.projection[edge.target as usize];
+				if before != after {
+					let mut candidates = Vec::new();
+					if explicit {
+						if let Some(Some(mapped)) = init.mapping[node as usize].get(edge.label as usize)
+							&& init.abstract_edges[before as usize]
+								.iter()
+								.any(|candidate| candidate.label == *mapped)
+						{
+							candidates.push(*mapped);
+						}
+					} else {
+						candidates.extend(
+							init.abstract_edges[before as usize]
+								.iter()
+								.map(|candidate| candidate.label),
+						);
+					}
+					let mut matching_rule = None;
+					let matched = candidates.into_iter().any(|label| {
+						let candidate = init.abstract_edges[before as usize]
+							.iter()
+							.find(|candidate| candidate.label == label)
+							.expect("candidate was offered");
+						if candidate.target != after {
+							return false;
+						}
+						if let Some(rule) = rich_candidate_rule(candidate, &init.abstract_invariant_bad) {
+							matching_rule.get_or_insert(rule);
+							false
+						} else {
+							true
+						}
+					});
+					if !matched {
+						deferred.get_or_insert((matching_rule.unwrap_or("RefinementStep").to_owned(), depth + 1));
+						continue;
+					}
+				}
+				if !seen[edge.target as usize] {
+					seen[edge.target as usize] = true;
+					if init.abstract_invariant_bad[after as usize] {
+						deferred.get_or_insert(("RichAbstractInvariantRule".to_owned(), depth + 1));
+					} else {
+						next_level.push(edge.target);
+					}
+				}
+			}
+			if quiet && !early_quiet && !init.abstract_edges[before as usize].is_empty() {
+				return Some(("RefinementQuiet".to_owned(), depth));
+			}
+		}
+		if let Some(deferred) = deferred {
+			return Some(deferred);
+		}
+		level = next_level;
+		depth += 1;
+	}
+	None
+}
+
+fn rich_case(seed: u32) -> RichConcrete {
+	let mut state = seed;
+	let concrete_nodes = 4 + (lcg(&mut state) % 3) as usize;
+	let abstract_nodes = 2 + (lcg(&mut state) % 2) as usize;
+	let mut projection = vec![0; concrete_nodes];
+	for (node, projected) in projection.iter_mut().enumerate().skip(2) {
+		*projected = (lcg(&mut state) % abstract_nodes as u32) as u8;
+		if node == 2 {
+			*projected = 1;
+		}
+	}
+	let mut abstract_invariant_bad = vec![false; abstract_nodes];
+	for bad in abstract_invariant_bad.iter_mut().skip(1) {
+		*bad = lcg(&mut state) % 4 == 0;
+	}
+	let mut abstract_edges = vec![Vec::new(); abstract_nodes];
+	abstract_edges[0].extend([
+		RichAbstractEdge {
+			label: 0,
+			target: 1,
+			step_rule: true,
+			transition_rule: false,
+		},
+		RichAbstractEdge {
+			label: 1,
+			target: 1,
+			step_rule: false,
+			transition_rule: false,
+		},
+		RichAbstractEdge {
+			label: 2,
+			target: 1,
+			step_rule: false,
+			transition_rule: true,
+		},
+	]);
+	for (node, edges) in abstract_edges.iter_mut().enumerate().skip(1) {
+		let count = (lcg(&mut state) % 4) as u8;
+		for label in 0..count {
+			edges.push(RichAbstractEdge {
+				label,
+				target: (lcg(&mut state) % abstract_nodes as u32) as u8,
+				step_rule: lcg(&mut state) % 5 == 0,
+				transition_rule: lcg(&mut state) % 5 == 0,
+			});
+		}
+		if node == 1 && edges.len() == 1 {
+			edges.push(RichAbstractEdge {
+				label: 1,
+				target: edges[0].target,
+				step_rule: false,
+				transition_rule: false,
+			});
+		}
+	}
+	let mut edges = vec![Vec::new(); concrete_nodes];
+	edges[0].extend([
+		RichConcreteEdge { label: 0, target: 1 },
+		RichConcreteEdge { label: 1, target: 2 },
+		RichConcreteEdge { label: 2, target: 3 },
+	]);
+	for (_node, node_edges) in edges.iter_mut().enumerate().skip(1) {
+		let count = (lcg(&mut state) % 4) as u8;
+		for label in 0..count {
+			node_edges.push(RichConcreteEdge {
+				label,
+				target: (lcg(&mut state) % concrete_nodes as u32) as u8,
+			});
+		}
+	}
+	let mut mapping = vec![vec![None; 8]; concrete_nodes];
+	for (node, node_edges) in edges.iter().enumerate() {
+		let before = projection[node];
+		for edge in node_edges {
+			let after = projection[edge.target as usize];
+			if before == after {
+				continue;
+			}
+			mapping[node][edge.label as usize] = abstract_edges[before as usize]
+				.iter()
+				.find(|candidate| {
+					candidate.target == after && rich_candidate_rule(candidate, &abstract_invariant_bad).is_none()
+				})
+				.or_else(|| abstract_edges[before as usize].first())
+				.map(|candidate| candidate.label);
+		}
+	}
+	RichConcrete {
+		node: 0,
+		edges,
+		projection,
+		abstract_edges,
+		abstract_invariant_bad,
+		mapping,
+	}
+}
+
+fn observed_rich<I: Machine, M: Machine>(
+	_: I,
+	result: Result<klaw::Report<klaw::Trace<M>>, Error<klaw::Trace<M>>>,
+) -> Option<(String, usize)> {
+	match result {
+		Ok(_) => None,
+		Err(Error::Violation(violation)) => {
+			let events = violation.trace().events.clone();
+			let rule = violation.rule.to_string();
+			if violation.kind == klaw::ViolationKind::Quiet {
+				let mut cursor = walk(violation.trace().init.clone());
+				cursor.run(events).unwrap();
+				assert!(cursor.check_quiet().is_err(), "quiet violation did not replay");
+			} else {
+				let mut cursor = walk(violation.trace().init.clone());
+				let error = cursor.run(events).unwrap_err();
+				assert_eq!(error.rule(), Some(rule.as_str()), "step violation did not replay");
+			}
+			Some((rule, violation.trace().events.len()))
+		}
+		Err(error) => panic!("unexpected refinement oracle error: {error}"),
+	}
+}
+
+#[test]
+fn rich_random_graph_oracle_matches_mapping_and_replays_traces() {
+	for seed in 0..96 {
+		let init = rich_case(seed);
+		for early_quiet in [false, true] {
+			for explicit in [false, true] {
+				let expected = rich_oracle(&init, early_quiet, explicit);
+				let observed = match (explicit, early_quiet) {
+					(false, false) => observed_rich(
+						init.clone(),
+						checker(refinement(init.clone(), rich_project(&init), rich_project)).check(),
+					),
+					(false, true) => observed_rich(
+						init.clone(),
+						checker(refinement(init.clone(), rich_project(&init), rich_project).allow_early_quiet())
+							.check(),
+					),
+					(true, false) => {
+						let mapping = init.mapping.clone();
+						let machine = refinement(init.clone(), rich_project(&init), rich_project)
+							.map_event(move |concrete, event, _| mapping[concrete.node as usize][*event as usize]);
+						observed_rich(init.clone(), checker(machine).check())
+					}
+					(true, true) => {
+						let mapping = init.mapping.clone();
+						let machine = refinement(init.clone(), rich_project(&init), rich_project)
+							.map_event(move |concrete, event, _| mapping[concrete.node as usize][*event as usize])
+							.allow_early_quiet();
+						observed_rich(init.clone(), checker(machine).check())
+					}
+				};
+				assert_eq!(
+					observed, expected,
+					"seed {seed}, early {early_quiet}, explicit {explicit}"
+				);
+
+				if seed % 16 == 0 {
+					let parallel = match (explicit, early_quiet) {
+						(false, false) => observed_rich(
+							init.clone(),
+							checker(refinement(init.clone(), rich_project(&init), rich_project))
+								.threads(2)
+								.check(),
+						),
+						(false, true) => observed_rich(
+							init.clone(),
+							checker(refinement(init.clone(), rich_project(&init), rich_project).allow_early_quiet())
+								.threads(2)
+								.check(),
+						),
+						(true, false) => {
+							let mapping = init.mapping.clone();
+							let machine = refinement(init.clone(), rich_project(&init), rich_project)
+								.map_event(move |concrete, event, _| mapping[concrete.node as usize][*event as usize]);
+							observed_rich(init.clone(), checker(machine).threads(2).check())
+						}
+						(true, true) => {
+							let mapping = init.mapping.clone();
+							let machine = refinement(init.clone(), rich_project(&init), rich_project)
+								.map_event(move |concrete, event, _| mapping[concrete.node as usize][*event as usize])
+								.allow_early_quiet();
+							observed_rich(init.clone(), checker(machine).threads(2).check())
+						}
+					};
+					assert_eq!(
+						parallel, expected,
+						"parallel seed {seed}, early {early_quiet}, explicit {explicit}"
+					);
+
+					let audit = match (explicit, early_quiet) {
+						(false, false) => observed_rich(
+							init.clone(),
+							checker(refinement(init.clone(), rich_project(&init), rich_project))
+								.audit()
+								.check(),
+						),
+						(false, true) => observed_rich(
+							init.clone(),
+							checker(refinement(init.clone(), rich_project(&init), rich_project).allow_early_quiet())
+								.audit()
+								.check(),
+						),
+						(true, false) => {
+							let mapping = init.mapping.clone();
+							let machine = refinement(init.clone(), rich_project(&init), rich_project)
+								.map_event(move |concrete, event, _| mapping[concrete.node as usize][*event as usize]);
+							observed_rich(init.clone(), checker(machine).audit().check())
+						}
+						(true, true) => {
+							let mapping = init.mapping.clone();
+							let machine = refinement(init.clone(), rich_project(&init), rich_project)
+								.map_event(move |concrete, event, _| mapping[concrete.node as usize][*event as usize])
+								.allow_early_quiet();
+							observed_rich(init.clone(), checker(machine).audit().check())
+						}
+					};
+					assert_eq!(
+						audit, expected,
+						"audit seed {seed}, early {early_quiet}, explicit {explicit}"
+					);
+				}
+			}
+		}
+	}
+}

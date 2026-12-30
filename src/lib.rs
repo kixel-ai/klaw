@@ -82,6 +82,7 @@
 //! | Rules and deadlocks in every reachable state | [`Machine`] | [`checker`] and [`Checker::check`] |
 //! | That something eventually happens, under fairness | [`Machine`] and [`Fair`] | [`checker`] and [`Checker::live`] |
 //! | Recovery, step deadlines, or what came before, with no fairness | [`Machine`] | [`checker`] and [`Checker::properties`] |
+//! | A concrete machine stutter-simulates an abstract machine | [`Refinement`] | [`refinement`] |
 //! | Code that cannot be cloned, compared, or hashed | [`History`] | [`history()`] and [`Histories::check`] |
 //! | Real futures, polled and canceled in every order | [`History`] over [`Tasks`] | [`history()`] and [`Histories::check`] |
 //! | One schedule a test chooses | [`Machine`] | [`walk()`] |
@@ -103,7 +104,8 @@
 //!
 //! ### Core types and markers
 //!
-//! A model names the traits [`Machine`], [`Fair`], and [`History`], and the types they take:
+//! A model names the traits [`Machine`], [`Fair`], and [`History`], and can compose machines with
+//! the [`Refinement`] adapter. These traits and types take:
 //! [`Step`], [`Commit`], [`Transition`], [`Disabled`], [`Fairness`], [`Rules`], and [`HistoryStep`]. A test runs a [`checker`] or
 //! [`history()`], passing any [`Property`], and reads the [`Report`] or [`Error`] that comes back,
 //! or steps a [`walk()`], which returns the state reached or a [`WalkError`].
@@ -263,6 +265,7 @@ mod oracle;
 mod panic;
 mod parallel;
 mod progress;
+mod refine;
 mod search;
 mod step;
 pub mod tasks;
@@ -298,6 +301,7 @@ pub use history::{
 };
 pub use liveness::{Fair, Fairness, Graph, Liveness, Property};
 pub use progress::{Progress, SearchPhase};
+pub use refine::{EarlyQuiet, EventMapping, Existential, Mapped, Refinement, refinement};
 pub use step::{Commit, Step, Transition};
 pub use tasks::{TaskHandle, TaskId, TaskState, TaskStep, Tasks};
 pub use trace::{Replay, Trace, TraceStep};

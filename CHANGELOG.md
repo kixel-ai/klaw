@@ -26,6 +26,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Added
 
+- `klaw::refinement` checks concrete machines against abstract protocols with existential or explicit
+  event matching, strict quiet-state validation, and optional `Fair` forwarding.
 - `HistoryWalk::taken` counts accepted events. `HistoryWalkError` supports `Clone`, `PartialEq` and `Eq`.
 
 ## [0.9.0] - 2026-12-29

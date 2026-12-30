@@ -1,6 +1,6 @@
 # klaw
 
-> An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
+> An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, refinement, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
 
 This file describes the current klaw API, including heterogeneous `Tasks`, unified `Report<P>`, builder-registered properties, and required audit choices. Every Rust block here is compiled and run by klaw's own tests.
 
@@ -22,6 +22,7 @@ This file describes the current klaw API, including heterogeneous `Tasks`, unifi
 | State that is `Clone + Eq + Hash + Debug` and decides all future behavior | `Machine` | `klaw::checker(init).check()` |
 | The same, plus "eventually" under fairness | `Machine` and `Fair` | `klaw::checker(init).property(Property::eventually(..)).live()` |
 | The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).property(Property::recoverable(..)).properties()`, optionally with `.canonical(key).audit()` |
+| A concrete machine stutter-simulates an abstract machine | `Machine` adapter | `klaw::refinement(concrete, abstract_init, project)` |
 | Code that cannot be cloned, compared, or hashed | `History` | `klaw::history(model).max_depth(d).check()` or `.up_to(d)` |
 | Real `Future`s: lost wakeups, stale wakers, cancel safety | `History` holding a `klaw::Tasks` | the same |
 | One fixed schedule, such as a counterexample kept as a test | `Machine` | `klaw::walk(init).run(events)` |
@@ -107,6 +108,21 @@ For fairness, implement `Fair` too; [SKILL.md](https://klaw.kixel.me/SKILL.md) h
 ```text
 fn fairness(&self, event: &Self::Event, next: &Self, out: &mut Vec<Fairness<Self::Class>>);
 ```
+
+## Refinement checking
+
+`klaw::refinement(concrete, abstract_init, project)` returns a composable `Machine` adapter. A
+concrete step whose projection changes must match one enabled abstract event and its transition and
+invariant rules. An unchanged projection is an abstract stutter. Matching is existential by default.
+Call `.map_event(...)` to map concrete events directly, or `.allow_early_quiet()` for a specification
+that permits stopping while optional abstract events remain enabled. The adapter stores only the
+concrete state for equality and hashing, so every checker terminal, audit, reduction, parallel search,
+property, liveness check, and `walk` can be reused. Each visited state also carries the immutable
+`Option<&'static str>` initialization marker and cloned projection and mapping values. Non-capturing
+function items are zero-sized, while function pointers and `Arc`-backed closures contribute one
+pointer each. Predicates receive the adapter and reach the concrete value with `state.concrete()`.
+The adapter does not inherit abstract fairness or prove abstract progress. Add an explicit property
+over the projected state when progress is required.
 
 ## Bounded history, polling real futures
 

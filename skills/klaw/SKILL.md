@@ -24,6 +24,25 @@ Work in order of production impact:
 - **Bounded histories** (`History`, `klaw::history(model).max_depth(d)` or `.up_to(d)`): when live state cannot be cloned/compared/hashed (I/O, channels, tasks). Replays each prefix from scratch with no state merging ([`examples/history.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/history.rs)).
 - **Async futures** (`History` + `klaw::tasks::Tasks`): poll and cancel real `Future`s with coalescing `Waker`s, orphaned-waker detection, and zero async runtime deps ([`examples/async_tasks.rs`](https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs)).
 
+## Refinement
+
+Use `klaw::refinement(concrete, abstract_init, project)` when a shipped concrete protocol must
+stutter-simulate an abstract protocol. The adapter remains a `Machine`, so use the normal checker,
+`.audit()`, reductions, parallel searches, properties, liveness, and `walk` without a second
+engine. A step whose projected state is unchanged is accepted as a stutter. A changed projection
+must be reached by one enabled abstract event, including its `Commit` rules, `transition`, and
+`invariant`. Matching is existential over `abstract.events`; use `.map_event(...)` when a direct
+concrete-to-abstract event mapping is cheaper than trying every candidate step.
+
+The constructor checks the initial projection and abstract invariant once. A concrete quiet state
+checks the projected abstract `quiet` rule and, by default, rejects any still-enabled abstract event
+with `RefinementQuiet`. Use `.allow_early_quiet()` only when the abstract specification permits
+that early stopping. The adapter keeps the projection and mapping out of equality, hashing, and
+debug output, so concrete cycles do not acquire duplicate visited states. Predicates receive the
+adapter state and reach the concrete value with `state.concrete()`. The adapter does not inherit
+abstract fairness or prove abstract progress. Add an explicit property over the projected state
+when progress is required.
+
 ## Template
 
 A complete `Machine` with overlapping fairness. [llms.txt](https://klaw.kixel.me/llms.txt) has one for `History` with `Tasks`, and a table of which builder calls compile together.

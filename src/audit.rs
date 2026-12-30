@@ -1,6 +1,7 @@
 //! A serial preflight. The real search still chooses representatives, counts and traces.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
@@ -28,6 +29,28 @@ type Digest = [u64; 2];
 type Verdict = Result<(), &'static str>;
 /// One answer per goal, in registration order, or empty when no goal was asked.
 type Answers = Vec<bool>;
+
+thread_local! {
+	static RUNNING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn is_running() -> bool {
+	RUNNING.with(Cell::get)
+}
+
+struct Running(bool);
+
+impl Running {
+	fn new() -> Self {
+		Self(RUNNING.with(|running| running.replace(true)))
+	}
+}
+
+impl Drop for Running {
+	fn drop(&mut self) {
+		RUNNING.with(|running| running.set(self.0));
+	}
+}
 
 /// Run `f`, the model's `what`, naming the events to here, and `event` if stepping, if it panics.
 fn guard<T>(
@@ -126,6 +149,7 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 			return;
 		}
 		let checks = Checks { rules, goals };
+		let _running = Running::new();
 		let engine = Engine::detect();
 		let (mut agreement, initial) = Agreement::new(&self.canonical, engine, &self.init, self.fingerprint);
 		let mut reduction = C::REDUCED.then(|| Reduction::new(initial, agreement.kind, C::BISIMILAR, merges));

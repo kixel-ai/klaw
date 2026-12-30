@@ -33,6 +33,8 @@ mod progress;
 mod quotient;
 #[path = "recover.rs"]
 mod recover;
+#[path = "refinement.rs"]
+mod refinement;
 #[path = "safety.rs"]
 mod safety;
 #[path = "step.rs"]
