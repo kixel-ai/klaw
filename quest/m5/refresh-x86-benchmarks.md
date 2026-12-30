@@ -17,4 +17,3 @@ Replace the 0.9.0 baseline with Linux x86-64 measurements of the optimized paral
 ## Required
 
 - [/quest/m4/release-0-10-0.md](/quest/m4/release-0-10-0.md) - measure the released engine
-- [/quest/m5/optimize-parallel-liveness-recording.md](/quest/m5/optimize-parallel-liveness-recording.md) - include the parallel recording optimizations

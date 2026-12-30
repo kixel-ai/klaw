@@ -16,10 +16,6 @@ Prevent silent throughput and memory regressions like [PR #209](https://github.c
   - Fail loudly on sustained peak RSS regressions (>15% over baseline) while keeping wall-clock noise tolerances realistic for hosted runners.
 - Verify with `nix develop --command quest gate just ci`.
 
-## Required
-
-- [/quest/m5/optimize-parallel-liveness-recording.md](/quest/m5/optimize-parallel-liveness-recording.md) - eliminates PR #209's per-state `Rc::new(state)` and 24 B/state retained fingerprint overhead before enforcing tight parallel liveness allocation and memory budgets
-
 ## Related
 
 - [/quest/m5/refresh-x86-benchmarks.md](/quest/m5/refresh-x86-benchmarks.md) - refreshes the published x86-64 baseline tables and charts

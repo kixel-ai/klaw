@@ -373,10 +373,10 @@ impl<M: Hash> Matching<M> for Numbered<Wide> {
 impl<M> Set<M, [u64; 2]> for Dense<[u64; 2], Number, ()> {
 	type Note = Number;
 	fn note(&mut self, _: &M, probe: [u64; 2], note: Number) -> Result<(), Number> {
-		self.fingerprint(probe, note)
+		numbered_wide::note(self, probe, note)
 	}
 	fn find(&self, _: &M, probe: [u64; 2]) -> Option<Number> {
-		self.find(&probe, probe[0])
+		numbered_wide::find(self, probe)
 	}
 	fn len(&self) -> usize {
 		self.len()
@@ -384,6 +384,22 @@ impl<M> Set<M, [u64; 2]> for Dense<[u64; 2], Number, ()> {
 
 	fn resolve(&mut self, before: usize, offsets: &[u32]) {
 		resolve(&mut self.keys, before, offsets);
+	}
+}
+
+/// Numbered fingerprint tables are used by parallel liveness recording. Keep their generic
+/// table operation out of the model crate in dev builds just like the unnumbered `Wide` path.
+mod numbered_wide {
+	use super::{Dense, Number};
+
+	#[inline(never)]
+	pub(super) fn note(table: &mut Dense<[u64; 2], Number, ()>, probe: [u64; 2], note: Number) -> Result<(), Number> {
+		table.fingerprint(probe, note)
+	}
+
+	#[inline(never)]
+	pub(super) fn find(table: &Dense<[u64; 2], Number, ()>, probe: [u64; 2]) -> Option<Number> {
+		table.find(&probe, probe[0])
 	}
 }
 

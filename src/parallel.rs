@@ -10,7 +10,6 @@
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
-use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
@@ -390,8 +389,20 @@ where
 					u32::try_from(stats.distinct - 1).expect("more than 2^32 states");
 					if K::Note::NUMBERED {
 						if active > 1 && len != 0 {
-							for station in &shared.stations[..active] {
-								lock(&station.visited).resolve(before, &offsets);
+							*lock(&shared.level.offsets) = offsets.clone();
+							shared.level.resolve.store(true, Ordering::Release);
+							shared.crew.start(active);
+							own.level();
+							shared.level.resolve.store(false, Ordering::Release);
+							if shared.crew.stopped() {
+								return Err(match lock(&shared.panic).take() {
+									Some((payload, observing)) => Restart::Panic {
+										payload,
+										depth: stats.depth,
+										speculative: observing && self.mode.found().is_none(),
+									},
+									None => Restart::Boundary,
+								});
 							}
 						}
 						goal.level(stats.distinct, &offsets);
@@ -509,8 +520,8 @@ struct Bin<M: Machine, C: Canonical<M>, K: Matching<C::Key>> {
 	states: Vec<M>,
 	/// The key of each state, unless the state is its own.
 	keys: Vec<C::Key>,
-	/// The state and event of the step into each, if steps are offered, or else empty.
-	from: Vec<(Rc<M>, M::Event)>,
+	/// The expanded source slot and event of the step into each, if steps are offered, or else empty.
+	from: Vec<(u32, M::Event)>,
 	/// For graph recording only, the reserved edge and its target.
 	edges: Vec<(usize, Number)>,
 	/// A bit for each state, set if it was not visited before.
@@ -562,9 +573,10 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 				match visited.note(&key, probe, number) {
 					Err(to) => to,
 					Ok(()) => {
+						// No other thread sees the entry until we unlock. Validate it here
+						// before publishing any edge or goal observation for this state.
+						// A cut through the level or an unwind must invalidate it too.
 						if steps {
-							// No other thread sees the entry until we unlock. A cut
-							// through the level or an unwind must invalidate it too.
 							let pending = Unchecked(&shared.invalid);
 							shared.admit(1)?;
 							shared.keeps(state, || self.parents[i])?;
@@ -584,8 +596,8 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 	}
 }
 
-/// Invalidate observations before releasing the bin lock if admission panics
-/// or cuts this level partway through. Forgotten once the entry has been checked.
+/// Invalidate observations before releasing the bin lock if admission or invariant validation
+/// cuts this level partway through. Forgotten once the entry has been checked.
 struct Unchecked<'a>(&'a AtomicBool);
 
 impl Drop for Unchecked<'_> {
@@ -624,6 +636,10 @@ struct Level {
 	active: AtomicUsize,
 	/// Whether its steps are offered to the goal.
 	steps: AtomicBool,
+	/// Whether the crew is resolving numbered visited records at the level barrier.
+	resolve: AtomicBool,
+	/// Worker offsets used by the current numbered resolution phase.
+	offsets: Mutex<Vec<u32>>,
 }
 
 /// One thread's side of what it shares with the others.
@@ -796,6 +812,11 @@ struct Worker<'s, 'a, M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode,
 	full: Vec<Bin<M, C, K>>,
 	/// States to clone over, reusing what they allocated.
 	spares: Vec<M>,
+	/// Expanded source states retained while bins still refer to them. Slots are stable so a
+	/// source can be released as soon as its last outgoing bin edge is consumed.
+	sources: Vec<Option<M>>,
+	source_refs: Vec<u32>,
+	source_free: Vec<usize>,
 	/// What a step builds its next state in, taken once that state is kept or binned.
 	spare: Option<M>,
 	events: Vec<M::Event>,
@@ -839,6 +860,9 @@ where
 			idle: Vec::new(),
 			full: Vec::new(),
 			spares: Vec::new(),
+			sources: Vec::new(),
+			source_refs: Vec::new(),
+			source_free: Vec::new(),
 			spare: None,
 			events: Vec::new(),
 		}
@@ -858,7 +882,14 @@ where
 	/// Expand the current level with the other threads until all are done or the pass must stop.
 	fn level(&mut self) {
 		// The pass stops once a thread panics, so no broken invariant is observed.
-		match std::panic::catch_unwind(AssertUnwindSafe(|| self.expand())) {
+		match std::panic::catch_unwind(AssertUnwindSafe(|| {
+			if self.shared.level.resolve.load(Ordering::Acquire) {
+				self.resolve();
+				Ok(())
+			} else {
+				self.expand()
+			}
+		})) {
 			Ok(Ok(())) => {}
 			Ok(Err(Stopped)) => self.shared.crew.halt(),
 			Err(panic) => {
@@ -868,6 +899,16 @@ where
 				self.shared.crew.halt();
 			}
 		}
+	}
+
+	/// Resolve this worker's numbered visited records during the level barrier. The existing crew
+	/// threads perform this phase, avoiding a fresh OS thread for every level.
+	fn resolve(&mut self) {
+		let before = self.shared.level.before.load(Ordering::Relaxed);
+		let offsets = lock(&self.shared.level.offsets).clone();
+		lock(&self.station().visited).resolve(before, &offsets);
+		let active = self.shared.level.active.load(Ordering::Relaxed);
+		self.shared.crew.finish(self.index, active);
 	}
 
 	fn expand(&mut self) -> Result<(), Stopped> {
@@ -921,10 +962,17 @@ where
 				}
 				shared.goal.expand(&mut self.local, index, &state);
 				if G::LINKS && (K::Note::NUMBERED || turn.steps) && turn.active > 1 {
-					// Kept until the bins its steps are in are looked up.
-					let state = Rc::new(state);
-					self.step::<true>(index, &state, Some(&state), turn)?;
-					self.release(state);
+					// Keep one worker-local arena slot until every bin edge from this state is
+					// consumed. This avoids an allocation for each source state.
+					let source = self.reserve_source();
+					self.step::<true>(index, &state, Some(source), turn)?;
+					self.sources[source] = Some(state);
+					if self.source_refs[source] == 0 {
+						self.discard_source(source);
+					}
+					if !self.full.is_empty() {
+						self.look_up(AHEAD * turn.active, turn)?;
+					}
 				} else {
 					if K::Note::NUMBERED || turn.steps {
 						self.step::<true>(index, &state, None, turn)?;
@@ -970,7 +1018,7 @@ where
 		&mut self,
 		index: u32,
 		state: &M,
-		from: Option<&Rc<M>>,
+		source: Option<usize>,
 		turn: &mut Turn<'_, C::Key, K>,
 	) -> Result<(), Stopped> {
 		let shared = self.shared;
@@ -1079,12 +1127,16 @@ where
 				bin.edges
 					.push((shared.goal.reserve(&mut self.local), Number::default()));
 			}
-			if let Some(from) = from {
-				bin.from.push((Rc::clone(from), event));
+			if let Some(source) = source {
+				self.source_refs[source] += 1;
+				bin.from
+					.push((u32::try_from(source).expect("more than 2^32 source states"), event));
 			}
 			if bin.states.len() == BIN {
 				self.fill(part);
-				self.look_up(AHEAD * turn.active, turn)?;
+				if source.is_none() {
+					self.look_up(AHEAD * turn.active, turn)?;
+				}
 			}
 		}
 		self.events = events;
@@ -1113,9 +1165,29 @@ where
 		}
 	}
 
-	/// Let go of an expanded state, reusing it once no bin holds it.
-	fn release(&mut self, state: Rc<M>) {
-		if let Ok(state) = Rc::try_unwrap(state) {
+	fn reserve_source(&mut self) -> usize {
+		if let Some(source) = self.source_free.pop() {
+			self.source_refs[source] = 0;
+			return source;
+		}
+		let source = self.sources.len();
+		self.sources.push(None);
+		self.source_refs.push(0);
+		source
+	}
+
+	/// Release one bin's reference to an expanded state, returning it to the spare arena once
+	/// the final reference is consumed.
+	fn release_source(&mut self, source: usize) {
+		self.source_refs[source] -= 1;
+		if self.source_refs[source] == 0 {
+			self.discard_source(source);
+		}
+	}
+
+	fn discard_source(&mut self, source: usize) {
+		if let Some(state) = self.sources[source].take() {
+			self.source_free.push(source);
 			self.reuse(state);
 		}
 	}
@@ -1164,8 +1236,15 @@ where
 		if !checked {
 			shared.admit(new.count_ones() as usize)?;
 		}
-		for (i, ((before, event), after)) in bin.from.drain(..).zip(&bin.states).enumerate() {
+		for (i, state) in bin.states.iter().enumerate() {
+			if !checked && new >> i & 1 != 0 {
+				shared.keeps(state, || bin.parents[i])?;
+			}
+		}
+		for (i, ((source, event), after)) in bin.from.drain(..).zip(&bin.states).enumerate() {
+			let source = source as usize;
 			if skip >> i & 1 == 0 && !shared.invalid.load(Ordering::Relaxed) {
+				let before = self.sources[source].as_ref().expect("source arena slot");
 				if K::Note::NUMBERED {
 					let (slot, to) = bin.edges[i];
 					shared.goal.edge(
@@ -1173,14 +1252,14 @@ where
 						slot,
 						bin.parents[i].parent,
 						to,
-						&Offer::step(&before, &event, after),
+						&Offer::step(before, &event, after),
 					);
 				}
 				if steps {
 					self.observing = true;
 					shared.goal.offer(
 						&mut self.local,
-						&Offer::step(&before, &event, after),
+						&Offer::step(before, &event, after),
 						depth + 1,
 						bin.parents[i].parent,
 						None,
@@ -1188,15 +1267,12 @@ where
 					self.observing = false;
 				}
 			}
-			self.release(before);
+			self.release_source(source);
 		}
 		for (i, state) in bin.states.drain(..).enumerate() {
 			if new >> i & 1 == 0 {
 				self.reuse(state);
 				continue;
-			}
-			if !checked {
-				shared.keeps(&state, || bin.parents[i])?;
 			}
 			if G::LINKS {
 				self.parents.push(bin.parents[i]);

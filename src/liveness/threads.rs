@@ -84,7 +84,7 @@ pub(super) fn record<M, F, C, K>(
 	names: Names<'_>,
 	seen: &Seen<'_, Goal<'_, M>>,
 	progress: &mut Hook<'_>,
-) -> Result<Result<Recorded<F::Class, Vec<Vec<(K::Key, Number)>>>, Restart>, Error<Trace<M>>>
+) -> Result<Result<Recorded<F::Class, K::Shared>, Restart>, Error<Trace<M>>>
 where
 	M: Machine + Send + Sync,
 	F: Scope<M> + Sync,
