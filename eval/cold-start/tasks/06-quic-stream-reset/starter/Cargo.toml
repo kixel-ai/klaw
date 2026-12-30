@@ -1,0 +1,10 @@
+[package]
+name = "quic-stream-reset"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+klaw = "0.9"
+
+[workspace]

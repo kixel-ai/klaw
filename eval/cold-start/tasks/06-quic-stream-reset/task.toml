@@ -1,0 +1,7 @@
+# Calls the submission must make.
+uses = [".audit(", ".cover_step(", ".check("]
+
+[fix]
+file = "src/flow.rs"
+old = "if (reset && self.credit == 0) || self.credit < bytes {"
+new = "if reset || self.credit < bytes {"

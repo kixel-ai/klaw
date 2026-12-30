@@ -5,6 +5,7 @@ See README.md for the modes and what each score means.
 """
 
 import argparse
+import atexit
 import json
 import os
 import re
@@ -36,15 +37,28 @@ GRADE_SECONDS = 300
 GRADE_BYTES = 16 << 30 if sys.platform == "linux" else None
 
 
+def build_env(base=None):
+	"""Keep provider credentials out of Cargo builds and grader subprocesses."""
+	env = dict(os.environ if base is None else base)
+	return {
+		name: value
+		for name, value in env.items()
+		if not (name.endswith("_API_KEY") or name.endswith("_TOKEN") or name in {"ANTHROPIC_API_KEY", "OPENAI_API_KEY"})
+	}
+
+
 def execute(command, *, timeout, memory=None, **options):
 	"""Run `command` in its own process group, returning its exit code (`None` on timeout) and output."""
 	if memory is not None:
 		command = ("sh", "-c", 'ulimit -v "$0" && exec "$@"', str(memory >> 10), *command)
 	# A file, as a process the command leaves behind could hold a pipe open.
 	with tempfile.TemporaryFile() as log:
-		process = subprocess.Popen(
-			command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, **options
-		)
+		try:
+			process = subprocess.Popen(
+				command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, **options
+			)
+		except FileNotFoundError as error:
+			return 127, f"{error}\n"
 		try:
 			code = process.wait(timeout=timeout)
 		except subprocess.TimeoutExpired:
@@ -68,16 +82,19 @@ def replace_once(text, old, new, where):
 class Grader:
 	"""Grades submissions against published klaw, or against this checkout's."""
 
-	def __init__(self, scratch, *, local):
+	def __init__(self, scratch, *, local, cargo_home=None):
 		self.scratch = scratch
 		self.local = local
+		self.cargo_home = cargo_home
 
 	def cargo(self, crate, *args, memory=None):
 		offline = ("--offline",) if self.local else ()
 		command = ("cargo", "test", *offline, "--lib", *args)
 		# Reference tasks run concurrently. Only the two trees of one task should share a Cargo build lock.
 		target = (crate.parent if self.local else self.scratch) / "target"
-		env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_TERM_COLOR="never")
+		env = build_env(dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_TERM_COLOR="never"))
+		if self.cargo_home is not None:
+			env["CARGO_HOME"] = str(self.cargo_home)
 		return execute(command, cwd=crate, env=env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS, memory=memory)
 
 	def tests(self, crate, prefix, log):
@@ -178,30 +195,105 @@ def verify(tasks):
 	return failed
 
 
-def agent_env(workspace, cargo_home):
+def agent_env(workspace, cargo_home, *, local, proxy_url=None):
 	"""This environment without whatever names this checkout."""
-	env = {name: value for name, value in os.environ.items() if name == "PATH" or str(ROOT) not in value}
+	env = {
+		name: value
+		for name, value in os.environ.items()
+		if name == "PATH" or str(ROOT) not in value
+	}
+	if proxy_url is not None:
+		env = {
+			name: value
+			for name, value in env.items()
+			if not (name.endswith("_API_KEY") or name.endswith("_TOKEN"))
+		}
 	env["PATH"] = os.pathsep.join(entry for entry in env["PATH"].split(os.pathsep) if str(ROOT) not in entry)
 	env["PWD"] = str(workspace)
+	if proxy_url is not None:
+		env["ANTHROPIC_API_KEY"] = "klaw-eval-proxy"
+		env["ANTHROPIC_BASE_URL"] = proxy_url
 	if cargo_home is not None:
 		env["CARGO_HOME"] = str(cargo_home)
+	if local:
+		env["CARGO_NET_OFFLINE"] = "true"
 	return env
 
 
-def preflight(tasks):
-	"""Require the prompted API to work with the published crate before paying for a run."""
+def drop_credentials():
+	for name in tuple(os.environ):
+		if name.endswith("_API_KEY") or name.endswith("_TOKEN"):
+			os.environ.pop(name, None)
+
+
+def start_proxy():
+	"""Start the credential-holding proxy and return its process and URL."""
+	proxy = subprocess.Popen(
+		(sys.executable, str(EVAL / "anthropic_proxy.py")),
+		stdin=subprocess.DEVNULL,
+		stdout=subprocess.PIPE,
+		stderr=subprocess.STDOUT,
+		text=True,
+		start_new_session=True,
+	)
+	ready = proxy.stdout.readline() if proxy.stdout is not None else ""
+	if not ready.startswith("ready "):
+		proxy.kill()
+		proxy.wait()
+		sys.exit(f"Anthropic credential proxy failed to start: {ready}")
+	url = ready.removeprefix("ready ").strip()
+	drop_credentials()
+	def stop():
+		if proxy.poll() is None:
+			proxy.kill()
+			proxy.wait()
+	atexit.register(stop)
+	return proxy, url
+
+
+def stop_external_proxy(pid):
+	try:
+		command = Path(f"/proc/{pid}/cmdline").read_bytes()
+	except FileNotFoundError:
+		return
+	if b"anthropic_proxy.py" not in command:
+		sys.exit(f"credential proxy PID {pid} is not the expected proxy")
+	try:
+		os.kill(pid, signal.SIGKILL)
+	except ProcessLookupError:
+		pass
+
+
+def preflight(tasks, *, local, cargo_home=None):
+	"""Require the prompted API to work before paying for a run."""
 	with tempfile.TemporaryDirectory(prefix="agent-eval-") as temp:
 		# Its own Cargo home, so the agents find no klaw source it downloads.
-		env = dict(os.environ, CARGO_HOME=f"{temp}/home", CARGO_TARGET_DIR=f"{temp}/target")
+		env = build_env(dict(os.environ, CARGO_TARGET_DIR=f"{temp}/target"))
+		if not local:
+			# Published-crate preflight gets a clean registry so examples and source cannot leak to the agent.
+			env["CARGO_HOME"] = f"{temp}/home"
+		elif cargo_home is not None:
+			env["CARGO_HOME"] = str(cargo_home)
 		for task in tasks:
 			crate = Path(temp) / task.name
 			shutil.copytree(task / "starter", crate)
 			shutil.copyfile(task / "reference" / "model.rs", crate / SUBMISSION)
+			if local:
+				cargo = crate / "Cargo.toml"
+				text = cargo.read_text(encoding="utf-8")
+				path = f"klaw = {{ path = {json.dumps(str(ROOT))} }}"
+				cargo.write_text(replace_once(text, f'klaw = "{requirement()}"', path, cargo), encoding="utf-8")
+				shutil.copy(ROOT / "Cargo.lock", crate)
 			code, output = execute(
-				("cargo", "test", "--no-run"), cwd=crate, env=env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS
+				("cargo", "test", *(("--offline",) if local else ()), "--no-run"),
+				cwd=crate,
+				env=env,
+				stdin=subprocess.DEVNULL,
+				timeout=GRADE_SECONDS,
 			)
 			if code != 0:
-				sys.exit(f"{output}\n{task.name}'s reference does not build with published klaw {requirement()}. No agent ran.")
+				source = "this checkout" if local else f"published klaw {requirement()}"
+				sys.exit(f"{output}\n{task.name}'s reference does not build with {source}. No agent ran.")
 
 
 def evaluate(tasks, args):
@@ -211,7 +303,9 @@ def evaluate(tasks, args):
 		args.cargo_home.mkdir(parents=True, exist_ok=True)
 		if leaks := list(args.cargo_home.glob("**/registry/*/*/klaw-*")):
 			sys.exit(f"--cargo-home holds klaw's source, which the agent could read: {leaks[0]}")
-	preflight(tasks)
+	if args.credential_proxy_url:
+		drop_credentials()
+	preflight(tasks, local=args.local, cargo_home=args.cargo_home)
 	started = datetime.now(timezone.utc)
 	out = args.out or SCRATCH / "results" / started.strftime("%Y%m%dT%H%M%SZ")
 	out = out.resolve()
@@ -221,6 +315,18 @@ def evaluate(tasks, args):
 		temp = Path(temp).resolve()
 		if temp.is_relative_to(ROOT):
 			sys.exit(f"the agent would work inside this checkout; point TMPDIR outside {ROOT}")
+		sandbox_root = ROOT
+		if args.local and args.sandbox:
+			sandbox_root = temp / "klaw"
+			sandbox_root.mkdir()
+			shutil.copy(ROOT / "Cargo.toml", sandbox_root)
+			for name in ("README.md", "llms.txt"):
+				shutil.copy(ROOT / name, sandbox_root / name)
+			shutil.copytree(ROOT / "src", sandbox_root / "src")
+			shutil.copytree(ROOT / "skills" / "klaw", sandbox_root / "skills" / "klaw")
+		resolver = temp / "resolv.conf"
+		resolver.write_bytes(Path("/etc/resolv.conf").read_bytes())
+		proxy, proxy_url = start_proxy() if args.credential_proxy else (None, args.credential_proxy_url)
 		# Graded only after every agent is done, so none finds a grader or a copy of klaw that grading downloads.
 		attempts = []
 		for task in tasks:
@@ -228,20 +334,55 @@ def evaluate(tasks, args):
 			(workspace / "skills" / "klaw").mkdir(parents=True)
 			shutil.copy(ROOT / "llms.txt", workspace)
 			shutil.copy(ROOT / "skills" / "klaw" / "SKILL.md", workspace / "skills" / "klaw")
-			prompt = (EVAL / "preamble.md").read_text(encoding="utf-8") + (task / "prompt.md").read_text(encoding="utf-8")
+			prompt = (EVAL / "preamble.md").read_text(encoding="utf-8")
+			if args.mode == "iterative":
+				prompt = prompt.replace(
+					"- Do not run `cargo`. The file is graded exactly as you first write it, starting with whether it compiles.",
+					"- You may run `cargo test` in this isolated workspace while iterating. Do not change files other than `starter/src/model.rs`.",
+				)
+				prompt += "\nThis is an iterative run. Use `cargo test` to refine the model until it compiles and only the expected planted-bug regression failures remain, then leave the final model.rs in place.\n"
+			else:
+				prompt += "\nThis is a strict one-shot run. Do not run Cargo before writing the final model.rs.\n"
+			prompt += (task / "prompt.md").read_text(encoding="utf-8")
 			(workspace / "prompt.md").write_text(prompt, encoding="utf-8")
 			shutil.copytree(task / "starter", workspace / "starter")
+			if args.local:
+				cargo = workspace / "starter" / "Cargo.toml"
+				local_path = "/opt/klaw" if args.sandbox else str(ROOT)
+				text = cargo.read_text(encoding="utf-8")
+				path = f"klaw = {{ path = {json.dumps(local_path)} }}"
+				cargo.write_text(replace_once(text, f'klaw = "{requirement()}"', path, cargo), encoding="utf-8")
+				shutil.copy(ROOT / "Cargo.lock", workspace / "starter")
 			# One each, so an agent that runs Cargo leaves klaw's source to no other.
 			cargo_home = args.cargo_home and args.cargo_home / task.name
 			if cargo_home is not None:
 				cargo_home.mkdir(exist_ok=True)
-			command = [part.replace("{workspace}", str(workspace)) for part in shlex.split(args.sandbox)]
+				if args.local and args.cargo_home is not cargo_home:
+					for entry in args.cargo_home.iterdir():
+						if entry.name not in {"registry", "git", "config", ".package-cache"}:
+							continue
+						target = cargo_home / entry.name
+						if entry.is_dir():
+							shutil.copytree(entry, target, dirs_exist_ok=True)
+						else:
+							shutil.copy2(entry, target)
+			command = [
+				part.replace("{workspace}", str(workspace))
+				.replace("{root}", str(sandbox_root))
+				.replace("{cargo_home}", str(cargo_home) if cargo_home is not None else "")
+				.replace("{resolver}", str(resolver))
+				for part in shlex.split(args.sandbox)
+			]
 			command += ["sh", "-c", args.runner]
 			print(f"{task.name}: running", flush=True)
 			begun = time.monotonic()
 			with (workspace / "prompt.md").open("rb") as stdin:
 				code, output = execute(
-					command, cwd=workspace, env=agent_env(workspace, cargo_home), stdin=stdin, timeout=args.timeout
+					command,
+					cwd=workspace,
+					env=agent_env(workspace, cargo_home, local=args.local, proxy_url=proxy_url),
+					stdin=stdin,
+					timeout=args.timeout,
 				)
 			seconds = round(time.monotonic() - begun, 1)
 			saved = out / task.name
@@ -249,35 +390,46 @@ def evaluate(tasks, args):
 			(saved / "runner.log").write_text(output, encoding="utf-8")
 			starter = workspace / "starter"
 			# Cargo leaves these, so what was graded may not be the first try.
-			ran_cargo = (starter / "Cargo.lock").exists() or (starter / "target").exists()
+			ran_cargo = (starter / "target").exists() or ((not args.local) and (starter / "Cargo.lock").exists())
 			file = starter / SUBMISSION
 			submission = file.read_text(encoding="utf-8", errors="replace") if file.is_file() else ""
 			(saved / "model.rs").write_text(submission, encoding="utf-8")
-			attempts.append((task, submission, {"runner_exit": code, "seconds": seconds, "ran_cargo": ran_cargo}))
+			telemetry = re.findall(r'"num_turns"\s*:\s*(\d+)', output)
+			markers = re.findall(r"(?im)^\s*(?:turn|iteration)\s+(\d+)", output)
+			turns = max([int(value) for value in telemetry + markers], default=None)
+			attempts.append((task, submission, {"runner_exit": code, "seconds": seconds, "turns": turns, "ran_cargo": ran_cargo}))
 			shutil.rmtree(workspace)
+		if proxy is not None:
+			proxy.terminate()
+			proxy.wait()
+		if args.credential_proxy_pid is not None:
+			stop_external_proxy(args.credential_proxy_pid)
 
-		grader = Grader(temp / "grade", local=False)
+		grader = Grader(temp / "grade", local=args.local, cargo_home=args.cargo_home if args.local else None)
 		grader.scratch.mkdir()
 		for task, submission, run in attempts:
 			print(f"{task.name}: grading", flush=True)
 			scores, grades, log = grader.grade(task, submission)
 			# The untouched stub compiles, but is no try, and one that ran Cargo may not be the first.
 			stub = (task / "starter" / SUBMISSION).read_text(encoding="utf-8")
-			if submission in ("", stub) or run["ran_cargo"]:
+			if submission in ("", stub) or args.mode == "iterative" or run["ran_cargo"]:
 				scores["first_try_compile"] = False
 			(out / task.name / "grade.log").write_text(log, encoding="utf-8")
-			passed = run["runner_exit"] == 0 and all(scores[name] for name in REQUIRED)
+			required = REQUIRED if args.mode == "one-shot" else tuple(name for name in REQUIRED if name != "first_try_compile")
+			passed = run["runner_exit"] == 0 and all(scores[name] for name in required)
 			results.append({"task": task.name, "passed": passed, **scores, **run, "grades": grades})
 
-	report = {"started": started.isoformat(), "klaw": requirement(), "runner": args.runner, "tasks": results}
+	passed_tasks = sum(result["passed"] for result in results)
+	pass_rate = passed_tasks / len(results) if results else 1.0
+	report = {"started": started.isoformat(), "klaw": requirement(), "runner": args.runner, "mode": args.mode, "local": args.local, "pass_rate": pass_rate, "tasks": results}
 	(out / "results.json").write_text(json.dumps(report, indent="\t") + "\n", encoding="utf-8")
 	columns = ("passed", *SCORES)
-	rows = [["task", *columns, "seconds"], ["---"] * (len(columns) + 2)]
-	rows += [[r["task"], *("yes" if r[c] else "no" for c in columns), str(r["seconds"])] for r in results]
+	rows = [["task", *columns, "seconds", "turns"], ["---"] * (len(columns) + 3)]
+	rows += [[r["task"], *("yes" if r[c] else "no" for c in columns), str(r["seconds"]), str(r["turns"])] for r in results]
 	summary = "".join(f"| {' | '.join(row)} |\n" for row in rows)
 	(out / "summary.md").write_text(summary, encoding="utf-8")
-	print(f"\n{summary}\nWrote {out}")
-	return not all(r["passed"] for r in results)
+	print(f"\n{summary}\nPass rate: {pass_rate:.0%}\nWrote {out}")
+	return pass_rate < args.min_pass_rate
 
 
 def main():
@@ -286,12 +438,24 @@ def main():
 	mode = parser.add_mutually_exclusive_group(required=True)
 	mode.add_argument("--verify-reference", action="store_true", help="grade the reference solutions with this checkout's klaw")
 	mode.add_argument("--runner", metavar="CMD", help="shell command that runs an agent, given the prompt on stdin")
+	parser.add_argument("--mode", choices=("one-shot", "iterative"), default="one-shot", help="strict first-write grading or cargo-test iteration (default: one-shot)")
+	parser.add_argument("--local", action="store_true", help="build and grade starters against this checkout instead of crates.io")
+	parser.add_argument("--min-pass-rate", type=float, default=1.0, help="fail a live run below this fraction of passing tasks (default: 1.0)")
 	parser.add_argument("--task", action="append", choices=tasks, help="only this task; repeatable")
 	parser.add_argument("--timeout", type=float, default=1800, help="seconds the runner gets for each task (default 1800)")
 	parser.add_argument("--cargo-home", type=Path, help="holds a CARGO_HOME for each attempt; must not hold klaw's source")
 	parser.add_argument("--sandbox", default="", metavar="CMD", help="command that wraps the runner; {workspace} is its directory")
+	parser.add_argument("--credential-proxy", action="store_true", help="proxy Anthropic API calls so agents never receive the provider key")
+	parser.add_argument("--credential-proxy-url", help="use an already-running credential proxy at this URL")
+	parser.add_argument("--credential-proxy-pid", type=int, help="PID of an external credential proxy to stop before grading")
 	parser.add_argument("--out", type=Path, help="new directory for the results (default .tmp/klaw-eval/results/<time>)")
 	args = parser.parse_args()
+	if not 0 <= args.min_pass_rate <= 1:
+		parser.error("--min-pass-rate must be between 0 and 1")
+	if args.credential_proxy and args.credential_proxy_url:
+		parser.error("--credential-proxy and --credential-proxy-url are mutually exclusive")
+	if args.credential_proxy_pid is not None and not args.credential_proxy_url:
+		parser.error("--credential-proxy-pid requires --credential-proxy-url")
 	chosen = [tasks[name] for name in dict.fromkeys(args.task or tasks)]
 	for task in chosen:
 		if f'klaw = "{requirement()}"' not in (task / "starter" / "Cargo.toml").read_text(encoding="utf-8"):

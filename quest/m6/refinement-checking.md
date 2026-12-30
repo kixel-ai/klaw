@@ -25,7 +25,3 @@ Add first-class refinement checking to `klaw` as a composable `Machine` (and opt
   - Prove soundness with brute-force directed-graph simulation oracles (testing stuttering steps, non-deterministic abstract specs, invalid initial projections, concrete cycles returning to `c0` preserving `stats.distinct`, illegal concrete steps, both default strict quiet and `.allow_early_quiet()`, and serial-vs-parallel + `walk` + `audit` parity).
   - Add a runnable example under `examples/` (e.g. a concrete protocol refining an abstract spec), update `README.md`, `llms.txt`, and `skills/klaw/SKILL.md`, and keep doctests passing.
 - Verify with `nix develop --command quest gate just ci`, `just eval-check`, and `just site-check`.
-
-## Related
-
-- [/quest/m6/live-multi-crate-agent-evals.md](/quest/m6/live-multi-crate-agent-evals.md) - can add a cold-start refinement task once this API ships

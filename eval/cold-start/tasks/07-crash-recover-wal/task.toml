@@ -1,0 +1,7 @@
+# Calls the submission must make.
+uses = ["history(", ".audit(", ".max_depth(", ".cover_quiet(", ".check("]
+
+[fix]
+file = "src/log.rs"
+old = "if record.tx <= self.committed {"
+new = "if record.tx < self.committed {"

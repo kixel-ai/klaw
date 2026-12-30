@@ -1,0 +1,171 @@
+name: Agent eval
+
+on:
+  schedule:
+    - cron: "17 8 * * 1"
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Agent model passed to claude
+        required: false
+        default: claude-sonnet-4-5
+        type: string
+      mode:
+        description: Strict first-write grading or cargo-test iteration
+        required: false
+        default: iterative
+        type: choice
+        options: [one-shot, iterative]
+      task:
+        description: One task name, or all tasks
+        required: false
+        default: all
+        type: string
+      local:
+        description: Use the klaw checkout instead of crates.io
+        required: false
+        default: true
+        type: boolean
+      min_pass_rate:
+        description: Minimum passing-task fraction before opening a regression
+        required: false
+        default: "0.8"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-eval-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'kixel-ai/klaw' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: kixel-ai/quest/.github/actions/setup-nix@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
+      - name: Install quest
+        run: |
+          nix build --inputs-from . quest --out-link "$RUNNER_TEMP/quest"
+          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
+      - name: Verify reference graders
+        run: nix develop --command quest gate just eval-check
+
+  live:
+    needs: verify
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      MODEL: ${{ inputs.model || 'claude-sonnet-4-5' }}
+      MODE: ${{ inputs.mode || 'iterative' }}
+      TASK: ${{ inputs.task || 'all' }}
+      LOCAL: ${{ github.event_name == 'schedule' || inputs.local }}
+      MIN_PASS_RATE: ${{ inputs.min_pass_rate || '0.8' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: kixel-ai/quest/.github/actions/setup-nix@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
+      - name: Install quest
+        run: |
+          nix build --inputs-from . quest --out-link "$RUNNER_TEMP/quest"
+          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
+      - name: Install Claude Code runner
+        run: npx --yes @anthropic-ai/claude-code --version
+      - name: Install workspace sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --die-with-parent --new-session --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind /lib64 /lib64 --proc /proc --dev /dev true
+      - name: Fetch local evaluation dependencies
+        run: |
+          mkdir -p "$RUNNER_TEMP/agent-cargo"
+          CARGO_HOME="$RUNNER_TEMP/agent-cargo" nix develop --command cargo fetch --locked
+      - name: Start credential proxy
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          proxy_port=43123
+          nohup env KLAW_PROXY_PORT="$proxy_port" python3 eval/cold-start/anthropic_proxy.py > "$RUNNER_TEMP/anthropic-proxy.log" 2>&1 &
+          echo "KLAW_PROXY_PID=$!" >> "$GITHUB_ENV"
+          echo "KLAW_PROXY_URL=http://127.0.0.1:$proxy_port" >> "$GITHUB_ENV"
+      - name: Run live cold-start benchmark
+        id: eval
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner=(npx --yes @anthropic-ai/claude-code -p --output-format json --model "$MODEL" --permission-mode acceptEdits)
+          if [[ "$MODE" == iterative ]]; then runner+=(--allowedTools "'Bash(cargo test *)'"); fi
+          args=(--runner "${runner[*]}" --mode "$MODE" --min-pass-rate "$MIN_PASS_RATE")
+          if [[ "$TASK" != all ]]; then args+=(--task "$TASK"); fi
+          trap 'kill "$KLAW_PROXY_PID" 2>/dev/null || true' EXIT
+          args+=(--credential-proxy-url "$KLAW_PROXY_URL" --credential-proxy-pid "$KLAW_PROXY_PID")
+          sandbox='bwrap --die-with-parent --new-session --unshare-pid --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /nix /nix --ro-bind /opt/hostedtoolcache /opt/hostedtoolcache --ro-bind /etc /etc --dir /run --dir /run/systemd --dir /run/systemd/resolve --ro-bind {resolver} /run/systemd/resolve/stub-resolv.conf --ro-bind {resolver} /run/systemd/resolve/resolv.conf --tmpfs /tmp --dir /home --dir /home/runner --setenv HOME /home/runner --proc /proc --dev /dev --bind {workspace} {workspace}'
+          if [[ "$LOCAL" == true ]]; then
+            args+=(--local --cargo-home "$RUNNER_TEMP/agent-cargo")
+            sandbox+=' --ro-bind {root} /opt/klaw --ro-bind {cargo_home} {cargo_home}'
+          fi
+          args+=(--sandbox "$sandbox --chdir {workspace}")
+          args+=(--timeout 600)
+          nix develop --command quest gate python3 eval/cold-start/run.py "${args[@]}"
+      - name: Upload scorecards
+        if: always()
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
+        with:
+          name: agent-eval-${{ github.run_id }}
+          path: .tmp/klaw-eval/results/**
+          if-no-files-found: error
+  report:
+    needs: live
+    if: failure() && needs.live.result == 'failure'
+    permissions:
+      contents: read
+      issues: write
+    runs-on: ubuntu-latest
+    env:
+      MIN_PASS_RATE: ${{ inputs.min_pass_rate || '0.8' }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Download scorecards
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: agent-eval-${{ github.run_id }}
+          path: scorecard
+      - name: File regression issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          result=$(find scorecard -name results.json -type f -print -quit 2>/dev/null || true)
+          if [[ -z "$result" ]]; then
+            echo "No scorecard was produced, so this is infrastructure failure rather than a model regression."
+            exit 0
+          fi
+          if python3 - "$result" "$MIN_PASS_RATE" <<'PY2'
+          import json
+          import sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          raise SystemExit(0 if report["pass_rate"] < float(sys.argv[2]) else 1)
+          PY2
+          then
+            gh issue create --title "agent eval regression on main (${{ github.run_id }})" --body-file - <<EOF
+          The scheduled live cold-start benchmark missed its pass-rate threshold.
+
+          Run: $RUN_URL
+          Artifact: agent-eval-${{ github.run_id }}
+
+          Inspect summary.md and results.json before changing docs or APIs.
+          EOF
+          fi
