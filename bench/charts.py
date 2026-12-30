@@ -9,7 +9,7 @@ from collections import defaultdict
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "assets" / "charts"
-KLAW = "klaw 0.9.0"
+KLAW = "klaw 0.10.0"
 RUNS = 5
 
 THEMES = {
