@@ -17,10 +17,6 @@ Cut, verify, and publish `klaw 0.10.0` once all `m4` History engine, builder API
   - Unified compact `History` BFS engine, fail-closed `HistoryStep`/`HistoryCommit::done()` acceptance, fixed `History` and `walk_history` panic context and unwind handling, scoped History workers that join before a level is released, `HistoryWalkError: Clone + PartialEq + Eq`, `#[must_use]` on `HistoryCommit`, `HistoryWalk::taken`, and removal of false parallel `SearchPhase::Replay` progress ticks
 - Verify `llms.txt`, `skills/klaw/SKILL.md`, and `README.md` doctests and links, inspect `cargo package --list`, let `.github/workflows/release.yml` publish `0.10.0` on merge, redeploy `klaw.kixel.me` (`just deploy-site`), and update [moq-dev/moq#14949](https://github.com/moq-dev/moq/issues/14949) (noting it supersedes [moq-dev/moq#14641](https://github.com/moq-dev/moq/issues/14641) as well) so `moq-dev/moq` migrates straight from `0.7.0` to `0.10.0`.
 
-## Required
-
-- [/quest/m4/simplify-tasks-cancel-offers.md](/quest/m4/simplify-tasks-cancel-offers.md) - finalizes Tasks offer helper signatures
-
 ## Related
 
 - [/quest/m5/refresh-x86-benchmarks.md](/quest/m5/refresh-x86-benchmarks.md) - x86-64 benchmark refresh tracked after release

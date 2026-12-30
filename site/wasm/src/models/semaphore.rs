@@ -223,9 +223,8 @@ impl History for Contention {
 		self.initial()
 	}
 
-	fn events(&self, history: &[Turn], seen: &Seen, out: &mut Vec<Turn>) {
-		seen.tasks
-			.offer_cancels_into(history, 1, |turn| Some(turn.0), Turn, out);
+	fn events(&self, _: &[Turn], seen: &Seen, out: &mut Vec<Turn>) {
+		seen.tasks.offer_cancels_into(1, Turn, out);
 	}
 
 	fn step(&self, mut state: Seen, event: &Turn, cx: HistoryStep<'_, Seen>) -> Transition {

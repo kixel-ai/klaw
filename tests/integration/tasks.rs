@@ -236,9 +236,9 @@ fn schedule_helpers_offer_and_apply_steps() {
 	let poll = TaskStep::Poll(parked);
 	assert_eq!(tasks.apply(poll), Ok(()));
 
-	let offered = |history: &[TaskStep], max_cancels| {
+	let offered = |tasks: &Tasks<'_>, max_cancels| {
 		let mut out = Vec::new();
-		tasks.offer_with_cancels(history, max_cancels, &mut out);
+		tasks.offer_with_cancels(max_cancels, &mut out);
 		out
 	};
 	let polls = [TaskStep::Poll(ready)];
@@ -246,10 +246,8 @@ fn schedule_helpers_offer_and_apply_steps() {
 	let mut out = Vec::new();
 	tasks.offer(&mut out);
 	assert_eq!(out, polls);
-	assert_eq!(offered(&[poll], 0), polls);
-	assert_eq!(offered(&[poll], 1), with_cancels);
-	assert_eq!(offered(&[poll, TaskStep::Cancel(parked)], 1), polls);
-	assert_eq!(offered(&[poll, TaskStep::Cancel(parked)], 2), with_cancels);
+	assert_eq!(offered(&tasks, 0), polls);
+	assert_eq!(offered(&tasks, 1), with_cancels);
 
 	// Replay stops at the first refused step: the parked task cannot be polled again.
 	assert_eq!(
@@ -263,28 +261,27 @@ fn schedule_helpers_offer_and_apply_steps() {
 	assert_eq!(tasks.check_settled(), Ok(()));
 	assert_eq!(tasks.check_stuck(), Ok(()));
 
+	let next = tasks.spawn(async {}).id();
+	assert_eq!(offered(&tasks, 1), [TaskStep::Poll(next)]);
+	assert_eq!(offered(&tasks, 2), [TaskStep::Poll(next), TaskStep::Cancel(next)]);
+}
+
+#[test]
+fn mapped_offers_count_cancellations_across_roles() {
 	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 	enum Mixed {
 		Task(TaskStep),
 		Connect,
 	}
 
-	let mut mixed_tasks = Tasks::new();
-	let parked = mixed_tasks.spawn(std::future::pending::<()>()).id();
-	let ready = mixed_tasks.spawn(async {}).id();
-	let _ = mixed_tasks.poll(parked).unwrap();
-	let history = [Mixed::Connect, Mixed::Task(TaskStep::Cancel(parked))];
+	let mut tasks = Tasks::new();
+	let driver = tasks.spawn_background(async {}).id();
+	let parked = tasks.spawn(std::future::pending::<()>()).id();
+	let ready = tasks.spawn(async {}).id();
+	tasks.cancel(driver).unwrap();
+	tasks.apply(TaskStep::Poll(parked)).unwrap();
 	let mut mapped = vec![Mixed::Connect];
-	mixed_tasks.offer_cancels_into(
-		&history,
-		2,
-		|event| match event {
-			Mixed::Task(step) => Some(*step),
-			Mixed::Connect => None,
-		},
-		Mixed::Task,
-		&mut mapped,
-	);
+	tasks.offer_cancels_into(2, Mixed::Task, &mut mapped);
 	assert_eq!(
 		mapped,
 		[
@@ -294,6 +291,11 @@ fn schedule_helpers_offer_and_apply_steps() {
 			Mixed::Task(TaskStep::Cancel(ready)),
 		]
 	);
+
+	tasks.apply(TaskStep::Cancel(parked)).unwrap();
+	mapped.clear();
+	tasks.offer_cancels_into(2, Mixed::Task, &mut mapped);
+	assert_eq!(mapped, [Mixed::Task(TaskStep::Poll(ready))]);
 }
 
 #[test]
@@ -387,10 +389,10 @@ impl ReplayHistory for Orphan {
 	type Event = TaskStep;
 	type Observation = Tasks<'static>;
 
-	fn events(&self, history: &[TaskStep], tasks: &Tasks<'static>, out: &mut Vec<TaskStep>) {
+	fn events(&self, _: &[TaskStep], tasks: &Tasks<'static>, out: &mut Vec<TaskStep>) {
 		// Cancelling the waking peer would strand task 0 for real, so that model offers only polls.
 		let max_cancels = usize::from(!matches!(self, Self::WokenByPeer));
-		tasks.offer_with_cancels(history, max_cancels, out);
+		tasks.offer_with_cancels(max_cancels, out);
 	}
 
 	fn replay(&self, history: &[TaskStep], _: &mut ReplayRules) -> Result<Tasks<'static>, Disabled> {
@@ -502,8 +504,8 @@ fn history_model_catches_lost_wakeup_on_cancel() {
 		type Event = TaskStep;
 		type Observation = Tasks<'static>;
 
-		fn events(&self, history: &[TaskStep], tasks: &Tasks<'static>, out: &mut Vec<TaskStep>) {
-			tasks.offer_with_cancels(history, usize::MAX, out);
+		fn events(&self, _: &[TaskStep], tasks: &Tasks<'static>, out: &mut Vec<TaskStep>) {
+			tasks.offer_with_cancels(usize::MAX, out);
 		}
 
 		fn replay(&self, history: &[TaskStep], _: &mut ReplayRules) -> Result<Tasks<'static>, Disabled> {
@@ -967,7 +969,7 @@ impl ReplayHistory for SpuriousRecv {
 	type Observation = (Tasks<'static>, TaskHandle<Option<u8>>);
 
 	fn events(&self, history: &[SpuriousStep], (tasks, _): &Self::Observation, out: &mut Vec<SpuriousStep>) {
-		tasks.offer_into(out, SpuriousStep::Step);
+		tasks.offer_into(SpuriousStep::Step, out);
 		let spurious = history
 			.iter()
 			.filter(|step| matches!(step, SpuriousStep::Spurious(_)))

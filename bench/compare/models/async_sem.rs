@@ -171,10 +171,10 @@ impl History for Model {
 		Observed { sem, tasks, permits: 1 }
 	}
 
-	fn events(&self, history: &[TaskStep], obs: &Observed, out: &mut Vec<TaskStep>) {
+	fn events(&self, _: &[TaskStep], obs: &Observed, out: &mut Vec<TaskStep>) {
 		// Allow at most one cancellation per history so depth stays small while hitting every
 		// cancel point, including cancelling a waiter right after it is woken.
-		obs.tasks.offer_with_cancels(history, 1, out);
+		obs.tasks.offer_with_cancels(1, out);
 	}
 
 	fn step(&self, mut state: Observed, event: &TaskStep, cx: HistoryStep<'_, Observed>) -> Transition {

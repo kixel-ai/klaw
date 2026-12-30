@@ -195,10 +195,10 @@ impl History for Model {
 		}
 	}
 
-	fn events(&self, history: &[TaskStep], obs: &Observed, out: &mut Vec<TaskStep>) {
+	fn events(&self, _: &[TaskStep], obs: &Observed, out: &mut Vec<TaskStep>) {
 		// Allow at most one cancellation per history so depth stays small while hitting every
 		// cancel point, including cancelling a waiter right after it is woken.
-		obs.tasks.offer_with_cancels(history, 1, out);
+		obs.tasks.offer_with_cancels(1, out);
 	}
 
 	fn step(&self, mut state: Observed, event: &TaskStep, cx: HistoryStep<'_, Observed>) -> Transition {
@@ -371,7 +371,7 @@ impl History for Reader {
 	}
 
 	fn events(&self, history: &[IoEvent], state: &ReaderState, out: &mut Vec<IoEvent>) {
-		state.tasks.offer_into(out, IoEvent::Task);
+		state.tasks.offer_into(IoEvent::Task, out);
 		if packets(history) < Self::PACKETS {
 			out.push(IoEvent::Packet);
 		}

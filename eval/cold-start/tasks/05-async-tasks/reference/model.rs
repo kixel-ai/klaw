@@ -47,7 +47,7 @@ impl History for Model {
 	}
 
 	fn events(&self, _: &[Event], seen: &Seen, out: &mut Vec<Event>) {
-		seen.tasks.offer_into(out, Event::Task);
+		seen.tasks.offer_into(Event::Task, out);
 		// Only requests can be cancelled. The driver must keep running.
 		if seen.count(TaskState::Cancelled) == 0 {
 			let active = seen

@@ -399,35 +399,28 @@ impl<'a> Tasks<'a> {
 
 	/// Push a [`TaskStep::Poll`] for every [`Tasks::ready`] task.
 	pub fn offer(&self, out: &mut Vec<TaskStep>) {
-		self.offer_into(out, |step| step);
+		self.offer_into(|step| step, out);
 	}
 
 	/// Push a mapped [`TaskStep::Poll`] for every [`Tasks::ready`] task.
-	pub fn offer_into<E>(&self, out: &mut Vec<E>, map: impl Fn(TaskStep) -> E) {
+	pub fn offer_into<E>(&self, map: impl Fn(TaskStep) -> E, out: &mut Vec<E>) {
 		out.extend(self.ready().map(|id| map(TaskStep::Poll(id))));
 	}
 
 	/// [`Tasks::offer`], plus a [`TaskStep::Cancel`] for every [`Tasks::active`] task while
-	/// `history` holds fewer than `max_cancels` cancellations.
-	pub fn offer_with_cancels(&self, history: &[TaskStep], max_cancels: usize, out: &mut Vec<TaskStep>) {
-		self.offer_cancels_into(history, max_cancels, |step| Some(*step), |step| step, out);
+	/// this pool holds fewer than `max_cancels` cancelled tasks.
+	pub fn offer_with_cancels(&self, max_cancels: usize, out: &mut Vec<TaskStep>) {
+		self.offer_cancels_into(max_cancels, |step| step, out);
 	}
 
-	/// [`Tasks::offer_into`], plus mapped cancellation steps while `history` has fewer than
-	/// `max_cancels` cancellations. The extractor returns the task step represented by each event.
-	pub fn offer_cancels_into<E>(
-		&self,
-		history: &[E],
-		max_cancels: usize,
-		extract: impl Fn(&E) -> Option<TaskStep>,
-		map: impl Fn(TaskStep) -> E,
-		out: &mut Vec<E>,
-	) {
-		self.offer_into(out, &map);
-		let cancels = history
+	/// [`Tasks::offer_into`], plus mapped cancellation steps while this pool holds fewer than
+	/// `max_cancels` cancelled tasks.
+	pub fn offer_cancels_into<E>(&self, max_cancels: usize, map: impl Fn(TaskStep) -> E, out: &mut Vec<E>) {
+		self.offer_into(&map, out);
+		let cancels = self
+			.tasks
 			.iter()
-			.filter_map(extract)
-			.filter(|step| matches!(step, TaskStep::Cancel(_)))
+			.filter(|task| matches!(task.slot, Slot::Cancelled))
 			.count();
 		if cancels < max_cancels {
 			out.extend(self.active().map(|id| map(TaskStep::Cancel(id))));

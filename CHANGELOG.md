@@ -5,6 +5,12 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking** — `Tasks::offer_into(map, out)` takes the output buffer last. Use
+  `offer_with_cancels(max_cancels, out)` or `offer_cancels_into(max_cancels, map, out)`
+  without a history or extractor. The limit counts cancelled tasks in this pool, including
+  background tasks and direct calls to `cancel`.
 - **Breaking** — `Checker::with_properties(props)` accepts any non-empty iterator of owned or
   borrowed properties, and `Checker::property` accepts an owned property or reference. Builder
   markers and audit policy traits are under `klaw::builder`. Duplicate names and empty property
