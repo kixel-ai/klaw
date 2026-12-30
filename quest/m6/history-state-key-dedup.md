@@ -8,7 +8,7 @@ Add `Histories::key(|state| ...)` gated by `AuditReady` (`.audit()` or `.assume_
 
 - Decided 2026-12-29 (maintainer, `/quest-plan`): ✅ **Add audited state-key deduplication (`Histories::key`) gated by `AuditReady` for `History` / `Tasks` models** — many real non-`Clone` Rust subsystems (channels, futures, connections) have small hashable abstract snapshots (e.g. `(task_states, queue_len, flags)`) that collapse exponential history trees into tiny DAGs without needing `H::State: Clone` or risking unsound silent state merging (rejected: leave `History` strictly tree-enumerated with no deduplication).
 - Public API (`src/history.rs`, `src/audit/policy.rs`, `src/lib.rs`):
-  - Track audit policy `A` on `Histories` (default `Exact`, weakened to `Unaudited` by `.key(f)` until `.audit()` or `.assume_sound()`, mirroring `Checker::quotient` compile-time safety).
+  - Track audit policy `A` on `Histories` (default `Exact`, weakened to `Unaudited` by `.key(f)` until `.audit()` or `.assume_sound()`, mirroring `Checker::quotient` compile-time safety), while keeping `Histories`'s generic parameter count disciplined (bundle or group builder state cleanly under `klaw::builder` rather than repeating `Checker`'s 7-parameter sprawl). Respect the post-`0.10.0` breaking-API pause: either keep `Histories` source-compatible (defaulting any added type parameter at the end so existing `Histories<'a, H, D, S, G>` sites keep compiling) or wait to merge any breaking `Histories` signature change until `moq-dev/moq` merges its upgrade to `0.10.0`.
   - `Histories::key<K, F>(self, key: F)` where `K: Clone + Eq + Hash + Send` and `F: Fn(&H::State) -> K + Sync` (under `Parallel`).
   - Preserve exact semantics for `.max_depth(d)`, `.up_to(d)`, `.max_histories(n)`, `.cover*()`, `.find*()`, `.on_progress()`, and `.threads(n)`:
     - Admit a child history into the next BFS level only if its projected key has not been seen at an earlier or same level (keeping deterministic first-offer admission order so serial and parallel runs match byte-for-byte).
@@ -26,4 +26,3 @@ Add `Histories::key(|state| ...)` gated by `AuditReady` (`.audit()` or `.assume_
 ## Related
 
 - [/quest/m4/fix-history-engine-and-tests.md](/quest/m4/fix-history-engine-and-tests.md) - unifies the `History` BFS engine that this builds upon
-- [/quest/m6/history-audited-sleep-set-por.md](/quest/m6/history-audited-sleep-set-por.md) - complementary sound schedule reduction when no finite state key exists
