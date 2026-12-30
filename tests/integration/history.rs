@@ -3,6 +3,9 @@
 //! whose state is the full history. Graph machines that merge equal observations or check a
 //! history twice show the comparisons catch both.
 
+// Keep independent oracle verdicts and coverage checks from being silently discarded.
+#![deny(clippy::let_underscore_must_use)]
+
 use crate::history_common as common;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -208,6 +211,7 @@ impl Oracle {
 	/// Whether `check` returned what the sequences say: a pass covering every accepted
 	/// history, or a shortest broken invariant, else a shortest terminal history breaking its
 	/// quiet rule, whose events a fresh replay breaks.
+	#[must_use = "check the independent history oracle verdict"]
 	fn expect_check<P: Probe>(&self, model: &P, got: &Result<Stats, Broken>) -> Result<(), String> {
 		let invariant = self.shortest(|_, judged| judged.invariant.is_err());
 		let quiet = self.shortest(|history, judged| self.terminals.contains(history) && judged.quiet.is_err());
@@ -336,6 +340,7 @@ impl Oracle {
 		counts
 	}
 
+	#[must_use = "check the independent history replay coverage"]
 	fn expect_coverage(&self, log: &Log, search: Coverage) -> Result<(), String> {
 		let expected = self.expected_replays(search);
 		if expected == log.replays {
@@ -1071,7 +1076,7 @@ fn panics_where_the_empty_history_is_disabled() {
 			Err(Disabled)
 		}
 	}
-	let _ = native_history(Never).up_to(1).check();
+	drop(native_history(Never).up_to(1).check());
 }
 
 /// A counter its model caps at `limit`, whose increments never check it.
@@ -1334,10 +1339,12 @@ fn quiet_root_native_history() {
 #[test]
 #[should_panic(expected = "duplicate coverage goal")]
 fn duplicate_goals_fail_at_registration() {
-	let _ = native_history(Counter { limit: 2 })
-		.up_to(1)
-		.cover("same", |_, _| true)
-		.cover_quiet("same", |_, _| false);
+	drop(
+		native_history(Counter { limit: 2 })
+			.up_to(1)
+			.cover("same", |_, _| true)
+			.cover_quiet("same", |_, _| false),
+	);
 }
 
 #[test]
@@ -2092,7 +2099,7 @@ fn replay_rules_break_checks_and_not_finds() {
 #[test]
 #[should_panic(expected = "`replay` refused [0, 0, 0] but broke rule \"Impure\"")]
 fn a_refused_replay_breaking_a_rule_panics() {
-	let _ = native_history(Midway { impure: true }).max_depth(2).check();
+	drop(native_history(Midway { impure: true }).max_depth(2).check());
 }
 
 #[test]

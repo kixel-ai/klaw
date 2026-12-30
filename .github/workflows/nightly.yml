@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [rust, site, tlc-oracle, eval-check]
+        suite: [rust, site, tlc-oracle, eval-check, fuzz-smoke]
     env:
       SUITE: ${{ matrix.suite }}
     runs-on: ubuntu-latest
@@ -53,7 +53,8 @@ jobs:
         run: |
           case "$SUITE" in
             rust) args=(--tier nightly --skip lint --skip actionlint --skip quest-check
-                        --skip site --skip advisories --skip tlc-oracle --skip eval-check) ;;
+                        --skip site --skip advisories --skip tlc-oracle --skip eval-check
+                        --skip fuzz-smoke) ;;
             site) args=(--only site --only advisories) ;;
             *) args=(--only "$SUITE") ;;
           esac

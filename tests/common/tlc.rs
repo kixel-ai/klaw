@@ -46,16 +46,19 @@ pub fn has(mask: u8, bit: u8) -> bool {
 	mask >> bit & 1 == 1
 }
 
-/// A node of a graph, which stays the same throughout a search, so `Eq` and `Hash` leave it out.
+/// Only the graph is constant across a search and omitted from equality and hashing.
 #[derive(Clone, Debug)]
 pub struct At<'g> {
 	pub node: u8,
 	pub graph: &'g Graph,
+	/// `None` is the direct TLC model. Tests may enable the finite parity stamp to
+	/// exercise a concrete state merge through `Checker::quotient`.
+	pub parity: Option<bool>,
 }
 
 impl PartialEq for At<'_> {
 	fn eq(&self, other: &Self) -> bool {
-		self.node == other.node
+		(self.node, self.parity) == (other.node, other.parity)
 	}
 }
 
@@ -63,7 +66,7 @@ impl Eq for At<'_> {}
 
 impl Hash for At<'_> {
 	fn hash<H: Hasher>(&self, state: &mut H) {
-		self.node.hash(state);
+		(self.node, self.parity).hash(state);
 	}
 }
 
@@ -81,7 +84,12 @@ impl Machine for At<'_> {
 		if edge.from != self.node {
 			return cx.refuse();
 		}
-		cx.update(|next| next.node = edge.to)
+		cx.update(|next| {
+			next.node = edge.to;
+			if edge.from != edge.to {
+				next.parity = next.parity.map(|odd| !odd);
+			}
+		})
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
@@ -95,7 +103,7 @@ impl Machine for At<'_> {
 	/// `[][Action]_s`, which a stutter never breaks.
 	fn transition(&self, _: &usize, next: &Self) -> Result<(), &'static str> {
 		let step = (self.node, next.node);
-		if self != next && self.graph.banned.contains(&step) {
+		if self.node != next.node && self.graph.banned.contains(&step) {
 			Err(ACTION)
 		} else {
 			Ok(())
@@ -157,6 +165,21 @@ impl Random {
 }
 
 impl Graph {
+	/// Reachability by repeated union, independent of search order and state matching.
+	pub fn closure(&self, mut reached: u8) -> u8 {
+		loop {
+			let before = reached;
+			for edge in &self.edges {
+				if has(reached, edge.from) {
+					reached |= 1 << edge.to;
+				}
+			}
+			if reached == before {
+				return reached;
+			}
+		}
+	}
+
 	pub fn random(seed: u64) -> Self {
 		let mut random = Random(seed);
 		let nodes = 4 + random.below(3) as u8;
@@ -221,7 +244,7 @@ impl Graph {
 	}
 
 	/// The nodes `events` pass from `node`, which must be the edges of one path.
-	fn walk(&self, mut node: u8, events: &[usize]) -> Vec<u8> {
+	pub fn walk(&self, mut node: u8, events: &[usize]) -> Vec<u8> {
 		let mut path = vec![node];
 		for &event in events {
 			assert_eq!(self.edges[event].from, node, "edge {event} does not leave node {node}");
@@ -245,7 +268,7 @@ impl Graph {
 		let Some(taken) = violation.cycle() else {
 			assert!(match violation.rule.as_ref() {
 				INVARIANT => has(self.broken, last),
-				ACTION => self.banned.contains(&(stem[stem.len() - 2], last)),
+				ACTION => stem[stem.len() - 2] != last && self.banned.contains(&(stem[stem.len() - 2], last)),
 				DEADLOCK => self.deadlock && self.edges.iter().all(|edge| edge.from != last),
 				rule => panic!("{rule} broken by a trace"),
 			});
@@ -337,7 +360,22 @@ pub fn controls() -> Vec<(&'static str, Graph, Option<&'static str>, bool)> {
 		..outcome.clone()
 	};
 	vec![
-		("no broken rule", safe, None, true),
+		("no broken rule", safe.clone(), None, true),
+		(
+			"unreachable trigger",
+			Graph {
+				p: 0b1000,
+				..safe.clone()
+			},
+			Some("LeadsTo"),
+			true,
+		),
+		(
+			"unanswered on an odd cycle",
+			Graph { p: 1, ..safe },
+			Some("LeadsTo"),
+			false,
+		),
 		("broken invariant", invariant, None, false),
 		("broken action", action, None, false),
 		("deadlock", deadlock, None, false),
@@ -365,8 +403,7 @@ pub fn property<'g>(name: &'static str) -> Property<'static, At<'g>> {
 	match name {
 		"Eventually" => Property::eventually(name, p),
 		"Settles" => Property::settles(name, p),
-		// TLC accepts an implication whose trigger is unreachable.
-		"LeadsTo" => Property::leads_to(name, p, |at: &At<'_>| has(at.graph.q, at.node)).allow_vacuous(),
+		"LeadsTo" => Property::leads_to(name, p, |at: &At<'_>| has(at.graph.q, at.node)),
 		"StepsSettle" => Property::steps_settle(name, |at: &At<'_>, next: &At<'_>| {
 			!at.graph.busy.contains(&(at.node, next.node))
 		}),

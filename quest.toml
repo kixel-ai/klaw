@@ -181,6 +181,25 @@ paths = [
 caches = ["mbx"]
 run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS" just tlc-oracle'
 
+# Deterministic, dependency-free graph and History smoke fuzzing. The seed count is configurable
+# through KLAW_FUZZ_SEEDS, with the default batch covering ten thousand generated cases.
+[tests.fuzz-smoke]
+tier = "nightly"
+cpu_features = true
+paths = [
+    "src/",
+    "tests/fuzz.rs",
+    "tests/common/liveness/",
+    "tests/common/history.rs",
+    "tests/common/support.rs",
+    "justfile",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/",
+]
+caches = ["mbx"]
+run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS" just fuzz-smoke'
+
 # The cold-start agent eval's reference solutions and grader against this checkout. No agent runs.
 [tests.eval-check]
 tier = "nightly"

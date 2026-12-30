@@ -27,6 +27,7 @@ Passes are shared through Kixel Quest's remote task cache, which only `main` and
 | `just check` / `just test` | Gate | The lint/clippy/doc or unit/integration/doctest/example subsets of `just ci` (only `just ci` also runs `wasm-check` and `bench-check`) |
 | `just fix` | Local | Formatters (`quest fmt`), `cargo shear --fix`, and `cargo sort --no-format` |
 | `just tlc-oracle` | Nightly | Compares klaw's verdicts with TLC's on random graphs (fetches a JVM); run after changing search or property semantics |
+| `just fuzz-smoke` | Nightly | Replays configurable graph, History, Tasks, progress, and panic cases; run after changing search, liveness, History, or Tasks semantics |
 | `just eval-check` | Nightly | Grades `eval/cold-start/`'s reference models against this checkout; run after changing public APIs or `eval/cold-start/` |
 | `just site-check` | Nightly | Tests and lints `site/wasm/` and builds `klaw.kixel.me`; `just deploy-site` runs this before uploading |
 

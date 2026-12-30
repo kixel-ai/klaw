@@ -14,7 +14,7 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs, thread};
 
-use klaw::{Checker, Error, Report, Trace, checker};
+use klaw::{Checker, Error, Property, Report, Trace, checker};
 
 #[path = "common/tlc.rs"]
 mod tlc;
@@ -65,6 +65,7 @@ impl Graph {
 }
 
 /// A checker's answer.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Verdict {
 	Pass {
@@ -94,79 +95,87 @@ fn klaw<'g>(graph: &'g Graph, result: Result<Report<Trace<At<'g>>>, Error<Trace<
 	}
 }
 
+fn plain(graph: &Graph) -> Checker<'_, At<'_>> {
+	checker(At {
+		node: 0,
+		graph,
+		parity: None,
+	})
+}
+
+fn expanded(graph: &Graph) -> Checker<'_, At<'_>> {
+	checker(At {
+		node: 0,
+		graph,
+		parity: Some(false),
+	})
+}
+
+/// A strict conditional property must agree with its permissive version exactly when
+/// there is a reachable trigger. TLC accepts implications with unreachable triggers.
+fn strict<'g>(graph: &'g Graph, result: Result<Report<Trace<At<'g>>>, Error<Trace<At<'g>>>>, allowed: &Verdict) {
+	let reachable = graph.closure(1);
+	if reachable & graph.p == 0 {
+		let distinct = reachable.count_ones() as usize;
+		let vacuous = result.unwrap_err().into_vacuous().expect("unreachable trigger");
+		assert_eq!(vacuous.properties, ["LeadsTo"]);
+		assert_eq!(vacuous.stats.distinct, distinct);
+		assert_eq!(*allowed, Verdict::Pass { distinct });
+	} else {
+		assert_eq!(&klaw(graph, result), allowed);
+	}
+}
+
 /// klaw's verdict on the safety rules, or on `property` alone, the same in every mode that checks it.
 fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
-	fn start(graph: &Graph) -> Checker<'_, At<'_>> {
-		checker(At { node: 0, graph })
-	}
 	let verdicts = if let Some(name) = property {
-		// klaw checks the rules before any property, so leave them out, as TLC's configuration does.
+		// Leave the safety rules out as TLC's configuration does.
 		let graph = &graph.lawful();
-		let property = [tlc::property(name)];
-		let fingerprint = || start(graph).fingerprint().assume_sound();
-		let quotient = || start(graph).quotient(|s| s.node);
-		let reduced = || quotient().assume_sound();
-		let reduced_fingerprint = || quotient().fingerprint().assume_sound();
-		vec![
-			klaw(
-				graph,
-				start(graph)
-					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
-					.live(),
-			),
-			klaw(
-				graph,
-				fingerprint()
-					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
-					.live(),
-			),
-			klaw(
-				graph,
-				start(graph)
-					.parallel()
-					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
-					.live(),
-			),
-			klaw(
-				graph,
-				fingerprint()
-					.parallel()
-					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
-					.live(),
-			),
-			klaw(
-				graph,
-				reduced()
-					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
-					.live(),
-			),
-			klaw(
-				graph,
-				reduced_fingerprint()
-					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
-					.live(),
-			),
-			klaw(
-				graph,
-				reduced()
-					.parallel()
-					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
-					.live(),
-			),
-			klaw(
-				graph,
-				reduced_fingerprint()
-					.parallel()
-					.with_properties(property[0].clone(), property.iter().skip(1).cloned())
-					.live(),
-			),
+		let prop = || tlc::property(name).allow_vacuous();
+		let start = || plain(graph).property(prop());
+		let fingerprint = || start().fingerprint().assume_sound();
+		let quotient = || expanded(graph).quotient(|s| s.node);
+		let reduced = || quotient().assume_sound().property(prop());
+		let reduced_fingerprint = || quotient().fingerprint().assume_sound().property(prop());
+		let audited = || quotient().audit_merges().property(prop());
+		let answers: Vec<_> = [
+			start().live(),
+			fingerprint().live(),
+			start().parallel().live(),
+			fingerprint().parallel().live(),
+			reduced().live(),
+			reduced_fingerprint().live(),
+			reduced().parallel().live(),
+			reduced_fingerprint().parallel().live(),
+			audited().live(),
+			audited().threads(2).live(),
 		]
+		.into_iter()
+		.map(|result| klaw(graph, result))
+		.collect();
+		if name == "LeadsTo" {
+			strict(graph, plain(graph).property(tlc::property(name)).live(), &answers[0]);
+			strict(
+				graph,
+				quotient()
+					.audit_merges()
+					.threads(2)
+					.property(tlc::property(name))
+					.live(),
+				&answers[0],
+			);
+		}
+		answers
 	} else {
+		let start = || plain(graph);
+		let reduced = || expanded(graph).quotient(|s| s.node).audit_merges();
 		vec![
-			klaw(graph, start(graph).check()),
-			klaw(graph, start(graph).fingerprint().assume_sound().check()),
-			klaw(graph, start(graph).parallel().check()),
-			klaw(graph, start(graph).fingerprint().assume_sound().parallel().check()),
+			klaw(graph, start().check()),
+			klaw(graph, start().fingerprint().assume_sound().check()),
+			klaw(graph, start().parallel().check()),
+			klaw(graph, start().fingerprint().assume_sound().parallel().check()),
+			klaw(graph, reduced().check()),
+			klaw(graph, reduced().threads(2).check()),
 		]
 	};
 	assert!(
@@ -178,6 +187,73 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 		"modes disagree: {verdicts:?}"
 	);
 	verdicts.into_iter().next().unwrap()
+}
+
+/// The first control has an odd cycle and a self-loop. This fails if the quotient
+/// accidentally goes back to merging only equal states.
+#[test]
+fn quotient_merges_distinct_states_and_preserves_stutters() {
+	let graph = &controls()[0].1;
+	assert_eq!(expanded(graph).check().unwrap().stats.distinct, 6);
+	let reduced = expanded(graph).quotient(|s| s.node).audit_merges().threads(2);
+	assert_eq!(reduced.check().unwrap().stats.distinct, 3);
+	let mut cursor = klaw::walk(At {
+		node: 0,
+		graph,
+		parity: Some(false),
+	});
+	let before = cursor.step(0).unwrap().clone();
+	assert_eq!(before.parity, Some(true));
+	assert_eq!(*cursor.step(3).unwrap(), before);
+}
+
+/// For each trigger, enumerate all its descendants. A canonical run must find a
+/// shortest path to a trigger with no way to q, including in the presence of cycles.
+fn canonical(graph: &Graph) {
+	let graph = &graph.lawful();
+	let reachable = graph.closure(1);
+	let triggers = reachable & graph.p;
+	let bad = (0..graph.nodes)
+		.filter(|&n| has(triggers, n) && graph.closure(1 << n) & graph.q == 0)
+		.fold(0, |set, n| set | (1 << n));
+	let mut reached = 1;
+	let shortest = (0..graph.nodes as usize).find(|_| {
+		let before = reached;
+		for edge in &graph.edges {
+			if has(before, edge.from) {
+				reached |= 1 << edge.to;
+			}
+		}
+		before & bad != 0
+	});
+	let count = reachable.count_ones() as usize;
+	for allow in [false, true] {
+		let prop = Property::can_reach("Reach", |s: &At<'_>| has(s.graph.p, s.node), |s| has(s.graph.q, s.node));
+		let prop = if allow { prop.allow_vacuous() } else { prop };
+		let reduced = || expanded(graph).canonical(|s| s.node).property(prop.clone());
+		for result in [
+			plain(graph).property(prop.clone()).properties(),
+			reduced().audit().properties(),
+			reduced().audit_merges().threads(2).properties(),
+		] {
+			if !allow && triggers == 0 {
+				let vacuous = result.unwrap_err().into_vacuous().expect("unreachable trigger");
+				assert_eq!(vacuous.properties, ["Reach"]);
+				assert_eq!(vacuous.stats.distinct, count);
+			} else if let Some(depth) = shortest {
+				let broken = result.unwrap_err().into_violation().expect("unrecoverable trigger");
+				assert_eq!(broken.rule, "Reach");
+				assert!(!broken.is_lasso());
+				let events = &broken.trace().events;
+				assert_eq!(events.len(), depth);
+				let last = *graph.walk(0, events).last().unwrap();
+				assert!(has(bad, last));
+				assert_eq!(broken.replay().finish().node, last);
+			} else {
+				assert_eq!(result.unwrap().stats.distinct, count);
+			}
+		}
+	}
 }
 
 /// Give TLC the safety rules or one temporal property at a time.
@@ -342,6 +418,7 @@ fn cases() -> Vec<Case> {
 	let mut mixed = 0;
 	for seed in 0..CASES {
 		let graph = Graph::random(seed);
+		canonical(&graph);
 		mixed += usize::from(graph.mixes());
 		for property in [None].into_iter().chain(PROPERTIES.map(Some)) {
 			let klaw = check(&graph, property);

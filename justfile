@@ -34,6 +34,11 @@ tlc-oracle:
     fi
     "${oracle[@]}"
 
+# Run the deterministic graph and history smoke fuzzer. Set KLAW_FUZZ_SEEDS to replay a smaller
+# batch locally or to increase the nightly batch without changing the generated cases.
+fuzz-smoke:
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" cargo test --locked --test fuzz -- --ignored --nocapture
+
 # Check the cold-start agent eval's reference solutions against this checkout; see eval/cold-start/README.md.
 eval-check:
     python3 eval/cold-start/run.py --verify-reference
