@@ -16,5 +16,6 @@
   - Search, matching, audit, or property/liveness semantics: `just tlc-oracle`
   - Public API, `llms.txt`, `SKILL.md`, or `eval/cold-start/`: `just eval-check` and `just site-check`
   - Hot-path search, liveness, or matching code: paired `bench/compare` throughput + peak RSS check
+  - Unsafe or lock-free concurrency: `just miri` and `just tsan`
 
 Quests: before any work, run `quest context` and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.

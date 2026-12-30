@@ -147,7 +147,7 @@ fn counts_match_one_thread_with_full_bins() {
 /// Bounds and progress still leave a passing check without any parent storage.
 #[test]
 fn only_coverage_needs_links_on_a_pass() {
-	let web = Web::new(3_000, 3);
+	let web = Web::new(if cfg!(miri) { 100 } else { 3_000 }, 3);
 	let expected = checker(web.clone()).check().unwrap().stats;
 	macro_rules! run {
 		($search:expr) => {{
@@ -251,7 +251,7 @@ fn threads_stay_for_the_whole_pass() {
 			false
 		}
 	}
-	let web = Web::new(3_000, 3);
+	let web = Web::new(if cfg!(miri) { 100 } else { 3_000 }, 3);
 	let mut record = Record::default();
 	let mut nodes = Vec::new();
 	let run = Run {

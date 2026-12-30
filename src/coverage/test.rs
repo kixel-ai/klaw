@@ -742,7 +742,7 @@ fn steps_past_a_bound_ask_nothing() {
 /// none finds it visited before that is known, so no goal is asked of it.
 #[test]
 fn converging_steps_ask_nothing_of_a_bad_state() {
-	let siblings = 200;
+	let siblings = if cfg!(miri) { 20 } else { 200 };
 	let bad = siblings + 1;
 	let mut edges = vec![(1..=siblings).collect::<Vec<_>>()];
 	edges.extend((1..=siblings).map(|_| vec![bad]));

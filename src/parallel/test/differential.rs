@@ -384,8 +384,12 @@ fn a_goal_reached_first_hides_its_later_panic() {
 /// or a rule: a shard for each rule, with a bound on the states where `bounded`.
 fn wide_levels(shard: usize, bounded: bool) {
 	let mut next = random(0x6a09_e667_f3bc_c908);
-	for (nodes, degree) in [(3_000, 6), (20_000, 12)] {
-		let nodes = if cfg!(miri) { 200 } else { nodes };
+	let cases: &[(u64, u64)] = if cfg!(miri) {
+		&[(80, 6)]
+	} else {
+		&[(3_000, 6), (20_000, 12)]
+	};
+	for &(nodes, degree) in cases {
 		let mut init = maze(&mut next, nodes, degree, 0);
 		// The first edges keep most of the graph in reach.
 		let spec = Arc::get_mut(&mut init.spec).unwrap();

@@ -314,7 +314,8 @@ fn history_threads_reject_zero() {
 /// exactly what one thread does and, where that is a pass, evaluates exactly the same.
 fn threads_match_the_serial_search(shard: usize) {
 	let mut seen = BTreeMap::<String, usize>::new();
-	for seed in (0..SEEDS).skip(shard).step_by(SHARDS) {
+	let seeds = if cfg!(miri) { 8 } else { SEEDS };
+	for seed in (0..seeds).skip(shard).step_by(SHARDS) {
 		for depth in 0..=4 {
 			let (one, one_log) = check(Tiny { seed }, depth);
 			*seen.entry(kind(&one)).or_default() += 1;
@@ -359,7 +360,10 @@ fn threads_match_the_serial_search(shard: usize) {
 	for kind in [
 		"pass", "Bad", "Odd", "Deadlock", "Stuck", "bounded", "exceeded", "broken",
 	] {
-		assert!(seen.get(kind).is_some_and(|&n| n >= 20 / SHARDS), "{kind}: {seen:?}");
+		assert!(
+			cfg!(miri) || seen.get(kind).is_some_and(|&n| n >= 20 / SHARDS),
+			"{kind}: {seen:?}"
+		);
 	}
 }
 
@@ -572,14 +576,16 @@ fn play(
 fn threads_match_the_serial_search_past_faults(shard: usize) {
 	const AT: [&[u8]; 5] = [&[0], &[1], &[0, 1], &[1, 0], &[2, 1]];
 	let mut seen = BTreeMap::<String, usize>::new();
-	for (i, first) in AT.iter().enumerate() {
-		for second in &AT[i + 1..] {
-			for (a, b) in (0..FAULTS.len()).flat_map(|a| (0..FAULTS.len()).map(move |b| (a, b))) {
+	let at = if cfg!(miri) { &AT[..2] } else { &AT[..] };
+	let faults = if cfg!(miri) { &FAULTS[..9] } else { &FAULTS[..] };
+	for (i, first) in at.iter().enumerate() {
+		for second in &at[i + 1..] {
+			for (a, b) in (0..faults.len()).flat_map(|a| (0..faults.len()).map(move |b| (a, b))) {
 				// Every fault comes first and second in every shard.
 				if (a + b) % SHARDS != shard {
 					continue;
 				}
-				let (a, b) = (FAULTS[a], FAULTS[b]);
+				let (a, b) = (faults[a], faults[b]);
 				let faults = [(*first, a), (*second, b)];
 				for (max_depth, audit) in [(3, false), (3, true), (2, false)] {
 					let flickers = |fault| FAULTS[9..].contains(&fault);
@@ -629,11 +635,11 @@ fn threads_match_the_serial_search_past_faults(shard: usize) {
 		"[0]",
 		"[0, 1]",
 	] {
-		assert!(seen.contains_key(kind), "{kind}: {seen:?}");
+		assert!(cfg!(miri) || seen.contains_key(kind), "{kind}: {seen:?}");
 	}
 	for audit in ["replay", "replay/invariant", "events", "replay/quiet"] {
 		let mismatch = |kind: &String| kind.contains(&format!("`: {audit}")) || kind.ends_with(audit);
-		assert!(seen.keys().any(mismatch), "{audit}: {seen:?}");
+		assert!(cfg!(miri) || seen.keys().any(mismatch), "{audit}: {seen:?}");
 	}
 }
 
@@ -811,7 +817,8 @@ fn listed(model: &Tiny, limit: Limit, histories: usize) -> (Result<(), Unpassed>
 /// says, on one thread and on several, which agree on every count.
 fn max_histories_match_a_listing(shard: usize) {
 	let mut seen = BTreeMap::<&str, usize>::new();
-	for seed in (0..600).skip(shard).step_by(SHARDS) {
+	let seeds = if cfg!(miri) { 2 } else { 600 };
+	for seed in (0..seeds).skip(shard).step_by(SHARDS) {
 		for limit in [Limit::UpTo(2), Limit::UpTo(3), Limit::MaxDepth(1), Limit::MaxDepth(3)] {
 			for n in 1..=12 {
 				let context = || format!("seed {seed} {limit:?} histories {n}");
@@ -866,7 +873,10 @@ fn max_histories_match_a_listing(shard: usize) {
 		}
 	}
 	for kind in ["pass", "broken", "histories", "depth"] {
-		assert!(seen.get(kind).is_some_and(|&n| n >= 20), "{kind}: {seen:?}");
+		assert!(
+			cfg!(miri) || seen.get(kind).is_some_and(|&n| n >= 20),
+			"{kind}: {seen:?}"
+		);
 	}
 }
 
@@ -883,7 +893,8 @@ fn a_callback_stops_a_history_search_where_told() {
 		}
 	}
 	let mut seen = BTreeMap::<&str, usize>::new();
-	for seed in 0..150 {
+	let seeds = if cfg!(miri) { 2 } else { 150 };
+	for seed in 0..seeds {
 		for limit in [Limit::UpTo(3), Limit::MaxDepth(2)] {
 			let expected = search(Tiny { seed }, limit).check();
 			let mut calls = 0;
@@ -931,7 +942,7 @@ fn a_callback_stops_a_history_search_where_told() {
 			}
 		}
 	}
-	assert!(seen["pending"] >= 20 && seen["stopped"] >= 20, "{seen:?}");
+	assert!(cfg!(miri) || seen["pending"] >= 20 && seen["stopped"] >= 20, "{seen:?}");
 }
 
 #[test]

@@ -5,10 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::thread::{self, Thread};
 
+#[cfg(test)]
+mod test;
+
 /// How often a waiting thread looks for what it waits for before it parks: tens of
 /// microseconds, about what waking a parked thread costs, so a wait never costs much over twice
 /// the better choice.
-const SPINS: usize = 2_000;
+const SPINS: usize = if cfg!(miri) { 0 } else { 2_000 };
 
 /// A value on cache lines of its own, so writing it does not slow threads reading its
 /// neighbors. Two 64-byte lines, as some processors fetch them in pairs.

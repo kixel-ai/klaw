@@ -17,6 +17,82 @@ check *args:
 test *args:
     quest test --all --only test --only doctest {{ args }}
 
+# Run the Miri-selected unit tests under strict provenance and the preemptive scheduler. The
+# selected tests cover each guarded module plus panic/unwind paths, and the fixed seed sweep
+# repeatedly drives Bell/Crew through parked/unparked interleavings.
+miri:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    nix develop .#miri --command bash -euo pipefail -c '
+        export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-.tmp/target-miri}"
+        export MIRI_SYSROOT="${MIRI_SYSROOT:-$PWD/.tmp/miri-sysroot}"
+        mkdir -p "$MIRI_SYSROOT"
+        cargo miri setup --print-sysroot >/dev/null
+        base_flags="-Zmiri-strict-provenance"
+        preempt_flags="$base_flags -Zmiri-preemption-rate=0.2"
+        tests=(
+            audit::test::every_difference_is_explained
+            coverage::test::converging_steps_ask_nothing_of_a_bad_state
+            coverage::test::random_step_goals_see_only_admitted_states
+            hash::test::splitting_writes_changes_nothing
+            hash::test::every_input_bit_flips_every_output_bit_evenly
+            hash::test::column_differences_do_not_cancel
+            hash::test::small_integers_
+            parallel::test::a_ring_is_never_lost
+            parallel::test::differential::every_end_is_one_threads::
+            parallel::test::differential::wide_levels_keep_shortest_paths::
+            parallel::test::differential::wide_levels_keep_the_bounded_prefix::
+            parallel::test::only_coverage_needs_links_on_a_pass
+            parallel::test::threads_stay_for_the_whole_pass
+            parallel::crew::test::crew_completes_turns_before_halting
+            liveness::test::threads::every_end_is_one_threads::
+            liveness::test::threads::every_end_by_a_quotient_key_is_one_threads::
+            liveness::test::threads::shortest_counterexamples_match_brute_force
+            liveness::test::threads::small_graphs_are_one_threads
+            liveness::test::threads::analyzes_as_one_thread_does::
+            liveness::test::threads::a_large_graph_is_one_threads
+            liveness::test::threads::asks_nothing_of_a_state_left_out
+            liveness::test::threads::a_goal_reached_first_hides_its_later_panic
+            liveness::test::quotient::threads_end_as_one_does::
+            history::test::threads_match_the_serial_search::
+            history::test::threads_match_the_serial_search_past_faults::
+            history::test::threads_finishing_out_of_order_match_the_serial_search
+            history::test::history_key_parallel_workers_match_serial
+            history::test::a_failure_seen_once_never_passes
+            history::test::max_histories_match_a_listing::
+            history::test::a_callback_stops_a_history_search_where_told
+        )
+        for test in "${tests[@]}"; do
+            MIRIFLAGS="$base_flags" cargo miri test --locked --lib -- --test-threads 1 "$test"
+        done
+        for seed in $(seq 0 15); do
+            flags="$preempt_flags -Zmiri-seed=$seed"
+            MIRIFLAGS="$flags" cargo miri test --locked --lib -- --test-threads 1 parallel::test::a_ring_is_never_lost
+            MIRIFLAGS="$flags" cargo miri test --locked --lib -- --test-threads 1 parallel::crew::test::crew_completes_turns_before_halting
+        done
+    '
+
+# Run the parallel BFS, liveness/property, and history engines under ThreadSanitizer. TSan
+# observes instrumented concurrent accesses, but it does not model standalone SeqCst fences in
+# Bell::wait/ring. The Miri seed sweep above covers that fence-paired wakeup ordering boundary.
+tsan:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
+        echo "ThreadSanitizer requires Linux x86_64" >&2
+        exit 1
+    fi
+    nix develop .#miri --command bash -euo pipefail -c '
+        export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-.tmp/target-tsan}"
+        export RUSTFLAGS="-Zsanitizer=thread"
+        export TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}halt_on_error=1:exitcode=1"
+        common=(--locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib)
+        cargo test "${common[@]}" -- parallel::test::
+        cargo test "${common[@]}" -- liveness::test::
+        cargo test "${common[@]}" -- history::test::threads
+        cargo test "${common[@]}" -- history::test::history_key_parallel_workers_match_serial
+    '
+
 # Run the comparison benchmarks documented in bench/compare/README.md. TLC is used when it is installed.
 bench *args:
     if command -v tlc >/dev/null; then python3 bench/compare/run.py {{ args }}; else python3 bench/compare/run.py --skip-tlc {{ args }}; fi

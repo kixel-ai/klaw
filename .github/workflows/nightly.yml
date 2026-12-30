@@ -19,11 +19,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [rust, site, advisories, tlc-oracle, eval-check, fuzz-smoke]
+        suite: [rust, site, advisories, tlc-oracle, eval-check, fuzz-smoke, miri, tsan]
     env:
       SUITE: ${{ matrix.suite }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write # signs in to the mbx cache, quest's task cache, and quest ci post
@@ -47,14 +47,14 @@ jobs:
           auth: oidc
       # GitHub cancels a job at its limit, which alert.yml skips. A step at its limit fails.
       - id: run
-        timeout-minutes: 20
+        timeout-minutes: ${{ matrix.suite == 'miri' && 45 || matrix.suite == 'tsan' && 30 || 20 }}
         # The arm64 queue covers the three lints. Keep the Rust checks on x86_64 too,
         # including any new tasks unless they get their own runner.
         run: |
           case "$SUITE" in
             rust) args=(--tier nightly --skip lint --skip actionlint --skip quest-check
                         --skip site --skip advisories --skip tlc-oracle --skip eval-check
-                        --skip fuzz-smoke) ;;
+                        --skip fuzz-smoke --skip miri --skip tsan) ;;
             # Chromium needs the staged files for this commit, even on a cached pass.
             site) args=(--only site --no-cache) ;;
             *) args=(--only "$SUITE") ;;

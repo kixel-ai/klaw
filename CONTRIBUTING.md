@@ -31,6 +31,8 @@ Passes are shared through Kixel Quest's remote task cache, which only `main` and
 | `just eval-check` | Nightly | Grades `eval/cold-start/`'s reference models against this checkout; run after changing public APIs or `eval/cold-start/` |
 | `just site-check` | Nightly | Tests and lints `site/wasm/` and builds the staged `klaw.kixel.me` assets |
 | `just site-browser-check` | Nightly | Serves the staged assets in headless Chromium, checks every playground model and the JavaScript-disabled fallback, and verifies same-origin requests |
+| `just miri` | Nightly | Runs the selected strict-provenance concurrency tests and deterministic preemption seed sweep; run after changing lock-free or unsafe concurrency code |
+| `just tsan` | Nightly | Runs parallel search, liveness, and history tests under ThreadSanitizer; requires Linux x86-64 |
 
 Dependabot runs nothing locally, so run `just ci` on its PR's head before landing it. If it touches `site/wasm/`, also run `just site-check`.
 It opens no Rust toolchain bumps: update `rust-toolchain.toml` and `rust-overlay` (`nix flake update quest/rust-overlay`) in one PR.

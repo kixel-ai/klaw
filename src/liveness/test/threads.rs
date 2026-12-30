@@ -967,7 +967,7 @@ fn a_large_graph_is_one_threads_by_fingerprint() {
 }
 
 fn a_large_graph_is_one_threads<K: Share<Maze>>() {
-	let nodes = if cfg!(miri) { 200 } else { 90_000 };
+	let nodes = if cfg!(miri) { 40 } else { 90_000 };
 	let init = maze(&mut random(0xbb67_ae85_84ca_a73b), nodes, 12, 300, 40, Vec::new());
 	let (edges, sets) = same_graph::<K, _>(&init, &Identity, &properties(0), &[2, 8]);
 	assert!(cfg!(miri) || edges > 1 << 18, "{edges} edges fill no chunk");

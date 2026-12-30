@@ -503,7 +503,9 @@ impl Spread {
 /// How many successors a [`Bin`] carries, at most the bits of [`Bin::new`]: enough that
 /// locking a part costs little per successor, and that their lookups overlap in memory, yet few
 /// enough that a thread's bins for every part stay in its cache.
-const BIN: usize = 64;
+// Keep Miri's scheduler cases small enough to reach the hand-off path without changing native
+// batching or cache behavior.
+const BIN: usize = if cfg!(miri) { 8 } else { 64 };
 
 /// How many full bins a thread sets aside for each part, on average, before it waits for one
 /// another thread holds.

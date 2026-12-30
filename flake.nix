@@ -42,6 +42,25 @@
               # Headless Chromium for `just site-browser-check` on Linux CI and hosts.
               chromium
             ];
+          # Miri and ThreadSanitizer ship only with nightly. Keep the pinned nightly and its
+          # extra components out of the default shell's stable toolchain.
+          devShells.miri = pkgs.mkShell {
+            packages = [
+              pkgs.just
+              pkgs.clang
+              pkgs.llvmPackages.llvm
+              (
+                (quest.inputs.rust-overlay.lib.mkRustBin { } pkgs.buildPackages)
+                .nightly."2026-12-01".minimal.override
+                  {
+                    extensions = [
+                      "miri"
+                      "rust-src"
+                    ];
+                  }
+              )
+            ];
+          };
         };
     };
 }
