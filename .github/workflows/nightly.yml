@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [rust, site, advisories, tlc-oracle, eval-check, fuzz-smoke, miri, tsan]
+        suite: [rust, site, advisories, tlc-oracle, eval-check, fuzz-smoke, bench-regress, miri, tsan]
     env:
       SUITE: ${{ matrix.suite }}
     runs-on: ubuntu-latest
@@ -35,7 +35,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          filter: blob:none
+          # bench-regress also builds a pinned revision.
+          filter: ${{ matrix.suite != 'bench-regress' && 'blob:none' || '' }}
       - uses: kixel-ai/quest/.github/actions/setup-nix@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
       # The dev shell leaves quest to the host, so a hosted runner builds the one flake.lock pins.
       - name: Install quest
@@ -54,12 +55,22 @@ jobs:
           case "$SUITE" in
             rust) args=(--tier nightly --skip lint --skip actionlint --skip quest-check
                         --skip site --skip advisories --skip tlc-oracle --skip eval-check
-                        --skip fuzz-smoke --skip miri --skip tsan) ;;
+                        --skip fuzz-smoke --skip bench-regress --skip miri --skip tsan) ;;
             # Chromium needs the staged files for this commit, even on a cached pass.
             site) args=(--only site --no-cache) ;;
             *) args=(--only "$SUITE") ;;
           esac
           nix develop --command quest test --all "${args[@]}" --report "$RUNNER_TEMP/quest-report"
+      - name: Upload benchmark regression summary
+        if: ${{ always() && matrix.suite == 'bench-regress' && steps.run.outcome != 'skipped' }}
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
+        with:
+          name: bench-regress-${{ github.sha }}
+          path: |
+            .tmp/bench-regress/summary.json
+            .tmp/bench-regress/samples.csv
+          if-no-files-found: error
+
       - name: Verify the site in headless Chromium
         if: ${{ matrix.suite == 'site' && steps.run.outcome == 'success' }}
         run: nix develop --command just site-browser-check

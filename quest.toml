@@ -114,13 +114,20 @@ CARGO_TARGET_DIR=.tmp/target-doctest cargo test --locked --doc
 [tests.bench-check]
 tier = "gate"
 cpu_features = true
-paths = ["bench/check.py", "bench/compare/models/", "src/", "Cargo.toml", "Cargo.lock", ".cargo/"]
+paths = ["bench/check.py", "bench/compare/*.py", "bench/compare/models/", "src/", "Cargo.toml", "Cargo.lock", ".cargo/"]
 caches = ["mbx"]
 run = """
 export CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS" CARGO_PROFILE_DEV_DEBUG=0
 cargo metadata --format-version 1 --locked --offline >/dev/null 2>&1 || cargo fetch --locked
+python3 bench/compare/test_regress.py
 python3 bench/check.py
 """
+
+# Always measure on this runner so every nightly has samples to upload.
+[tests.bench-regress]
+tier = "nightly"
+cache = false
+run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" python3 bench/compare/run.py --regress --skip-tlc'
 
 # The live models, which are a workspace of their own, then the site that shows them.
 [tests.site]

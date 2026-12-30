@@ -4,12 +4,14 @@
 import argparse
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from statistics import median
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -58,7 +60,7 @@ def command(*args, cwd, **kwargs):
 	return subprocess.run(args, cwd=cwd, check=True, **kwargs)
 
 
-def prepare_rust(work):
+def prepare_rust(work, root=ROOT):
 	runner = work / "runner"
 	# Afresh, so no source an earlier checkout left here is built.
 	shutil.rmtree(runner / "src", ignore_errors=True)
@@ -67,12 +69,18 @@ def prepare_rust(work):
 	(runner / "Cargo.toml").write_text(
 		'[package]\nname = "klaw-compare"\nversion = "0.0.0"\n'
 		'edition = "2024"\npublish = false\n\n[dependencies]\n'
-		f'klaw = {{ path = {json.dumps(str(ROOT))} }}\n'
+		f'klaw = {{ path = {json.dumps(str(root))} }}\n'
 		f'stateright = "={STATERIGHT}"\n'
 		"\n[workspace]\n",
 		encoding="utf-8",
 	)
 	return runner
+
+
+def build(work, root=ROOT):
+	runner = prepare_rust(work, root)
+	command("cargo", "build", "--release", "--target-dir", work / "target", cwd=runner)
+	return work / "target" / "release" / "klaw-compare"
 
 
 def prepare_tla(work):
@@ -98,7 +106,7 @@ def measure_rust(binary, case, tool):
 	verdict, states, seconds, peak_bytes = result.stdout.strip().split(",")
 	states, peak_bytes = int(states), int(peak_bytes)
 	seconds = float(seconds)
-	if verdict != "pass" or states <= 0 or seconds <= 0 or peak_bytes <= 0:
+	if verdict != "pass" or states <= 0 or not math.isfinite(seconds) or seconds <= 0 or peak_bytes <= 0:
 		raise ValueError(f"invalid measurement for {case}/{tool}")
 	return states, wall, seconds, peak_bytes
 
@@ -175,11 +183,88 @@ def scaling(binary, runs, writer):
 				sys.stdout.flush()
 
 
+BASE = "b4cbe13789cb6576ce88854d4de8da6fac3f0617"
+RUNS = 5
+MAX_RSS = 1.15
+MIN_RATE = 0.80
+CASES_TO_RUN = {
+	"credit-live": ("klaw-exact-1", "klaw-check-1"),
+	"credit-streams": ("klaw-exact-8", "klaw-check-8", "klaw-exact-live-8", "klaw-live-8"),
+	"abp": ("klaw-exact-live-8", "klaw-live-8"),
+	"async-sem": HISTORY_TOOLS,
+}
+
+
+def compare(pairs):
+	"""Gate on paired medians, allowing one RSS reversal and no timing reversals."""
+	if len(pairs) != RUNS:
+		raise ValueError("incomplete benchmark")
+	rss = [head[1] / base[1] for base, head in pairs]
+	rate = [head[0] / base[0] for base, head in pairs]
+	failures = []
+	if median(rss) > MAX_RSS and sum(ratio > 1 for ratio in rss) >= RUNS - 1:
+		failures.append("peak RSS")
+	if median(rate) <= MIN_RATE and max(rate) < 1:
+		failures.append("throughput")
+	return dict(
+		rss_ratio=median(rss), rss_range=[min(rss), max(rss)],
+		throughput_ratio=median(rate), throughput_range=[min(rate), max(rate)],
+		failures=failures,
+	)
+
+
+def regress():
+	out = ROOT / ".tmp" / "bench-regress"
+	out.mkdir(parents=True, exist_ok=True)
+	for name in ("samples.csv", "summary.json"):
+		(out / name).unlink(missing_ok=True)
+	work = ROOT / ".tmp" / "klaw-regress"
+	source = work / "base"
+	if source.exists():
+		shutil.rmtree(source)
+	source.mkdir(parents=True)
+	archive = subprocess.check_output(["git", "archive", BASE, "Cargo.toml", "src"], cwd=ROOT)
+	# A new pin may be older than a cached build. Give its sources fresh mtimes for Cargo.
+	subprocess.run(["tar", "-xm", "-C", source], input=archive, check=True)
+	binaries = {"base": build(work / "baseline", source), "head": build(work / "candidate")}
+	measure_pairs(binaries, out)
+
+
+def trials(case, tool, binaries, writer):
+	for trial in range(1, RUNS + 1):
+		pair = {}
+		for rev in (("base", "head") if trial % 2 else ("head", "base")):
+			count, _, seconds, peak = measure_rust(binaries[rev], case, tool)
+			if count != CASES[case]:
+				raise ValueError(f"{rev} {case}/{tool}: expected {CASES[case]} states, got {count}")
+			pair[rev] = count / seconds, peak
+			writer.writerow((case, tool, trial, rev, count, *pair[rev]))
+		yield pair["base"], pair["head"]
+
+
+def measure_pairs(binaries, out):
+	results = {}
+	with (out / "samples.csv").open("w", newline="") as samples:
+		writer = csv.writer(samples)
+		writer.writerow(("case", "tool", "run", "revision", "states", "states_per_second", "peak_rss_bytes"))
+		for case, tools in CASES_TO_RUN.items():
+			for tool in tools:
+				key = f"{case}/{tool}"
+				results[key] = compare(list(trials(case, tool, binaries, writer)))
+				samples.flush()
+				print(key, results[key], flush=True)
+	summary = dict(baseline=BASE, max_rss_ratio=MAX_RSS, min_rate_ratio=MIN_RATE, results=results)
+	(out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+	if any(result["failures"] for result in results.values()):
+		sys.exit("benchmark regression (head/base ratios above)")
+
+
 def main():
 	parser = argparse.ArgumentParser(description=__doc__)
-	parser.add_argument("--runs", type=int, default=5)
+	parser.add_argument("--runs", type=int, default=RUNS)
 	mode = parser.add_mutually_exclusive_group()
 	mode.add_argument("--case", choices=CASES, action="append")
+	mode.add_argument("--regress", action="store_true", help="compare klaw with the pinned nightly baseline")
 	mode.add_argument("--scaling", action="store_true", help="emit scaling.csv for credit-four on 1, 2, 4 and 8 threads")
 	parser.add_argument("--skip-tlc", action="store_true")
 	args = parser.parse_args()
@@ -187,10 +272,12 @@ def main():
 		parser.error("--runs must be positive")
 	if sys.platform != "linux":
 		parser.error("this comparison harness measures Linux VmHWM and wait4 ru_maxrss")
+	if args.regress:
+		if not args.skip_tlc or args.runs != RUNS:
+			parser.error(f"--regress requires --skip-tlc and {RUNS} runs")
+		return regress()
 	work = ROOT / ".tmp" / "klaw-compare"
-	runner = prepare_rust(work)
-	command("cargo", "build", "--release", "--target-dir", work / "target", cwd=runner)
-	binary = work / "target" / "release" / "klaw-compare"
+	binary = build(work)
 	writer = csv.writer(sys.stdout, lineterminator="\n")
 	if args.scaling:
 		return scaling(binary, args.runs, writer)

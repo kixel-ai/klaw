@@ -185,3 +185,21 @@ eight search threads. Every run returned the expected state count. RSS is proces
 is distinct states per search second. The five-run medians are recorded in the PR body. The quotient
 filter saves less than 20% peak RSS in the eight-thread runs and is slower in every workload, so the
 plain table is retained.
+
+### Nightly regression check
+
+Run `nix develop --command quest gate quest test --all --only bench-regress` on Linux with
+Git history available. The runner builds the pinned `BASE` in [run.py](run.py) and the checkout
+in release mode with the same models and toolchain. Update the pin deliberately when accepting a
+new baseline or changing the model API. An incompatible baseline fails the build.
+
+Five pairs of fresh processes alternate which revision runs first. Both must reach the expected
+count. For each case and mode, peak RSS must increase in at least four of five
+pairs or throughput must drop in all five to signal a sustained change in that metric.
+This guards against scheduling noise on short runs. Even unchanged code on Linux arm64 gave paired
+peak RSS ratios from 0.74 to 1.44 for eight-thread exact SendCreditStreams liveness.
+The nightly job fails when the median checkout/baseline ratio for such a sustained change exceeds
+1.15 for peak RSS or falls to 0.80 or less for throughput, targeting the slowdown seen in
+[PR #209](https://github.com/kixel-ai/klaw/pull/209).
+Inspect `.tmp/bench-regress/samples.csv` and `summary.json` locally or download the nightly
+artifact. They include all measured cases even when a threshold fails.
