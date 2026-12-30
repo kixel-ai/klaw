@@ -17,7 +17,7 @@ use crate::search::{Check, Find, Mode};
 /// The histories a level needs for each further thread.
 const SPREAD: usize = 4;
 
-impl<'a, H: History, D, S, G> Histories<'a, H, D, S, G> {
+impl<'a, H: History, D, S, G, A> Histories<'a, H, D, S, G, A> {
 	/// Run a history [check](Histories::check) or [goal search](Histories::find) on as many
 	/// threads as the host runs at once
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
@@ -25,7 +25,7 @@ impl<'a, H: History, D, S, G> Histories<'a, H, D, S, G> {
 	///
 	/// Inside `cargo test`, those threads compete with the other tests it runs at once, so they
 	/// may slow those by as much as they speed up this check.
-	pub fn parallel(self) -> Histories<'a, H, D, Parallel, G> {
+	pub fn parallel(self) -> Histories<'a, H, D, Parallel, G, A> {
 		self.threads(thread::available_parallelism().map_or(1, |n| n.get()))
 	}
 
@@ -74,7 +74,7 @@ impl<'a, H: History, D, S, G> Histories<'a, H, D, S, G> {
 	///
 	/// If `n` is zero, or if `n` is more than one on WASM without the `atomics` target feature,
 	/// which has no threads.
-	pub fn threads(self, n: usize) -> Histories<'a, H, D, Parallel, G> {
+	pub fn threads(self, n: usize) -> Histories<'a, H, D, Parallel, G, A> {
 		assert!(n > 0, "`threads` must be greater than zero");
 		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 		assert!(
@@ -85,6 +85,7 @@ impl<'a, H: History, D, S, G> Histories<'a, H, D, S, G> {
 			goals: self.goals,
 			model: self.model,
 			audit: self.audit,
+			key: self.key,
 			histories: self.histories,
 			progress: self.progress,
 			depth: self.depth,
@@ -97,7 +98,7 @@ impl<'a, H: History, D, S, G> Histories<'a, H, D, S, G> {
 	}
 }
 
-impl<H, G> Histories<'_, H, DepthPolicy, Parallel, G>
+impl<H, G, A: crate::audit::policy::AuditReady> Histories<'_, H, DepthPolicy, Parallel, G, A>
 where
 	H: History + Sync,
 	H::Event: Send + Sync,
@@ -117,9 +118,12 @@ where
 	pub fn check(mut self) -> super::CheckResult<H::Event> {
 		let evaluator = Evaluator {
 			model: &self.model,
-			audit: self.audit,
+			audit: self.audit != super::HistoryAudit::Off,
+			audit_merges: self.audit == super::HistoryAudit::Merges,
+			key: self.key.as_deref(),
 			mode: Check,
 			settles: true,
+			defer_find: false,
 			goals: &self.goals.0,
 		};
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
@@ -132,7 +136,7 @@ where
 	}
 }
 
-impl<H> Histories<'_, H, DepthPolicy, Parallel, crate::builder::NoGoals>
+impl<H, A: crate::audit::policy::AuditReady> Histories<'_, H, DepthPolicy, Parallel, crate::builder::NoGoals, A>
 where
 	H: History + Sync,
 	H::Event: Send + Sync,
@@ -151,15 +155,18 @@ where
 		let goals = [(std::borrow::Cow::Borrowed("find"), goal)];
 		let evaluator = Evaluator {
 			model: &self.model,
-			audit: self.audit,
+			audit: self.audit != super::HistoryAudit::Off,
+			audit_merges: self.audit == super::HistoryAudit::Merges,
+			key: self.key.as_deref(),
 			mode: Find,
 			settles,
+			defer_find: self.key.is_some() && self.audit == super::HistoryAudit::Full,
 			goals: &goals,
 		};
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
 		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
 		match outcome {
-			Outcome::Complete(..) => Ok(None),
+			Outcome::Complete(_, mut hits) => Ok(hits.pop().flatten()),
 			Outcome::Hit((), _, events) => Ok(Some(events)),
 			Outcome::Exceeded(exceeded) => Err(exceeded),
 		}
@@ -273,7 +280,12 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 					&& matches!(&verdict, Verdict::Accepted(holding) if !holding.is_empty()));
 			let refused = verdict == Verdict::Disabled;
 			enabled |= !refused;
-			extended.children.push((verdict, offers));
+			let key = if visit != Visit::Probe && evaluator.key.is_some() && matches!(verdict, Verdict::Accepted(_)) {
+				evaluator.key_path(path)
+			} else {
+				None
+			};
+			extended.children.push((verdict, offers, key));
 			if enough && !refused {
 				return;
 			}
@@ -293,7 +305,7 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 impl<E, H> Extended<E, H> {
 	fn accepted(&self) -> usize {
 		(self.children.iter())
-			.filter(|(verdict, _)| matches!(verdict, Verdict::Accepted(_)))
+			.filter(|(verdict, _, _)| matches!(verdict, Verdict::Accepted(_)))
 			.count()
 	}
 
@@ -303,13 +315,13 @@ impl<E, H> Extended<E, H> {
 		}
 		self.children
 			.iter()
-			.any(|(verdict, _)| matches!(verdict, Verdict::Accepted(holding) if !holding.is_empty()))
+			.any(|(verdict, _, _)| matches!(verdict, Verdict::Accepted(holding) if !holding.is_empty()))
 			|| self.quiet.as_ref().is_some_and(|(_, holding)| !holding.is_empty())
 	}
 
 	/// Whether the search ends by this level, if it reaches this parent.
 	fn stops<D: Mode>(&self, mode: D) -> bool {
-		let broken = matches!(self.children.last(), Some((Verdict::Broken(_), _)));
+		let broken = matches!(self.children.last(), Some((Verdict::Broken(_), _, _)));
 		broken
 			|| self.panic.is_some()
 			|| self.goal_panic.is_some()

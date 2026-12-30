@@ -231,7 +231,9 @@ If you have already audited the same reduction and hash on a smaller instance, `
 | `.properties()` after registering `eventually`, `settles`, `leads_to`, or `steps_settle` | Does not compile (`E0599`); those need `.live()` |
 | `.threads(4)` | Works, while `.threads(0)` panics immediately (or a threadless WASM target rejects more than one) |
 | `history(..)` run without `.max_depth(d)` or `.up_to(d)` | Does not compile (`E0599`) |
-| `history(..)` with `max_states`, `fingerprint`, `canonical`, `quotient`, `audit_limit`, `audit_merges`, `live`, `properties`, `cover_step`, or `find_step` | Does not compile (`E0599`); those are for `checker`. Cap a history search with `.max_histories(n)` |
+| `history(..)` with `max_states`, `fingerprint`, `canonical`, `quotient`, `audit_limit`, `live`, `properties`, `cover_step`, or `find_step` | Does not compile (`E0599`); those are for `checker`. Cap a history search with `.max_histories(n)` |
+| `history(..).key(snapshot)` before `.audit()` or `.assume_sound()` | Does not compile (`E0599`); key admission is an explicit audited reduction |
+| `history(..).key(snapshot).audit_merges()` | Works with `check` and `find*`, retaining one representative per key and checking immediate merge behavior |
 | `.cover*()`, on `checker` or `history` | Works before or after `.parallel()` or `.threads(n)`; the goal must be `Sync`, even on one thread, so it cannot capture a `Cell`, `RefCell`, or `Rc` (on one thread, the machine or model may hold one) |
 | `history(..)` with `.up_to(d)` or `.max_depth(d)` and `.parallel()` or `.threads(n)`, then `check` or `find*` | Works in any order, for a `Sync` model with `Send + Sync` events and `Sync` `find*` goals, with deterministic results matching one thread |
 | `.on_progress(f)` on `checker` or `history`, before or after `.parallel()` or `.threads(n)` | Works on any thread count. The calling thread polls `f` at level boundaries and between worker chunks. Return `ControlFlow::Break(())` to stop exploration at a deadline. Cadence and stopping point can vary with thread count. |
@@ -242,7 +244,7 @@ If you have already audited the same reduction and hash on a smaller instance, `
 | Calling `cx.refuse()` after `mutate`, `replace`, or `stay` | Does not compile because consuming step contexts prevent refusal after acting |
 | Returning a refusal after consuming or committing a `HistoryStep` | Does not compile because the consuming context has already been used |
 
-After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at each distinct one-step merge from one representative per key. A finite reduced graph suffices. Keep history in `Eq` and omit it only from the key so the audit sees different histories. Pair it with `.audit()` on a small finite instance for differences that appear only by continuing from a merged state.
+After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at each distinct one-step merge from one representative per key. `History` has the same audited state-key reduction with `.key(snapshot)`. Keep replay history in the concrete state and omit it only from the key so audits see different histories. Pair `.audit_merges()` with `.audit()` on a small finite instance for differences that appear only by continuing from a merged state.
 
 Symmetric peers can use `.quotient(canonical_key).audit().property(property).live()` when rules, goals, properties, and fairness classes are invariant, including a global `WF(Next)` promise.
 

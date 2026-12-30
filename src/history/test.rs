@@ -933,3 +933,713 @@ fn a_callback_stops_a_history_search_where_told() {
 	}
 	assert!(seen["pending"] >= 20 && seen["stopped"] >= 20, "{seen:?}");
 }
+
+#[test]
+fn history_key_collapses_commuting_non_clone_states() {
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	enum Event {
+		A,
+		B,
+	}
+	struct Model;
+	struct State(u8, std::sync::Arc<()>);
+	impl History for Model {
+		type Event = Event;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State(0, std::sync::Arc::new(()))
+		}
+		fn events(&self, _: &[Event], state: &State, out: &mut Vec<Event>) {
+			let _ = &state.1;
+			if state.0 & 1 == 0 {
+				out.push(Event::A);
+			}
+			if state.0 & 2 == 0 {
+				out.push(Event::B);
+			}
+		}
+		fn step(&self, mut state: State, event: &Event, cx: HistoryStep<'_, State>) -> crate::Transition {
+			let _ = &state.1;
+			state.0 |= match event {
+				Event::A => 1,
+				Event::B => 2,
+			};
+			cx.accept(state)
+		}
+		fn quiet(&self, state: &State) -> Result<(), &'static str> {
+			(state.0 == 3).then_some(()).ok_or("Deadlock")
+		}
+	}
+
+	let exact = history(Model).up_to(2).check().unwrap();
+	assert_eq!(exact.stats.distinct, 5);
+	let reduced = history(Model)
+		.up_to(2)
+		.key(|state| state.0)
+		.assume_sound()
+		.check()
+		.unwrap();
+	assert_eq!(reduced.stats.distinct, 4);
+	let threaded = history(Model)
+		.up_to(2)
+		.key(|state| state.0)
+		.assume_sound()
+		.threads(3)
+		.check()
+		.unwrap();
+	assert_eq!(threaded.stats, reduced.stats);
+	let audited = history(Model).up_to(2).key(|state| state.0).audit().check().unwrap();
+	assert_eq!(audited.stats, exact.stats);
+	let merges = history(Model)
+		.up_to(2)
+		.key(|state| state.0)
+		.audit_merges()
+		.check()
+		.unwrap();
+	assert_eq!(merges.stats, reduced.stats);
+}
+
+#[test]
+fn history_key_does_not_leak_offers_from_a_merged_child() {
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	enum Event {
+		A,
+		B,
+		C,
+		X,
+	}
+	struct Model;
+	struct State(u8);
+	impl History for Model {
+		type Event = Event;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State(0)
+		}
+		fn events(&self, _: &[Event], state: &State, out: &mut Vec<Event>) {
+			match state.0 {
+				0 => out.extend([Event::A, Event::B, Event::C]),
+				1 => out.push(Event::X),
+				_ => {}
+			}
+		}
+		fn step(&self, state: State, event: &Event, cx: HistoryStep<'_, State>) -> crate::Transition {
+			let next = match (state.0, event) {
+				(0, Event::A | Event::B) => 1,
+				(0, Event::C) => 2,
+				(1, Event::X) => 3,
+				_ => return cx.refuse(),
+			};
+			cx.accept(State(next))
+		}
+		fn quiet(&self, state: &State) -> Result<(), &'static str> {
+			(state.0 != 2).then_some(()).ok_or("Deadlock")
+		}
+	}
+
+	let Err(crate::Error::Violation(violation)) = history(Model).up_to(2).key(|state| state.0).assume_sound().check()
+	else {
+		panic!("merged offers hid the quiet violation")
+	};
+	assert_eq!(violation.trace(), &[Event::C]);
+	let Err(crate::Error::Violation(violation)) = history(Model).up_to(2).key(|state| state.0).audit_merges().check()
+	else {
+		panic!("merged offers hid the quiet violation")
+	};
+	assert_eq!(violation.trace(), &[Event::C]);
+}
+
+#[test]
+fn history_key_audit_rejects_different_immediate_behavior() {
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	enum Event {
+		A,
+		B,
+	}
+	struct Model;
+	struct State(u8);
+	impl History for Model {
+		type Event = Event;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State(0)
+		}
+		fn events(&self, _: &[Event], state: &State, out: &mut Vec<Event>) {
+			if state.0 == 0 {
+				out.extend([Event::A, Event::B]);
+			}
+		}
+		fn step(&self, state: State, event: &Event, cx: HistoryStep<'_, State>) -> crate::Transition {
+			match (state.0, event) {
+				(0, Event::A) => cx.accept(State(1)),
+				(0, Event::B) => cx.accept(State(2)),
+				_ => cx.refuse(),
+			}
+		}
+		fn quiet(&self, _: &State) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let result = std::panic::catch_unwind(|| {
+		let _ = history(Model).up_to(2).key(|_: &State| 0u8).audit_merges().check();
+	});
+	assert!(result.is_err());
+}
+
+#[test]
+fn history_key_audit_rejects_different_goal_answers() {
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	enum Event {
+		A,
+		B,
+	}
+	struct Model;
+	struct State(u8);
+	impl History for Model {
+		type Event = Event;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State(0)
+		}
+		fn events(&self, _: &[Event], state: &State, out: &mut Vec<Event>) {
+			if state.0 == 0 {
+				out.extend([Event::A, Event::B]);
+			}
+		}
+		fn step(&self, state: State, event: &Event, cx: HistoryStep<'_, State>) -> crate::Transition {
+			match (state.0, event) {
+				(0, Event::A) => cx.accept(State(1)),
+				(0, Event::B) => cx.accept(State(2)),
+				_ => cx.refuse(),
+			}
+		}
+		fn quiet(&self, _: &State) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let result = std::panic::catch_unwind(|| {
+		let _ = history(Model)
+			.up_to(2)
+			.cover("one", |_, state| state.0 == 1)
+			.key(|_: &State| 0u8)
+			.audit()
+			.check();
+	});
+	assert!(result.is_err());
+}
+
+#[test]
+fn history_full_audit_find_finishes_the_bound() {
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	struct Event;
+	struct Model;
+	struct State(u8);
+	impl History for Model {
+		type Event = Event;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State(0)
+		}
+		fn events(&self, _: &[Event], state: &State, out: &mut Vec<Event>) {
+			if state.0 == 0 {
+				out.push(Event);
+			} else {
+				panic!("full audit reached the later state");
+			}
+		}
+		fn step(&self, state: State, _: &Event, cx: HistoryStep<'_, State>) -> crate::Transition {
+			cx.accept(State(state.0 + 1))
+		}
+	}
+
+	let result = std::panic::catch_unwind(|| {
+		let _ = history(Model).up_to(2).key(|state| state.0).audit().find(|_, _| true);
+	});
+	assert!(result.is_err());
+}
+
+#[test]
+fn history_key_audited_find_keeps_progress_witness() {
+	use std::ops::ControlFlow;
+
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	struct Event;
+	struct Model;
+	struct State(u8);
+	impl History for Model {
+		type Event = Event;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State(0)
+		}
+		fn events(&self, _: &[Event], _: &State, out: &mut Vec<Event>) {
+			out.push(Event);
+		}
+		fn step(&self, state: State, _: &Event, cx: HistoryStep<'_, State>) -> crate::Transition {
+			cx.accept(State(state.0.saturating_add(1)))
+		}
+	}
+
+	let mut calls = 0;
+	let found = history(Model)
+		.up_to(20)
+		.key(|state| state.0)
+		.audit()
+		.on_progress(|_| {
+			calls += 1;
+			if calls == 2 {
+				ControlFlow::Break(())
+			} else {
+				ControlFlow::Continue(())
+			}
+		})
+		.find(|_, state| state.0 == 1);
+	assert_eq!(found, Ok(Some(vec![Event])));
+}
+
+#[test]
+fn history_key_duplicate_at_history_cap_is_not_exceeded() {
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	enum Event {
+		A,
+		B,
+	}
+	struct Model;
+	struct State(u8);
+	impl History for Model {
+		type Event = Event;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State(0)
+		}
+		fn events(&self, _: &[Event], state: &State, out: &mut Vec<Event>) {
+			if state.0 == 0 {
+				out.extend([Event::A, Event::B]);
+			}
+		}
+		fn step(&self, state: State, event: &Event, cx: HistoryStep<'_, State>) -> crate::Transition {
+			match (state.0, event) {
+				(0, Event::A | Event::B) => cx.accept(State(1)),
+				_ => cx.refuse(),
+			}
+		}
+		fn quiet(&self, _: &State) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let report = history(Model)
+		.up_to(1)
+		.key(|_: &State| 0u8)
+		.assume_sound()
+		.max_histories(1)
+		.check()
+		.unwrap();
+	assert_eq!(report.stats.distinct, 1);
+}
+
+#[test]
+fn history_key_max_depth_keeps_cycle_evidence() {
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	struct Event;
+	struct Model;
+	struct State;
+	impl History for Model {
+		type Event = Event;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State
+		}
+		fn events(&self, _: &[Event], _: &State, out: &mut Vec<Event>) {
+			out.push(Event);
+		}
+		fn step(&self, _: State, _: &Event, cx: HistoryStep<'_, State>) -> crate::Transition {
+			cx.accept(State)
+		}
+		fn quiet(&self, _: &State) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let Err(crate::Error::Exceeded(exceeded)) = history(Model).max_depth(2).key(|_: &State| 0u8).assume_sound().check()
+	else {
+		panic!("cycle should exceed max depth")
+	};
+	assert_eq!(exceeded.bound, crate::Bound::Depth(2));
+}
+
+#[test]
+fn history_full_audit_compares_keys_across_max_depths() {
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	enum Event {
+		A,
+		B,
+	}
+	struct Model;
+	struct State(u8);
+	impl History for Model {
+		type Event = Event;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State(0)
+		}
+		fn events(&self, _: &[Event], state: &State, out: &mut Vec<Event>) {
+			match state.0 {
+				0 => out.push(Event::A),
+				1 => out.push(Event::B),
+				_ => {}
+			}
+		}
+		fn step(&self, state: State, event: &Event, cx: HistoryStep<'_, State>) -> crate::Transition {
+			match (state.0, event) {
+				(0, Event::A) => cx.accept(State(1)),
+				(1, Event::B) => cx.accept(State(2)),
+				_ => cx.refuse(),
+			}
+		}
+		fn quiet(&self, _: &State) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let result = std::panic::catch_unwind(|| {
+		let _ = history(Model).max_depth(2).key(|_: &State| 0u8).audit().check();
+	});
+	assert!(result.is_err(), "full audit must compare equal keys across depths");
+}
+
+#[test]
+fn history_key_audited_find_ignores_rules_in_merge_observation() {
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	enum Event {
+		A,
+		B,
+		C,
+	}
+	struct Model;
+	struct State(u8);
+	impl History for Model {
+		type Event = Event;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State(0)
+		}
+		fn events(&self, _: &[Event], _: &State, out: &mut Vec<Event>) {
+			out.extend([Event::A, Event::B, Event::C]);
+		}
+		fn step(&self, _state: State, event: &Event, cx: HistoryStep<'_, State>) -> crate::Transition {
+			let next_value = match event {
+				Event::A => 1,
+				Event::B => 2,
+				Event::C => 3,
+			};
+			let (_, mut commit) = cx.commit(State(next_value));
+			if matches!(event, Event::C) {
+				commit.require(false, "Step");
+			}
+			commit.done()
+		}
+		fn invariant(&self, state: &State) -> Result<(), &'static str> {
+			assert_ne!(state.0, 3, "find merge observation checked an invariant");
+			Ok(())
+		}
+	}
+
+	let found = history(Model).up_to(2).key(|_: &State| 0u8).audit().find(|_, _| true);
+	assert_eq!(found, Ok(Some(Vec::new())));
+}
+
+#[test]
+fn history_key_audit_matches_random_non_clone_models() {
+	use std::sync::Arc;
+
+	struct Model {
+		offers: [u8; 4],
+		next: [[u8; 2]; 8],
+		invariant: [bool; 4],
+		step_rule: [[bool; 2]; 4],
+		quiet: [bool; 4],
+		goal: u8,
+	}
+	struct State {
+		value: u8,
+		_marker: Arc<()>,
+	}
+	impl Model {
+		fn from_seed(mut seed: u32) -> Self {
+			let random = |seed: &mut u32| {
+				*seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+				*seed >> 16
+			};
+			let mut offers = [0; 4];
+			let mut next_class = [[0; 2]; 4];
+			let mut invariant = [true; 4];
+			let mut step_rule = [[true; 2]; 4];
+			let mut quiet = [true; 4];
+			for class in 0..4 {
+				offers[class] = (random(&mut seed) as u8) & 3;
+				invariant[class] = random(&mut seed) & 1 != 0;
+				quiet[class] = random(&mut seed) & 1 != 0;
+				for event in 0..2 {
+					next_class[class][event] = (random(&mut seed) as u8) & 3;
+					step_rule[class][event] = random(&mut seed) & 1 != 0;
+				}
+			}
+			// Keep every generated model interesting while retaining a random majority of its behavior.
+			offers[0] |= 1;
+			invariant[1] = false;
+			step_rule[0][0] = true;
+			quiet[3] = false;
+
+			let mut next = [[0; 2]; 8];
+			for (value, row) in next.iter_mut().enumerate() {
+				for event in 0..2 {
+					let class = value % 4;
+					let high = (random(&mut seed) as u8 & 1) * 4;
+					row[event] = next_class[class][event] + high;
+				}
+			}
+			Self {
+				offers,
+				next,
+				invariant,
+				step_rule,
+				quiet,
+				goal: (random(&mut seed) as u8) & 3,
+			}
+		}
+	}
+	impl History for Model {
+		type Event = u8;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State {
+				value: 0,
+				_marker: Arc::new(()),
+			}
+		}
+		fn events(&self, _: &[u8], state: &State, out: &mut Vec<u8>) {
+			let class = state.value as usize & 3;
+			for event in 0..2 {
+				if self.offers[class] & (1 << event) != 0 {
+					out.push(event);
+				}
+			}
+		}
+		fn step(&self, state: State, event: &u8, cx: HistoryStep<'_, State>) -> crate::Transition {
+			let class = state.value as usize & 3;
+			if *event > 1 || self.offers[class] & (1 << event) == 0 {
+				return cx.refuse();
+			}
+			let (next, mut commit) = cx.commit(State {
+				value: self.next[state.value as usize][*event as usize],
+				_marker: state._marker,
+			});
+			commit.require(self.step_rule[class][*event as usize], "Step");
+			commit.require(next.value < 8, "State");
+			commit.done()
+		}
+		fn invariant(&self, state: &State) -> Result<(), &'static str> {
+			self.invariant[state.value as usize & 3]
+				.then_some(())
+				.ok_or("Invariant")
+		}
+		fn quiet(&self, state: &State) -> Result<(), &'static str> {
+			self.quiet[state.value as usize & 3].then_some(()).ok_or("Quiet")
+		}
+	}
+
+	#[derive(Debug, PartialEq, Eq)]
+	enum Signature {
+		Complete,
+		Violation(Vec<u8>),
+		Exceeded(crate::Bound, Vec<u8>),
+	}
+	fn signature(result: &Result<crate::Report<Vec<u8>>, crate::Error<Vec<u8>>>) -> Signature {
+		match result {
+			Ok(_) => Signature::Complete,
+			Err(error) => error
+				.violation()
+				.map(|violation| Signature::Violation(violation.trace().to_vec()))
+				.or_else(|| {
+					error
+						.exceeded()
+						.map(|exceeded| Signature::Exceeded(exceeded.bound, exceeded.trace.clone()))
+				})
+				.expect("history errors have a violation or bound"),
+		}
+	}
+
+	let mut violations = 0;
+	let mut witnesses = 0;
+	let mut depth_exceeded = 0;
+	for seed in 0..128 {
+		let exact = history(Model::from_seed(seed)).up_to(4).check();
+		let reduced = history(Model::from_seed(seed))
+			.up_to(4)
+			.key(|state| state.value & 3)
+			.assume_sound()
+			.check();
+		let audited = history(Model::from_seed(seed))
+			.up_to(4)
+			.key(|state| state.value & 3)
+			.audit()
+			.check();
+		let merges = history(Model::from_seed(seed))
+			.up_to(4)
+			.key(|state| state.value & 3)
+			.audit_merges()
+			.check();
+		assert_eq!(signature(&reduced), signature(&exact), "reduced seed {seed}");
+		assert_eq!(signature(&audited), signature(&exact), "audited seed {seed}");
+		assert_eq!(signature(&merges), signature(&exact), "merge seed {seed}");
+		if matches!(signature(&exact), Signature::Violation(_)) {
+			violations += 1;
+		}
+
+		let exact_depth = history(Model::from_seed(seed)).max_depth(4).check();
+		let reduced_depth = history(Model::from_seed(seed))
+			.max_depth(4)
+			.key(|state| state.value & 3)
+			.assume_sound()
+			.check();
+		assert_eq!(signature(&reduced_depth), signature(&exact_depth), "depth seed {seed}");
+		if matches!(signature(&exact_depth), Signature::Exceeded(crate::Bound::Depth(4), _)) {
+			depth_exceeded += 1;
+		}
+
+		let exact_find = history(Model::from_seed(seed))
+			.up_to(4)
+			.find(|model, state| state.value & 3 == model.goal);
+		let reduced_find = history(Model::from_seed(seed))
+			.up_to(4)
+			.key(|state| state.value & 3)
+			.assume_sound()
+			.find(|model, state| state.value & 3 == model.goal);
+		assert_eq!(reduced_find, exact_find, "find seed {seed}");
+		if matches!(&exact_find, Ok(Some(path)) if !path.is_empty()) {
+			witnesses += 1;
+		}
+	}
+	assert!(violations > 0, "random differential never found a broken rule");
+	assert!(witnesses > 0, "random differential never found a non-empty witness");
+	assert!(depth_exceeded > 0, "random differential never exercised max_depth");
+}
+
+#[test]
+fn history_key_collapses_task_poll_cancel_orders() {
+	use std::future::poll_fn;
+	use std::task::Poll;
+
+	use crate::{TaskId, TaskState, TaskStep, Tasks};
+
+	struct Model;
+	struct State {
+		tasks: Tasks<'static>,
+		ids: [TaskId; 2],
+	}
+	impl History for Model {
+		type Event = TaskStep;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			let mut tasks = Tasks::new();
+			let first = tasks.spawn(poll_fn(|_| Poll::<()>::Pending));
+			let second = tasks.spawn(poll_fn(|_| Poll::<()>::Pending));
+			State {
+				tasks,
+				ids: [first.id(), second.id()],
+			}
+		}
+		fn events(&self, _history: &[TaskStep], state: &State, out: &mut Vec<TaskStep>) {
+			state.tasks.offer_with_cancels(2, out);
+		}
+		fn step(&self, mut state: State, event: &TaskStep, cx: HistoryStep<'_, State>) -> crate::Transition {
+			if state.tasks.apply(*event).is_err() {
+				return cx.refuse();
+			}
+			cx.accept(state)
+		}
+		fn quiet(&self, state: &State) -> Result<(), &'static str> {
+			state.tasks.is_settled().then_some(()).ok_or("Unsettled")
+		}
+	}
+
+	let exact = history(Model).up_to(4).check().unwrap();
+	let reduced = history(Model)
+		.up_to(4)
+		.key(|state| {
+			[
+				state.tasks.state(state.ids[0]).unwrap_or(TaskState::Cancelled),
+				state.tasks.state(state.ids[1]).unwrap_or(TaskState::Cancelled),
+			]
+		})
+		.assume_sound()
+		.check()
+		.unwrap();
+	assert!(reduced.stats.distinct < exact.stats.distinct);
+}
+
+#[test]
+fn history_key_parallel_workers_match_serial() {
+	use std::sync::Arc;
+
+	struct Model;
+	struct State {
+		depth: u8,
+		bits: u8,
+		_marker: Arc<()>,
+	}
+	impl History for Model {
+		type Event = u8;
+		type State = State;
+		fn init(&self, _: &mut Rules) -> State {
+			State {
+				depth: 0,
+				bits: 0,
+				_marker: Arc::new(()),
+			}
+		}
+		fn events(&self, _: &[u8], state: &State, out: &mut Vec<u8>) {
+			if state.depth == 0 {
+				out.extend(0..8);
+			} else if state.depth < 4 {
+				out.extend([0, 1]);
+			}
+		}
+		fn step(&self, state: State, event: &u8, cx: HistoryStep<'_, State>) -> crate::Transition {
+			cx.accept(State {
+				depth: state.depth + 1,
+				bits: state.bits << 1 | *event,
+				_marker: state._marker,
+			})
+		}
+		fn quiet(&self, state: &State) -> Result<(), &'static str> {
+			(state.depth == 4).then_some(()).ok_or("Deadlock")
+		}
+	}
+
+	fn key(state: &State) -> (u8, u8) {
+		if state.depth < 2 {
+			(state.depth, state.bits)
+		} else {
+			(state.depth, 0)
+		}
+	}
+	let serial = history(Model).up_to(4).key(key).assume_sound().check();
+	let parallel = history(Model).up_to(4).key(key).assume_sound().threads(3).check();
+	assert_eq!(parallel, serial);
+	let serial_merges = history(Model).up_to(4).key(key).audit_merges().check();
+	let parallel_merges = history(Model).up_to(4).key(key).audit_merges().threads(3).check();
+	assert_eq!(parallel_merges, serial_merges);
+	let serial_cap = history(Model).up_to(4).max_histories(5).key(key).assume_sound().check();
+	let parallel_cap = history(Model)
+		.up_to(4)
+		.max_histories(5)
+		.key(key)
+		.assume_sound()
+		.threads(3)
+		.check();
+	assert_eq!(parallel_cap, serial_cap);
+}

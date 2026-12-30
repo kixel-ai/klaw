@@ -1,10 +1,13 @@
 //! Exact bounded history search over models whose state need not be cloneable or hashable.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::ops::{ControlFlow, Range};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+use crate::audit::policy::{AuditReady, Audited, Exact, Unaudited};
 use crate::builder::Full;
 use crate::coverage::Goals;
 use crate::error::Breach;
@@ -12,6 +15,58 @@ use crate::panic::{Payload, blame, context};
 use crate::progress::Hook;
 use crate::search::{Check, Find, Mode};
 use crate::{Bound, Counterexample, Error, Exceeded, Progress, Report, Stats, Violation, ViolationKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryAudit {
+	Off,
+	Full,
+	Merges,
+}
+
+trait StateKey: Send {
+	fn hash_value(&self) -> u64;
+	fn same(&self, other: &dyn StateKey) -> bool;
+	fn clone_box(&self) -> Box<dyn StateKey>;
+	fn as_any(&self) -> &dyn std::any::Any;
+}
+
+struct TypedKey<K>(K);
+
+impl<K> StateKey for TypedKey<K>
+where
+	K: Clone + Eq + Hash + Send + 'static,
+{
+	fn hash_value(&self) -> u64 {
+		let mut hasher = std::collections::hash_map::DefaultHasher::new();
+		self.0.hash(&mut hasher);
+		hasher.finish()
+	}
+
+	fn same(&self, other: &dyn StateKey) -> bool {
+		other
+			.as_any()
+			.downcast_ref::<TypedKey<K>>()
+			.is_some_and(|other| self.0 == other.0)
+	}
+
+	fn clone_box(&self) -> Box<dyn StateKey> {
+		Box::new(Self(self.0.clone()))
+	}
+
+	fn as_any(&self) -> &dyn std::any::Any {
+		self
+	}
+}
+
+type KeyFn<'a, S> = dyn Fn(&S) -> Box<dyn StateKey> + Sync + 'a;
+
+fn project_key<K, F, S>(f: F) -> impl Fn(&S) -> Box<dyn StateKey> + Sync
+where
+	K: Clone + Eq + Hash + Send + 'static,
+	F: Fn(&S) -> K + Sync,
+{
+	move |state| Box::new(TypedKey(f(state)))
+}
 
 /// Rules recorded while a history initializes or takes one event.
 ///
@@ -503,7 +558,8 @@ impl<H: History> HistoryWalk<H> {
 pub fn history<'a, H: History>(model: H) -> Histories<'a, H, Unset> {
 	Histories {
 		model,
-		audit: false,
+		audit: HistoryAudit::Off,
+		key: None,
 		histories: None,
 		progress: Hook::default(),
 		depth: Unset,
@@ -548,40 +604,42 @@ enum Limit {
 /// klaw::history(Model).up_to(1).cover("one", |_, _| true).find(|_, _| true);
 /// ```
 #[must_use = "a history search runs only when checked"]
-pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::builder::NoGoals> {
+pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::builder::NoGoals, A = Exact> {
 	goals: Goals<Goal<'a, H>>,
 	model: H,
-	audit: bool,
+	audit: HistoryAudit,
+	key: Option<Box<KeyFn<'a, H::State>>>,
 	/// The most histories admitted.
 	histories: Option<usize>,
 	/// Called on the thread running the search.
 	progress: Hook<'a>,
 	depth: D,
 	searches: S,
-	_marker: std::marker::PhantomData<G>,
+	_marker: std::marker::PhantomData<(G, A)>,
 }
 
-impl<'a, H: History, S, G> Histories<'a, H, Unset, S, G> {
+impl<'a, H: History, S, G, A> Histories<'a, H, Unset, S, G, A> {
 	/// Require every history to end within `d` events, so a pass covers the whole model and
 	/// checked the [quiet rule](History::quiet) at the end of every branch. If any history of `d`
 	/// events can be extended, the search ends with [`Exceeded`] once every history up to `d` is
 	/// checked without a verdict.
-	pub fn max_depth(self, d: usize) -> Histories<'a, H, DepthPolicy, S, G> {
+	pub fn max_depth(self, d: usize) -> Histories<'a, H, DepthPolicy, S, G, A> {
 		self.limit(Limit::MaxDepth(d))
 	}
 
 	/// Search only the histories of at most `d` events, leaving out longer ones. One of `d`
 	/// events is never extended, so it is never quiet, whether or not an event could extend it.
 	/// A pass proves the rules only up to `d`.
-	pub fn up_to(self, d: usize) -> Histories<'a, H, DepthPolicy, S, G> {
+	pub fn up_to(self, d: usize) -> Histories<'a, H, DepthPolicy, S, G, A> {
 		self.limit(Limit::UpTo(d))
 	}
 
-	fn limit(self, limit: Limit) -> Histories<'a, H, DepthPolicy, S, G> {
+	fn limit(self, limit: Limit) -> Histories<'a, H, DepthPolicy, S, G, A> {
 		Histories {
 			goals: self.goals,
 			model: self.model,
 			audit: self.audit,
+			key: self.key,
 			histories: self.histories,
 			progress: self.progress,
 			depth: DepthPolicy(limit),
@@ -617,17 +675,7 @@ fn quiet<H: History>(pred: impl Fn(&H, &H::State) -> bool) -> impl Fn(&H, &H::St
 	move |model, observation, terminal| terminal && pred(model, observation)
 }
 
-impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G> {
-	/// Repeat initialization, steps, offers, and rule checks, comparing acceptance and observable
-	/// rule or goal results. Differences invisible to those callbacks cannot be detected.
-	///
-	/// # Panics
-	///
-	/// If the repeated evaluations disagree.
-	pub fn audit(self) -> Self {
-		Self { audit: true, ..self }
-	}
-
+impl<'a, H: History + 'a, D, S, G, A> Histories<'a, H, D, S, G, A> {
 	/// Admit at most `n` distinct histories, the empty one included, ending with
 	/// [`Error::Exceeded`] by [`Bound::Histories`] once one more is accepted within the depth and
 	/// every admitted one is checked. The rules are not checked on the histories left out. With `n`
@@ -667,6 +715,8 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G> {
 	/// Once `f` breaks it
 	/// is not called again, and the search ends with [`Error::Exceeded`] by [`Bound::Stopped`],
 	/// unless it has already found a broken rule, which it reports once it is done with the level.
+	/// A keyed full-audit [`find`](Histories::find) returns a witness it already holds when stopped,
+	/// and that audit remains incomplete.
 	///
 	/// The later of two callbacks wins.
 	pub fn on_progress(self, f: impl FnMut(&Progress<'_>) -> ControlFlow<()> + 'a) -> Self {
@@ -687,7 +737,7 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&H, &H::State) -> bool + Sync + 'a,
-	) -> Histories<'a, H, D, S, crate::builder::WithGoals> {
+	) -> Histories<'a, H, D, S, crate::builder::WithGoals, A> {
 		self.goals.add(name, Box::new(any(pred)));
 		self.with_goal_state()
 	}
@@ -699,16 +749,17 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&H, &H::State) -> bool + Sync + 'a,
-	) -> Histories<'a, H, D, S, crate::builder::WithGoals> {
+	) -> Histories<'a, H, D, S, crate::builder::WithGoals, A> {
 		self.goals.add(name, Box::new(quiet(pred)));
 		self.with_goal_state()
 	}
 
-	fn with_goal_state(self) -> Histories<'a, H, D, S, crate::builder::WithGoals> {
+	fn with_goal_state(self) -> Histories<'a, H, D, S, crate::builder::WithGoals, A> {
 		Histories {
 			goals: self.goals,
 			model: self.model,
 			audit: self.audit,
+			key: self.key,
 			histories: self.histories,
 			progress: self.progress,
 			depth: self.depth,
@@ -718,7 +769,128 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G> {
 	}
 }
 
-impl<H: History, G> Histories<'_, H, DepthPolicy, Full, G> {
+impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Exact> {
+	/// Repeat initialization, steps, offers, and rule checks, comparing observable results.
+	///
+	/// # Panics
+	///
+	/// Panics when repeated callbacks disagree.
+	pub fn audit(mut self) -> Self {
+		self.audit = HistoryAudit::Full;
+		self
+	}
+
+	/// Project each live state to a hashable abstract state and admit only the first history for
+	/// each key. Call [`audit`](Histories::audit) or [`assume_sound`](Histories::assume_sound)
+	/// before running a keyed search.
+	pub fn key<Key, F>(self, f: F) -> Histories<'a, H, D, S, G, Unaudited>
+	where
+		Key: Clone + Eq + Hash + Send + 'static,
+		F: Fn(&H::State) -> Key + Sync + 'a,
+	{
+		Histories {
+			goals: self.goals,
+			model: self.model,
+			audit: self.audit,
+			key: Some(Box::new(project_key(f))),
+			histories: self.histories,
+			progress: self.progress,
+			depth: self.depth,
+			searches: self.searches,
+			_marker: std::marker::PhantomData,
+		}
+	}
+}
+
+impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Unaudited> {
+	/// Repeat model callbacks while checking the keyed reduction against the unreduced tree.
+	///
+	/// # Panics
+	///
+	/// Panics when repeated callbacks or the behavior of two histories with the same key disagree.
+	pub fn audit(self) -> Histories<'a, H, D, S, G, Audited> {
+		let Histories {
+			goals,
+			model,
+			key,
+			histories,
+			progress,
+			depth,
+			searches,
+			..
+		} = self;
+		Histories {
+			goals,
+			model,
+			audit: HistoryAudit::Full,
+			key,
+			histories,
+			progress,
+			depth,
+			searches,
+			_marker: std::marker::PhantomData,
+		}
+	}
+
+	/// Skip the key audit after checking the same projection on a smaller instance.
+	pub fn assume_sound(self) -> Histories<'a, H, D, S, G, crate::builder::Assumed> {
+		let Histories {
+			goals,
+			model,
+			key,
+			histories,
+			progress,
+			depth,
+			searches,
+			..
+		} = self;
+		Histories {
+			goals,
+			model,
+			audit: HistoryAudit::Off,
+			key,
+			histories,
+			progress,
+			depth,
+			searches,
+			_marker: std::marker::PhantomData,
+		}
+	}
+
+	/// Audit immediate behavior at one-step merges while retaining the reduced search. This misses
+	/// differences that become visible only after continuing from a merged history. Pair it with a
+	/// smaller full [`audit`](Histories::audit) when behavior can differ after more than one step.
+	///
+	/// # Panics
+	///
+	/// Panics when immediate behavior, rule results, goals, quietness, or projected child keys
+	/// disagree at a merge.
+	pub fn audit_merges(self) -> Histories<'a, H, D, S, G, Audited> {
+		let Histories {
+			goals,
+			model,
+			key,
+			histories,
+			progress,
+			depth,
+			searches,
+			..
+		} = self;
+		Histories {
+			goals,
+			model,
+			audit: HistoryAudit::Merges,
+			key,
+			histories,
+			progress,
+			depth,
+			searches,
+			_marker: std::marker::PhantomData,
+		}
+	}
+}
+
+impl<'a, H: History + 'a, G, A: AuditReady> Histories<'a, H, DepthPolicy, Full, G, A> {
 	/// Check every accepted history with at most the depth's events, breadth first, and return
 	/// a shortest one breaking a rule: one its [step](History::step) names, the
 	/// [invariant](History::invariant), or the [quiet rule](History::quiet) for a terminal
@@ -746,9 +918,12 @@ impl<H: History, G> Histories<'_, H, DepthPolicy, Full, G> {
 	pub fn check(mut self) -> CheckResult<H::Event> {
 		let evaluator = Evaluator {
 			model: &self.model,
-			audit: self.audit,
+			audit: self.audit != HistoryAudit::Off,
+			audit_merges: self.audit == HistoryAudit::Merges,
+			key: self.key.as_deref(),
 			mode: Check,
 			settles: true,
+			defer_find: false,
 			goals: &self.goals.0,
 		};
 		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
@@ -761,7 +936,7 @@ impl<H: History, G> Histories<'_, H, DepthPolicy, Full, G> {
 	}
 }
 
-impl<H: History> Histories<'_, H, DepthPolicy, Full, crate::builder::NoGoals> {
+impl<H: History, A: AuditReady> Histories<'_, H, DepthPolicy, Full, crate::builder::NoGoals, A> {
 	/// A shortest accepted history with at most the depth's events whose observation `goal` holds
 	/// of, or `None` once every one is checked without it.
 	pub fn find(self, goal: impl Fn(&H, &H::State) -> bool) -> Found<H::Event> {
@@ -776,7 +951,10 @@ impl<H: History> Histories<'_, H, DepthPolicy, Full, crate::builder::NoGoals> {
 	fn seek(mut self, settles: bool, goal: impl Fn(&H, &H::State, bool) -> bool) -> Found<H::Event> {
 		let evaluator = Evaluator {
 			model: &self.model,
-			audit: self.audit,
+			audit: self.audit != HistoryAudit::Off,
+			audit_merges: self.audit == HistoryAudit::Merges,
+			key: self.key.as_deref(),
+			defer_find: self.key.is_some() && self.audit == HistoryAudit::Full,
 			mode: Find,
 			settles,
 			goals: &[(Cow::Borrowed("find"), goal)],
@@ -784,7 +962,7 @@ impl<H: History> Histories<'_, H, DepthPolicy, Full, crate::builder::NoGoals> {
 		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
 			Vec::new()
 		}) {
-			Outcome::Complete(..) => Ok(None),
+			Outcome::Complete(_, mut hits) => Ok(hits.pop().flatten()),
 			Outcome::Hit((), _, events) => Ok(Some(events)),
 			Outcome::Exceeded(exceeded) => Err(exceeded),
 		}
@@ -833,6 +1011,149 @@ struct Node<E> {
 	event: E,
 }
 
+struct KeyRepresentative<E> {
+	key: Box<dyn StateKey>,
+	path: Vec<E>,
+	depth: usize,
+}
+
+struct KeyTable<E> {
+	entries: Vec<KeyRepresentative<E>>,
+	buckets: HashMap<u64, Vec<usize>>,
+}
+
+impl<E> Default for KeyTable<E> {
+	fn default() -> Self {
+		Self {
+			entries: Vec::new(),
+			buckets: HashMap::new(),
+		}
+	}
+}
+
+struct KeyAdmission {
+	first: bool,
+	audit_representative: Option<usize>,
+}
+
+impl<E> KeyTable<E> {
+	fn admit(
+		&mut self,
+		key: Box<dyn StateKey>,
+		path: &[E],
+		depth: usize,
+		per_depth: bool,
+		audit: bool,
+		audit_merges: bool,
+	) -> KeyAdmission
+	where
+		E: Clone + fmt::Debug,
+	{
+		let hash = blame(|| key.hash_value(), || context("history key hash", &path, None));
+		let indexes = if audit {
+			(0..self.entries.len()).collect::<Vec<_>>()
+		} else {
+			self.buckets
+				.get(&hash)
+				.into_iter()
+				.flatten()
+				.copied()
+				.collect::<Vec<_>>()
+		};
+		let mut matching = Vec::new();
+		for index in indexes {
+			let entry = &self.entries[index];
+			if blame(
+				|| entry.key.same(&*key),
+				|| context("history key equality", &path, None),
+			) {
+				assert_eq!(
+					blame(|| entry.key.hash_value(), || context("history key hash", &path, None)),
+					hash,
+					"equal history keys hash differently"
+				);
+				matching.push(index);
+			}
+		}
+		let same_depth = matching
+			.iter()
+			.copied()
+			.find(|&index| self.entries[index].depth == depth);
+		let admission = if per_depth {
+			same_depth
+		} else {
+			matching.first().copied()
+		};
+		let audit_representative = if audit {
+			if audit_merges && per_depth {
+				same_depth
+			} else {
+				matching.first().copied()
+			}
+		} else {
+			None
+		};
+		if admission.is_some() {
+			return KeyAdmission {
+				first: false,
+				audit_representative,
+			};
+		}
+		let index = self.entries.len();
+		self.entries.push(KeyRepresentative {
+			key,
+			path: path.to_vec(),
+			depth,
+		});
+		self.buckets.entry(hash).or_default().push(index);
+		KeyAdmission {
+			first: true,
+			audit_representative,
+		}
+	}
+
+	fn representative(&self, index: usize) -> &[E] {
+		&self.entries[index].path
+	}
+}
+
+enum StepObservation {
+	Disabled,
+	Broken(ViolationKind, &'static str),
+	Accepted {
+		key: Option<Box<dyn StateKey>>,
+		goals: Vec<bool>,
+	},
+}
+
+struct BehaviorObservation<E> {
+	offers: Vec<E>,
+	steps: Vec<(E, StepObservation)>,
+	quiet: Option<Result<(), &'static str>>,
+	goals: Vec<bool>,
+	terminal_goals: Vec<bool>,
+}
+
+fn step_same<E: fmt::Debug>(a: &StepObservation, b: &StepObservation, path: &[E]) -> bool {
+	match (a, b) {
+		(StepObservation::Disabled, StepObservation::Disabled) => true,
+		(StepObservation::Broken(ak, ar), StepObservation::Broken(bk, br)) => ak == bk && ar == br,
+		(StepObservation::Accepted { key: ak, goals: ag }, StepObservation::Accepted { key: bk, goals: bg }) => {
+			let same_key = match (ak, bk) {
+				(None, None) => true,
+				(Some(a), Some(b)) => {
+					blame(|| a.same(&**b), || context("history key equality", &path, None))
+						&& blame(|| a.hash_value(), || context("history key hash", &path, None))
+							== blame(|| b.hash_value(), || context("history key hash", &path, None))
+				}
+				_ => false,
+			};
+			same_key && ag == bg
+		}
+		_ => false,
+	}
+}
+
 /// Result of evaluating one history, after its observation is dropped.
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict<H> {
@@ -860,14 +1181,20 @@ impl<E> Default for Scratch<E> {
 }
 
 /// Evaluates one history at a time, on whichever thread calls it.
-struct Evaluator<'a, H, D, G> {
+struct Evaluator<'a, H: History, D, G> {
 	model: &'a H,
 	/// Whether to evaluate everything twice, panicking where the two differ.
 	audit: bool,
+	/// Whether to compare behavior only when a keyed state merges into a representative.
+	audit_merges: bool,
+	/// The optional state projection.
+	key: Option<&'a KeyFn<'a, H::State>>,
 	/// Whether to check the rules.
 	mode: D,
 	/// Whether to settle a terminal history for its quiet rule or quiet goals.
 	settles: bool,
+	/// Keep searching after a full-audit find hit, returning its shortest witness at completion.
+	defer_find: bool,
 	goals: &'a [(Cow<'static, str>, G)],
 }
 
@@ -895,6 +1222,170 @@ impl Visit {
 }
 
 impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D, G> {
+	fn found(&self) -> Option<D::Hit> {
+		(!self.defer_find).then(|| self.mode.found()).flatten()
+	}
+
+	fn state_key(&self, state: &H::State, path: &[H::Event]) -> Option<Box<dyn StateKey>> {
+		let key = self.key?;
+		let value = blame(|| key(state), || context("`key`", &path, None));
+		let clone = blame(|| value.clone_box(), || context("history key clone", &path, None));
+		assert!(
+			blame(|| value.same(&*clone), || context("history key equality", &path, None)),
+			"history key clone is not equal to its original"
+		);
+		let value_hash = blame(|| value.hash_value(), || context("history key hash", &path, None));
+		let clone_hash = blame(|| clone.hash_value(), || context("history key clone hash", &path, None));
+		assert_eq!(value_hash, clone_hash, "history key clone hashes differently");
+		Some(value)
+	}
+
+	fn key_path(&self, path: &[H::Event]) -> Option<Box<dyn StateKey>> {
+		self.key?;
+		let first = self.state_key(&rebuild(self.model, path, self.mode), path);
+		if self.audit {
+			let second = self.state_key(&rebuild(self.model, path, self.mode), path);
+			if let (Some(first), Some(second)) = (&first, &second) {
+				assert!(
+					blame(
+						|| first.same(&**second),
+						|| context("history key equality", &path, None)
+					),
+					"history key is nondeterministic after {path:?}"
+				);
+				assert_eq!(
+					blame(|| first.hash_value(), || context("history key hash", &path, None)),
+					blame(|| second.hash_value(), || context("history key hash", &path, None)),
+					"history key hashes differently after {path:?}"
+				);
+			}
+		}
+		first
+	}
+
+	fn goal_answers(&self, path: &[H::Event], state: &H::State, terminal: bool) -> Vec<bool> {
+		self.goals
+			.iter()
+			.map(|(name, goal)| {
+				blame(
+					|| goal(self.model, state, terminal),
+					|| context(format_args!("goal {name:?}"), &path, None),
+				)
+			})
+			.collect()
+	}
+
+	fn observe_behavior(&self, path: &[H::Event]) -> BehaviorObservation<H::Event> {
+		let state = rebuild(self.model, path, self.mode);
+		let mut offers = Vec::new();
+		blame(
+			|| self.model.events(path, &state, &mut offers),
+			|| context("`events`", &path, None),
+		);
+		let mut steps = Vec::new();
+		let mut enabled = false;
+		for event in distinct(&offers) {
+			let next = advance(self.model, rebuild(self.model, path, self.mode), path, event);
+			let observation = match next {
+				None => StepObservation::Disabled,
+				Some(Reached { state: next, broken }) => {
+					enabled = true;
+					let step_broken =
+						broken.is_some_and(|rule| self.mode.rule(ViolationKind::StepRule, || Err(rule)).is_some());
+					if step_broken {
+						StepObservation::Broken(ViolationKind::StepRule, broken.expect("checked step rule"))
+					} else {
+						let mut invariant_rule = None;
+						let _ = self.mode.rule(ViolationKind::Invariant, || {
+							let result = blame(
+								|| self.model.invariant(&next),
+								|| context("`invariant`", &path, Some(event)),
+							);
+							if let Err(rule) = result {
+								invariant_rule = Some(rule);
+							}
+							result
+						});
+						if let Some(rule) = invariant_rule {
+							StepObservation::Broken(ViolationKind::Invariant, rule)
+						} else {
+							let mut child_path = path.to_vec();
+							child_path.push((*event).clone());
+							StepObservation::Accepted {
+								key: self.state_key(&next, &child_path),
+								goals: self.goal_answers(&child_path, &next, false),
+							}
+						}
+					}
+				}
+			};
+			steps.push(((*event).clone(), observation));
+		}
+		let offers = distinct(&offers).into_iter().cloned().collect::<Vec<_>>();
+		let (quiet, terminal_goals) = if self.settles && !enabled {
+			let mut quiet_rule = None;
+			let _ = self.mode.rule(ViolationKind::Quiet, || {
+				let result = blame(|| self.model.quiet(&state), || context("`quiet`", &path, None));
+				if let Err(rule) = result {
+					quiet_rule = Some(rule);
+				}
+				result
+			});
+			(
+				Some(quiet_rule.map_or(Ok(()), Err)),
+				self.goal_answers(path, &state, true),
+			)
+		} else {
+			(None, Vec::new())
+		};
+		BehaviorObservation {
+			offers,
+			steps,
+			quiet,
+			goals: self.goal_answers(path, &state, false),
+			terminal_goals,
+		}
+	}
+
+	fn audit_merge(&self, path: &[H::Event], representative: &[H::Event]) {
+		let actual = self.observe_behavior(path);
+		let expected = self.observe_behavior(representative);
+		assert_eq!(
+			actual.offers.len(),
+			expected.offers.len(),
+			"distinct events differ for histories {representative:?} and {path:?}"
+		);
+		assert!(
+			actual.offers.iter().all(|event| expected.offers.contains(event)),
+			"events differ for histories {representative:?} and {path:?}"
+		);
+		for (event, actual) in &actual.steps {
+			let (_, expected) = expected
+				.steps
+				.iter()
+				.find(|(other, _)| other == event)
+				.unwrap_or_else(|| {
+					panic!("step event {event:?} missing for histories {representative:?} and {path:?}")
+				});
+			assert!(
+				step_same(actual, expected, path),
+				"step behavior differs for histories {representative:?} and {path:?}"
+			);
+		}
+		assert_eq!(
+			actual.quiet, expected.quiet,
+			"quiet rule differs for histories {representative:?} and {path:?}"
+		);
+		assert_eq!(
+			actual.goals, expected.goals,
+			"goals differ for histories {representative:?} and {path:?}"
+		);
+		assert_eq!(
+			actual.terminal_goals, expected.terminal_goals,
+			"terminal goals differ for histories {representative:?} and {path:?}"
+		);
+	}
+
 	/// Consume an available parent, or rebuild its accepted prefix just in time for this offer.
 	fn evaluate_once(
 		&self,
@@ -1083,6 +1574,25 @@ fn stopped<E, H>(stats: Stats, levels: Vec<usize>, events: Vec<E>) -> Outcome<E,
 	}))
 }
 
+fn stopped_with_hits<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
+	evaluator: &Evaluator<'_, H, D, G>,
+	stats: Stats,
+	levels: Vec<usize>,
+	hits: &[Option<Vec<H::Event>>],
+	events: &[H::Event],
+) -> Outcome<H::Event, D::Hit> {
+	if evaluator.defer_find
+		&& let Some(events) = hits.iter().flatten().next()
+	{
+		return Outcome::Hit(
+			evaluator.mode.found().expect("deferred find has a hit"),
+			stats,
+			events.clone(),
+		);
+	}
+	stopped(stats, levels, events.to_vec())
+}
+
 /// How many histories a search replays between two calls of
 /// [`on_progress`](Histories::on_progress) within a level, a power of two. Tests poll at every one,
 /// to stop at each.
@@ -1112,7 +1622,7 @@ struct Level<'a, E> {
 /// What extending one parent ahead of the search found, as far as one thread would extend it.
 struct Extended<E, H> {
 	/// Each distinct offer's verdict in order, with the events an accepted one offers in turn.
-	children: Vec<(Verdict<H>, Vec<E>)>,
+	children: Vec<Child<E, H>>,
 	/// The parent's quiet rule, where every offer was refused.
 	quiet: Option<Settled<H>>,
 	/// What panicked: the child after `children`, or the quiet rule where every offer was refused.
@@ -1120,6 +1630,8 @@ struct Extended<E, H> {
 	/// A worker stops at the first goal panic. An earlier parent may have reached that goal.
 	goal_panic: Option<GoalPanic>,
 }
+
+type Child<E, H> = (Verdict<H>, Vec<E>, Option<Box<dyn StateKey>>);
 
 impl<E, H> Default for Extended<E, H> {
 	fn default() -> Self {
@@ -1167,10 +1679,10 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 			trace: Vec::new(),
 		}));
 	}
-	let mode = evaluator.mode;
 	let mut scratch = Scratch::default();
 	let mut hits = vec![None; evaluator.goals.len()];
 	let mut path = Vec::new();
+	let per_depth_keys = matches!(limit, Limit::MaxDepth(_));
 	let mut stats = Stats {
 		queue: usize::from(last > 0),
 		..Stats::START
@@ -1179,14 +1691,26 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	let (root, mut carried) = evaluator
 		.evaluate(&path, None, visit, &hits, &mut scratch)
 		.unwrap_or_else(|(_, payload)| resume_unwind(payload));
+	let mut key_table = KeyTable::default();
+	let reduced = evaluator.key.is_some() && (!evaluator.audit || evaluator.audit_merges);
 	if let Verdict::Broken(hit) = root {
 		return Outcome::Hit(hit, stats, path);
 	}
-	if let Verdict::Accepted(holding) = root
-		&& witness(&mut hits, &holding, &path)
-		&& let Some(hit) = mode.found()
+	if let Verdict::Accepted(ref holding) = root
+		&& witness(&mut hits, holding, &path)
+		&& let Some(hit) = evaluator.found()
 	{
 		return Outcome::Hit(hit, stats, path);
+	}
+	if matches!(root, Verdict::Accepted(_)) && evaluator.key.is_some() {
+		let _ = key_table.admit(
+			evaluator.key_path(&path).expect("key configured"),
+			&path,
+			0,
+			per_depth_keys,
+			evaluator.audit,
+			evaluator.audit_merges,
+		);
 	}
 	let mut current_offers = std::mem::take(&mut scratch.offered);
 	let mut current_ends = vec![current_offers.len()];
@@ -1238,7 +1762,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 						..stats
 					};
 					if progress.explore(extending, &levels) {
-						return stopped(extending, levels, path);
+						return stopped_with_hits(evaluator, extending, levels, &hits, &path);
 					}
 					due = progress.due(replayed, POLL);
 				}
@@ -1271,6 +1795,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 			let mut enabled = false;
 			let mut events = distinct(parent_events).into_iter();
 			let chain = level.len() == 1 && events.len() == 1;
+			let mut child_offers = Vec::new();
 			loop {
 				// Before each child, and before a parent with none.
 				let replayed = count(&stats);
@@ -1282,7 +1807,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 						..stats
 					};
 					if progress.explore(extending, &levels) && pending.is_none() {
-						return stopped(extending, levels, path);
+						return stopped_with_hits(evaluator, extending, levels, &hits, &path);
 					}
 					due = progress.due(replayed, POLL);
 				}
@@ -1291,17 +1816,19 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 				};
 				path.push(event.clone());
 				// A child past a bound, whose rules are not checked.
-				let beyond = past || histories.is_some_and(|n| stats.distinct >= n);
+				let cap = histories.is_some_and(|n| stats.distinct >= n);
+				let reduced_cap = cap && reduced && !past && pending.is_none();
+				let mut beyond = past || (cap && !reduced_cap);
 				// Such children, or any once one's broken rule is pending, only matter to settle whether
 				// each parent is terminal, which one accepted child does.
 				let probe = beyond || pending.is_some();
 				let want_events = keep && !probe;
 				let verdict = match children.next() {
-					Some((verdict, mut offers)) => {
+					Some((verdict, mut offers, child_key)) => {
 						if want_events {
-							next_offers.append(&mut offers);
+							child_offers = std::mem::take(&mut offers);
 						}
-						verdict
+						(verdict, child_key)
 					}
 					None => {
 						if let Some((goal, payload)) = goal_panic.take()
@@ -1326,10 +1853,46 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 						if chain {
 							carried = child;
 						}
-						next_offers.append(&mut scratch.offered);
-						verdict
+						if want_events {
+							child_offers = std::mem::take(&mut scratch.offered);
+						}
+						let child_key = if !probe && evaluator.key.is_some() && matches!(verdict, Verdict::Accepted(_))
+						{
+							evaluator.key_path(&path)
+						} else {
+							None
+						};
+						(verdict, child_key)
 					}
 				};
+				let (verdict, child_key) = verdict;
+				let mut admitted = true;
+				if !probe {
+					if let Some(key) = child_key {
+						let admission = key_table.admit(
+							key,
+							&path,
+							length,
+							per_depth_keys,
+							evaluator.audit,
+							evaluator.audit_merges,
+						);
+						if evaluator.audit
+							&& keep
+							&& let Some(representative) = admission.audit_representative
+						{
+							evaluator.audit_merge(&path, key_table.representative(representative));
+						}
+						if !admission.first {
+							admitted = !reduced;
+						}
+						if reduced_cap && admission.first {
+							beyond = true;
+						}
+					} else if reduced_cap {
+						beyond = true;
+					}
+				}
 				if verdict == Verdict::Disabled {
 					stats.refused += 1;
 				} else {
@@ -1343,7 +1906,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 							};
 							(bound, path.clone())
 						});
-					} else {
+					} else if admitted {
 						stats.distinct += 1;
 						stats.depth = length;
 					}
@@ -1359,11 +1922,12 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 					Verdict::Accepted(holding) => {
 						if !beyond
 							&& witness(&mut hits, &holding, &path)
-							&& let Some(hit) = mode.found()
+							&& let Some(hit) = evaluator.found()
 						{
 							return Outcome::Hit(hit, stats, path);
 						}
-						if want_events {
+						if want_events && admitted && !beyond {
+							next_offers.append(&mut child_offers);
 							let Ok(parent) = u32::try_from(parent) else {
 								panic!("more than 2^32 histories kept to extend");
 							};
@@ -1400,7 +1964,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 						return Outcome::Hit(hit, stats, path);
 					}
 					if witness(&mut hits, &holding, &path)
-						&& let Some(hit) = mode.found()
+						&& let Some(hit) = evaluator.found()
 					{
 						return Outcome::Hit(hit, stats, path);
 					}
@@ -1425,6 +1989,18 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 		stats.queue = stats.queue.max(level.len());
 	}
 	match exceeded {
+		Some((bound, trace)) if evaluator.defer_find => {
+			if let Some(events) = hits.into_iter().flatten().next() {
+				Outcome::Hit(evaluator.mode.found().expect("deferred find has a hit"), stats, events)
+			} else {
+				Outcome::Exceeded(Box::new(Exceeded {
+					bound,
+					stats,
+					levels,
+					trace,
+				}))
+			}
+		}
 		Some((bound, trace)) => Outcome::Exceeded(Box::new(Exceeded {
 			bound,
 			stats,

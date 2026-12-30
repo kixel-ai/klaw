@@ -95,7 +95,9 @@
 //!
 //! A model whose state is the events it accepted, such as production code replayed from
 //! scratch that cannot be cloned or hashed, implements [`History`] instead, and
-//! [`history()`] checks every such history up to a depth, exactly, with no state matching.
+//! [`history()`] checks every such history up to a depth, exactly, with no state matching. A
+//! [`Histories::key`] projection can safely merge histories whose audited abstract state is
+//! hashable, while the live state remains non-`Clone`.
 //! [`Histories::max_depth`] fails if any history goes on past it, and [`Histories::up_to`] leaves
 //! longer ones out. A history that no event extends is a deadlock unless [`History::quiet`] accepts
 //! it, and [`Histories::cover`] requires named witnesses as [`Checker::cover`] does. Pair
@@ -122,9 +124,11 @@
 //!   check without fairness, or [`Liveness`] for any [`live`](Checker::live) checks. Properties
 //!   registered on a builder are scope-neutral, so graph properties can join a live check without
 //!   an explicit conversion.
-//! - [`Histories`]`<'a, H, D, S, G>`: `D` is [`history::Unset`] until a depth is set, then
-//!   [`history::DepthPolicy`], `S` is [`Full`] or [`Parallel`] as above, and `G` tracks whether
-//!   coverage goals are registered.
+//! - [`Histories`]`<'a, H, D, S, G, A>`: `D` is [`history::Unset`] until a depth is set, then
+//!   [`history::DepthPolicy`], `S` is [`Full`] or [`Parallel`] as above, `G` tracks coverage goals,
+//!   and `A` tracks whether a state-key reduction is audited or assumed sound. A key is configured
+//!   by [`Histories::key`] and must be followed by [`Histories::audit`] or
+//!   [`Histories::assume_sound`].
 //!
 //! A passing search returns a [`Report`] that owns its [witnesses](Report::witnesses).
 //! A [`Checker`] returns `Report<Trace<M>>` and [`Histories::check`] returns `Report<Vec<E>>`.
@@ -228,8 +232,9 @@
 //! It misses differences hidden by `Eq` or only visible deeper along a merged path.
 //!
 //! [`Histories::audit`] instead repeats `init`, `step`, `events`, and the rule checks
-//! during the search and panics where acceptance or a rule or goal result differs. Neither can prove
-//! purity.
+//! during the search and, for keyed histories, compares each merged history's offers, rules,
+//! goals, quietness, and outgoing keys with its representative. It panics where acceptance or an
+//! observable result differs. Neither can prove purity.
 //!
 //! ## WebAssembly
 //!

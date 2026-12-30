@@ -7,8 +7,9 @@
 //! A history search, [`klaw::history()`], needs none of that. It advances each candidate sequence of
 //! events through a live production object and checks the resulting state. Choose it when the
 //! object cannot be cloned or compared, such as one holding channels, tasks, or sockets, and a
-//! bound on the number of events defines the model. It never merges histories, so it replays
-//! every accepted sequence up to the depth, which means one of two things:
+//! bound on the number of events defines the model. A hashable abstract snapshot can merge
+//! histories with [`Histories::key`](klaw::Histories::key), while the default search replays every
+//! accepted sequence up to the depth, which means one of two things:
 //!
 //! - `up_to(d)` searches a prefix of a model that goes on, so a pass covers only that depth.
 //! - `max_depth(d)` requires every history to end by then, so a pass covers the whole model, and
