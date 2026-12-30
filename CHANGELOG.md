@@ -5,30 +5,43 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
-### Changed
+## [0.10.0] - 2026-12-30
 
-- **Breaking** — `Tasks::offer_into(map, out)` takes the output buffer last. Use
-  `offer_with_cancels(max_cancels, out)` or `offer_cancels_into(max_cancels, map, out)`
-  without a history or extractor. The limit counts cancelled tasks in this pool, including
-  background tasks and direct calls to `cancel`.
-- **Breaking** — `Checker::with_properties(props)` accepts any non-empty iterator of owned or
-  borrowed properties, and `Checker::property` accepts an owned property or reference. Builder
-  markers and audit policy traits are under `klaw::builder`. Duplicate names and empty property
-  collections panic during registration.
+### Migrating from 0.9.0
 
-### Fixed
-
-- History search keeps compact parent links and bounds live states across wide levels. Scoped
-  workers finish before a level is released, even if a thread panics.
-- History steps require `accept` or `HistoryCommit::done` to take effect. `HistoryCommit` is now
-  `#[must_use]`. Searches and walks report the same panic prefix, and `walk_history` restores
-  the accepted prefix after a step or invariant panic when the model can rebuild it.
+- **Breaking** — Import builder markers and builder traits from `klaw::builder` instead of the
+  crate root. This includes `Full`, `Parallel`, `Identity`, `Symmetry`, `Quotient`, `Exact`,
+  `Unaudited`, `Audited`, `Assumed`, `NoGoals`, `WithGoals`, `NoProperties`, `GraphProperties`,
+  `LivenessProperties`, `MixedProperties`, `AuditReady`, `CanAudit`, `WeakenAudit`, `PropertySet`
+  and `LiveProperties`. The sealing traits remain internal.
+- **Breaking** — Replace `.with_properties(first, rest)` with `.with_properties(props)`.
+  Pass any nonempty `IntoIterator` whose items implement `IntoProperty`, such as a
+  `&[Property]`, `[p1, p2]` or `Vec<Property>`. `Checker::property` accepts `Property` or
+  `&Property`. Empty collections and duplicate property names panic at registration.
+- **Breaking** — Move the output buffer last in `Tasks::offer_into(map, out)`. Drop the
+  history and extractor arguments from cancellation helpers. Use
+  `offer_with_cancels(max_cancels, out)` or `offer_cancels_into(max_cancels, map, out)`.
+  The limit counts cancelled tasks in this pool, including background tasks and direct
+  calls to `cancel`.
 
 ### Added
 
 - `klaw::refinement` checks concrete machines against abstract protocols with existential or explicit
   event matching, strict quiet-state validation, and optional `Fair` forwarding.
+- `Histories::key(snapshot)` lets histories share a state key. Choose `.audit()` for a full
+  check, `.audit_merges()` to check immediate behavior at merges, or `.assume_sound()` to
+  take responsibility for the reduction.
 - `HistoryWalk::taken` counts accepted events. `HistoryWalkError` supports `Clone`, `PartialEq` and `Eq`.
+
+### Fixed
+
+- Serial and parallel `History` searches share a breadth-first engine with compact parent
+  links and bounded live state storage. Scoped workers join before a level is released,
+  even during unwinding. Parallel searches no longer report spurious `SearchPhase::Replay` ticks.
+- A `HistoryStep` takes effect only after `accept` or `HistoryCommit::done()`.
+  `HistoryCommit` is now `#[must_use]`. Searches and walks report the same event prefix
+  on panic. After a step or invariant panics, `walk_history` restores the accepted prefix
+  when the model can rebuild it.
 
 ## [0.9.0] - 2026-12-29
 

@@ -13,7 +13,3 @@ Replace the 0.9.0 baseline with Linux x86-64 measurements of the optimized paral
 
 - Follow the reproduction steps in `bench/compare/README.md` for five runs with TLC and Stateright and five scaling runs. Update the measured version in `bench/charts.py`, regenerate all six SVGs, and sync the tables and ratios in `README.md`, `src/lib.rs`, `bench/compare/README.md`, and `site/index.html`.
 - Verify with `nix develop --command quest gate just ci` and `just site-check`.
-
-## Required
-
-- [/quest/m4/release-0-10-0.md](/quest/m4/release-0-10-0.md) - measure the released engine

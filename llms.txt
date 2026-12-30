@@ -2,9 +2,9 @@
 
 > An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, refinement, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
 
-This file describes the current klaw API, including heterogeneous `Tasks`, unified `Report<P>`, builder-registered properties, and required audit choices. Every Rust block here is compiled and run by klaw's own tests.
+Every Rust block here is compiled and run by klaw's own tests.
 
-- Install: `cargo add --dev klaw`
+- Install: `cargo add --dev klaw@0.10`
 - Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
 - MSRV: Rust 1.88. klaw is built with edition 2024; your crate can use any edition.
 
@@ -102,6 +102,8 @@ let mut walk = klaw::walk(init);
 walk.run([Event::Acquire, Event::Release]).unwrap();
 assert_eq!(walk.state().held, 0);
 ```
+
+Register one property with `.property(p)` or `.property(&p)`, or pass a nonempty collection to `.with_properties([p1, p2])` or `.with_properties(&props)`. Names must be unique across all registrations. If you need explicit builder types, import markers such as `Parallel` from `klaw::builder`.
 
 For fairness, implement `Fair` too; [SKILL.md](https://klaw.kixel.me/SKILL.md) has a complete one. It has a `Class: Clone + Debug + Eq + Hash` type and one method that pushes promises, and returns nothing:
 
