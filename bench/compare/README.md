@@ -1,6 +1,7 @@
 # Comparing klaw against TLC and Stateright
 
-This benchmark compares `klaw 0.7.0`, `stateright 0.31.0`, and `TLC 1.7.4`.
+This benchmark compares [klaw 0.9.0](https://github.com/kixel-ai/klaw/tree/v0.9.0),
+`stateright 0.31.0`, and `TLC 1.7.4`.
 The harness checks each run against the expected number of distinct states.
 Matching counts alone cannot establish that two graphs have the same states and transitions.
 
@@ -28,13 +29,12 @@ The models are vendored in [`models/`](models), so a run downloads nothing but c
 | Files | From | Changes |
 | --- | --- | --- |
 | `SendCredit.tla`, its `*.cfg` | [`moq-dev/moq` at `b45179d`](https://github.com/moq-dev/moq/tree/b45179d39b1148cb9d3628bc73e1bed08ec2ab35/rs/moq-net/verify/credit) | None |
-| `send_credit.rs`, `send_credit/` | [`kixel-ai/kio` at `83330d6`](https://github.com/kixel-ai/kio/tree/83330d603dbf330eee226e95672456e012776d57/lab/pure-machine/src) | Ported to klaw 0.7 |
+| `send_credit.rs`, `send_credit/` | [`kixel-ai/kio` at `83330d6`](https://github.com/kixel-ai/kio/tree/83330d603dbf330eee226e95672456e012776d57/lab/pure-machine/src) | Ported to klaw |
 
 [`SendCreditQuiets.tla`](models/SendCreditQuiets.tla) is this benchmark's own. The spec argues that
 every behavior ends quiet through `Progress`, so none of its configs has TLC check liveness. The module
-adds the property, and states its fairness through the spec's hand-written `Enabled`: with
-`WF_vars(System)` itself, TLC took 109 seconds in one run of SendCreditLive on 8 threads, rather than the
-2.9 below, as it computes `ENABLED System` by trying every step.
+adds the property and expresses fairness through the spec's hand-written `Enabled`. This avoids
+having TLC compute `ENABLED System` by trying every step.
 
 Both repositories are licensed under MIT or Apache-2.0, as klaw is. The port keeps every rule and
 state. A session's step now returns the next session, and the world asks klaw for a copy to change
@@ -46,14 +46,12 @@ injected regressions that must each break a rule.
 ## Methodology
 
 - Host: Linux x86-64, Intel Core Ultra 7 270K Plus (24 cores), Rust 1.101.0, OpenJDK 8u514 (via
-  `nixpkgs#tlaplus` 1.7.4). It was shared with other work,
-  at a load average of 23 to 30. Its load slowed some runs several times over, those on 8 threads
-  most, so the tables give medians and small differences between those rows mean little.
-- Three sequential runs per workload and tool, rotating tool order across repeats, each sample in a
-  fresh process.
+  `nixpkgs#tlaplus` 1.7.4). Other work shared the host. Treat overlapping timing ranges as inconclusive.
+- Five runs per workload and tool, rotating tool order across repeats, each sample in a fresh
+  process. The [scaling runs](scaling.csv) alternate exact and fingerprint matching at each thread count.
 - **Search** time is what each tool reports. `klaw` and `stateright` time the search alone. TLC's
-  `Finished in` leaves out JVM startup and shutdown but includes parsing the spec, about 0.2 seconds
-  here. States/s divides by it.
+  `Finished in` leaves out JVM startup and shutdown but includes parsing the spec. States/s divides
+  the distinct state count by search time.
 - **Process** time is the wall clock around the whole process, JVM startup included.
 - **Matching** is how a tool tells states apart. Exact `Eq` cannot merge two different states. A
   hash can, more likely the narrower it is and the more states there are.
@@ -66,10 +64,14 @@ injected regressions that must each break a rule.
 - `TLC` runs with `-deadlock -cleanup -nowarning -tool -workers N`, on the spec's own configs for
   safety and with `Quiets` added for liveness. The harness fails if TLC checks a temporal property in
   the first or none in the second. `-tool` reports its time in milliseconds rather than whole seconds.
-- klaw's `live` checks the safety rules too, as TLC's liveness runs do.
+- klaw's `live` checks the safety rules too, as TLC's liveness runs do. klaw uses a single parallel
+  search pass to record the graph on eight threads. The 128-bit runs use the plain fingerprint table
+  with `.assume_sound()`, so they exclude audit costs.
 - Raw per-run data is in [results.csv](results.csv).
 
-## Results (medians of 3 runs)
+## Results
+
+Each column shows the median of five runs. Search times also show the minimum and maximum.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/vs-stateright-dark.svg">
@@ -80,20 +82,20 @@ injected regressions that must each break a rule.
 
 | Tool | Matching | Check | Threads | Search (s) | Process (s) | States/s | Peak RSS | Bytes/state |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `klaw` | Exact `Eq` | Safety | 1 | 0.021 | 0.022 | 1,997,792 | 8.8 MiB | 220.7 |
-| `klaw` | Exact `Eq` | Safety | 8 | 0.022 | 0.023 | 1,931,505 | 10.4 MiB | 262.1 |
-| `klaw` | 128-bit | Safety | 1 | 0.024 | 0.025 | 1,753,243 | 5.8 MiB | 147.3 |
-| `klaw` | 128-bit | Safety | 8 | 0.011 | 0.013 | 3,661,008 | 7.9 MiB | 198.9 |
-| `stateright` 0.31 | 64-bit | Safety | 1 | 0.027 | 0.029 | 1,527,693 | 7.5 MiB | 190.0 |
-| `stateright` 0.31 | 64-bit | Safety | 8 | 0.0072 | 0.0089 | 5,759,236 | 8.0 MiB | 201.5 |
-| `TLC` 1.7.4 | 64-bit | Safety | 1 | 7.442 | 8.021 | 5,593 | 2.38 GiB | 61,330.4 |
-| `TLC` 1.7.4 | 64-bit | Safety | 8 | 2.675 | 3.268 | 15,560 | 2.37 GiB | 61,089.9 |
-| `klaw` | Exact `Eq` | Liveness (`WF`) | 1 | 0.027 | 0.029 | 1,524,615 | 8.8 MiB | 222.7 |
-| `klaw` | Exact `Eq` | Liveness (`WF`) | 8 | 0.023 | 0.024 | 1,809,967 | 13.0 MiB | 326.8 |
-| `klaw` | 128-bit | Liveness (`WF`) | 1 | 0.023 | 0.024 | 1,814,148 | 6.8 MiB | 170.4 |
-| `klaw` | 128-bit | Liveness (`WF`) | 8 | 0.035 | 0.036 | 1,199,274 | 10.7 MiB | 268.6 |
-| `TLC` 1.7.4 | 64-bit | Liveness (`WF`) | 1 | 8.604 | 9.174 | 4,838 | 2.39 GiB | 61,646.0 |
-| `TLC` 1.7.4 | 64-bit | Liveness (`WF`) | 8 | 2.860 | 3.477 | 14,553 | 2.37 GiB | 61,189.5 |
+| `klaw` | Exact `Eq` | Safety | 1 | 0.024 (0.018–0.027) | 0.025 | 1,763,573 | 9.3 MiB | 234.1 |
+| `klaw` | Exact `Eq` | Safety | 8 | 0.013 (0.0061–0.028) | 0.015 | 3,149,005 | 10.5 MiB | 264.7 |
+| `klaw` | 128-bit | Safety | 1 | 0.017 (0.013–0.019) | 0.018 | 2,501,746 | 5.5 MiB | 137.8 |
+| `klaw` | 128-bit | Safety | 8 | 0.023 (0.0038–0.038) | 0.025 | 1,794,638 | 7.9 MiB | 199.1 |
+| `stateright` 0.31 | 64-bit | Safety | 1 | 0.025 (0.023–0.066) | 0.026 | 1,661,599 | 7.2 MiB | 182.1 |
+| `stateright` 0.31 | 64-bit | Safety | 8 | 0.017 (0.0071–0.026) | 0.018 | 2,511,303 | 7.8 MiB | 196.9 |
+| `TLC` 1.7.4 | 64-bit | Safety | 1 | 7.532 (6.585–9.721) | 8.143 | 5,526 | 2.37 GiB | 61161.8 |
+| `TLC` 1.7.4 | 64-bit | Safety | 8 | 3.682 (2.255–7.025) | 4.232 | 11,304 | 2.36 GiB | 60955.1 |
+| `klaw` | Exact `Eq` | Liveness (`WF`) | 1 | 0.030 (0.024–0.034) | 0.032 | 1,378,992 | 8.3 MiB | 210.0 |
+| `klaw` | Exact `Eq` | Liveness (`WF`) | 8 | 0.037 (0.012–0.056) | 0.039 | 1,134,034 | 14.0 MiB | 351.9 |
+| `klaw` | 128-bit | Liveness (`WF`) | 1 | 0.022 (0.021–0.028) | 0.024 | 1,881,657 | 6.5 MiB | 162.8 |
+| `klaw` | 128-bit | Liveness (`WF`) | 8 | 0.055 (0.011–0.073) | 0.057 | 753,671 | 10.5 MiB | 265.3 |
+| `TLC` 1.7.4 | 64-bit | Liveness (`WF`) | 1 | 8.722 (8.297–12.176) | 9.309 | 4,772 | 2.39 GiB | 61529.2 |
+| `TLC` 1.7.4 | 64-bit | Liveness (`WF`) | 8 | 4.061 (2.329–5.944) | 4.614 | 10,249 | 2.38 GiB | 61285.4 |
 
 ### SendCreditStreams (`296,373` distinct states)
 
@@ -104,63 +106,70 @@ injected regressions that must each break a rule.
 
 | Tool | Matching | Check | Threads | Search (s) | Process (s) | States/s | Peak RSS | Bytes/state |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `klaw` | Exact `Eq` | Safety | 1 | 0.214 | 0.217 | 1,382,047 | 29.4 MiB | 104.1 |
-| `klaw` | Exact `Eq` | Safety | 8 | 0.064 | 0.066 | 4,663,106 | 32.6 MiB | 115.3 |
-| `klaw` | 128-bit | Safety | 1 | 0.187 | 0.188 | 1,585,264 | 13.1 MiB | 46.5 |
-| `klaw` | 128-bit | Safety | 8 | 0.052 | 0.053 | 5,710,793 | 17.0 MiB | 60.3 |
-| `stateright` 0.31 | 64-bit | Safety | 1 | 0.254 | 0.257 | 1,169,037 | 30.8 MiB | 108.9 |
-| `stateright` 0.31 | 64-bit | Safety | 8 | 0.048 | 0.050 | 6,154,691 | 33.4 MiB | 118.2 |
-| `TLC` 1.7.4 | 64-bit | Safety | 1 | 56.656 | 57.177 | 5,231 | 2.74 GiB | 9,939.8 |
-| `TLC` 1.7.4 | 64-bit | Safety | 8 | 11.685 | 12.257 | 25,364 | 2.75 GiB | 9,945.5 |
-| `klaw` | Exact `Eq` | Liveness (`WF`) | 1 | 0.215 | 0.216 | 1,378,562 | 35.1 MiB | 124.1 |
-| `klaw` | Exact `Eq` | Liveness (`WF`) | 8 | 0.196 | 0.199 | 1,514,928 | 53.2 MiB | 188.4 |
-| `klaw` | 128-bit | Liveness (`WF`) | 1 | 0.214 | 0.216 | 1,382,595 | 21.9 MiB | 77.6 |
-| `klaw` | 128-bit | Liveness (`WF`) | 8 | 0.094 | 0.097 | 3,147,948 | 40.2 MiB | 142.1 |
-| `TLC` 1.7.4 | 64-bit | Liveness (`WF`) | 1 | 64.001 | 64.647 | 4,631 | 2.73 GiB | 9,881.8 |
-| `TLC` 1.7.4 | 64-bit | Liveness (`WF`) | 8 | 13.791 | 14.382 | 21,490 | 2.76 GiB | 10,012.0 |
+| `klaw` | Exact `Eq` | Safety | 1 | 0.209 (0.166–0.341) | 0.212 | 1,417,161 | 32.3 MiB | 114.3 |
+| `klaw` | Exact `Eq` | Safety | 8 | 0.055 (0.036–0.215) | 0.056 | 5,432,852 | 36.4 MiB | 128.9 |
+| `klaw` | 128-bit | Safety | 1 | 0.149 (0.141–0.235) | 0.150 | 1,989,653 | 16.1 MiB | 56.8 |
+| `klaw` | 128-bit | Safety | 8 | 0.032 (0.025–0.127) | 0.033 | 9,375,954 | 21.3 MiB | 75.4 |
+| `stateright` 0.31 | 64-bit | Safety | 1 | 0.261 (0.231–0.343) | 0.264 | 1,134,914 | 30.5 MiB | 108.0 |
+| `stateright` 0.31 | 64-bit | Safety | 8 | 0.065 (0.046–0.149) | 0.068 | 4,538,636 | 33.0 MiB | 116.6 |
+| `TLC` 1.7.4 | 64-bit | Safety | 1 | 56.872 (51.929–57.290) | 57.513 | 5,211 | 2.73 GiB | 9893.9 |
+| `TLC` 1.7.4 | 64-bit | Safety | 8 | 12.475 (8.739–17.665) | 13.105 | 23,757 | 2.76 GiB | 9990.3 |
+| `klaw` | Exact `Eq` | Liveness (`WF`) | 1 | 0.233 (0.198–0.264) | 0.235 | 1,269,638 | 34.4 MiB | 121.8 |
+| `klaw` | Exact `Eq` | Liveness (`WF`) | 8 | 0.130 (0.081–0.429) | 0.133 | 2,277,525 | 51.3 MiB | 181.4 |
+| `klaw` | 128-bit | Liveness (`WF`) | 1 | 0.220 (0.178–0.348) | 0.223 | 1,345,177 | 21.5 MiB | 76.2 |
+| `klaw` | 128-bit | Liveness (`WF`) | 8 | 0.177 (0.072–0.303) | 0.178 | 1,676,305 | 38.5 MiB | 136.1 |
+| `TLC` 1.7.4 | 64-bit | Liveness (`WF`) | 1 | 71.613 (61.694–79.221) | 72.134 | 4,138 | 2.73 GiB | 9879.9 |
+| `TLC` 1.7.4 | 64-bit | Liveness (`WF`) | 8 | 18.466 (12.226–30.240) | 19.031 | 16,050 | 2.79 GiB | 10090.4 |
 
 ### SendCreditStreams, 4 groups (`10,969,374` distinct states)
 
 | Tool | Matching | Check | Threads | Search (s) | Process (s) | States/s | Peak RSS | Bytes/state |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `klaw` | Exact `Eq` | Safety | 1 | 9.514 | 9.516 | 1,152,927 | 869.5 MiB | 83.1 |
-| `klaw` | Exact `Eq` | Safety | 8 | 1.323 | 1.326 | 8,291,821 | 979.1 MiB | 93.6 |
-| `klaw` | 128-bit | Safety | 1 | 8.570 | 8.573 | 1,279,978 | 328.5 MiB | 31.4 |
-| `klaw` | 128-bit | Safety | 8 | 1.203 | 1.213 | 9,115,462 | 440.4 MiB | 42.1 |
-| `stateright` 0.31 | 64-bit | Safety | 1 | 11.123 | 11.152 | 986,186 | 925.4 MiB | 88.5 |
-| `stateright` 0.31 | 64-bit | Safety | 8 | 1.847 | 1.878 | 5,938,083 | 929.8 MiB | 88.9 |
-| `klaw` | Exact `Eq` | Liveness (`WF`) | 1 | 10.937 | 10.938 | 1,002,986 | 1.10 GiB | 107.3 |
-| `klaw` | Exact `Eq` | Liveness (`WF`) | 8 | 2.438 | 2.473 | 4,499,034 | 1.43 GiB | 140.4 |
-| `klaw` | 128-bit | Liveness (`WF`) | 1 | 10.489 | 10.492 | 1,045,829 | 633.2 MiB | 60.5 |
-| `klaw` | 128-bit | Liveness (`WF`) | 8 | 2.108 | 2.120 | 5,202,629 | 1.14 GiB | 111.9 |
+| `klaw` | Exact `Eq` | Safety | 1 | 10.960 (10.751–16.380) | 10.961 | 1,000,869 | 859.1 MiB | 82.1 |
+| `klaw` | Exact `Eq` | Safety | 8 | 1.422 (1.301–4.906) | 1.423 | 7,715,038 | 970.3 MiB | 92.8 |
+| `klaw` | 128-bit | Safety | 1 | 8.863 (8.353–10.254) | 8.864 | 1,237,651 | 412.0 MiB | 39.4 |
+| `klaw` | 128-bit | Safety | 8 | 1.096 (0.953–1.424) | 1.103 | 10,006,943 | 516.3 MiB | 49.3 |
+| `stateright` 0.31 | 64-bit | Safety | 1 | 12.855 (12.514–14.726) | 12.887 | 853,308 | 925.4 MiB | 88.5 |
+| `stateright` 0.31 | 64-bit | Safety | 8 | 2.135 (1.943–3.629) | 2.178 | 5,137,687 | 931.7 MiB | 89.1 |
+| `klaw` | Exact `Eq` | Liveness (`WF`) | 1 | 12.678 (12.083–13.221) | 12.679 | 865,200 | 1.09 GiB | 107.2 |
+| `klaw` | Exact `Eq` | Liveness (`WF`) | 8 | 3.516 (2.675–3.584) | 3.534 | 3,119,776 | 1.39 GiB | 136.4 |
+| `klaw` | 128-bit | Liveness (`WF`) | 1 | 12.415 (12.077–12.739) | 12.416 | 883,592 | 632.4 MiB | 60.5 |
+| `klaw` | 128-bit | Liveness (`WF`) | 8 | 2.290 (2.225–2.593) | 2.294 | 4,791,071 | 934.3 MiB | 89.3 |
 
 ### Alternating bit (`810,000` distinct states, cyclic, heap-backed channels)
 
 | Tool | Matching | Check | Threads | Search (s) | Process (s) | States/s | Peak RSS | Bytes/state |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `klaw` | Exact `Eq` | Safety | 1 | 1.622 | 1.630 | 499,246 | 191.1 MiB | 247.4 |
-| `klaw` | Exact `Eq` | Safety | 8 | 0.518 | 0.523 | 1,564,797 | 200.0 MiB | 258.9 |
-| `klaw` | 128-bit | Safety | 1 | 1.407 | 1.408 | 575,833 | 27.9 MiB | 36.2 |
-| `klaw` | 128-bit | Safety | 8 | 0.297 | 0.299 | 2,729,938 | 37.4 MiB | 48.4 |
-| `stateright` 0.31 | 64-bit | Safety | 1 | 2.130 | 2.140 | 380,206 | 65.2 MiB | 84.4 |
-| `stateright` 0.31 | 64-bit | Safety | 8 | 0.442 | 0.447 | 1,834,127 | 81.6 MiB | 105.7 |
-| `klaw` | Exact `Eq` | Liveness (`SF`) | 1 | 1.659 | 1.662 | 488,381 | 256.2 MiB | 331.7 |
-| `klaw` | Exact `Eq` | Liveness (`SF`) | 8 | 0.870 | 0.881 | 930,988 | 326.6 MiB | 422.7 |
-| `klaw` | 128-bit | Liveness (`SF`) | 1 | 1.279 | 1.282 | 633,262 | 93.0 MiB | 120.4 |
-| `klaw` | 128-bit | Liveness (`SF`) | 8 | 0.607 | 0.610 | 1,335,135 | 149.9 MiB | 194.1 |
+| `klaw` | Exact `Eq` | Safety | 1 | 1.925 (1.833–2.331) | 1.935 | 420,677 | 191.9 MiB | 248.4 |
+| `klaw` | Exact `Eq` | Safety | 8 | 0.686 (0.588–0.851) | 0.693 | 1,180,997 | 201.5 MiB | 260.9 |
+| `klaw` | 128-bit | Safety | 1 | 1.172 (1.156–1.284) | 1.174 | 691,084 | 29.6 MiB | 38.3 |
+| `klaw` | 128-bit | Safety | 8 | 0.277 (0.270–0.320) | 0.278 | 2,927,983 | 39.4 MiB | 50.9 |
+| `stateright` 0.31 | 64-bit | Safety | 1 | 2.467 (2.308–2.557) | 2.472 | 328,400 | 65.2 MiB | 84.4 |
+| `stateright` 0.31 | 64-bit | Safety | 8 | 0.464 (0.430–0.552) | 0.468 | 1,747,462 | 79.7 MiB | 103.2 |
+| `klaw` | Exact `Eq` | Liveness (`SF`) | 1 | 1.992 (1.950–2.051) | 1.998 | 406,538 | 255.9 MiB | 331.2 |
+| `klaw` | Exact `Eq` | Liveness (`SF`) | 8 | 0.972 (0.916–1.246) | 0.986 | 833,757 | 280.6 MiB | 363.3 |
+| `klaw` | 128-bit | Liveness (`SF`) | 1 | 1.512 (1.437–1.540) | 1.514 | 535,687 | 92.8 MiB | 120.1 |
+| `klaw` | 128-bit | Liveness (`SF`) | 8 | 0.578 (0.538–0.657) | 0.581 | 1,402,226 | 121.0 MiB | 156.7 |
+
+### Scaling the four-group safety check
+
+The [scaling runs](scaling.csv) use the parallel search even on one thread. Exact matching took
+12.79 s (12.47–14.85 s) on one thread and 2.53 s (1.52–6.99 s) on eight. Fingerprints took
+9.41 s (9.08–11.81 s) and 1.01 s (0.90–3.80 s), respectively. The 9.3× ratio for fingerprints
+compares medians under varying load on a shared host. It does not establish superlinear scaling.
 
 ### Async semaphore (`985` histories, of up to 9 polls and cancellations)
 
-klaw checked every history in 0.39 ms, or 2.5 million histories a second, timing 1,000 checks in a
-row on one thread. The process peaked at 3.2 MiB. `results.csv` counts all 985,000 histories.
+On one thread, klaw ran 1,000 checks in 0.505 s (0.504–0.507 s), averaging 0.505 ms per check
+or 1.95 million histories a second. Peak RSS was 3.5 MiB. `results.csv` counts all 985,000 histories.
 
 ## Reproduce
 
 From the repository root on Linux:
 
 ```sh
-nix develop --command nix shell --inputs-from . nixpkgs#tlaplus --command quest gate python3 bench/compare/run.py --runs 3 > bench/compare/results.csv
-nix develop --command quest gate python3 bench/compare/run.py --scaling --runs 3 > bench/compare/scaling.csv
+nix develop --command nix shell --inputs-from . nixpkgs#tlaplus --command quest gate python3 bench/compare/run.py --runs 5 > bench/compare/results.csv
+nix develop --command quest gate python3 bench/compare/run.py --scaling --runs 5 > bench/compare/scaling.csv
 python3 bench/charts.py
 ```
 

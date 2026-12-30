@@ -9,6 +9,8 @@ from collections import defaultdict
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "assets" / "charts"
+KLAW = "klaw 0.9.0"
+RUNS = 5
 
 THEMES = {
 	"dark": {
@@ -77,10 +79,12 @@ def medians(path, key):
 
 	med = {}
 	for k, rs in rows.items():
+		if sorted(int(r["run"]) for r in rs) != list(range(1, RUNS + 1)):
+			raise ValueError(f"{path}: expected runs 1–{RUNS} for {k}")
 		sec = median(rs, "search_seconds" if "search_seconds" in rs[0] else "seconds")
 		rss = median(rs, "peak_rss_bytes")
 		states = int(rs[0]["states"])
-		med[k] = {"states": states, "sec": sec, "sps": states / sec, "rss": rss, "bps": rss / states}
+		med[k] = {"states": states, "sec": sec, "sps": median(rs, "states_per_second"), "rss": rss, "bps": rss / states}
 	return med
 
 
@@ -96,17 +100,6 @@ def fmt_bytes(v):
 	if v >= 1024**3:
 		return f"{v / 1024**3:.2f} GiB"
 	return f"{v / 1024**2:.1f} MiB"
-
-
-def versus(ratio, more, less):
-	"""Say how many times better a ratio is, or worse, or that it is neither."""
-	if 0.95 < ratio < 1.05:
-		return "about even"
-	return f"{fmt_times(ratio)} {more}" if ratio > 1 else f"{fmt_times(1 / ratio)} {less}"
-
-
-def fmt_times(ratio):
-	return f"{ratio:.0f}x" if ratio >= 10 else f"{ratio:.1f}x"
 
 
 def pill_right(right_x, y, text, t):
@@ -192,13 +185,13 @@ def make_vs_tlc(compare, t):
 	for label, *tools in checks:
 		exact, digest, tlc = (compare[("credit-streams", tool)] for tool in tools)
 		bars = [("exact", exact), ("klaw", digest), ("other", tlc)]
-		fast.append((label, f"exact {versus(tlc['sec'] / exact['sec'], 'faster', 'slower')}", bars))
-		small.append((label, f"exact {versus(tlc['rss'] / exact['rss'], 'less RAM', 'more RAM')}", bars))
+		fast.append((label, f"exact {exact['sps'] / tlc['sps']:.0f}× TLC", bars))
+		small.append((label, f"exact {exact['rss'] / tlc['rss']:.1%} of TLC", bars))
 	parts = heading(
 		t,
 		f"klaw vs. TLC 1.7.4 on SendCreditStreams ({exact['states']:,} distinct states)",
-		"Matching rules and state counts. Search time only: TLC's own reported time, without JVM startup. Medians of 3 runs.",
-		[(24, "exact", "klaw 0.7 (exact Eq, default)"), (222, "klaw", "klaw 0.7 (128-bit)"), (366, "other", "TLC 1.7.4 (64-bit)")],
+		f"Both reported the same state count. TLC reports search time without JVM startup. Medians of {RUNS} runs.",
+		[(24, "exact", f"{KLAW} (exact Eq, default)"), (230, "klaw", f"{KLAW} (128-bit)"), (382, "other", "TLC 1.7.4 (64-bit)")],
 	)
 	parts += panel(t, 20, 94, "Throughput (states / sec, higher is better)", fast, "sps", speed)
 	parts += panel(t, 468, 94, "Peak memory (lower is better)", small, "rss", lambda m: fmt_bytes(m["rss"]))
@@ -215,18 +208,18 @@ def make_vs_stateright(compare, t):
 	for label, case in cases:
 		exact, digest, other = (compare[(case, f"{tool}-1")] for tool in ("klaw-exact", "klaw-check", "stateright"))
 		bars = [("exact", exact), ("klaw", digest), ("other", other)]
-		fast.append((label, f"128-bit {versus(other['sec'] / digest['sec'], 'faster', 'slower')}", bars))
-		small.append((label, f"128-bit {versus(other['rss'] / digest['rss'], 'less RAM', 'more RAM')}", bars))
+		fast.append((label, f"128-bit {digest['sps'] / other['sps']:.2f}× Stateright", bars))
+		small.append((label, f"128-bit {digest['rss'] / other['rss']:.0%} of Stateright", bars))
 		exact, digest, other = (compare[(case, f"{tool}-8")]["sec"] for tool in ("klaw-exact", "klaw-check", "stateright"))
 		eight.append(f"{label.split(' (')[0]} {exact:.3g} / {digest:.3g} / {other:.3g}")
 	parts = heading(
 		t,
 		"klaw vs. Stateright 0.31.0 on identical Rust models (safety, 1 thread)",
-		"The same machines and transitions. Medians of 3 runs.",
+		f"The same machines and transitions. Medians of {RUNS} runs.",
 		[
-			(24, "exact", "klaw 0.7 (exact Eq, default)"),
-			(222, "klaw", "klaw 0.7 (128-bit)"),
-			(366, "other", "Stateright (64-bit)"),
+			(24, "exact", f"{KLAW} (exact Eq, default)"),
+			(230, "klaw", f"{KLAW} (128-bit)"),
+			(382, "other", "Stateright (64-bit)"),
 		],
 	)
 	parts += panel(t, 20, 94, "Throughput (states / sec, higher is better)", fast, "sps", speed)
@@ -249,9 +242,9 @@ def make_scaling(scaling, t):
 
 	parts = [
 		f'<text x="24" y="34" font-family="{FONT}" font-size="17" font-weight="700" fill="{t["text"]}">'
-		f"klaw 0.7 multi-core scaling on SendCredit, 4 groups (10.97M states)</text>",
+		f"{KLAW} multi-core scaling on SendCredit, 4 groups (10.97M states)</text>",
 		f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{t["muted"]}">'
-		f"Level-synchronous BFS that looks states up in batches of 64. Speedups are over threads(1), the same search on one thread. Medians of 3 runs.</text>",
+		f"Ratios compare median search times against threads(1). Shared host, {RUNS} runs per setting.</text>",
 		f'<circle cx="672" cy="27" r="5" fill="{t["klaw"]}"/>',
 		f'<text x="684" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">128-bit</text>',
 		f'<circle cx="804" cy="27" r="5" fill="{t["exact"]}"/>',
@@ -324,7 +317,7 @@ def make_scaling(scaling, t):
 			t["klaw_soft"],
 		),
 		(
-			f"{sexact[0]['sec'] / sexact[-1]['sec']:.1f}x speedup",
+			f"{sexact[0]['sec'] / sexact[-1]['sec']:.1f}× throughput",
 			"Exact Eq (default) on 8 threads",
 			f"{sexact[-1]['sps'] / 1e6:.2f}M states/s in {sexact[-1]['sec']:.2f}s ({sexact[-1]['bps']:.0f} B/st)",
 			t["exact"],

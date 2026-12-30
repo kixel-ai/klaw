@@ -183,9 +183,10 @@
 //! - **Quotients.** [`quotient`](Checker::quotient) matches by a key that drops what no behavior
 //!   reads, such as how far a clock is past its last deadline, and [`live`](Checker::live) and
 //!   [`properties`](Checker::properties) take it too.
-//! - **Fingerprints.** [`fingerprint`](Checker::fingerprint) keeps 128 bits of each visited state
-//!   rather than a clone, which on moq's largest model took 1.8 to 2.7 times less memory in about
-//!   the same time.
+//! - **Fingerprints.** [`fingerprint`](Checker::fingerprint) stores a 128-bit hash for each
+//!   visited state. On the [four-group SendCreditStreams benchmark](https://github.com/kixel-ai/klaw/tree/main/bench/compare),
+//!   single-threaded safety checking without an audit peaked at 412 MiB with fingerprints
+//!   and 859 MiB with exact matching. A hash collision can hide a state.
 //!
 //! ## Soundness and auditing
 //!
@@ -664,9 +665,10 @@ impl<'a, M: Machine, S, C, G, P> Checker<'a, M, S, C, Unaudited, G, P> {
 }
 
 impl<'a, M: Machine, S, C, A: WeakenAudit, G, P> Checker<'a, M, S, C, A, G, P> {
-	/// Tell visited states apart by a 128-bit fingerprint of their `Hash`, rather than by `Eq` on
-	/// a kept clone of each, for 1.8 to 2.7 times less memory on moq's largest model. A search of
-	/// tiny states whose steps cost almost nothing can take longer than by `Eq`. A
+	/// Tell visited states apart by a 128-bit fingerprint of their `Hash` instead of keeping
+	/// a clone of each for `Eq`. On the [four-group SendCreditStreams benchmark](https://github.com/kixel-ai/klaw/tree/main/bench/compare),
+	/// fingerprints used 48% of exact matching's peak memory for safety and 56% for liveness
+	/// on one thread without an audit. For tiny states with cheap steps, hashing can take longer than `Eq`. A
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) search fingerprints
 	/// each state's key.
 	///

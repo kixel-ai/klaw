@@ -177,7 +177,7 @@ def scaling(binary, runs, writer):
 
 def main():
 	parser = argparse.ArgumentParser(description=__doc__)
-	parser.add_argument("--runs", type=int, default=3)
+	parser.add_argument("--runs", type=int, default=5)
 	mode = parser.add_mutually_exclusive_group()
 	mode.add_argument("--case", choices=CASES, action="append")
 	mode.add_argument("--scaling", action="store_true", help="emit scaling.csv for credit-four on 1, 2, 4 and 8 threads")

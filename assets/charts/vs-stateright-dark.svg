@@ -1,82 +1,82 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 444" width="920" height="444" role="img">
 <rect width="920" height="444" rx="12" fill="#0d1117"/>
 <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#f0f6fc">klaw vs. Stateright 0.31.0 on identical Rust models (safety, 1 thread)</text>
-<text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">The same machines and transitions. Medians of 3 runs.</text>
+<text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">The same machines and transitions. Medians of 5 runs.</text>
 <rect x="24" y="68" width="12" height="12" rx="3" fill="#38bdf8"/>
-<text x="42" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">klaw 0.7 (exact Eq, default)</text>
-<rect x="222" y="68" width="12" height="12" rx="3" fill="#f97316"/>
-<text x="240" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">klaw 0.7 (128-bit)</text>
-<rect x="366" y="68" width="12" height="12" rx="3" fill="#6e7681"/>
-<text x="384" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Stateright (64-bit)</text>
+<text x="42" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">klaw 0.9.0 (exact Eq, default)</text>
+<rect x="230" y="68" width="12" height="12" rx="3" fill="#f97316"/>
+<text x="248" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">klaw 0.9.0 (128-bit)</text>
+<rect x="382" y="68" width="12" height="12" rx="3" fill="#6e7681"/>
+<text x="400" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Stateright (64-bit)</text>
 <rect x="20" y="94" width="432" height="310" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="38" y="120" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f0f6fc">Throughput (states / sec, higher is better)</text>
 <text x="38" y="150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">SendCreditStreams (296k)</text>
-<rect x="280" y="136" width="154" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="357.0" y="149.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 1.4x faster</text>
+<rect x="244" y="136" width="190" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="339.0" y="149.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 1.75× Stateright</text>
 <rect x="38" y="160" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="160" width="209.2" height="13" rx="4" fill="#38bdf8"/>
-<text x="288" y="170.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.38M/s (0.214s)</text>
+<rect x="38" y="160" width="170.9" height="13" rx="4" fill="#38bdf8"/>
+<text x="288" y="170.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.42M/s (0.209s)</text>
 <rect x="38" y="178" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="38" y="178" width="240.0" height="13" rx="4" fill="#f97316"/>
-<text x="288" y="188.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.59M/s (0.187s)</text>
+<text x="288" y="188.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.99M/s (0.149s)</text>
 <rect x="38" y="196" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="196" width="177.0" height="13" rx="4" fill="#6e7681"/>
-<text x="288" y="206.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">1.17M/s (0.254s)</text>
+<rect x="38" y="196" width="136.9" height="13" rx="4" fill="#6e7681"/>
+<text x="288" y="206.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">1.13M/s (0.261s)</text>
 <text x="38" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">SendCredit, 4 groups (10.97M)</text>
-<rect x="280" y="226" width="154" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="357.0" y="239.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 1.3x faster</text>
+<rect x="244" y="226" width="190" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="339.0" y="239.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 1.45× Stateright</text>
 <rect x="38" y="250" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="250" width="174.5" height="13" rx="4" fill="#38bdf8"/>
-<text x="288" y="260.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.15M/s (9.51s)</text>
+<rect x="38" y="250" width="120.7" height="13" rx="4" fill="#38bdf8"/>
+<text x="288" y="260.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.00M/s (11s)</text>
 <rect x="38" y="268" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="268" width="193.8" height="13" rx="4" fill="#f97316"/>
-<text x="288" y="278.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.28M/s (8.57s)</text>
+<rect x="38" y="268" width="149.3" height="13" rx="4" fill="#f97316"/>
+<text x="288" y="278.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.24M/s (8.86s)</text>
 <rect x="38" y="286" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="286" width="149.3" height="13" rx="4" fill="#6e7681"/>
-<text x="288" y="296.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">986k/s (11.1s)</text>
+<rect x="38" y="286" width="102.9" height="13" rx="4" fill="#6e7681"/>
+<text x="288" y="296.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">853k/s (12.9s)</text>
 <text x="38" y="330" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Alternating bit (810k, heap)</text>
-<rect x="280" y="316" width="154" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="357.0" y="329.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 1.5x faster</text>
+<rect x="244" y="316" width="190" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="339.0" y="329.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 2.10× Stateright</text>
 <rect x="38" y="340" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="340" width="75.6" height="13" rx="4" fill="#38bdf8"/>
-<text x="288" y="350.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">499k/s (1.62s)</text>
+<rect x="38" y="340" width="50.7" height="13" rx="4" fill="#38bdf8"/>
+<text x="288" y="350.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">421k/s (1.93s)</text>
 <rect x="38" y="358" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="358" width="87.2" height="13" rx="4" fill="#f97316"/>
-<text x="288" y="368.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">576k/s (1.41s)</text>
+<rect x="38" y="358" width="83.4" height="13" rx="4" fill="#f97316"/>
+<text x="288" y="368.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">691k/s (1.17s)</text>
 <rect x="38" y="376" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="376" width="57.6" height="13" rx="4" fill="#6e7681"/>
-<text x="288" y="386.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">380k/s (2.13s)</text>
+<rect x="38" y="376" width="39.6" height="13" rx="4" fill="#6e7681"/>
+<text x="288" y="386.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">328k/s (2.47s)</text>
 <rect x="468" y="94" width="432" height="310" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="486" y="120" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f0f6fc">Peak memory per state (lower is better)</text>
 <text x="486" y="150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">SendCreditStreams (296k)</text>
-<rect x="713" y="136" width="169" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="797.5" y="149.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 2.3x less RAM</text>
+<rect x="684" y="136" width="198" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="783.0" y="149.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 53% of Stateright</text>
 <rect x="486" y="160" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="160" width="100.9" height="13" rx="4" fill="#38bdf8"/>
-<text x="736" y="170.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">104 B (29.4 MiB)</text>
+<rect x="486" y="160" width="110.5" height="13" rx="4" fill="#38bdf8"/>
+<text x="736" y="170.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">114 B (32.3 MiB)</text>
 <rect x="486" y="178" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="178" width="45.1" height="13" rx="4" fill="#f97316"/>
-<text x="736" y="188.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">47 B (13.1 MiB)</text>
+<rect x="486" y="178" width="54.9" height="13" rx="4" fill="#f97316"/>
+<text x="736" y="188.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">57 B (16.1 MiB)</text>
 <rect x="486" y="196" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="196" width="105.7" height="13" rx="4" fill="#6e7681"/>
-<text x="736" y="206.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">109 B (30.8 MiB)</text>
+<rect x="486" y="196" width="104.3" height="13" rx="4" fill="#6e7681"/>
+<text x="736" y="206.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">108 B (30.5 MiB)</text>
 <text x="486" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">SendCredit, 4 groups (10.97M)</text>
-<rect x="713" y="226" width="169" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="797.5" y="239.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 2.8x less RAM</text>
+<rect x="684" y="226" width="198" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="783.0" y="239.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 45% of Stateright</text>
 <rect x="486" y="250" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="250" width="80.6" height="13" rx="4" fill="#38bdf8"/>
-<text x="736" y="260.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">83 B (869.5 MiB)</text>
+<rect x="486" y="250" width="79.3" height="13" rx="4" fill="#38bdf8"/>
+<text x="736" y="260.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">82 B (859.1 MiB)</text>
 <rect x="486" y="268" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="268" width="30.5" height="13" rx="4" fill="#f97316"/>
-<text x="736" y="278.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">31 B (328.5 MiB)</text>
+<rect x="486" y="268" width="38.0" height="13" rx="4" fill="#f97316"/>
+<text x="736" y="278.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">39 B (412.0 MiB)</text>
 <rect x="486" y="286" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="286" width="85.8" height="13" rx="4" fill="#6e7681"/>
+<rect x="486" y="286" width="85.5" height="13" rx="4" fill="#6e7681"/>
 <text x="736" y="296.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">88 B (925.4 MiB)</text>
 <text x="486" y="330" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Alternating bit (810k, heap)</text>
-<rect x="713" y="316" width="169" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="797.5" y="329.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 2.3x less RAM</text>
+<rect x="684" y="316" width="198" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="783.0" y="329.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">128-bit 45% of Stateright</text>
 <rect x="486" y="340" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="486" y="340" width="240.0" height="13" rx="4" fill="#38bdf8"/>
-<text x="736" y="350.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">247 B (191.1 MiB)</text>
+<text x="736" y="350.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">248 B (191.9 MiB)</text>
 <rect x="486" y="358" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="358" width="35.1" height="13" rx="4" fill="#f97316"/>
-<text x="736" y="368.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">36 B (27.9 MiB)</text>
+<rect x="486" y="358" width="37.0" height="13" rx="4" fill="#f97316"/>
+<text x="736" y="368.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">38 B (29.6 MiB)</text>
 <rect x="486" y="376" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="376" width="81.9" height="13" rx="4" fill="#6e7681"/>
+<rect x="486" y="376" width="81.5" height="13" rx="4" fill="#6e7681"/>
 <text x="736" y="386.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">84 B (65.2 MiB)</text>
-<text x="24" y="428" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Seconds on 8 threads, exact / 128-bit / Stateright: SendCreditStreams 0.0636 / 0.0519 / 0.0482; SendCredit, 4 groups 1.32 / 1.2 / 1.85; Alternating bit 0.518 / 0.297 / 0.442.</text>
+<text x="24" y="428" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Seconds on 8 threads, exact / 128-bit / Stateright: SendCreditStreams 0.0546 / 0.0316 / 0.0653; SendCredit, 4 groups 1.42 / 1.1 / 2.14; Alternating bit 0.686 / 0.277 / 0.464.</text>
 </svg>

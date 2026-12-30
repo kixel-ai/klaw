@@ -157,43 +157,49 @@ With klaw, you don’t have to guess which order that is.
 - **Reproduce rare bugs.** Get the shortest sequence of events that breaks a safety rule.
   Replay it to see what went wrong and verify your fix.
 
-## 250x faster than TLC, matching state count
+## 296,373 states in 0.209 seconds
 
-Both checkers passed MoQ’s SendCreditStreams model and counted **296,373 distinct states**.
-On one thread, klaw’s default exact matching checked its safety rules **264x** as fast and its liveness under
-weak fairness (`WF`) **298x** as fast, in **about 1%** of TLC’s peak memory.
+klaw and TLC both passed MoQ’s SendCreditStreams model and reported the same distinct state count.
+On one thread, klaw’s default exact matching checked safety **272×** as fast as TLC and liveness
+under weak fairness (`WF`) **307×** as fast. Both checks used **1.2%** of TLC’s peak memory.
 
 | Checker | States matched by | Safety | Liveness (`WF`) |
 | :--- | :--- | ---: | ---: |
-| **klaw** (default) | Exact `Eq` | **0.214 s**, 29.4 MiB | **0.215 s**, 35.1 MiB |
-| klaw `.fingerprint()` | 128-bit hash | 0.187 s, 13.1 MiB | 0.214 s, 21.9 MiB |
-| TLC 1.7.4 | 64-bit hash | 56.656 s, 2.74 GiB | 64.001 s, 2.73 GiB |
+| **klaw** (default) | Exact `Eq` | **0.209 s**, 32.3 MiB | **0.233 s**, 34.4 MiB |
+| klaw `.fingerprint().assume_sound()` | 128-bit hash | 0.149 s, 16.1 MiB | 0.220 s, 21.5 MiB |
+| TLC 1.7.4 | 64-bit hash | 56.872 s, 2.73 GiB | 71.613 s, 2.73 GiB |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-tlc-dark.svg">
   <img src="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-tlc-light.svg" alt="Search throughput and peak memory of klaw's exact and 128-bit matching and TLC on SendCreditStreams, for safety and liveness on 1 and 8 threads" width="100%">
 </picture>
 
-<sub>Medians of three runs on a shared Linux host with klaw 0.7.0. klaw checks a compiled Rust port of the TLA+ spec, which TLC interprets.
-TLC’s time is the one it reports, which leaves out JVM startup; with it, TLC took 57.177 s and 64.647 s. Memory is peak RSS.</sub>
+<sub>Medians of five runs on a shared Linux x86-64 host with klaw 0.9.0. klaw checks a compiled Rust port of the TLA+ spec, which TLC interprets.
+The table shows search time and peak RSS. TLC excludes JVM startup. Its full process took 57.513 s and 72.134 s.</sub>
 
-**Against [Stateright](https://github.com/stateright/stateright)**, on the same Rust models and one thread, exact matching was 1.2x to 1.3x
-as fast, though Stateright matches states by a 64-bit hash. `.fingerprint()` took 35% to 43% of its memory. On 8 threads Stateright beat
-exact matching on two of the three models. Exact matching costs most where states live on the heap: 2.9x Stateright’s memory on the alternating bit.
+**Against [Stateright](https://github.com/stateright/stateright)**, klaw’s 128-bit fingerprints used
+45% to 53% of Stateright’s peak memory on the three single-threaded safety checks below.
+Stateright matches states by a 64-bit hash. Exact matching kept a copy of each state, taking
+2.9× Stateright’s peak memory on alternating bit with its heap-backed channels.
+Single-threaded search times for exact matching and Stateright overlapped on all three models.
+On eight threads, Stateright checked alternating bit faster than exact klaw (0.464 s vs 0.686 s).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-stateright-dark.svg">
   <img src="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-stateright-light.svg" alt="Single-thread safety throughput and memory per state of klaw's exact and 128-bit matching and Stateright on three models" width="100%">
 </picture>
 
-**On 8 threads**, klaw checked 10.97 million states in 1.34 s, 7.4x as fast as the same parallel search on one.
+**Scaling to 8 threads** raised median throughput from 0.86 million to 4.34 million states per second
+for the same parallel search with exact matching. It checked 10.97 million states in 2.53 s (1.52–6.99 s)
+in the scaling runs and 1.42 s (1.30–4.91 s) in the separate comparison runs on this shared host.
+With fingerprints the eight-thread scaling median was 1.01 s (0.90–3.80 s).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/scaling-dark.svg">
   <img src="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/scaling-light.svg" alt="klaw's exact and 128-bit throughput on 1, 2, 4, and 8 threads on 10.97 million states" width="100%">
 </picture>
 
-[See the measurements](bench/compare/README.md#methodology) · [Raw results](bench/compare/results.csv)
+[See the measurements](bench/compare/README.md#methodology) · [Raw results](bench/compare/results.csv) · [Scaling runs](bench/compare/scaling.csv)
 
 ## How MoQ uses klaw
 
@@ -212,7 +218,7 @@ It covers only the events your model offers. Stateright and TLC are its closest 
 | Tool | What it’s for | What klaw does differently |
 | :--- | :--- | :--- |
 | [Stateright](https://github.com/stateright/stateright) | Explicit-state checking of Rust models, with an actor framework, linearizability testers, and a web explorer | Matches states by exact `Eq` by default, where Stateright keeps a 64-bit hash. Checks liveness under weak and strong fairness, including on cycles, plus recovery and past-time properties. Runs code that isn’t `Clone` and real futures, audits the model, and has one dependency, `hashbrown`. [Benchmarks](bench/compare/README.md) |
-| [TLA+ and TLC](https://github.com/tlaplus/tlaplus), [Quint](https://github.com/quint-co/quint) | Specifying and checking a design in its own language, before or apart from the code | Calls the Rust you ship from `cargo test`, so no separate spec can drift from it. On MoQ’s SendCreditStreams it took about 1/250 of TLC’s time and 1% of its memory. [Benchmarks](bench/compare/README.md) |
+| [TLA+ and TLC](https://github.com/tlaplus/tlaplus), [Quint](https://github.com/quint-co/quint) | Specifying and checking a design in its own language, before or apart from the code | Calls the Rust you ship from `cargo test`, so no separate spec can drift from it. On MoQ’s SendCreditStreams, single-threaded exact safety checking used 1.2% of TLC’s peak memory. [Benchmarks](bench/compare/README.md) |
 | [proptest](https://github.com/proptest-rs/proptest), fuzzing | Sampling random inputs, including spaces far too large to enumerate | Tries every event order in the model rather than a sample, so a pass covers all of them. Finds a shortest trace without shrinking, and checks deadlocks and liveness |
 | [loom](https://github.com/tokio-rs/loom), [shuttle](https://github.com/awslabs/shuttle), [turmoil](https://github.com/tokio-rs/turmoil) | Running real code under controlled schedules: loom for atomics and memory ordering, shuttle for threads, turmoil for simulated networks | Complements them. Explores every order of a model’s events, or of a future’s polls and cancellations, with no replacement for your runtime or atomic types. It doesn’t check thread interleavings or memory ordering |
 | [Kani](https://github.com/model-checking/kani), [Miri](https://github.com/rust-lang/miri), [Verus](https://github.com/verus-lang/verus) | Kani checks all values of symbolic inputs with a solver, Miri finds undefined behavior in the runs it interprets, and Verus proves annotated code for unbounded inputs | Runs compiled Rust over ordinary collections, with no solver or proof annotations, and checks protocols and liveness. Its cost grows with the number of states, and it covers only the values you enumerate |
