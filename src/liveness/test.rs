@@ -38,10 +38,7 @@ fn conditional_properties_fail_when_their_triggers_are_unreachable() {
 		Property::<_, Graph>::historically("historically", |_| false, |_| false).into(),
 		Property::<_, Graph>::since("since", |_| false, |_| false, |_| false).into(),
 	];
-	let Err(Error::Vacuous(vacuous)) = checker(init)
-		.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-		.live()
-	else {
+	let Err(Error::Vacuous(vacuous)) = checker(init).with_properties(properties.iter()).live() else {
 		panic!("expected a vacuous-property error");
 	};
 	assert_eq!(
@@ -61,7 +58,7 @@ fn conditional_properties_fail_when_their_triggers_are_unreachable() {
 #[test]
 fn allow_vacuous_is_preserved_when_a_graph_property_enters_live() {
 	let property = Property::<_, Graph>::can_reach("never", |_| false, |_| false).allow_vacuous();
-	assert!(checker(idle()).property(property.clone()).live().is_ok());
+	assert!(checker(idle()).property(property).live().is_ok());
 }
 
 #[test]
@@ -70,10 +67,7 @@ fn a_later_counterexample_beats_an_earlier_vacuous_property() {
 		Property::leads_to("vacuous", |_| false, |_| false),
 		Property::eventually("broken", |_| false),
 	];
-	let Err(Error::Violation(violation)) = checker(idle())
-		.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-		.live()
-	else {
+	let Err(Error::Violation(violation)) = checker(idle()).with_properties(properties.iter()).live() else {
 		panic!("expected the later property to break");
 	};
 	assert_eq!(violation.rule, "broken");
@@ -82,10 +76,7 @@ fn a_later_counterexample_beats_an_earlier_vacuous_property() {
 #[test]
 fn vacuous_properties_beat_uncovered_goals() {
 	let property = Property::leads_to("vacuous", |_| false, |_| false);
-	let result = checker(idle())
-		.cover("missing", |_| false)
-		.property(property.clone())
-		.live();
+	let result = checker(idle()).cover("missing", |_| false).property(property).live();
 	assert!(matches!(result, Err(Error::Vacuous(_))));
 }
 
@@ -96,9 +87,7 @@ fn property_names_must_be_unique() {
 			Property::eventually("same", |_| true),
 			Property::settles("same", |_| true),
 		];
-		let _ = checker(idle())
-			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-			.live();
+		let _ = checker(idle()).with_properties(properties.iter()).live();
 	});
 	let panic = result.expect_err("duplicate property names must panic");
 	let text = panic.downcast_ref::<String>().expect("panic text");
@@ -106,21 +95,53 @@ fn property_names_must_be_unique() {
 }
 
 #[test]
+fn property_registration_rejects_empty_collections_immediately() {
+	let result = std::panic::catch_unwind(|| {
+		let empty = std::iter::empty::<Property<'static, Walk>>();
+		let _ = checker(idle()).with_properties(empty);
+	});
+	let panic = result.expect_err("empty property collections must panic");
+	let text = panic.downcast_ref::<String>().expect("panic text");
+	assert!(
+		text.contains("with_properties requires at least one property"),
+		"{text}"
+	);
+}
+
+#[test]
+fn property_registration_rejects_duplicate_names_immediately() {
+	let result = std::panic::catch_unwind(|| {
+		let _ = checker(idle())
+			.property(Property::eventually("same", |_| true))
+			.property(Property::settles("same", |_| true));
+	});
+	let panic = result.expect_err("duplicate property names must panic during registration");
+	let text = panic.downcast_ref::<String>().expect("panic text");
+	assert!(text.contains("duplicate property \"same\""), "{text}");
+}
+
+#[test]
+fn property_scope_can_still_be_given_explicitly() {
+	let property = Property::<_, Graph>::recoverable("same", |_| true);
+	assert!(checker(idle()).property::<Graph>(&property).properties().is_ok());
+}
+
+#[test]
 fn vacuity_agrees_across_threads_and_reductions() {
 	let property = || Property::<_, Graph>::once("never", |_| false, |_| false);
-	let exact = checker(idle()).property(property().clone()).properties();
+	let exact = checker(idle()).property(property()).properties();
 	let parallel = crate::tests::spread(checker(idle()), 2)
-		.property(property().clone())
+		.property(property())
 		.properties();
 	let quotient = checker(idle())
 		.quotient(|_: &Walk| ())
 		.audit()
-		.property(property().clone())
+		.property(property())
 		.properties();
 	let canonical = checker(idle())
 		.canonical(|_: &Walk| ())
 		.audit()
-		.property(property().clone())
+		.property(property())
 		.properties();
 	for result in [exact, parallel, quotient, canonical] {
 		let Err(Error::Vacuous(vacuous)) = result else {
@@ -134,11 +155,7 @@ fn vacuity_agrees_across_threads_and_reductions() {
 fn exact_matching_finds_a_cycle_through_a_hash_collision() {
 	let init = Colliding { at: 0, exit: false };
 	let at_one = [Property::eventually("AtOne", |c: &Colliding| c.at == 1)];
-	let violation = violation(
-		checker(init.clone())
-			.with_properties(at_one[0].clone(), at_one.iter().skip(1).cloned())
-			.live(),
-	);
+	let violation = violation(checker(init.clone()).with_properties(at_one.iter()).live());
 	assert_eq!(violation.rule, "AtOne");
 	assert!(violation.trace().events.is_empty());
 	let states = violation
@@ -153,7 +170,7 @@ fn exact_matching_finds_a_cycle_through_a_hash_collision() {
 	let stats = checker(init)
 		.fingerprint()
 		.assume_sound()
-		.with_properties(at_one[0].clone(), at_one.iter().skip(1).cloned())
+		.with_properties(at_one.iter())
 		.live()
 		.unwrap()
 		.stats;
@@ -174,12 +191,8 @@ fn matches_oracle_together(init: &Walk, props: &[Prop], expected: Option<(usize,
 		let mut checker = checker(init.clone());
 		checker.fingerprint = !exact;
 		let result = match threads {
-			None => checker
-				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-				.live(),
-			Some(threads) => spread(checker, threads)
-				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-				.live(),
+			None => checker.with_properties(properties.iter()).live(),
+			Some(threads) => spread(checker, threads).with_properties(properties.iter()).live(),
 		};
 		let Some((i, stem)) = expected else {
 			assert!(result.is_ok(), "{props:?} on {:?}", init.spec.steps);
@@ -500,13 +513,9 @@ fn detects_a_machine_that_drifts_before_the_replay() {
 				checker.fingerprint = !exact;
 				let never = [Property::eventually("Never", |_: &Drifting| false)];
 				let result = if threaded {
-					spread(checker, 2)
-						.with_properties(never[0].clone(), never.iter().skip(1).cloned())
-						.live()
+					spread(checker, 2).with_properties(never.iter()).live()
 				} else {
-					checker
-						.with_properties(never[0].clone(), never.iter().skip(1).cloned())
-						.live()
+					checker.with_properties(never.iter()).live()
 				};
 				violation(result).cycle().map(<[_]>::len)
 			});

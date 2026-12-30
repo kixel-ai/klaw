@@ -18,8 +18,9 @@ use common::{
 };
 
 use super::*;
+use crate::builder::Parallel;
 use crate::tests::{SHARDS, shards};
-use crate::{Bound, Disabled, Parallel, SearchPhase};
+use crate::{Bound, Disabled, SearchPhase};
 
 #[test]
 fn distinct_uses_equality_when_debug_differs() {

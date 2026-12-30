@@ -19,4 +19,3 @@ Clean up the `Tasks` offer helper signatures introduced in [PR #204](https://git
 ## Related
 
 - [/quest/m4/release-0-10-0.md](/quest/m4/release-0-10-0.md) - gated on this quest before publishing `0.10.0`
-- [/quest/m4/polish-builder-api-and-docs.md](/quest/m4/polish-builder-api-and-docs.md) - companion `0.10.0` API cleanup

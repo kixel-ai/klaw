@@ -5,6 +5,11 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+- **Breaking** — `Checker::with_properties(props)` accepts any non-empty iterator of owned or
+  borrowed properties, and `Checker::property` accepts an owned property or reference. Builder
+  markers and audit policy traits are under `klaw::builder`. Duplicate names and empty property
+  collections panic during registration.
+
 ### Fixed
 
 - History search keeps compact parent links and bounds live states across wide levels. Scoped

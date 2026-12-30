@@ -186,42 +186,24 @@ fn threads_end_as_one_does(shard: usize) {
 						one
 					};
 					let expected = [
-						ended(
-							one()
-								.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
-								.$run(),
-						),
-						ended(
-							one()
-								.cover("at", at)
-								.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
-								.$run(),
-						),
+						ended(one().with_properties($properties.iter()).$run()),
+						ended(one().cover("at", at).with_properties($properties.iter()).$run()),
 						ended(
 							one()
 								.cover_step("within", within)
-								.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
+								.with_properties($properties.iter())
 								.$run(),
 						),
 					];
 					for threads in 1..=4 {
 						let many = || spread(one(), threads);
 						let got = [
-							ended(
-								many()
-									.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
-									.$run(),
-							),
-							ended(
-								many()
-									.cover("at", at)
-									.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
-									.$run(),
-							),
+							ended(many().with_properties($properties.iter()).$run()),
+							ended(many().cover("at", at).with_properties($properties.iter()).$run()),
 							ended(
 								many()
 									.cover_step("within", within)
-									.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
+									.with_properties($properties.iter())
 									.$run(),
 							),
 						];

@@ -136,7 +136,7 @@ fn checker_names_the_shortest_panicking_trace() {
 				Box::new(|| {
 					drop(
 						checker(init())
-							.property(Property::eventually("three", |c: &Counter| c.0 == 3).clone())
+							.property(Property::eventually("three", |c: &Counter| c.0 == 3))
 							.live(),
 					)
 				}),
@@ -145,7 +145,7 @@ fn checker_names_the_shortest_panicking_trace() {
 				"parallel live",
 				Box::new(|| {
 					let three = Property::eventually("three", |c: &Counter| c.0 == 3);
-					drop(checker(init()).threads(two).property(three.clone()).live());
+					drop(checker(init()).threads(two).property(three).live());
 				}),
 			),
 			(
@@ -154,7 +154,7 @@ fn checker_names_the_shortest_panicking_trace() {
 					drop(
 						checker(init())
 							.audit()
-							.property(Property::eventually("three", |c: &Counter| c.0 == 3).clone())
+							.property(Property::eventually("three", |c: &Counter| c.0 == 3))
 							.live(),
 					);
 				}),
@@ -235,7 +235,7 @@ fn checker_names_a_panicking_goal() {
 			"live",
 			Box::new(|| {
 				let three = Property::eventually("three", |c: &Counter| c.0 == 3);
-				drop(checker(init()).cover_step("three", step).property(three.clone()).live());
+				drop(checker(init()).cover_step("three", step).property(three).live());
 			}),
 		),
 	];
@@ -289,83 +289,38 @@ fn checker_names_which_goal_or_property_panicked() {
 		(goal, ("check", Box::new(|| drop(covered().check())))),
 		(goal, ("audit", Box::new(|| drop(covered().audit().check())))),
 		(goal, ("parallel", Box::new(|| drop(shared().check())))),
+		(goal, ("live", Box::new(|| drop(covered().property(calm()).live())))),
 		(
 			goal,
-			("live", Box::new(|| drop(covered().property(calm().clone()).live()))),
-		),
-		(
-			goal,
-			(
-				"parallel live",
-				Box::new(|| drop(shared().property(calm().clone()).live())),
-			),
+			("parallel live", Box::new(|| drop(shared().property(calm()).live()))),
 		),
 		(
 			marked,
-			(
-				"state",
-				Box::new(|| {
-					drop(
-						plain()
-							.with_properties(state()[0].clone(), state().iter().skip(1).cloned())
-							.live(),
-					)
-				}),
-			),
+			("state", Box::new(|| drop(plain().with_properties(state()).live()))),
 		),
 		(
 			marked,
 			(
 				"parallel state",
-				Box::new(|| {
-					drop(
-						plain()
-							.threads(two)
-							.with_properties(state()[0].clone(), state().iter().skip(1).cloned())
-							.live(),
-					)
-				}),
+				Box::new(|| drop(plain().threads(two).with_properties(state()).live())),
 			),
 		),
 		(
 			stepped,
-			(
-				"step",
-				Box::new(|| {
-					drop(
-						plain()
-							.with_properties(step()[0].clone(), step().iter().skip(1).cloned())
-							.live(),
-					)
-				}),
-			),
+			("step", Box::new(|| drop(plain().with_properties(step()).live()))),
 		),
 		(
 			stepped,
 			(
 				"parallel step",
-				Box::new(|| {
-					drop(
-						plain()
-							.threads(two)
-							.with_properties(step()[0].clone(), step().iter().skip(1).cloned())
-							.live(),
-					)
-				}),
+				Box::new(|| drop(plain().threads(two).with_properties(step()).live())),
 			),
 		),
 		(
 			stepped,
 			(
 				"audited step",
-				Box::new(|| {
-					drop(
-						plain()
-							.audit()
-							.with_properties(step()[0].clone(), step().iter().skip(1).cloned())
-							.live(),
-					)
-				}),
+				Box::new(|| drop(plain().audit().with_properties(step()).live())),
 			),
 		),
 	];
@@ -383,13 +338,10 @@ fn live_names_panicking_fairness_and_properties() {
 	// Named alike on one thread, on two, and audited.
 	let live = |fault, property: fn() -> Property<'static, Counter>| {
 		let run = || checker(Counter(0, fault));
-		let one = message(|| drop(run().property(property().clone()).live()));
+		let one = message(|| drop(run().property(property()).live()));
 		let two = 2;
-		assert_eq!(
-			message(|| drop(run().threads(two).property(property().clone()).live())),
-			one
-		);
-		assert_eq!(message(|| drop(run().audit().property(property().clone()).live())), one);
+		assert_eq!(message(|| drop(run().threads(two).property(property()).live())), one);
+		assert_eq!(message(|| drop(run().audit().property(property()).live())), one);
 		one
 	};
 	assert_eq!(
@@ -682,27 +634,14 @@ fn checker_names_a_panicking_hash_or_eq() {
 				reached,
 				(
 					"live",
-					Box::new(|| {
-						drop(
-							checker(init())
-								.with_properties(three()[0].clone(), three().iter().skip(1).cloned())
-								.live(),
-						)
-					}),
+					Box::new(|| drop(checker(init()).with_properties(three()).live())),
 				),
 			),
 			(
 				reached,
 				(
 					"parallel live",
-					Box::new(|| {
-						drop(
-							checker(init())
-								.threads(two)
-								.with_properties(three()[0].clone(), three().iter().skip(1).cloned())
-								.live(),
-						)
-					}),
+					Box::new(|| drop(checker(init()).threads(two).with_properties(three()).live())),
 				),
 			),
 			(reached, ("audit", Box::new(|| drop(checker(init()).audit().check())))),

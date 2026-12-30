@@ -52,7 +52,7 @@
 //! klaw::checker(Counter { n: 0, cap: 3 }).audit().check()?;
 //!
 //! // Require goals too, so the rules are known to have been put to the test.
-//! fn search(target: &u8) -> klaw::Checker<'_, Counter, klaw::Full, klaw::Identity, klaw::Exact, klaw::WithGoals> {
+//! fn search(target: &u8) -> klaw::Checker<'_, Counter, klaw::builder::Full, klaw::builder::Identity, klaw::builder::Exact, klaw::builder::WithGoals> {
 //!     klaw::checker(Counter { n: 0, cap: 3 }).cover("target", move |s| s.n == *target)
 //! }
 //! let target = 3;
@@ -284,7 +284,10 @@ mod docs {
 #[cfg(test)]
 extern crate self as klaw;
 
-pub use audit::policy::{Assumed, AuditReady, Audited, CanAudit, Exact, Unaudited, WeakenAudit};
+#[cfg(test)]
+use builder::WithGoals;
+use builder::{Assumed, AuditReady, Audited, CanAudit, Exact, IntoProperty, Unaudited, WeakenAudit};
+use builder::{Full, GraphProperties, Identity, NoGoals, NoProperties, Parallel, PropertySet, Quotient, Symmetry};
 pub use coverage::{Reached, Report, Uncovered, Witness};
 pub use error::{
 	Bound, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak, LassoFairnessNeverEnabled,
@@ -299,6 +302,22 @@ pub use step::{Commit, Step, Transition};
 pub use tasks::{TaskHandle, TaskId, TaskState, TaskStep, Tasks};
 pub use trace::{Replay, Trace, TraceStep};
 pub use walk::{NotQuiet, Refusal, Walk, WalkError, walk};
+
+impl<'a, M, F> IntoProperty<'a, M, F> for Property<'a, M, F> {
+	fn into_property(self) -> Property<'a, M, F> {
+		self
+	}
+}
+
+impl<'a, M, F> builder::sealed::IntoProperty<'a, M, F> for Property<'a, M, F> {}
+
+impl<'a, M, F> IntoProperty<'a, M, F> for &Property<'a, M, F> {
+	fn into_property(self) -> Property<'a, M, F> {
+		self.clone()
+	}
+}
+
+impl<'a, M, F> builder::sealed::IntoProperty<'a, M, F> for &Property<'a, M, F> {}
 
 use std::borrow::Cow;
 use std::fmt;
@@ -422,6 +441,197 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 	}
 }
 
+/// Type-state markers and sealed traits used by the checker builders.
+pub mod builder {
+	pub use crate::audit::policy::{Assumed, AuditReady, Audited, CanAudit, Exact, Unaudited, WeakenAudit};
+	use crate::{Graph, Liveness};
+
+	pub(crate) mod sealed {
+		pub trait PropertySet<F> {}
+		pub trait LiveProperties {}
+		pub trait IntoProperty<'a, M, F> {}
+	}
+
+	/// A checker with no registered coverage goals. The [`find`](crate::Checker::find) methods are available
+	/// only while this marker is present.
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Machine, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct Idle;
+	/// # impl Machine for Idle {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
+	/// # }
+	/// let _ = klaw::checker(Idle).cover("idle", |_| true).find(|_| true);
+	/// ```
+	#[derive(Clone, Copy, Debug)]
+	pub struct NoGoals;
+
+	/// A checker with at least one registered coverage goal.
+	#[derive(Clone, Copy, Debug)]
+	pub struct WithGoals;
+
+	/// A checker with no registered properties. Register one with [`crate::Checker::property`] or
+	/// [`crate::Checker::with_properties`] before calling a property terminal.
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Machine, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct Idle;
+	/// # impl Machine for Idle {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
+	/// # }
+	/// let _ = klaw::checker(Idle).properties();
+	/// let _ = klaw::checker(Idle).live();
+	/// ```
+	///
+	/// Registering a property also removes the safety and goal-search terminals.
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Machine, Property, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct Idle;
+	/// # impl Machine for Idle {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
+	/// # }
+	/// let property = Property::<_, klaw::Graph>::recoverable("Idle", |_| true);
+	/// let _ = klaw::checker(Idle).property(property).check();
+	/// ```
+	#[derive(Clone, Copy, Debug)]
+	pub struct NoProperties;
+
+	/// A checker with at least one registered graph-scoped property.
+	#[derive(Clone, Copy, Debug)]
+	pub struct GraphProperties;
+
+	/// A fairness-scoped property set can only end with [`crate::Checker::live`].
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Fair, Fairness, Machine, Property, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct Idle;
+	/// # impl Machine for Idle {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
+	/// # }
+	/// # impl Fair for Idle {
+	/// #     type Class = ();
+	/// #     fn fairness(&self, _: &(), _: &Self, out: &mut Vec<Fairness>) { out.push(Fairness::Unfair); }
+	/// # }
+	/// let property = Property::eventually("Idle", |_| true);
+	/// let _ = klaw::checker(Idle).property(property).properties();
+	/// ```
+	#[derive(Clone, Copy, Debug)]
+	pub struct LivenessProperties;
+
+	/// A checker with both graph-scoped and fairness-scoped properties. End it with [`crate::Checker::live`].
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Fair, Fairness, Machine, Property, Step};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct Idle;
+	/// # impl Machine for Idle {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
+	/// # }
+	/// # impl Fair for Idle {
+	/// #     type Class = ();
+	/// #     fn fairness(&self, _: &(), _: &Self, out: &mut Vec<Fairness>) { out.push(Fairness::Unfair); }
+	/// # }
+	/// let graph = Property::<_, klaw::Graph>::recoverable("Idle", |_| true);
+	/// let live = Property::eventually("Eventually", |_| true);
+	/// let _ = klaw::checker(Idle).property(graph).property(live).properties();
+	/// ```
+	#[derive(Clone, Copy, Debug)]
+	pub struct MixedProperties;
+
+	#[doc(hidden)]
+	pub trait PropertySet<F>: sealed::PropertySet<F> {
+		type Output;
+	}
+
+	#[doc(hidden)]
+	pub trait LiveProperties: sealed::LiveProperties {}
+
+	impl LiveProperties for GraphProperties {}
+	impl LiveProperties for LivenessProperties {}
+	impl LiveProperties for MixedProperties {}
+
+	impl PropertySet<Graph> for NoProperties {
+		type Output = GraphProperties;
+	}
+	impl PropertySet<Liveness> for NoProperties {
+		type Output = LivenessProperties;
+	}
+	impl PropertySet<Graph> for GraphProperties {
+		type Output = GraphProperties;
+	}
+	impl PropertySet<Liveness> for GraphProperties {
+		type Output = MixedProperties;
+	}
+	impl PropertySet<Graph> for LivenessProperties {
+		type Output = MixedProperties;
+	}
+	impl PropertySet<Liveness> for LivenessProperties {
+		type Output = LivenessProperties;
+	}
+	impl<F> PropertySet<F> for MixedProperties {
+		type Output = MixedProperties;
+	}
+
+	/// A [`crate::Checker`] or [`crate::Histories`] that searches on one thread.
+	#[derive(Clone, Copy, Debug)]
+	pub struct Full;
+
+	/// A [`crate::Checker`] that matches visited states by the states themselves, rather than by a
+	/// [`canonical`](crate::Checker::canonical) or [`quotient`](crate::Checker::quotient) key.
+	#[derive(Clone, Copy, Debug)]
+	pub struct Identity;
+
+	/// A [`crate::Checker`] that matches visited states by a [`canonical`](crate::Checker::canonical) key.
+	#[derive(Clone, Copy, Debug)]
+	pub struct Symmetry<F>(pub(crate) F);
+
+	/// A [`crate::Checker`] that matches visited states by a [`quotient`](crate::Checker::quotient) key.
+	#[derive(Clone, Copy, Debug)]
+	pub struct Quotient<F>(pub(crate) F);
+
+	/// A [`crate::Checker`] or [`crate::Histories`] that searches on several threads, set by [`crate::Checker::threads`] or
+	/// [`crate::Histories::threads`].
+	#[derive(Clone, Copy, Debug)]
+	pub struct Parallel {
+		pub(crate) threads: usize,
+		/// How many of a level's states or histories are worth each further thread, which tests lower
+		/// to 1.
+		pub(crate) spread: usize,
+	}
+
+	impl sealed::PropertySet<Graph> for NoProperties {}
+	impl sealed::PropertySet<Liveness> for NoProperties {}
+	impl sealed::PropertySet<Graph> for GraphProperties {}
+	impl sealed::PropertySet<Liveness> for GraphProperties {}
+	impl sealed::PropertySet<Graph> for LivenessProperties {}
+	impl sealed::PropertySet<Liveness> for LivenessProperties {}
+	impl<F> sealed::PropertySet<F> for MixedProperties {}
+	impl sealed::LiveProperties for GraphProperties {}
+	impl sealed::LiveProperties for LivenessProperties {}
+	impl sealed::LiveProperties for MixedProperties {}
+
+	/// A property accepted by a checker builder.
+	pub trait IntoProperty<'a, M, F>: sealed::IntoProperty<'a, M, F> {
+		/// Convert this value into a property owned by the builder.
+		fn into_property(self) -> crate::Property<'a, M, F>;
+	}
+}
+
 /// A search from an initial state, configured and then run by
 /// [`check`](Checker::check), [`find`](Checker::find), [`live`](Checker::live), or
 /// [`properties`](Checker::properties), where `S` says on how many threads, and `C` what it matches visited states by: [`Identity`],
@@ -443,168 +653,6 @@ pub struct Checker<'a, M: Machine, S = Full, C = Identity, A = Exact, G = NoGoal
 	canonical: C,
 	properties: Vec<liveness::PropertyData<'a, M>>,
 	_marker: PhantomData<(G, P)>,
-}
-
-/// A checker with no registered coverage goals. The [`find`](Checker::find) methods are available
-/// only while this marker is present.
-///
-/// ```compile_fail,E0599
-/// # use klaw::{Machine, Step};
-/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-/// # struct Idle;
-/// # impl Machine for Idle {
-/// #     type Event = ();
-/// #     fn events(&self, _: &mut Vec<()>) {}
-/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
-/// # }
-/// let _ = klaw::checker(Idle).cover("idle", |_| true).find(|_| true);
-/// ```
-#[derive(Clone, Copy, Debug)]
-pub struct NoGoals;
-
-/// A checker with at least one registered coverage goal.
-#[derive(Clone, Copy, Debug)]
-pub struct WithGoals;
-
-/// A checker with no registered properties. Register one with [`Checker::property`] or
-/// [`Checker::with_properties`] before calling a property terminal.
-///
-/// ```compile_fail,E0599
-/// # use klaw::{Machine, Step};
-/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-/// # struct Idle;
-/// # impl Machine for Idle {
-/// #     type Event = ();
-/// #     fn events(&self, _: &mut Vec<()>) {}
-/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
-/// # }
-/// let _ = klaw::checker(Idle).properties();
-/// let _ = klaw::checker(Idle).live();
-/// ```
-///
-/// Registering a property also removes the safety and goal-search terminals.
-///
-/// ```compile_fail,E0599
-/// # use klaw::{Machine, Property, Step};
-/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-/// # struct Idle;
-/// # impl Machine for Idle {
-/// #     type Event = ();
-/// #     fn events(&self, _: &mut Vec<()>) {}
-/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
-/// # }
-/// let property = Property::<_, klaw::Graph>::recoverable("Idle", |_| true);
-/// let _ = klaw::checker(Idle).property(property).check();
-/// ```
-#[derive(Clone, Copy, Debug)]
-pub struct NoProperties;
-
-/// A checker with at least one registered graph-scoped property.
-#[derive(Clone, Copy, Debug)]
-pub struct GraphProperties;
-
-/// A fairness-scoped property set can only end with [`Checker::live`].
-///
-/// ```compile_fail,E0599
-/// # use klaw::{Fair, Fairness, Machine, Property, Step};
-/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-/// # struct Idle;
-/// # impl Machine for Idle {
-/// #     type Event = ();
-/// #     fn events(&self, _: &mut Vec<()>) {}
-/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
-/// # }
-/// # impl Fair for Idle {
-/// #     type Class = ();
-/// #     fn fairness(&self, _: &(), _: &Self, out: &mut Vec<Fairness>) { out.push(Fairness::Unfair); }
-/// # }
-/// let property = Property::eventually("Idle", |_| true);
-/// let _ = klaw::checker(Idle).property(property).properties();
-/// ```
-#[derive(Clone, Copy, Debug)]
-pub struct LivenessProperties;
-
-/// A checker with both graph-scoped and fairness-scoped properties. End it with [`Checker::live`].
-///
-/// ```compile_fail,E0599
-/// # use klaw::{Fair, Fairness, Machine, Property, Step};
-/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-/// # struct Idle;
-/// # impl Machine for Idle {
-/// #     type Event = ();
-/// #     fn events(&self, _: &mut Vec<()>) {}
-/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition { cx.refuse() }
-/// # }
-/// # impl Fair for Idle {
-/// #     type Class = ();
-/// #     fn fairness(&self, _: &(), _: &Self, out: &mut Vec<Fairness>) { out.push(Fairness::Unfair); }
-/// # }
-/// let graph = Property::<_, klaw::Graph>::recoverable("Idle", |_| true);
-/// let live = Property::eventually("Eventually", |_| true);
-/// let _ = klaw::checker(Idle).property(graph).property(live).properties();
-/// ```
-#[derive(Clone, Copy, Debug)]
-pub struct MixedProperties;
-
-#[doc(hidden)]
-pub trait PropertySet<F> {
-	type Output;
-}
-
-#[doc(hidden)]
-pub trait LiveProperties {}
-
-impl LiveProperties for GraphProperties {}
-impl LiveProperties for LivenessProperties {}
-impl LiveProperties for MixedProperties {}
-
-impl PropertySet<Graph> for NoProperties {
-	type Output = GraphProperties;
-}
-impl PropertySet<Liveness> for NoProperties {
-	type Output = LivenessProperties;
-}
-impl PropertySet<Graph> for GraphProperties {
-	type Output = GraphProperties;
-}
-impl PropertySet<Liveness> for GraphProperties {
-	type Output = MixedProperties;
-}
-impl PropertySet<Graph> for LivenessProperties {
-	type Output = MixedProperties;
-}
-impl PropertySet<Liveness> for LivenessProperties {
-	type Output = LivenessProperties;
-}
-impl<F> PropertySet<F> for MixedProperties {
-	type Output = MixedProperties;
-}
-
-/// A [`Checker`] or [`Histories`] that searches on one thread.
-#[derive(Clone, Copy, Debug)]
-pub struct Full;
-
-/// A [`Checker`] that matches visited states by the states themselves, rather than by a
-/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) key.
-#[derive(Clone, Copy, Debug)]
-pub struct Identity;
-
-/// A [`Checker`] that matches visited states by a [`canonical`](Checker::canonical) key.
-#[derive(Clone, Copy, Debug)]
-pub struct Symmetry<F>(F);
-
-/// A [`Checker`] that matches visited states by a [`quotient`](Checker::quotient) key.
-#[derive(Clone, Copy, Debug)]
-pub struct Quotient<F>(F);
-
-/// A [`Checker`] or [`Histories`] that searches on several threads, set by [`Checker::threads`] or
-/// [`Histories::threads`].
-#[derive(Clone, Copy, Debug)]
-pub struct Parallel {
-	threads: usize,
-	/// How many of a level's states or histories are worth each further thread, which tests lower
-	/// to 1.
-	spread: usize,
 }
 
 impl<'a, M: Machine, S, C, A: CanAudit, G, P> Checker<'a, M, S, C, A, G, P> {
@@ -720,6 +768,11 @@ impl<'a, M: Machine, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
 	}
 
 	fn add_property<F, Q>(mut self, property: liveness::Property<'a, M, F>) -> Checker<'a, M, S, C, A, G, Q> {
+		assert!(
+			!self.properties.iter().any(|other| other.name() == &property.name),
+			"duplicate property {:?}",
+			property.name
+		);
 		self.properties.push(property.into_data());
 		self.with_markers()
 	}
@@ -745,27 +798,41 @@ impl<'a, M: Machine, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
 impl<'a, M: Machine, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
 	/// Add a property. Call [`properties`](Checker::properties) or [`live`](Checker::live) after
 	/// registering at least one property.
-	pub fn property<F>(self, property: Property<'a, M, F>) -> Checker<'a, M, S, C, A, G, <P as PropertySet<F>>::Output>
-	where
-		P: PropertySet<F>,
-	{
-		self.add_property(property)
-	}
-
-	/// Register a non-empty collection of properties. The first property is separate so an empty
-	/// collection cannot compile.
-	pub fn with_properties<F, I>(
-		mut self,
-		first: Property<'a, M, F>,
-		rest: I,
+	///
+	/// # Panics
+	///
+	/// If another registered property has the same name.
+	pub fn property<F>(
+		self,
+		property: impl IntoProperty<'a, M, F>,
 	) -> Checker<'a, M, S, C, A, G, <P as PropertySet<F>>::Output>
 	where
 		P: PropertySet<F>,
-		I: IntoIterator<Item = Property<'a, M, F>>,
 	{
-		self.properties.push(first.into_data());
-		self.properties.extend(rest.into_iter().map(Property::into_data));
-		self.with_markers()
+		self.add_property(property.into_property())
+	}
+
+	/// Register a non-empty collection of properties.
+	///
+	/// # Panics
+	///
+	/// If `properties` is empty, or if a property has the same name as one already registered or
+	/// another property in this collection.
+	pub fn with_properties<F, I>(self, properties: I) -> Checker<'a, M, S, C, A, G, <P as PropertySet<F>>::Output>
+	where
+		P: PropertySet<F>,
+		I: IntoIterator,
+		I::Item: IntoProperty<'a, M, F>,
+	{
+		let mut properties = properties.into_iter();
+		let first = properties
+			.next()
+			.expect("with_properties requires at least one property");
+		let mut next = self.add_property(first.into_property());
+		for property in properties {
+			next = next.add_property(property.into_property());
+		}
+		next
 	}
 }
 
@@ -897,6 +964,10 @@ impl<'a, M: Machine, S, A: WeakenAudit, G, P> Checker<'a, M, S, Identity, A, G, 
 	/// is still a step, which every state sharing it must take, not a stutter: only a step back
 	/// into an equal state is. A key that merges states which behave differently leaves some
 	/// behaviors unchecked.
+	///
+	/// Symmetric peers can use `.quotient(canonical_key).audit().property(property).live()` when
+	/// their rules, goals, properties, and fairness classes are invariant, including a global
+	/// `WF(Next)` promise.
 	///
 	/// States sharing a key may still take a different number of steps alike, refuse a different
 	/// number of events, or stutter where another refuses, so [`Stats::generated`] and
@@ -1178,8 +1249,7 @@ impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A, NoGo
 	/// # Panics
 	///
 	/// If replay ends somewhere else because [`events`](Machine::events) or `step` is not deterministic.
-	/// If the model or `goal` panics, as for [`check`](Checker::check). If
-	/// [`cover`](Checker::cover) or its variants registered a goal, which this would not check.
+	/// If the model or `goal` panics, as for [`check`](Checker::check).
 	pub fn find(self, goal: impl Fn(&M) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
 		self.seek(state(goal))
 	}

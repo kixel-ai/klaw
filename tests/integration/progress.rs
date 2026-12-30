@@ -246,16 +246,13 @@ fn properties_name_their_kind_and_every_count() {
 	let early = |g: &Grid| g.at == (0, 0);
 	let live = |property: Property<'_, Grid>| {
 		let one = checker(grid(3, None))
-			.with_properties(
-				std::slice::from_ref(&property)[0].clone(),
-				std::slice::from_ref(&property).iter().skip(1).cloned(),
-			)
+			.with_properties(std::slice::from_ref(&property))
 			.live()
 			.unwrap_err();
 		let one = one.into_violation().unwrap();
 		let many = checker(grid(3, None))
 			.threads(threads(3))
-			.property(property.clone())
+			.property(property)
 			.live()
 			.unwrap_err();
 		assert_eq!(many.violation().unwrap().stats.unwrap().generated, stats.generated);
@@ -279,7 +276,7 @@ fn properties_name_their_kind_and_every_count() {
 	assert_eq!(live(Property::once("P", corner, |_| false).into()), ViolationKind::Past);
 
 	let checked = checker(grid(3, None))
-		.property(Property::recoverable("P", early).clone())
+		.property(Property::recoverable("P", early))
 		.properties();
 	let violation = checked.unwrap_err().into_violation().unwrap();
 	assert_eq!(
@@ -445,12 +442,7 @@ fn stops_before_the_first_state() {
 	assert_eq!(exceeded(stop().check().unwrap_err()), (Bound::Stopped, 0, 0));
 	let property = || [Property::recoverable("P", |_: &Grid| true)];
 	assert_eq!(
-		exceeded(
-			stop()
-				.with_properties(property()[0].clone(), property().iter().skip(1).cloned())
-				.live()
-				.unwrap_err()
-		),
+		exceeded(stop().with_properties(property()).live().unwrap_err()),
 		(Bound::Stopped, 0, 0)
 	);
 	assert_eq!(stop().find(|_| false).unwrap_err().bound, Bound::Stopped);
@@ -503,18 +495,17 @@ fn checker_threads_accept_a_callback_in_either_builder_order() {
 						search
 							.fingerprint()
 							.assume_sound()
-							.property(broken.clone())
+							.property(broken)
 							.live()
 							.unwrap_err()
 							.rule(),
 						Some("P")
 					);
-					assert_eq!(phases.pop(), Some(SearchPhase::Replay));
 					assert_eq!(phases.pop(), Some(SearchPhase::Analyze));
 				}
 				_ => {
 					let holds = Property::recoverable("P", |_: &Grid| true);
-					assert_eq!(search.property(holds.clone()).properties().unwrap().stats.distinct, 16);
+					assert_eq!(search.property(holds).properties().unwrap().stats.distinct, 16);
 					assert_eq!(phases.pop(), Some(SearchPhase::Analyze));
 				}
 			}
@@ -579,7 +570,7 @@ fn parallel_break_respects_the_phase_and_pending_verdict() {
 		}
 	});
 	let Err(Error::Exceeded(stop)) = search
-		.property(Property::recoverable("P", |_: &Grid| false).clone())
+		.property(Property::recoverable("P", |_: &Grid| false))
 		.properties()
 	else {
 		panic!("analysis should have been stopped");
@@ -601,7 +592,7 @@ fn parallel_break_respects_the_phase_and_pending_verdict() {
 				ControlFlow::Continue(())
 			}
 		})
-		.property(Property::settles("P", |_: &Grid| true).clone())
+		.property(Property::settles("P", |_: &Grid| true))
 		.live()
 		.unwrap_err();
 	assert!(broke);

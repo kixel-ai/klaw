@@ -129,7 +129,7 @@ fn starve(link: Link) -> Violation<Trace<Sender>> {
 	let violation = klaw::checker(Sender::new(link))
 		.quotient(Sender::key)
 		.audit_limit(100)
-		.property(acked().clone())
+		.property(acked())
 		.live()
 		.expect_err("the link promises too little")
 		.into_violation()

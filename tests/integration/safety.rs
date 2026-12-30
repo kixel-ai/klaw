@@ -8,9 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::rc::Rc;
 
-use klaw::{
-	Bound, Checker, Error, Fair, Fairness, Full, Machine, Property, Report, Stats, Step, Symmetry, Trace, checker,
-};
+use klaw::builder::{Full, Symmetry};
+use klaw::{Bound, Checker, Error, Fair, Fairness, Machine, Property, Report, Stats, Step, Trace, checker};
 use relay::{Bug, Relay, Upstream, cancels};
 use support::violation;
 
@@ -437,8 +436,8 @@ fn threads_agree_on_a_larger_machine() {
 	};
 	let expected = trace(checker(counters(40)).check());
 	assert_eq!(expected.len(), 40);
-	fn compare<A: klaw::AuditReady>(
-		many: impl Fn(u16) -> Checker<'static, Counters, klaw::Parallel, klaw::Identity, A>,
+	fn compare<A: klaw::builder::AuditReady>(
+		many: impl Fn(u16) -> Checker<'static, Counters, klaw::builder::Parallel, klaw::builder::Identity, A>,
 		one: Stats,
 		length: usize,
 	) {
@@ -627,7 +626,7 @@ fn find_panics_where_events_are_not_deterministic() {
 // A canonical search on one thread asks nothing of the machine's threads, so an `Rc`
 // machine runs it.
 type CheckRc = fn(
-	Checker<'static, Fickle, Full, Symmetry<fn(&Fickle) -> u8>, klaw::Audited>,
+	Checker<'static, Fickle, Full, Symmetry<fn(&Fickle) -> u8>, klaw::builder::Audited>,
 ) -> Result<Report<Trace<Fickle>>, Error<Trace<Fickle>>>;
 const _: CheckRc = Checker::<_, Full, _, _>::check;
 
@@ -784,7 +783,7 @@ fn error_accessors_distinguish_violations_from_other_failures() {
 		}
 	}
 	let reaches_done = Property::eventually("ReachesDone", |s: &Stuck| s.0);
-	let live_err = checker(Stuck(false)).property(reaches_done.clone()).live().unwrap_err();
+	let live_err = checker(Stuck(false)).property(reaches_done).live().unwrap_err();
 	assert_eq!(live_err.rule(), Some("ReachesDone"));
 	assert_ne!(live_err.rule(), Some("OtherProperty"));
 	assert!(live_err.violation().unwrap().is_lasso());
@@ -809,7 +808,7 @@ fn error_accessors_distinguish_violations_from_other_failures() {
 
 	let live_exceeded = checker(Stuck(false))
 		.max_states(0)
-		.property(Property::eventually("ReachesDone", |s: &Stuck| s.0).clone())
+		.property(Property::eventually("ReachesDone", |s: &Stuck| s.0))
 		.live()
 		.unwrap_err();
 	assert!(matches!(live_exceeded, Error::Exceeded(_)));

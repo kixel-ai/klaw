@@ -60,7 +60,7 @@ fn matches_every_path_on_every_small_graph(shard: usize) {
 							init.spec.steps
 						);
 					}
-					let result = checker(init.clone()).property(deadline.property().clone()).properties();
+					let result = checker(init.clone()).property(deadline.property()).properties();
 					agrees(&init, deadline, expected, result);
 					missed += usize::from(expected.is_some());
 					cases += 1;
@@ -131,7 +131,7 @@ fn a_quotient_matches_the_whole_graph() {
 				&init,
 				deadline,
 				expected,
-				checker.property(deadline.property().clone()).properties(),
+				checker.property(deadline.property()).properties(),
 			);
 		}
 	}
@@ -184,19 +184,13 @@ fn a_far_deadline_costs_no_more() {
 	const TOP: u32 = 20_000;
 	for steps in [TOP as usize, 1 << 40, usize::MAX] {
 		climb(TOP, false)
-			.with_properties(
-				reaches(TOP, steps)[0].clone(),
-				reaches(TOP, steps).iter().skip(1).cloned(),
-			)
+			.with_properties(reaches(TOP, steps))
 			.properties()
 			.unwrap();
 	}
 	let late = violation(
 		climb(TOP, false)
-			.with_properties(
-				reaches(TOP, TOP as usize - 1)[0].clone(),
-				reaches(TOP, TOP as usize - 1).iter().skip(1).cloned(),
-			)
+			.with_properties(reaches(TOP, TOP as usize - 1))
 			.properties(),
 	);
 	assert_eq!(late.trace().events.len(), TOP as usize - 1);
@@ -205,21 +199,14 @@ fn a_far_deadline_costs_no_more() {
 	// Stuck on the top, by the shortest way there, long before the deadline.
 	let stuck = violation(
 		climb(TOP, false)
-			.with_properties(
-				reaches(TOP + 1, usize::MAX)[0].clone(),
-				reaches(TOP + 1, usize::MAX).iter().skip(1).cloned(),
-			)
+			.with_properties(reaches(TOP + 1, usize::MAX))
 			.properties(),
 	);
 	assert_eq!(stuck.trace().events.len(), TOP as usize / 2);
 	assert_eq!(stuck.replay().finish().at, TOP);
 
 	// Around a cycle until the deadline passes.
-	let around = violation(
-		climb(3, true)
-			.with_properties(reaches(4, 1_000)[0].clone(), reaches(4, 1_000).iter().skip(1).cloned())
-			.properties(),
-	);
+	let around = violation(climb(3, true).with_properties(reaches(4, 1_000)).properties());
 	assert_eq!(around.trace().events.len(), 1_000);
 }
 
@@ -227,29 +214,27 @@ fn a_far_deadline_costs_no_more() {
 fn rules_bounds_and_coverage_come_first() {
 	let report = climb(5, false)
 		.cover("three", |c| c.at == 3)
-		.with_properties(reaches(5, 5)[0].clone(), reaches(5, 5).iter().skip(1).cloned())
+		.with_properties(reaches(5, 5))
 		.properties()
 		.unwrap();
 	assert_eq!(report.witness("three").unwrap().events.len(), 2);
 	// Whether a path meets a deadline is unknown while states are left out.
 	let bounded = climb(5, false)
 		.max_states(3)
-		.with_properties(reaches(5, 1)[0].clone(), reaches(5, 1).iter().skip(1).cloned())
+		.with_properties(reaches(5, 1))
 		.properties();
 	assert!(matches!(bounded, Err(Error::Exceeded(_))));
 	let missing = || climb(5, false).cover("six", |c| c.at == 6);
 	assert_eq!(
 		missing()
-			.with_properties(reaches(5, 1)[0].clone(), reaches(5, 1).iter().skip(1).cloned())
+			.with_properties(reaches(5, 1))
 			.properties()
 			.unwrap_err()
 			.rule(),
 		Some("Reaches")
 	);
 	assert!(matches!(
-		missing()
-			.with_properties(reaches(5, 5)[0].clone(), reaches(5, 5).iter().skip(1).cloned())
-			.properties(),
+		missing().with_properties(reaches(5, 5)).properties(),
 		Err(Error::Uncovered(_))
 	));
 }
@@ -264,23 +249,12 @@ fn pairs_with_the_fair_property() {
 		]
 	};
 	let line = |class| walk(3, &[(0, 1, class), (1, 1, W), (1, 2, class)]);
-	checker(line(W))
-		.with_properties(pair(2)[0].clone(), pair(2).iter().skip(1).cloned())
-		.live()
-		.unwrap();
+	checker(line(W)).with_properties(pair(2)).live().unwrap();
 	assert_eq!(
-		checker(line(W))
-			.with_properties(pair(1)[0].clone(), pair(1).iter().skip(1).cloned())
-			.live()
-			.unwrap_err()
-			.rule(),
+		checker(line(W)).with_properties(pair(1)).live().unwrap_err().rule(),
 		Some("Soon")
 	);
-	let stops = violation(
-		checker(line(N))
-			.with_properties(pair(2)[0].clone(), pair(2).iter().skip(1).cloned())
-			.live(),
-	);
+	let stops = violation(checker(line(N)).with_properties(pair(2)).live());
 	assert_eq!(stops.rule, "Ever");
 	assert!(stops.is_lasso());
 }

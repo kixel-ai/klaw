@@ -175,7 +175,8 @@ fn stops_exactly_where_told(shard: usize) {
 			};
 			let goal = |net: &Net| net.at == 4;
 			let into = |_: &Net, _: &usize, net: &Net| net.at == 4;
-			type Search<'a> = &'a dyn Fn(Checker<'_, Net, Full, crate::Identity, crate::Audited>) -> Verdict;
+			type Search<'a> =
+				&'a dyn Fn(Checker<'_, Net, Full, crate::builder::Identity, crate::builder::Audited>) -> Verdict;
 			let searches: [(&str, Search<'_>); 6] = [
 				("check", &|checker| {
 					Verdict::check(checker.check().map(|report| report.stats))
@@ -190,7 +191,7 @@ fn stops_exactly_where_told(shard: usize) {
 				("live", &|checker| {
 					Verdict::check(
 						checker
-							.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+							.with_properties(properties.iter())
 							.live()
 							.map(|report| report.stats),
 					)
@@ -306,7 +307,7 @@ fn stops_exactly_where_told(shard: usize) {
 				// partial last level, where serial offer order can stop earlier.
 				let live = Verdict::check(
 					many()
-						.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+						.with_properties(properties.iter())
 						.live()
 						.map(|report| report.stats),
 				);

@@ -39,8 +39,6 @@ fn guard<T>(
 	blame(f, || context(what, &format_args!("{}", here()), event))
 }
 
-// Machine and matching keys need not implement Debug. Identify both by reproducing
-// paths, keeping just one parent link per concrete state until a diagnostic needs them.
 fn path<E: fmt::Debug>(links: &[(usize, E)], mut index: usize, last: Option<&E>) -> String {
 	let mut events = Vec::from_iter(last);
 	while index != 0 {

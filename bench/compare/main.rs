@@ -77,14 +77,14 @@ fn measure_klaw<M: Fair<Class: Send> + Debug + Send + Sync>(mode: &str, model: M
 		"klaw-exact-8" => checker.threads(eight).check(),
 		"klaw-check-1" => checker.fingerprint().assume_sound().check(),
 		"klaw-check-8" => checker.fingerprint().assume_sound().threads(eight).check(),
-		"klaw-exact-live-1" => checker.property(property.clone()).live(),
-		"klaw-exact-live-8" => checker.threads(eight).property(property.clone()).live(),
-		"klaw-live-1" => checker.fingerprint().assume_sound().property(property.clone()).live(),
+		"klaw-exact-live-1" => checker.property(property).live(),
+		"klaw-exact-live-8" => checker.threads(eight).property(property).live(),
+		"klaw-live-1" => checker.fingerprint().assume_sound().property(property).live(),
 		"klaw-live-8" => checker
 			.fingerprint()
 			.assume_sound()
 			.threads(eight)
-			.property(property.clone())
+			.property(property)
 			.live(),
 		_ => panic!("unknown klaw mode {mode}"),
 	}

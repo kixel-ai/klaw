@@ -15,13 +15,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::builder::Parallel;
 use crate::coverage::Offer;
 use crate::hash::Engine;
 use crate::matching::{Canonical, Matching, Note, Number, SHARDS, Visited, part};
 use crate::progress::Hook;
 use crate::search::{At, End, Mode, Names, Node, ReplayLimit, Run, Search};
 use crate::step::Taken;
-use crate::{Bound, Machine, Parallel, Stats, ViolationKind};
+use crate::{Bound, Machine, Stats, ViolationKind};
 
 mod crew;
 

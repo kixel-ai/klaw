@@ -433,7 +433,7 @@ fn slow_steps_use_every_thread() {
 		("find", |many| assert!(many.find(|_| false).unwrap().is_none())),
 		("live", |many| {
 			let ends = Property::eventually("Ends", |slow: &Slow| slow.at.0 == 8);
-			many.property(ends.clone()).live().unwrap();
+			many.property(ends).live().unwrap();
 		}),
 	];
 	for (name, search) in searches {

@@ -131,13 +131,13 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 	let verdicts = if let Some(name) = property {
 		// Leave the safety rules out as TLC's configuration does.
 		let graph = &graph.lawful();
-		let prop = || tlc::property(name).allow_vacuous();
-		let start = || plain(graph).property(prop());
+		let prop = tlc::property(name).allow_vacuous();
+		let start = || plain(graph).property(&prop);
 		let fingerprint = || start().fingerprint().assume_sound();
 		let quotient = || expanded(graph).quotient(|s| s.node);
-		let reduced = || quotient().assume_sound().property(prop());
-		let reduced_fingerprint = || quotient().fingerprint().assume_sound().property(prop());
-		let audited = || quotient().audit_merges().property(prop());
+		let reduced = || quotient().assume_sound().property(&prop);
+		let reduced_fingerprint = || quotient().fingerprint().assume_sound().property(&prop);
+		let audited = || quotient().audit_merges().property(&prop);
 		let answers: Vec<_> = [
 			start().live(),
 			fingerprint().live(),
@@ -154,14 +154,11 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 		.map(|result| klaw(graph, result))
 		.collect();
 		if name == "LeadsTo" {
-			strict(graph, plain(graph).property(tlc::property(name)).live(), &answers[0]);
+			let prop = tlc::property(name);
+			strict(graph, plain(graph).property(&prop).live(), &answers[0]);
 			strict(
 				graph,
-				quotient()
-					.audit_merges()
-					.threads(2)
-					.property(tlc::property(name))
-					.live(),
+				quotient().audit_merges().threads(2).property(prop).live(),
 				&answers[0],
 			);
 		}
@@ -230,9 +227,9 @@ fn canonical(graph: &Graph) {
 	for allow in [false, true] {
 		let prop = Property::can_reach("Reach", |s: &At<'_>| has(s.graph.p, s.node), |s| has(s.graph.q, s.node));
 		let prop = if allow { prop.allow_vacuous() } else { prop };
-		let reduced = || expanded(graph).canonical(|s| s.node).property(prop.clone());
+		let reduced = || expanded(graph).canonical(|s| s.node).property(&prop);
 		for result in [
-			plain(graph).property(prop.clone()).properties(),
+			plain(graph).property(&prop).properties(),
 			reduced().audit().properties(),
 			reduced().audit_merges().threads(2).properties(),
 		] {

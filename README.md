@@ -120,11 +120,14 @@ for each coverage goal. `report.witness(name)` borrows that path as a `&Trace<M>
 machine or a `&Vec<E>` for a history. Reading it never runs the model again.
 
 States are matched exactly by default, so no hash collision can hide one.
-In 0.9, `.canonical(key)`, `.quotient(key)`, and `.fingerprint()` require an explicit choice before any search.
+`.canonical(key)`, `.quotient(key)`, and `.fingerprint()` require an explicit choice before any search.
 Use `.audit()` on a finite model, `.audit_limit(n)` for a positive number of concrete states, or
 `.audit_merges()` after setting a key. One audit covers the whole builder, even choices made later.
 If you already audited the same key and hash on a smaller instance, you can skip that work with
 `.assume_sound()` after the last reduction or fingerprint. A bad key or collision can then hide a violation.
+
+Symmetric peers can use `.quotient(canonical_key).audit().property(property).live()` when rules,
+goals, properties, and fairness classes are invariant, including a global `WF(Next)` promise.
 
 If your code panics, such as on a `debug_assert!`, klaw names the shortest events that reach it.
 

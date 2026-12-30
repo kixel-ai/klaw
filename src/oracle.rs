@@ -50,18 +50,10 @@ fn canonical_properties_replay_shortest_violations() {
 			};
 			let reduced = || plain().canonical(|s: &Walk| s.at);
 			for result in [
-				plain()
-					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-					.properties(),
-				spread(plain(), 2)
-					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-					.properties(),
-				reduced()
-					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-					.properties(),
-				spread(reduced(), 2)
-					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-					.properties(),
+				plain().with_properties(properties.iter()).properties(),
+				spread(plain(), 2).with_properties(properties.iter()).properties(),
+				reduced().with_properties(properties.iter()).properties(),
+				spread(reduced(), 2).with_properties(properties.iter()).properties(),
 			] {
 				let violation = crate::tests::violation(result);
 				assert_eq!(violation.rule, properties[0].name);
@@ -731,29 +723,19 @@ fn coverage_matches_offer_order(shard: usize) {
 						.assume_sound()
 						.check(),
 				),
-				(
-					&graph,
-					cover!(one(), names)
-						.with_properties(passes()[0].clone(), passes().iter().skip(1).cloned())
-						.live(),
-				),
+				(&graph, cover!(one(), names).with_properties(passes()).live()),
 				(
 					&mirrored,
 					cover!(copies(), names)
 						.quotient(|s: &Walk| s.at)
 						.assume_sound()
-						.with_properties(passes()[0].clone(), passes().iter().skip(1).cloned())
+						.with_properties(passes())
 						.live(),
 				),
 			];
 			let mut results = vec![
 				(&graph, cover!(spread(one(), 1), names).check()),
-				(
-					&graph,
-					cover!(spread(one(), 1), names)
-						.with_properties(passes()[0].clone(), passes().iter().skip(1).cloned())
-						.live(),
-				),
+				(&graph, cover!(spread(one(), 1), names).with_properties(passes()).live()),
 			];
 			if turn % 4 == set as u64 {
 				threaded[set] += 1;
@@ -763,12 +745,7 @@ fn coverage_matches_offer_order(shard: usize) {
 					let copies = spread(copies(), 3).canonical(|s: &Walk| s.at).assume_sound();
 					(&mirrored, cover!(copies, names).check())
 				});
-				results.push((
-					&graph,
-					cover!(spread(one(), 3), names)
-						.with_properties(passes()[0].clone(), passes().iter().skip(1).cloned())
-						.live(),
-				));
+				results.push((&graph, cover!(spread(one(), 3), names).with_properties(passes()).live()));
 			}
 			for (ordered, (graph, result)) in serial
 				.into_iter()

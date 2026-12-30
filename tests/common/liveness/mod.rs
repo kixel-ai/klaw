@@ -28,36 +28,20 @@ pub fn every_mode(
 	let both = || audited().fingerprint();
 	[
 		(
-			plain()
-				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
-				.properties(),
-			plain()
-				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
-				.live(),
+			plain().with_properties(graph.iter()).properties(),
+			plain().with_properties(live.iter()).live(),
 		),
 		(
-			hashed()
-				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
-				.properties(),
-			hashed()
-				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
-				.live(),
+			hashed().with_properties(graph.iter()).properties(),
+			hashed().with_properties(live.iter()).live(),
 		),
 		(
-			audited()
-				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
-				.properties(),
-			audited()
-				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
-				.live(),
+			audited().with_properties(graph.iter()).properties(),
+			audited().with_properties(live.iter()).live(),
 		),
 		(
-			both()
-				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
-				.properties(),
-			both()
-				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
-				.live(),
+			both().with_properties(graph.iter()).properties(),
+			both().with_properties(live.iter()).live(),
 		),
 	]
 }

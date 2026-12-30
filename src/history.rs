@@ -5,12 +5,13 @@ use std::fmt;
 use std::ops::{ControlFlow, Range};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+use crate::builder::Full;
 use crate::coverage::Goals;
 use crate::error::Breach;
 use crate::panic::{Payload, blame, context};
 use crate::progress::Hook;
 use crate::search::{Check, Find, Mode};
-use crate::{Bound, Counterexample, Error, Exceeded, Full, Progress, Report, Stats, Violation, ViolationKind};
+use crate::{Bound, Counterexample, Error, Exceeded, Progress, Report, Stats, Violation, ViolationKind};
 
 /// Rules recorded while a history initializes or takes one event.
 ///
@@ -547,7 +548,7 @@ enum Limit {
 /// klaw::history(Model).up_to(1).cover("one", |_, _| true).find(|_, _| true);
 /// ```
 #[must_use = "a history search runs only when checked"]
-pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::NoGoals> {
+pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::builder::NoGoals> {
 	goals: Goals<Goal<'a, H>>,
 	model: H,
 	audit: bool,
@@ -686,7 +687,7 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&H, &H::State) -> bool + Sync + 'a,
-	) -> Histories<'a, H, D, S, crate::WithGoals> {
+	) -> Histories<'a, H, D, S, crate::builder::WithGoals> {
 		self.goals.add(name, Box::new(any(pred)));
 		self.with_goal_state()
 	}
@@ -698,12 +699,12 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&H, &H::State) -> bool + Sync + 'a,
-	) -> Histories<'a, H, D, S, crate::WithGoals> {
+	) -> Histories<'a, H, D, S, crate::builder::WithGoals> {
 		self.goals.add(name, Box::new(quiet(pred)));
 		self.with_goal_state()
 	}
 
-	fn with_goal_state(self) -> Histories<'a, H, D, S, crate::WithGoals> {
+	fn with_goal_state(self) -> Histories<'a, H, D, S, crate::builder::WithGoals> {
 		Histories {
 			goals: self.goals,
 			model: self.model,
@@ -760,7 +761,7 @@ impl<H: History, G> Histories<'_, H, DepthPolicy, Full, G> {
 	}
 }
 
-impl<H: History> Histories<'_, H, DepthPolicy, Full, crate::NoGoals> {
+impl<H: History> Histories<'_, H, DepthPolicy, Full, crate::builder::NoGoals> {
 	/// A shortest accepted history with at most the depth's events whose observation `goal` holds
 	/// of, or `None` once every one is checked without it.
 	pub fn find(self, goal: impl Fn(&H, &H::State) -> bool) -> Found<H::Event> {

@@ -10,8 +10,9 @@ use super::{
 	DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, Scratch, Verdict, Visit, any,
 	broken, distinct, offered, quiet, search, write_path,
 };
+use crate::Error;
+use crate::builder::Parallel;
 use crate::search::{Check, Find, Mode};
-use crate::{Error, Parallel};
 
 /// The histories a level needs for each further thread.
 const SPREAD: usize = 4;
@@ -131,7 +132,7 @@ where
 	}
 }
 
-impl<H> Histories<'_, H, DepthPolicy, Parallel, crate::NoGoals>
+impl<H> Histories<'_, H, DepthPolicy, Parallel, crate::builder::NoGoals>
 where
 	H: History + Sync,
 	H::Event: Send + Sync,

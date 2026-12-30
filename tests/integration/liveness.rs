@@ -32,11 +32,11 @@ fn run(init: &Walk, prop: Prop) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 fn lasso(
-	checker: Checker<'_, Walk, klaw::Full, klaw::Identity, impl klaw::AuditReady>,
+	checker: Checker<'_, Walk, klaw::builder::Full, klaw::builder::Identity, impl klaw::builder::AuditReady>,
 	init: &Walk,
 	prop: Prop,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-	let result = checker.property(prop.property().clone()).live();
+	let result = checker.property(prop.property()).live();
 	if result.is_ok() {
 		return None;
 	}
@@ -85,11 +85,7 @@ fn strong_fairness_keeps_the_subcycle_that_never_enables_it() {
 #[test]
 fn lasso_fairness_explains_taken_and_disabled_classes() {
 	let init = walk(3, &[(0, 1, Promise::Weak(0)), (1, 0, N), (1, 2, Promise::Weak(1))]);
-	let violation = violation(
-		checker(init)
-			.property(Prop::Eventually(0b100).property().clone())
-			.live(),
-	);
+	let violation = violation(checker(init).property(Prop::Eventually(0b100).property()).live());
 	let fairness = violation.lasso_fairness().expect("a lasso explanation");
 	assert_eq!(fairness.taken.len(), 1);
 	assert_eq!(fairness.taken[0].class, "0");
@@ -121,11 +117,7 @@ fn lasso_fairness_reports_a_strong_class_never_enabled() {
 			(3, 0, Promise::Weak(1)),
 		],
 	);
-	let violation = violation(
-		checker(init)
-			.property(Prop::Eventually(0b100).property().clone())
-			.live(),
-	);
+	let violation = violation(checker(init).property(Prop::Eventually(0b100).property()).live());
 	let fairness = violation.lasso_fairness().expect("a lasso explanation");
 	assert_eq!(fairness.never_enabled.len(), 1);
 	assert_eq!(fairness.never_enabled[0].class, "2");
@@ -138,7 +130,7 @@ fn stuttering_lasso_explains_that_no_fair_class_is_enabled() {
 	let init = walk(3, &[(0, 1, N), (1, 2, Promise::Strong(0))]);
 	let violation = violation(
 		checker(init)
-			.property(Property::eventually("Never", |_: &Walk| false).clone())
+			.property(Property::eventually("Never", |_: &Walk| false))
 			.live(),
 	);
 	let fairness = violation.lasso_fairness().expect("a lasso explanation");
@@ -188,7 +180,7 @@ impl Fair for LongLasso {
 fn long_lasso_display_keeps_its_cycle_boundary_visible() {
 	let violation = violation(
 		checker(LongLasso(0))
-			.property(Property::eventually("Never", |_| false).clone())
+			.property(Property::eventually("Never", |_| false))
 			.live(),
 	);
 	let text = violation.to_string();
@@ -217,7 +209,7 @@ fn reported_fairness_breakdown_matches_random_cycle_edges() {
 			.collect();
 		let init = walk(nodes, &steps);
 		let result = checker(init.clone())
-			.property(Property::eventually("Never", |_| false).clone())
+			.property(Property::eventually("Never", |_| false))
 			.live();
 		if let Err(error) = result {
 			let violation = violation(Err(error));
@@ -347,15 +339,9 @@ fn fairness_reads_where_a_step_leads() {
 		let run = |outcome| {
 			let search = checker(Link { at: 0, outcome });
 			if fingerprint {
-				search
-					.fingerprint()
-					.audit()
-					.with_properties(delivers()[0].clone(), delivers().iter().skip(1).cloned())
-					.live()
+				search.fingerprint().audit().with_properties(delivers()).live()
 			} else {
-				search
-					.with_properties(delivers()[0].clone(), delivers().iter().skip(1).cloned())
-					.live()
+				search.with_properties(delivers()).live()
 			}
 		};
 		assert!(run(true).is_ok());
@@ -381,14 +367,9 @@ fn a_class_keeps_one_strength_on_a_step_and_across_them() {
 				let checker = checker(init.clone());
 				let properties = [Prop::Eventually(0).property()];
 				drop(if audited {
-					checker
-						.audit()
-						.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-						.live()
+					checker.audit().with_properties(properties.iter()).live()
 				} else {
-					checker
-						.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-						.live()
+					checker.with_properties(properties.iter()).live()
 				});
 			});
 			let panic = std::panic::catch_unwind(live).unwrap_err();
@@ -447,17 +428,12 @@ fn the_order_and_repeats_of_promises_say_nothing() {
 	let init = || checker(Shuffled(false, Rc::default()));
 	let never = [Property::eventually("Never", |_: &Shuffled| false)];
 	for result in [
-		init()
-			.with_properties(never[0].clone(), never.iter().skip(1).cloned())
-			.live(),
-		init()
-			.audit()
-			.with_properties(never[0].clone(), never.iter().skip(1).cloned())
-			.live(),
+		init().with_properties(never.iter()).live(),
+		init().audit().with_properties(never.iter()).live(),
 		init()
 			.quotient(|s: &Shuffled| s.0)
 			.audit()
-			.with_properties(never[0].clone(), never.iter().skip(1).cloned())
+			.with_properties(never.iter())
 			.live(),
 	] {
 		assert_eq!(violation(result).cycle().map(<[_]>::len), Some(2));
@@ -549,13 +525,8 @@ fn checks_rules_before_properties() {
 	];
 	let run = || checker(Capped(0));
 	for result in [
-		run()
-			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-			.live(),
-		run()
-			.audit()
-			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-			.live(),
+		run().with_properties(properties.iter()).live(),
+		run().audit().with_properties(properties.iter()).live(),
 	] {
 		let violation = violation(result);
 		assert_eq!(violation.rule, "cap");
@@ -594,7 +565,7 @@ fn replay_names_fairness_that_changed() {
 	let panic = std::panic::catch_unwind(|| {
 		drop(
 			checker(Drift(false))
-				.property(Property::eventually("never", |_| false).clone())
+				.property(Property::eventually("never", |_| false))
 				.live(),
 		)
 	})
@@ -611,7 +582,7 @@ fn live_stops_at_a_bound() {
 	let ring = walk(3, &[(0, 1, W), (1, 2, W), (2, 0, W)]);
 	let Err(Error::Exceeded(exceeded)) = checker(ring)
 		.max_states(2)
-		.property(Prop::Eventually(0b100).property().clone())
+		.property(Prop::Eventually(0b100).property())
 		.live()
 	else {
 		panic!("expected the bound exceeded");
@@ -691,11 +662,9 @@ fn finds_a_ring_past_a_long_line() {
 		run()
 			.fingerprint()
 			.assume_sound()
-			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.with_properties(properties.iter())
 			.live(),
-		run()
-			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-			.live(),
+		run().with_properties(properties.iter()).live(),
 	] {
 		let violation = violation(result);
 		assert_eq!(violation.rule, "Last");
@@ -708,19 +677,19 @@ fn finds_a_ring_past_a_long_line() {
 fn coverage_uses_the_live_graph_after_checking_properties() {
 	let ring = || checker(walk(3, &[(0, 1, W), (1, 2, W), (2, 0, W)])).cover("two", |s| s.at == 2);
 	let reached = || Prop::Eventually(0b100).property();
-	let report = ring().property(reached().clone()).live().unwrap();
+	let report = ring().property(reached()).live().unwrap();
 	assert_eq!(report.witness("two").unwrap().events, [0, 1]);
 	assert_eq!((report.stats.generated, report.stats.refused), (3, 3 * 3 - 3));
 	let missing = || ring().cover("never", |_| false);
 	assert!(matches!(
-		missing().property(Prop::Eventually(0).property().clone()).live(),
+		missing().property(Prop::Eventually(0).property()).live(),
 		Err(Error::Violation(_))
 	));
 	assert!(matches!(
-		missing().max_states(1).property(reached().clone()).live(),
+		missing().max_states(1).property(reached()).live(),
 		Err(Error::Exceeded(_))
 	));
-	let Err(Error::Uncovered(e)) = missing().property(reached().clone()).live() else {
+	let Err(Error::Uncovered(e)) = missing().property(reached()).live() else {
 		panic!()
 	};
 	assert_eq!((e.reached[0].name.as_ref(), e.reached[0].depth), ("two", 2));
@@ -738,17 +707,12 @@ fn liveness_keeps_owned_property_names() {
 		.collect();
 	let search = || checker(init.clone());
 	let results = [
-		search()
-			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-			.live(),
-		search()
-			.parallel()
-			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-			.live(),
+		search().with_properties(properties.iter()).live(),
+		search().parallel().with_properties(properties.iter()).live(),
 		search()
 			.quotient(|s| s.at)
 			.audit()
-			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+			.with_properties(properties.iter())
 			.live(),
 	];
 	drop(properties);

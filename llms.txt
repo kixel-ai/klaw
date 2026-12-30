@@ -2,13 +2,11 @@
 
 > An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
 
-This file describes klaw 0.9, including heterogeneous `Tasks`, unified `Report<P>`, `.canonical(key).property(p).properties()`, and required audit choices. Every Rust block here is compiled and run by klaw's own tests.
+This file describes the current klaw API, including heterogeneous `Tasks`, unified `Report<P>`, builder-registered properties, and required audit choices. Every Rust block here is compiled and run by klaw's own tests.
 
 - Install: `cargo add --dev klaw`
 - Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
 - MSRV: Rust 1.88. klaw is built with edition 2024; your crate can use any edition.
-- Gone since 0.6: the `Explore` trait, `Machine::Output`, `.exact()`, and `step(&mut self, ...)`.
-- Gone since 0.7: `history::Threaded`. `history(..).threads(n)` returns a `Histories` too.
 
 ## Docs
 
@@ -23,7 +21,7 @@ This file describes klaw 0.9, including heterogeneous `Tasks`, unified `Report<P
 | :--- | :--- | :--- |
 | State that is `Clone + Eq + Hash + Debug` and decides all future behavior | `Machine` | `klaw::checker(init).check()` |
 | The same, plus "eventually" under fairness | `Machine` and `Fair` | `klaw::checker(init).property(Property::eventually(..)).live()` |
-| The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).property(Property::recoverable(..)).properties()`, optionally with `.canonical(key).audit()` in 0.9 |
+| The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).property(Property::recoverable(..)).properties()`, optionally with `.canonical(key).audit()` |
 | Code that cannot be cloned, compared, or hashed | `History` | `klaw::history(model).max_depth(d).check()` or `.up_to(d)` |
 | Real `Future`s: lost wakeups, stale wakers, cancel safety | `History` holding a `klaw::Tasks` | the same |
 | One fixed schedule, such as a counterexample kept as a test | `Machine` | `klaw::walk(init).run(events)` |
@@ -112,8 +110,6 @@ fn fairness(&self, event: &Self::Event, next: &Self, out: &mut Vec<Fairness<Self
 
 ## Bounded history, polling real futures
 
-The heterogeneous `Tasks` API in this section targets klaw 0.9.
-
 One `Tasks<'_>` can poll futures with different `'static` output types. Futures may borrow for the pool lifetime. Save the `TaskHandle<T>` returned by `spawn` or `spawn_background` to read `tasks.output(handle)` or `tasks.poll_handle(handle)`. Use `handle.id()` to schedule a task. For mixed events, `offer_into` maps ready polls and `offer_cancels_into` also offers bounded cancellations of all active tasks.
 
 Each poll gets a fresh waker. A parked foreground task with no surviving copy of its latest waker is orphaned. Use `tasks.stale_waker()` in an invariant only if your model forbids waking older registrations. A notify list can legally wake both old and current wakers.
@@ -198,7 +194,7 @@ Parallel checker runs preserve the verdict, distinct reachable count on a comple
 
 Start with `checker(init)` or `history(model)`, and end with one of `check`, `find*`, `live`, or `properties`. What goes between, such as `.parallel()` or `.threads(n)`, `.canonical(key)` or `.quotient(key)`, `.cover*()`, the bounds, and the audit, goes in any order, except as below.
 
-**In 0.9**, plain `checker(init).check()` still works. A key or fingerprint requires an audit choice before any search, including `find*`. Pick one of `.audit()`, `.audit_limit(n)` for a positive number of concrete states, or `.audit_merges()` after setting a key. Audits check that concrete clones compare and hash like their originals even under a reduction. An audit covers later matching choices too.
+Plain `checker(init).check()` works. A key or fingerprint requires an audit choice before any search, including `find*`. Pick one of `.audit()`, `.audit_limit(n)` for a positive number of concrete states, or `.audit_merges()` after setting a key. Audits check that concrete clones compare and hash like their originals even under a reduction. An audit covers later matching choices too.
 
 If you have already audited the same reduction and hash on a smaller instance, `.assume_sound()` skips the audit. Put it last among matching choices. For example, `.canonical(key).fingerprint().assume_sound().check()` compiles, but moving the assumption before `.fingerprint()` requires another choice. A bad key or collision can hide a violation.
 
@@ -207,10 +203,10 @@ If you have already audited the same reduction and hash on a smaller instance, `
 | `checker(..).parallel()` or `.threads(n)`, then `check`, `find*`, `live`, or `properties` | Works, for a `Send + Sync` machine; `find*` goals and key closures must be `Sync`, and keys and `Fair::Class` `Send` |
 | `checker(..).quotient(key).audit_merges()`, then `check`, `find*`, `live`, or `properties` | Works, on any number of threads |
 | `checker(..).canonical(key).audit()`, then `check` or `find*` | Works, on any number of threads |
-| `checker(..).canonical(key).audit()`, then `properties` | Works in 0.9 on any number of threads. Graph property predicates must agree across a key. |
+| `checker(..).canonical(key).audit()`, then `properties` | Works on any number of threads. Graph property predicates must agree across a key. |
 | `checker(..).canonical(key).audit()`, then `live` | Does not compile (`E0599`), on any number of threads |
-| `checker(..)` with a second audit choice, or `.assume_sound()` without a pending matching choice | Does not compile in 0.9 (`E0599`) |
-| `.audit_limit(0)` | Panics immediately in 0.9 |
+| `checker(..)` with a second audit choice, or `.assume_sound()` without a pending matching choice | Does not compile (`E0599`) |
+| `.audit_limit(0)` | Panics immediately |
 | `checker(..).audit_merges()` before or without `.canonical(key)` or `.quotient(key)` | Does not compile (`E0599`); set a reduced key first |
 | `.canonical(key)` and `.quotient(key)` together, or either twice | Does not compile (`E0599`) |
 | `.live()` on a machine that is not `Fair` | Does not compile (`E0599`) |
@@ -230,8 +226,10 @@ If you have already audited the same reduction and hash on a smaller instance, `
 
 After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at each distinct one-step merge from one representative per key. A finite reduced graph suffices. Keep history in `Eq` and omit it only from the key so the audit sees different histories. Pair it with `.audit()` on a small finite instance for differences that appear only by continuing from a merged state.
 
+Symmetric peers can use `.quotient(canonical_key).audit().property(property).live()` when rules, goals, properties, and fairness classes are invariant, including a global `WF(Next)` promise.
+
 ## Results
 
-- In 0.9, a check returns `Result<klaw::Report<P>, klaw::Error<P>>`. For `checker(..)`'s `check`, `live`, and `properties`, `P` is `klaw::Trace<M>`. For `history(..).check()`, `P` is `Vec<E>`. A report owns its shortest witnesses. `report.witness(name)` returns `Option<&P>` without running the model again, and `report.witnesses()` lists them in registration order.
+- A check returns `Result<klaw::Report<P>, klaw::Error<P>>`. For `checker(..)`'s `check`, `live`, and `properties`, `P` is `klaw::Trace<M>`. For `history(..).check()`, `P` is `Vec<E>`. A report owns its shortest witnesses. `report.witness(name)` returns `Option<&P>` without running the model again, and `report.witnesses()` lists them in registration order.
 - `Error` is `Violation`, `Exceeded` (a bound was passed or `.on_progress(..)` stopped it: no verdict, and `bound` says which), `Vacuous` (a conditional property trigger was unreachable), or `Uncovered` (every rule held, but a `.cover*()` goal was never reached). Read vacuous names with `error.vacuous().unwrap().properties`. A conditional property can opt out with `.allow_vacuous()`. Read a violation with `error.rule()` and `error.violation().unwrap().trace()`; for liveness lassos, `violation.cycle()` gives the cycle events and `violation.lasso_fairness()` why fairness permits it. `violation.kind` is a `klaw::ViolationKind`, and `violation.stats` what the search covered.
 - `find*` returns `Ok(Some(witness))`, `Ok(None)` when the goal is unreachable, or `Err(exceeded)`. It checks no rules.

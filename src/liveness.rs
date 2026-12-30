@@ -53,6 +53,7 @@ use recover::Reverse;
 use store::Index;
 
 use crate::audit::Promises;
+use crate::builder::{AuditReady, Parallel};
 use crate::coverage::{Hits, Offer, Seen};
 use crate::hash::Engine;
 use crate::matching::{FairCanonical, GraphCanonical, matching};
@@ -60,9 +61,9 @@ use crate::progress::Hook;
 use crate::search::{At, Check, Names, Node, Record, Run, What, path};
 use crate::step::Taken;
 use crate::{
-	AuditReady, Bound, Checker, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak,
-	LassoFairnessNeverEnabled, LassoFairnessTaken, Machine, Parallel, Report, SearchPhase, Stats, Trace, Vacuous,
-	Violation, ViolationKind,
+	Bound, Checker, Counterexample, Error, Exceeded, LassoFairness, LassoFairnessDisabledWeak,
+	LassoFairnessNeverEnabled, LassoFairnessTaken, Machine, Report, SearchPhase, Stats, Trace, Vacuous, Violation,
+	ViolationKind,
 };
 
 /// A machine whose environment promises some of its events fairness.
@@ -275,12 +276,22 @@ type StepPredicate<'a, M> = std::sync::Arc<dyn Fn(&M, &M) -> bool + Send + Sync 
 /// let asked = std::cell::Cell::new(false);
 /// let _ = klaw::Property::<u8>::settles("Asked", |_| asked.replace(true));
 /// ```
-#[derive(Clone)]
 pub struct Property<'a, M, F = Liveness> {
 	pub(crate) name: Cow<'static, str>,
 	kind: Kind<'a, M>,
 	allow_vacuous: bool,
 	scope: PhantomData<F>,
+}
+
+impl<M, F> Clone for Property<'_, M, F> {
+	fn clone(&self) -> Self {
+		Self {
+			name: self.name.clone(),
+			kind: self.kind.clone(),
+			allow_vacuous: self.allow_vacuous,
+			scope: PhantomData,
+		}
+	}
 }
 
 /// A scope-neutral property stored by a checker builder.
@@ -301,6 +312,9 @@ impl<'a, M, F> From<Property<'a, M, F>> for PropertyData<'a, M> {
 }
 
 impl<'a, M> PropertyData<'a, M> {
+	pub(crate) fn name(&self) -> &Cow<'static, str> {
+		&self.name
+	}
 	pub(crate) fn into_property<F>(self) -> Property<'a, M, F> {
 		Property {
 			name: self.name,
@@ -317,7 +331,6 @@ impl<'a, M, F> Property<'a, M, F> {
 	}
 }
 
-#[derive(Clone)]
 enum Kind<'a, M> {
 	/// Within a number of steps, if some, rather than under fairness.
 	Eventually(Predicate<'a, M>, Option<usize>),
@@ -337,6 +350,25 @@ enum Kind<'a, M> {
 	Historically(Predicate<'a, M>, Predicate<'a, M>),
 	/// Where the first holds, the third held in some state so far, and the second in every one after.
 	Since(Predicate<'a, M>, Predicate<'a, M>, Predicate<'a, M>),
+}
+
+impl<M> Clone for Kind<'_, M> {
+	fn clone(&self) -> Self {
+		match self {
+			Self::Eventually(a, b) => Self::Eventually(a.clone(), *b),
+			Self::Settles(a) => Self::Settles(a.clone()),
+			Self::LeadsTo(a, b, c) => Self::LeadsTo(a.clone(), b.clone(), *c),
+			Self::StepsSettle(a) => Self::StepsSettle(a.clone()),
+			Self::Reaches { from, target, steps } => Self::Reaches {
+				from: from.clone(),
+				target: target.clone(),
+				steps: *steps,
+			},
+			Self::Once(a, b) => Self::Once(a.clone(), b.clone()),
+			Self::Historically(a, b) => Self::Historically(a.clone(), b.clone()),
+			Self::Since(a, b, c) => Self::Since(a.clone(), b.clone(), c.clone()),
+		}
+	}
 }
 
 /// How to search a state graph for what breaks a property.
@@ -732,8 +764,8 @@ impl<'a, M, F> Property<'a, M, F> {
 	}
 }
 
-impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady, G, P: crate::LiveProperties>
-	Checker<'a, M, crate::Full, C, A, G, P>
+impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady, G, P: crate::builder::LiveProperties>
+	Checker<'a, M, crate::builder::Full, C, A, G, P>
 {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property over every behavior the machine's fairness allows, and stop
@@ -755,8 +787,7 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady, G, P: crate::LiveProp
 	///
 	/// # Panics
 	///
-	/// If two properties share a name. If
-	/// [`fairness`](Fair::fairness) promises one class both weak and strong fairness. If
+	/// If [`fairness`](Fair::fairness) promises one class both weak and strong fairness. If
 	/// [`step`](Machine::step) leads back to an equal state that
 	/// `Hash` or a key tells apart, or if the second search or the
 	/// replay ends somewhere else because [`events`](Machine::events), `step` or `fairness` is
@@ -837,7 +868,7 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady, G, P: crate::LiveProp
 	}
 }
 
-impl<'a, M, C, A: AuditReady, G, P: crate::LiveProperties> Checker<'a, M, Parallel, C, A, G, P>
+impl<'a, M, C, A: AuditReady, G, P: crate::builder::LiveProperties> Checker<'a, M, Parallel, C, A, G, P>
 where
 	M: Fair + Send + Sync + 'a,
 	M::Class: Send,
@@ -862,7 +893,7 @@ where
 	}
 }
 
-impl<'a, M, C, A: AuditReady, G> Checker<'a, M, Parallel, C, A, G, crate::GraphProperties>
+impl<'a, M, C, A: AuditReady, G> Checker<'a, M, Parallel, C, A, G, crate::builder::GraphProperties>
 where
 	M: Machine + Send + Sync + 'a,
 	C: GraphCanonical<M> + Sync,
@@ -885,7 +916,6 @@ where
 		F: Scope<M> + Sync,
 		F::Class: Send,
 	{
-		assert_unique_properties(properties);
 		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
 		let progress = std::mem::take(&mut self.progress);
 		let mut seen = Seen::new(&self.goals);
@@ -907,7 +937,7 @@ where
 }
 
 impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady, G>
-	Checker<'a, M, crate::Full, C, A, G, crate::GraphProperties>
+	Checker<'a, M, crate::builder::Full, C, A, G, crate::builder::GraphProperties>
 {
 	/// Visit every reachable state, checking every rule as [`check`](Checker::check) does,
 	/// then check each property of the state graph, such as that every state
@@ -977,7 +1007,8 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady, G>
 	/// assert_eq!(violation.trace().events.len(), 4);
 	/// ```
 	///
-	/// A property of fair behaviors needs [`live`](Checker::live):
+	/// A liveness property needs a [`Fair`] machine and [`live`](Checker::live). This example's
+	/// `Idle` machine is not fair, so the call is rejected:
 	///
 	/// ```compile_fail,E0599
 	/// # use klaw::{Machine, Property, Step};
@@ -1018,14 +1049,13 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady, G>
 	///
 	/// # Panics
 	///
-	/// If names repeat, and otherwise as [`live`](Checker::live) does, fairness aside.
+	/// As [`live`](Checker::live) does, fairness aside.
 	pub fn properties(self) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
 		let (checker, properties) = self.take_properties::<Graph>();
 		checker.temporal(&properties)
 	}
 
 	fn temporal<F: Scope<M>>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
-		assert_unique_properties(properties);
 		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
 		let progress = std::mem::take(&mut self.progress);
 		let goals = &self.goals.0;
@@ -1076,16 +1106,6 @@ fn finish<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 		K::recall(kept, run.init, run.bounds, run.canonical, states.into_iter())
 	})?;
 	Ok((stats, nodes))
-}
-
-fn assert_unique_properties<M, F>(properties: &[Property<'_, M, F>]) {
-	for (i, property) in properties.iter().enumerate() {
-		assert!(
-			!properties[..i].iter().any(|other| other.name == property.name),
-			"duplicate property {:?}",
-			property.name
-		);
-	}
 }
 
 /// Give the caller a chance to stop before analyzing the complete graph.

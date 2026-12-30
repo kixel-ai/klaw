@@ -634,7 +634,7 @@ fn errors_debug_as_they_display() {
 	);
 	let one = Property::eventually("AtOne", |c: &Colliding| c.at == 1);
 	same(
-		back().property(one.clone()).live().unwrap_err(),
+		back().property(one).live().unwrap_err(),
 		"AtOne broken by a lasso of 0 steps that then",
 	);
 }

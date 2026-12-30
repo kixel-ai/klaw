@@ -29,4 +29,3 @@ Replace the manual `just deploy-site` step and manual browser check from `/quest
 ## Related
 
 - [#137](https://github.com/kixel-ai/klaw/issues/137) - live agent-doc endpoints continuously verified by this workflow
-- [/quest/m4/polish-builder-api-and-docs.md](/quest/m4/polish-builder-api-and-docs.md) - strips stale version-archaeology prose from deployed docs ahead of `0.10.0`

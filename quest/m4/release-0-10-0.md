@@ -19,7 +19,6 @@ Cut, verify, and publish `klaw 0.10.0` once all `m4` History engine, builder API
 
 ## Required
 
-- [/quest/m4/polish-builder-api-and-docs.md](/quest/m4/polish-builder-api-and-docs.md) - finalizes Checker property registration, klaw::builder markers, and docs
 - [/quest/m4/simplify-tasks-cancel-offers.md](/quest/m4/simplify-tasks-cancel-offers.md) - finalizes Tasks offer helper signatures
 
 ## Related

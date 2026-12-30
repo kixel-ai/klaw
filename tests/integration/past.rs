@@ -34,9 +34,7 @@ fn matches_a_monitor_on_every_small_graph(shard: usize) {
 				.collect();
 			let init = walk(nodes, &steps);
 			for &rule in &rules {
-				let result = checker(init.clone())
-					.property(rule.property("rule").clone())
-					.properties();
+				let result = checker(init.clone()).property(rule.property("rule")).properties();
 				broken += usize::from(agrees(&init, rule, result).is_some());
 				cases += 1;
 			}
@@ -97,9 +95,7 @@ fn mixes_with_fair_properties() {
 				Err(rule) => rule.property(name).into(),
 			})
 			.collect();
-		let result = checker(init.clone())
-			.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-			.live();
+		let result = checker(init.clone()).with_properties(properties.iter()).live();
 		let expected = mixed.iter().position(|kind| match kind {
 			Ok(prop) => oracle(&init.spec, *prop).is_some(),
 			Err(rule) => rule.shortest(&init.spec).is_some(),
@@ -147,7 +143,7 @@ fn a_quotient_matches_the_whole_graph() {
 		for fingerprint in [false, true] {
 			let checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
 			let checker = if fingerprint { checker.fingerprint() } else { checker };
-			let result = checker.property(rule.property("rule").clone()).properties();
+			let result = checker.property(rule.property("rule")).properties();
 			broken += usize::from(agrees(&init, rule, result).is_some());
 		}
 	}
@@ -177,23 +173,19 @@ fn rules_read_as_defined() {
 	] {
 		let result = checker(line.clone())
 			.cover("end", |w| w.at == 3)
-			.property(rule.property("rule").clone())
+			.property(rule.property("rule"))
 			.properties();
 		assert_eq!(agrees(&line, rule, result), expected, "{rule:?}");
 	}
 	let kept = || [Rule::Once(0b1000, 0b0001).property("kept")];
 	let missing = checker(line.clone()).cover("nowhere", |w| w.at == 4);
 	assert!(matches!(
-		missing
-			.with_properties(kept()[0].clone(), kept().iter().skip(1).cloned())
-			.properties(),
+		missing.with_properties(kept()).properties(),
 		Err(Error::Uncovered(_))
 	));
 	let bounded = checker(line).max_depth(1);
 	assert!(matches!(
-		bounded
-			.with_properties(kept()[0].clone(), kept().iter().skip(1).cloned())
-			.properties(),
+		bounded.with_properties(kept()).properties(),
 		Err(Error::Exceeded(_))
 	));
 }

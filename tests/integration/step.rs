@@ -112,10 +112,7 @@ fn a_passing_search_formats_no_output() {
 	run().check().unwrap();
 	run().fingerprint().assume_sound().check().unwrap();
 	run().threads(TWO).check().unwrap();
-	run()
-		.property(Property::settles("Any", |_| true).clone())
-		.live()
-		.unwrap();
+	run().property(Property::settles("Any", |_| true)).live().unwrap();
 	let report = run().cover("three", |c| c.n == 3).check().unwrap();
 	assert_eq!(report.witness("three").expect("a goal").events, [true; 3]);
 	let trace = run().find(|c| c.n == 3).unwrap().expect("reachable");

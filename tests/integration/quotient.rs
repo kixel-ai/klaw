@@ -191,24 +191,20 @@ fn mixed_properties_match_the_whole_graph() {
 			lifted
 				.checker()
 				.assume_sound()
-				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+				.with_properties(properties.iter())
 				.live(),
 			lifted
 				.checker()
 				.fingerprint()
 				.assume_sound()
-				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+				.with_properties(properties.iter())
 				.live(),
-			lifted
-				.checker()
-				.audit()
-				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-				.live(),
+			lifted.checker().audit().with_properties(properties.iter()).live(),
 			lifted
 				.checker()
 				.fingerprint()
 				.audit()
-				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
+				.with_properties(properties.iter())
 				.live(),
 		] {
 			let rule = result.as_ref().err().and_then(Error::rule);

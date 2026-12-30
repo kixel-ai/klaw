@@ -7,8 +7,8 @@ use std::marker::PhantomData;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 
+use crate::builder::{Identity, Quotient, Symmetry};
 use crate::hash::Engine;
-use crate::{Identity, Quotient, Symmetry};
 
 mod dense;
 

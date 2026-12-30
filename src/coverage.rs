@@ -307,7 +307,7 @@ impl<'a, M: Machine + 'a, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&M) -> bool + Sync + 'a,
-	) -> Checker<'a, M, S, C, A, crate::WithGoals, P> {
+	) -> Checker<'a, M, S, C, A, crate::builder::WithGoals, P> {
 		self.goals.add(name, Box::new(state(pred)));
 		self.with_goal_state()
 	}
@@ -318,7 +318,7 @@ impl<'a, M: Machine + 'a, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&M) -> bool + Sync + 'a,
-	) -> Checker<'a, M, S, C, A, crate::WithGoals, P> {
+	) -> Checker<'a, M, S, C, A, crate::builder::WithGoals, P> {
 		self.goals.add(name, Box::new(quiet(pred)));
 		self.with_goal_state()
 	}
@@ -330,12 +330,12 @@ impl<'a, M: Machine + 'a, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&M, &M::Event, &M) -> bool + Sync + 'a,
-	) -> Checker<'a, M, S, C, A, crate::WithGoals, P> {
+	) -> Checker<'a, M, S, C, A, crate::builder::WithGoals, P> {
 		self.goals.add_step(name, Box::new(step(pred)));
 		self.with_goal_state()
 	}
 
-	fn with_goal_state(self) -> Checker<'a, M, S, C, A, crate::WithGoals, P> {
+	fn with_goal_state(self) -> Checker<'a, M, S, C, A, crate::builder::WithGoals, P> {
 		self.with_markers()
 	}
 }
@@ -384,7 +384,9 @@ impl<'g, 'a, M: Machine> Hits<'g, 'a, M> {
 	}
 }
 
-impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady, G> Checker<'a, M, Full, C, A, G, crate::NoProperties> {
+impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady, G>
+	Checker<'a, M, Full, C, A, G, crate::builder::NoProperties>
+{
 	/// Visit every reachable state, checking every rule, and stop at the first broken one.
 	/// A pass requires every [coverage goal](Checker::cover) and returns a shortest witness
 	/// for each, breaking ties in offer order.
@@ -560,7 +562,7 @@ impl<M: Machine, P: Fn(&Offer<'_, M>) -> bool + Sync + ?Sized> crate::parallel::
 	}
 }
 
-impl<'a, M, C, A: AuditReady, G> Checker<'a, M, Parallel, C, A, G, crate::NoProperties>
+impl<'a, M, C, A: AuditReady, G> Checker<'a, M, Parallel, C, A, G, crate::builder::NoProperties>
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,

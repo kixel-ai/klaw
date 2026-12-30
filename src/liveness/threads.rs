@@ -10,12 +10,13 @@ use std::sync::Mutex;
 use super::graph::{self, StateGraph};
 use super::recall::Share;
 use super::{Classes, Fairness, Property, Recorded, Scope, TOLD_APART, broken, canonical, judges};
+use crate::builder::Parallel;
 use crate::coverage::{Goal, Offer, Seen};
 use crate::matching::{GraphCanonical, Number, SHARDS, Visited};
 use crate::parallel::{Observe, Restart};
 use crate::progress::Hook;
 use crate::search::{At, Check, Names, Node, Run};
-use crate::{Error, Machine, Parallel, SearchPhase, Stats, Trace};
+use crate::{Error, Machine, Stats, Trace};
 
 pub(super) fn search<M, F, C, K>(
 	run: Run<'_, M, C, Check>,
@@ -66,12 +67,7 @@ where
 		graph,
 		&classes,
 		workers.threads,
-		|states| {
-			if K::SEARCHES {
-				progress.tell(stats, SearchPhase::Replay);
-			}
-			K::recall_shared(visited, states)
-		},
+		|states| K::recall_shared(visited, states),
 	)?;
 	Ok((stats, nodes))
 }

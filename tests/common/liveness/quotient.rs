@@ -1,8 +1,7 @@
 //! Graphs whose nodes are copies of a smaller graph's, to search by which node each copies.
 
-use klaw::{
-	AuditReady, Checker, Counterexample, Error, Full, Property, Quotient, Report, Trace, Unaudited, Violation, checker,
-};
+use klaw::builder::{AuditReady, Full, Quotient, Unaudited};
+use klaw::{Checker, Counterexample, Error, Property, Report, Trace, Violation, checker};
 
 use super::super::support::violation;
 use super::deadline::Deadline;

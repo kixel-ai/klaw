@@ -85,7 +85,7 @@ fn is(phase: Phase) -> impl Fn(&Connection) -> bool + Sync {
 /// The events of a shortest trace that breaks `property`.
 fn breaks(init: Connection, property: Property<'_, Connection, klaw::Graph>) -> Vec<Event> {
 	let violation = klaw::checker(init)
-		.property(property.clone())
+		.property(property)
 		.properties()
 		.expect_err("the property is broken")
 		.into_violation()
@@ -145,7 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	klaw::checker(buggy.clone()).check()?;
 	// Skipping the drain also makes its deadline meaningless. No state starts the timer.
 	let error = klaw::checker(buggy.clone())
-		.property(drain_ends().clone())
+		.property(drain_ends())
 		.properties()
 		.unwrap_err();
 	assert_eq!(error.vacuous().unwrap().properties, ["DrainEnds"]);

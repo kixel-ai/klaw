@@ -82,8 +82,8 @@ impl WeakenAudit for Audited {
 /// ```
 /// pub fn search<M: klaw::Machine>(init: M, graph: &[klaw::Property<'_, M, klaw::Graph>]) {
 ///     let run = || klaw::checker(init.clone());
-///     let _ = run().canonical(Clone::clone).audit().with_properties(graph[0].clone(), graph.iter().skip(1).cloned()).properties();
-///     let _ = run().quotient(Clone::clone).audit().with_properties(graph[0].clone(), graph.iter().skip(1).cloned()).properties();
+///     let _ = run().canonical(Clone::clone).audit().with_properties(graph.iter()).properties();
+///     let _ = run().quotient(Clone::clone).audit().with_properties(graph.iter()).properties();
 ///     let _ = run().fingerprint().audit().check();
 ///     let _ = run().canonical(Clone::clone).assume_sound().fingerprint().audit().check();
 ///     let _ = run().fingerprint().audit().find(|_| true);
@@ -91,28 +91,28 @@ impl WeakenAudit for Audited {
 ///     let _ = run().fingerprint().audit().find_step(|_, _, _| true);
 /// }
 /// pub fn fair<M: klaw::Fair>(init: M, live: &[klaw::Property<'_, M>]) {
-///     let _ = klaw::checker(init).quotient(Clone::clone).audit().with_properties(live[0].clone(), live.iter().skip(1).cloned()).live();
+///     let _ = klaw::checker(init).quotient(Clone::clone).audit().with_properties(live.iter()).live();
 /// }
 /// # fn main() {}
 /// ```
 ///
 /// ```compile_fail,E0599
 /// pub fn search<M: klaw::Machine>(init: M, graph: &[klaw::Property<'_, M, klaw::Graph>]) {
-///     let _ = klaw::checker(init).canonical(Clone::clone).with_properties(graph[0].clone(), graph.iter().skip(1).cloned()).properties();
+///     let _ = klaw::checker(init).canonical(Clone::clone).with_properties(graph.iter()).properties();
 /// }
 /// # fn main() {}
 /// ```
 ///
 /// ```compile_fail,E0599
 /// pub fn search<M: klaw::Machine>(init: M, graph: &[klaw::Property<'_, M, klaw::Graph>]) {
-///     let _ = klaw::checker(init).quotient(Clone::clone).with_properties(graph[0].clone(), graph.iter().skip(1).cloned()).properties();
+///     let _ = klaw::checker(init).quotient(Clone::clone).with_properties(graph.iter()).properties();
 /// }
 /// # fn main() {}
 /// ```
 ///
 /// ```compile_fail,E0599
 /// pub fn search<M: klaw::Fair>(init: M, live: &[klaw::Property<'_, M>]) {
-///     let _ = klaw::checker(init).quotient(Clone::clone).with_properties(live[0].clone(), live.iter().skip(1).cloned()).live();
+///     let _ = klaw::checker(init).quotient(Clone::clone).with_properties(live.iter()).live();
 /// }
 /// # fn main() {}
 /// ```

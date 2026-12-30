@@ -160,7 +160,7 @@ fn live_replays_only_the_witness() {
 	let report = checker(init)
 		.cover("ten", |r| r.at == 10)
 		.cover_step("lap", |before, _, after| before.at == 99 && after.at == 0)
-		.property(Property::eventually("start", |r: &Ring| r.at == 0).clone())
+		.property(Property::eventually("start", |r: &Ring| r.at == 0))
 		.live()
 		.unwrap();
 	// The last step was seen to be enabled, so only those before it are taken again.
@@ -430,23 +430,11 @@ fn goals_and_threads_come_in_any_order() {
 			assert_eq!(*many, one, "{ends:?} in order {order}");
 		}
 
-		let one = outcome(|| second(first(start(), ends)).property(always().clone()).live());
+		let one = outcome(|| second(first(start(), ends)).property(always()).live());
 		let lives = [
-			outcome(|| {
-				second(first(spread(start(), 3), ends))
-					.property(always().clone())
-					.live()
-			}),
-			outcome(|| {
-				second(spread(first(start(), ends), 3))
-					.property(always().clone())
-					.live()
-			}),
-			outcome(|| {
-				spread(second(first(start(), ends)), 3)
-					.property(always().clone())
-					.live()
-			}),
+			outcome(|| second(first(spread(start(), 3), ends)).property(always()).live()),
+			outcome(|| second(spread(first(start(), ends), 3)).property(always()).live()),
+			outcome(|| spread(second(first(start(), ends)), 3).property(always()).live()),
 		];
 		for (order, many) in lives.iter().enumerate() {
 			assert_eq!(*many, one, "{ends:?} live in order {order}");
@@ -463,7 +451,7 @@ fn a_machine_that_is_not_sync_takes_goals() {
 	assert_eq!(report.witness("shared").unwrap().events, []);
 	assert_eq!(report.witness("step").unwrap().events, [0, 1]);
 	let ends = Property::eventually("ends", |c: &Climb<Rc<u8>>| c.0 == [3, 3]);
-	let live = covered().property(ends.clone()).live().unwrap();
+	let live = covered().property(ends).live().unwrap();
 	assert_eq!(live.witnesses(), report.witnesses());
 }
 
@@ -496,20 +484,10 @@ fn reports_outlive_their_goals() {
 		[
 			search().check(),
 			search().parallel().check(),
-			search()
-				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
-				.live(),
-			search()
-				.parallel()
-				.with_properties(live[0].clone(), live.iter().skip(1).cloned())
-				.live(),
-			search()
-				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
-				.properties(),
-			search()
-				.parallel()
-				.with_properties(graph[0].clone(), graph.iter().skip(1).cloned())
-				.properties(),
+			search().with_properties(live.iter()).live(),
+			search().parallel().with_properties(live.iter()).live(),
+			search().with_properties(graph.iter()).properties(),
+			search().parallel().with_properties(graph.iter()).properties(),
 		]
 	};
 	for report in reports {
@@ -702,9 +680,7 @@ impl Fair for Noted {
 macro_rules! run {
 	($checker:expr, $live:expr) => {
 		match $live {
-			true => $checker
-				.property(Property::settles("true", |_: &Noted| true).clone())
-				.live(),
+			true => $checker.property(Property::settles("true", |_: &Noted| true)).live(),
 			false => $checker.check(),
 		}
 	};

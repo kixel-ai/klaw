@@ -20,16 +20,9 @@ fn canonical_properties_match_the_whole_graph() {
 			let properties = &[property];
 			let reduced = || checker(init.clone()).canonical(|w: &Walk| copies.key(w.at)).audit();
 			for result in [
-				checker(init.clone())
-					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-					.properties(),
-				reduced()
-					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-					.properties(),
-				reduced()
-					.fingerprint()
-					.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-					.properties(),
+				checker(init.clone()).with_properties(properties.iter()).properties(),
+				reduced().with_properties(properties.iter()).properties(),
+				reduced().fingerprint().with_properties(properties.iter()).properties(),
 			] {
 				match kind {
 					Mixed::Past(rule) => {

@@ -10,10 +10,11 @@ use super::super::lasso::{Path, Search};
 use super::super::recall::Share;
 use super::super::threads;
 use super::*;
+use crate::builder::{Full, Identity, Quotient};
 use crate::matching::{Exact, GraphCanonical, Wide};
 use crate::search::Names;
 use crate::tests::{SHARDS, shards, spread};
-use crate::{Bounds, Checker, Full, Identity, Quotient, Report};
+use crate::{Bounds, Checker, Report};
 
 /// A walk along a random graph, told apart by node alone.
 #[derive(Clone, Debug)]
@@ -333,7 +334,7 @@ macro_rules! covered {
 			.cover_step("into", into)
 			.cover_step("any", |_, _, _| true)
 			.cover_quiet("quiet", |_| true)
-			.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
+			.with_properties($properties.iter())
 			.$run()
 	}};
 }
@@ -343,24 +344,12 @@ macro_rules! ends {
 	($one:expr, $threads:expr, $goal:expr, $run:ident, $properties:expr) => {{
 		let one = $one;
 		let expected = [
-			caught(|| {
-				ended(
-					one()
-						.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
-						.$run(),
-				)
-			}),
+			caught(|| ended(one().with_properties($properties.iter()).$run())),
 			caught(|| ended(covered!(one(), $goal, $run, $properties))),
 		];
 		let many = || spread(one(), $threads);
 		let got = [
-			caught(|| {
-				ended(
-					many()
-						.with_properties($properties[0].clone(), $properties.iter().skip(1).cloned())
-						.$run(),
-				)
-			}),
+			caught(|| ended(many().with_properties($properties.iter()).$run())),
 			caught(|| ended(covered!(many(), $goal, $run, $properties))),
 		];
 		(got, expected)
@@ -594,7 +583,7 @@ fn a_complete_search_takes_each_step_once() {
 						.live()
 				} else {
 					search
-						.property(Property::<_, Graph>::recoverable("marks", mark).clone())
+						.property(Property::<_, Graph>::recoverable("marks", mark))
 						.properties()
 				}
 				.unwrap()
@@ -632,12 +621,7 @@ fn workers_must_agree_on_the_strength_of_a_class() {
 	for fingerprint in [false, true] {
 		let mut search = spread(checker(init.clone()), 2).on_progress(|_| std::ops::ControlFlow::Continue(()));
 		search.fingerprint = fingerprint;
-		let message = caught(|| {
-			format!(
-				"{:?}",
-				search.property(Prop::Eventually(0).property().clone()).live().is_ok()
-			)
-		});
+		let message = caught(|| format!("{:?}", search.property(Prop::Eventually(0).property()).live().is_ok()));
 		assert!(
 			message.contains("promises class 0 both weak and strong fairness"),
 			"{message}"
@@ -674,23 +658,21 @@ fn shortest_counterexamples_match_brute_force() {
 					($search:expr) => {{
 						let search = || spread($search, threads);
 						let reached = search()
-							.property(reach.property("reach", nodes).clone())
+							.property(reach.property("reach", nodes))
 							.properties();
 						recover::agrees(&init, &paths, wedged, reached);
 						deadline::agrees(
 							&init,
 							due,
 							missed,
-							search().property(due.property().clone()).properties(),
+							search().property(due.property()).properties(),
 						);
 						past::agrees(
 							&init,
 							rule,
-							search()
-								.property(rule.property("past").clone())
-								.properties(),
+							search().property(rule.property("past")).properties(),
 						);
-						let result = search().property(prop.property().clone()).live();
+						let result = search().property(prop.property()).live();
 						if let Some(expected) = stem {
 							let broken = violation(result);
 							assert_eq!(broken.trace().events.len(), expected);
@@ -939,14 +921,10 @@ fn analyzes_as_one_thread_does(shard: usize) {
 			// From each property on, so that any may be the first broken.
 			let together = &properties[from..];
 			let live = |threads| match threads {
-				1 => ended(
-					checker(init.clone())
-						.with_properties(together[0].clone(), together.iter().skip(1).cloned())
-						.live(),
-				),
+				1 => ended(checker(init.clone()).with_properties(together.iter()).live()),
 				_ => ended(
 					spread(checker(init.clone()), threads)
-						.with_properties(together[0].clone(), together.iter().skip(1).cloned())
+						.with_properties(together.iter())
 						.live(),
 				),
 			};
@@ -1039,13 +1017,13 @@ fn a_stutter_is_told_by_its_key() {
 		let expected = one()
 			.quotient(|_| ())
 			.assume_sound()
-			.with_properties(recovers[0].clone(), recovers.iter().skip(1).cloned())
+			.with_properties(recovers.iter())
 			.properties()
 			.unwrap()
 			.stats;
 		for threads in 1..=4 {
 			let report = spread(one().quotient(|_| ()).assume_sound(), threads)
-				.with_properties(recovers[0].clone(), recovers.iter().skip(1).cloned())
+				.with_properties(recovers.iter())
 				.properties()
 				.unwrap();
 			assert_eq!((report.stats, report.stats.distinct), (expected, 1));
@@ -1053,7 +1031,7 @@ fn a_stutter_is_told_by_its_key() {
 				format!(
 					"{:?}",
 					spread(one(), threads)
-						.with_properties(recovers[0].clone(), recovers.iter().skip(1).cloned())
+						.with_properties(recovers.iter())
 						.properties()
 						.is_ok()
 				)
@@ -1064,7 +1042,7 @@ fn a_stutter_is_told_by_its_key() {
 				format!(
 					"{:?}",
 					spread(apart, threads)
-						.with_properties(recovers[0].clone(), recovers.iter().skip(1).cloned())
+						.with_properties(recovers.iter())
 						.properties()
 						.is_ok()
 				)
@@ -1135,33 +1113,13 @@ fn a_stutter_check_panic_survives_a_successful_replay() {
 	};
 	let recovers = [Property::recoverable("recovers", |_| true)];
 	let settles = [Property::settles("settles", |_| true)];
-	let graph = caught(|| {
-		format!(
-			"{:?}",
-			run(false)
-				.with_properties(recovers[0].clone(), recovers.iter().skip(1).cloned())
-				.properties()
-				.is_ok()
-		)
-	});
-	let live = caught(|| {
-		format!(
-			"{:?}",
-			run(false)
-				.with_properties(settles[0].clone(), settles.iter().skip(1).cloned())
-				.live()
-				.is_ok()
-		)
-	});
+	let graph = caught(|| format!("{:?}", run(false).with_properties(recovers.iter()).properties().is_ok()));
+	let live = caught(|| format!("{:?}", run(false).with_properties(settles.iter()).live().is_ok()));
 	assert_eq!(graph, "panic eq during stutter");
 	assert_eq!(live, "panic eq during stutter");
 
 	// The search checks the new state's invariant before asking whether the step stutters.
-	let broken = violation(
-		run(true)
-			.with_properties(settles[0].clone(), settles.iter().skip(1).cloned())
-			.live(),
-	);
+	let broken = violation(run(true).with_properties(settles.iter()).live());
 	assert_eq!(broken.rule, "invariant");
 	assert_eq!(broken.trace().events, [()]);
 	assert!(
@@ -1278,16 +1236,8 @@ fn asks_nothing_of_a_state_left_out() {
 			};
 			(end, asked, marked, stepped)
 		};
-		let expected = calls(
-			one()
-				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-				.live(),
-		);
-		let got = calls(
-			spread(one(), 1 + round % 8)
-				.with_properties(properties[0].clone(), properties.iter().skip(1).cloned())
-				.live(),
-		);
+		let expected = calls(one().with_properties(properties.iter()).live());
+		let got = calls(spread(one(), 1 + round % 8).with_properties(properties.iter()).live());
 		assert_eq!(got.0, expected.0, "{:?}", init.maze.spec);
 		if expected.0 == "pass" {
 			assert_eq!(got.1, expected.1);
@@ -1360,28 +1310,13 @@ fn a_goal_reached_first_hides_its_later_panic() {
 			let init = fan(vec![(Fault::InGoal, 3), (Fault::InGoal, 63)]);
 			spread(checker(init), threads).cover("two", two)
 		};
-		let report = late()
-			.with_properties(settles(64)[0].clone(), settles(64).iter().skip(1).cloned())
-			.live()
-			.unwrap();
+		let report = late().with_properties(settles(64)).live().unwrap();
 		assert_eq!(report.stats.distinct, 64);
 		assert_eq!(report.witness("two").unwrap().events, [1]);
-		assert!(
-			violation(
-				late()
-					.with_properties(settles(63)[0].clone(), settles(63).iter().skip(1).cloned())
-					.live()
-			)
-			.is_lasso()
-		);
+		assert!(violation(late().with_properties(settles(63)).live()).is_lasso());
 		let early = spread(checker(fan(vec![(Fault::InGoal, 1)])), threads);
 		assert_eq!(
-			caught(|| ended(
-				early
-					.cover("two", two)
-					.with_properties(settles(64)[0].clone(), settles(64).iter().skip(1).cloned())
-					.live()
-			)),
+			caught(|| ended(early.cover("two", two).with_properties(settles(64)).live())),
 			"panic klaw: goal \"two\" panicked after events [0]: InGoal 1"
 		);
 	}

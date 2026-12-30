@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex};
 use crate::history_common::{ReplayHistory, ReplayRules, ReplayState, native_history};
 use common::{ALPHABET, Broken, Log, Probe, Recorded, SEEDS, Tiny, bare, broken, check, draw, judge, kind, unwrap_log};
 
+use klaw::builder::{Full, WithGoals};
 use klaw::history::DepthPolicy;
-use klaw::{Bound, Disabled, Error, Exceeded, Full, Histories, Machine, Stats, Step, Uncovered, WithGoals, checker};
+use klaw::{Bound, Disabled, Error, Exceeded, Histories, Machine, Stats, Step, Uncovered, checker};
 
 /// The rule a check without a bound broke, less its counts.
 fn broke(error: Error<Vec<u8>>) -> Broken {
