@@ -22,5 +22,4 @@ Close hidden gaps in `klaw`'s differential test suites — replacing the no-op q
 
 ## Related
 
-- [/quest/m4/fix-history-engine-and-tests.md](/quest/m4/fix-history-engine-and-tests.md) - restores strict `History` differential assertions that this quest hardens further
 - [/quest/m5/harden-ci-gates-and-lints.md](/quest/m5/harden-ci-gates-and-lints.md) - runs the expanded `tlc-oracle` in path-scoped gate CI

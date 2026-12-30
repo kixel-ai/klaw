@@ -2,166 +2,19 @@
 //! alone decides what they mean.
 
 use std::marker::PhantomData;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::{
-	DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, Verdict, any, broken, distinct,
-	offered, quiet, search, write_path,
+	DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, Scratch, Verdict, Visit, any,
+	broken, distinct, offered, quiet, search, write_path,
 };
-use crate::parallel::crew::Crew;
 use crate::search::{Check, Find, Mode};
 use crate::{Error, Parallel};
 
 /// The histories a level needs for each further thread.
 const SPREAD: usize = 4;
-
-/// A worker crew that stays alive for the complete history search. The level and evaluator are
-/// borrowed only for one turn. The raw pointers in [`HistoryJob`] are safe because `run` waits for
-/// every active worker before returning, so neither borrow can end while a worker is using it.
-struct HistoryPool<'scope, H: History, D: Mode, G> {
-	shared: Arc<HistoryPoolShared<H, D, G>>,
-	_handles: Vec<thread::ScopedJoinHandle<'scope, ()>>,
-}
-
-struct HistoryPoolShared<H: History, D: Mode, G> {
-	crew: Crew,
-	job: Mutex<Option<Arc<HistoryJob<H, D, G>>>>,
-}
-
-type HistoryRuns<E, H> = Vec<(usize, Vec<Extended<E, H>>)>;
-
-struct HistoryJob<H: History, D: Mode, G> {
-	evaluator: *const (),
-	level: *const (),
-	parents: usize,
-	grain: usize,
-	active: usize,
-	cursor: AtomicUsize,
-	stop: AtomicBool,
-	accepted: AtomicUsize,
-	runs: Mutex<HistoryRuns<H::Event, D::Hit>>,
-	_marker: PhantomData<fn() -> G>,
-}
-
-// The pointers are used only while the caller is synchronously waiting for this job to finish.
-unsafe impl<H: History + Sync, D: Mode + Sync, G: Sync> Send for HistoryJob<H, D, G> {}
-unsafe impl<H: History + Sync, D: Mode + Sync, G: Sync> Sync for HistoryJob<H, D, G> {}
-
-impl<'scope, H, D, G> HistoryPool<'scope, H, D, G>
-where
-	H: History + Sync + 'scope,
-	H::Event: Send + Sync,
-	D: Mode + Sync + 'scope,
-	D::Hit: Send,
-	G: Fn(&H, &H::State, bool) -> bool + Sync + 'scope,
-{
-	fn new(scope: &'scope thread::Scope<'scope, '_>, threads: usize) -> Self {
-		let shared = Arc::new(HistoryPoolShared {
-			crew: Crew::new(threads),
-			job: Mutex::new(None),
-		});
-		let handles = (1..threads)
-			.map(|index| {
-				let shared = Arc::clone(&shared);
-				scope.spawn(move || {
-					shared.crew.work(index, || {
-						let job = shared.job.lock().unwrap().as_ref().expect("history crew job").clone();
-						run_history_job(&job, index, &shared);
-						shared.crew.finish(index, job.active);
-					});
-				})
-			})
-			.collect();
-		Self {
-			shared,
-			_handles: handles,
-		}
-	}
-
-	fn run<'a>(
-		&self,
-		evaluator: &Evaluator<'a, H, D, G>,
-		level: &Level<'a, H::Event>,
-		active: usize,
-		grain: usize,
-	) -> Vec<Extended<H::Event, D::Hit>> {
-		let start = level.slot;
-		let before = if start == 0 { 0 } else { level.ends[start - 1] };
-		let budget = level.budget.max(POLL.saturating_mul(self.shared.crew.posts_len()));
-		let parents = if budget >= level.offers.len() + level.parents.len() {
-			level.parents.len() - start
-		} else {
-			let mut end = start;
-			while end < level.parents.len() && level.ends[end] - before + end - start < budget {
-				end += 1;
-			}
-			end - start
-		};
-		let job = Arc::new(HistoryJob {
-			evaluator: evaluator as *const _ as *const (),
-			level: level as *const _ as *const (),
-			parents,
-			grain,
-			active,
-			cursor: AtomicUsize::new(0),
-			stop: AtomicBool::new(false),
-			accepted: AtomicUsize::new(0),
-			runs: Mutex::new(Vec::new()),
-			_marker: PhantomData,
-		});
-		*self.shared.job.lock().unwrap() = Some(Arc::clone(&job));
-		self.shared.crew.start(active);
-		run_history_job(&job, 0, &self.shared);
-		self.shared.crew.finish(0, active);
-		self.shared.job.lock().unwrap().take();
-		let mut runs = job.runs.lock().unwrap().drain(..).collect::<Vec<_>>();
-		runs.sort_unstable_by_key(|&(first, _)| first);
-		runs.into_iter().flat_map(|(_, run)| run).collect()
-	}
-}
-
-impl<H: History, D: Mode, G> Drop for HistoryPool<'_, H, D, G> {
-	fn drop(&mut self) {
-		self.shared.crew.halt();
-	}
-}
-
-fn run_history_job<H, D, G>(job: &HistoryJob<H, D, G>, _index: usize, _shared: &HistoryPoolShared<H, D, G>)
-where
-	H: History + Sync,
-	H::Event: Send + Sync,
-	D: Mode + Sync,
-	D::Hit: Send,
-	G: Fn(&H, &H::State, bool) -> bool + Sync,
-{
-	let evaluator: &Evaluator<'_, H, D, G> = unsafe { &*(job.evaluator as *const Evaluator<'_, H, D, G>) };
-	let level: &Level<'_, H::Event> = unsafe { &*(job.level as *const Level<'_, H::Event>) };
-	let mut runs = Vec::new();
-	let mut path = Vec::new();
-	while !job.stop.load(Ordering::Relaxed) {
-		let first = job.cursor.fetch_add(job.grain, Ordering::Relaxed);
-		if first >= job.parents {
-			break;
-		}
-		let run: Vec<_> = (first..(first + job.grain).min(job.parents))
-			.map(|slot| {
-				let extended = extend(evaluator, level, level.slot + slot, &mut path);
-				let children = job.accepted.fetch_add(extended.accepted(), Ordering::Relaxed) + extended.accepted();
-				if extended.stops(evaluator.mode) || !level.past && children > level.room {
-					job.stop.store(true, Ordering::Relaxed);
-				}
-				extended
-			})
-			.collect();
-		runs.push((first, run));
-	}
-	if !runs.is_empty() {
-		job.runs.lock().unwrap().extend(runs);
-	}
-}
 
 impl<'a, H: History, D, S, G> Histories<'a, H, D, S, G> {
 	/// Run a history [check](Histories::check) or [goal search](Histories::find) on as many
@@ -268,20 +121,8 @@ where
 			settles: true,
 			goals: &self.goals.0,
 		};
-		let outcome = thread::scope(|scope| {
-			let pool = HistoryPool::new(scope, self.searches.threads);
-			let ahead = |level: &Level<'_, H::Event>| {
-				if level.parents.is_empty() {
-					(self.searches.threads > 1)
-						.then(Extended::default)
-						.into_iter()
-						.collect()
-				} else {
-					spread(&evaluator, level, self.searches, &pool)
-				}
-			};
-			search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead)
-		});
+		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
+		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
 		match outcome {
 			Outcome::Complete(stats, hits) => self.goals.histories(stats, hits),
 			Outcome::Hit(breach, stats, events) => Err(broken(breach, stats, events)),
@@ -314,20 +155,8 @@ where
 			settles,
 			goals: &goals,
 		};
-		let outcome = thread::scope(|scope| {
-			let pool = HistoryPool::new(scope, self.searches.threads);
-			let ahead = |level: &Level<'_, H::Event>| {
-				if level.parents.is_empty() {
-					(self.searches.threads > 1)
-						.then(Extended::default)
-						.into_iter()
-						.collect()
-				} else {
-					spread(&evaluator, level, self.searches, &pool)
-				}
-			};
-			search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead)
-		});
+		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
+		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
 		match outcome {
 			Outcome::Complete(..) => Ok(None),
 			Outcome::Hit((), _, events) => Ok(Some(events)),
@@ -342,7 +171,6 @@ fn spread<H, D, G>(
 	evaluator: &Evaluator<'_, H, D, G>,
 	level: &Level<'_, H::Event>,
 	Parallel { threads, spread }: Parallel,
-	pool: &HistoryPool<'_, H, D, G>,
 ) -> Vec<Extended<H::Event, D::Hit>>
 where
 	H: History + Sync,
@@ -368,10 +196,50 @@ where
 	if workers == 1 {
 		return Vec::new();
 	}
-	// Small claims balance the threads at the level's end. The pool keeps its worker threads and
-	// thread-local scratch buffers alive for the following breadth-first level.
+	// Small claims balance the threads at the level's end.
 	let grain = (parents / (workers * 16)).clamp(1, 64);
-	pool.run(evaluator, level, workers, grain)
+	let cursor = AtomicUsize::new(0);
+	// Once a rule breaks or a history panics, every parent still unclaimed comes later, where the
+	// search needs little or nothing, so it is left to the search.
+	let stop = AtomicBool::new(false);
+	// Likewise once the first parents' children pass the bound on histories.
+	let accepted = AtomicUsize::new(0);
+	let work = || {
+		let mut runs = Vec::new();
+		let mut path = Vec::new();
+		let mut scratch = Scratch::default();
+		while !stop.load(Ordering::Relaxed) {
+			let first = cursor.fetch_add(grain, Ordering::Relaxed);
+			if first >= parents {
+				break;
+			}
+			let run: Vec<_> = (first..(first + grain).min(parents))
+				.map(|slot| {
+					let extended = extend(evaluator, level, start + slot, &mut path, &mut scratch);
+					let count = extended.accepted();
+					let children = accepted.fetch_add(count, Ordering::Relaxed) + count;
+					if extended.stops(evaluator.mode) || !level.past && children > level.room {
+						stop.store(true, Ordering::Relaxed);
+					}
+					extended
+				})
+				.collect();
+			runs.push((first, run));
+		}
+		runs
+	};
+	// The scope joins all workers before releasing the borrowed level, even on unwind.
+	let mut runs = thread::scope(|scope| {
+		let others: Vec<_> = (1..workers).map(|_| scope.spawn(work)).collect();
+		let mut runs = work();
+		for other in others {
+			runs.extend(other.join().unwrap_or_else(|payload| resume_unwind(payload)));
+		}
+		runs
+	});
+	// Every claim is finished, so in order the runs are the level's first parents without a gap.
+	runs.sort_unstable_by_key(|&(first, _)| first);
+	runs.into_iter().flat_map(|(_, run)| run).collect()
 }
 
 /// Extend `level`'s `slot`th parent, stopping where one thread would.
@@ -380,67 +248,24 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	level: &Level<'_, H::Event>,
 	slot: usize,
 	path: &mut Vec<H::Event>,
+	scratch: &mut Scratch<H::Event>,
 ) -> Extended<H::Event, D::Hit> {
 	let mut extended = Extended::default();
 	// Only `extended` is read after a panic, and a verdict enters it whole.
 	let caught = catch_unwind(AssertUnwindSafe(|| {
 		write_path(level.nodes, level.parents.start + slot, path);
 		let mut enabled = false;
-		let events: Vec<_> = distinct(offered(level.offers, level.ends, slot))
-			.into_iter()
-			.cloned()
-			.collect();
-		let offer_count = events.len();
-		let mut parent_state = (!evaluator.audit).then(|| evaluator.replay_native_clean(path));
-		for (index, event) in events.into_iter().enumerate() {
+		let visit = Visit::new(level.past, level.keep);
+		for event in distinct(offered(level.offers, level.ends, slot)) {
 			path.push(event.clone());
-			let mut offers = Vec::new();
-			let verdict = if evaluator.audit {
-				if level.past {
-					if evaluator.accepts(path) {
-						Verdict::Accepted(Vec::new())
-					} else {
-						Verdict::Disabled
-					}
-				} else {
-					match evaluator.evaluate(
-						path,
-						level.keep,
-						level.hits,
-						&mut super::Scratch::default(),
-						&mut offers,
-					) {
-						Ok(verdict) => verdict,
-						Err(panic) => {
-							extended.goal_panics.push(panic);
-							return;
-						}
-					}
-				}
-			} else {
-				let state = if index + 1 == offer_count {
-					parent_state
-						.take()
-						.unwrap_or_else(|| evaluator.replay_native_clean(&path[..path.len() - 1]))
-				} else {
-					evaluator.replay_native_clean(&path[..path.len() - 1])
-				};
-				match evaluator.step_native(
-					path,
-					state,
-					&event,
-					!level.past,
-					level.keep && !level.past,
-					level.hits,
-					&mut offers,
-				) {
-					Ok((verdict, _)) => verdict,
-					Err(panic) => {
-						extended.goal_panics.push(panic);
-						return;
-					}
+			let verdict = match evaluator.evaluate(path, None, visit, level.hits, scratch) {
+				Ok((verdict, _)) => verdict,
+				Err(panic) => {
+					extended.goal_panic = Some(panic);
+					return;
 				}
 			};
+			let offers = std::mem::take(&mut scratch.offered);
 			let enough = level.past
 				|| matches!(verdict, Verdict::Broken(_))
 				|| (evaluator.mode.found().is_some()
@@ -454,13 +279,9 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 			path.pop();
 		}
 		if !enabled && evaluator.settles {
-			let settled = match parent_state.take() {
-				Some(state) => evaluator.settle_native(path, &state, level.hits),
-				None => evaluator.settle_quiet(path, level.hits),
-			};
-			match settled {
+			match evaluator.settle(path, None, level.hits) {
 				Ok(settled) => extended.quiet = Some(settled),
-				Err(panic) => extended.goal_panics.push(panic),
+				Err(panic) => extended.goal_panic = Some(panic),
 			}
 		}
 	}));
@@ -490,7 +311,7 @@ impl<E, H> Extended<E, H> {
 		let broken = matches!(self.children.last(), Some((Verdict::Broken(_), _)));
 		broken
 			|| self.panic.is_some()
-			|| !self.goal_panics.is_empty()
+			|| self.goal_panic.is_some()
 			|| matches!(self.quiet, Some((Err(_), _)))
 			|| self.found(mode)
 	}

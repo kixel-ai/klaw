@@ -3,8 +3,8 @@ or hashed. Check `Outbox::new(2)` with frames of 1 and 2 bytes.
 
 Rules:
 
-- `"OverWindow"`: the bytes in flight never exceed 2, after any event. It must be reported from a history even where a
-  later event brings the bytes back down, so a history replayed by hand shows it too.
+- `"OverWindow"`: check that the bytes in flight never exceed 2 after each accepted event. Report the first excess
+  even if a later delivery would bring the count back down. A walk through those events must expose it too.
 - `"Reordered"`: frames are delivered in the order sent.
 - `"Lost"`: where a history ends, every frame sent was delivered.
 

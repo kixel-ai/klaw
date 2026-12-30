@@ -505,9 +505,13 @@ fn opaque_histories() {
 			breaks_at,
 		})
 	};
-	// The empty history, its child, then the child as quiet.
+	// The root is checked twice. Its third initialization starts the child.
 	rejects("replay/invariant", || drop(late(3).max_depth(1).audit().check()));
-	// The empty history twice, then its child past the depth twice.
+	// Two child evaluations each initialize and step. The next pair rebuilds it for quiet.
+	rejects("replay/invariant after [()]", || {
+		drop(late(8).max_depth(1).audit().check())
+	});
+	// Call four is the step probing past the depth.
 	rejects("replay after [()]", || drop(late(4).max_depth(0).audit().check()));
 
 	// A nondeterministic replay whose observation changes only the offered events is caught too.

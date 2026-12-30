@@ -3,16 +3,14 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::ops::{ControlFlow, Range};
-use std::panic::{AssertUnwindSafe, resume_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::coverage::Goals;
 use crate::error::Breach;
 use crate::panic::{Payload, blame, context};
 use crate::progress::Hook;
 use crate::search::{Check, Find, Mode};
-use crate::{
-	Bound, Counterexample, Disabled, Error, Exceeded, Full, Progress, Report, Stats, Violation, ViolationKind,
-};
+use crate::{Bound, Counterexample, Error, Exceeded, Full, Progress, Report, Stats, Violation, ViolationKind};
 
 /// Rules recorded while a history initializes or takes one event.
 ///
@@ -47,26 +45,23 @@ impl Rules {
 /// The consuming context passed to [`History::step`].
 pub struct HistoryStep<'a, S> {
 	output: &'a mut Option<S>,
-	rules: &'a mut Option<&'static str>,
+	commit: HistoryCommit<'a>,
 }
 
 impl<'a, S> HistoryStep<'a, S> {
-	pub(crate) fn new(output: &'a mut Option<S>, rules: &'a mut Option<&'static str>) -> Self {
-		Self { output, rules }
-	}
-
 	/// Refuse the event. The state passed to `History::step` is dropped.
 	pub fn refuse(self) -> crate::Transition {
-		crate::Transition::accepted()
+		crate::Transition::new()
 	}
 
 	/// Accept the event without recording a step rule.
 	pub fn accept(self, state: S) -> crate::Transition {
 		*self.output = Some(state);
-		crate::Transition::accepted()
+		self.commit.done()
 	}
 
 	/// Store `state` and borrow it while checking rules that depend on the resulting state.
+	/// Finish with [`HistoryCommit::done`] to accept the event.
 	///
 	/// A committed step cannot later be refused because this context is consumed:
 	///
@@ -80,39 +75,41 @@ impl<'a, S> HistoryStep<'a, S> {
 	/// }
 	/// ```
 	pub fn commit(self, state: S) -> (&'a S, HistoryCommit<'a>) {
-		let output = self.output;
-		*output = Some(state);
-		let state = output.as_ref().expect("committed history state");
-		(state, HistoryCommit { rules: self.rules })
+		*self.output = Some(state);
+		(self.output.as_ref().expect("committed history state"), self.commit)
 	}
 }
 
 /// The rule-checking half of a committed [`HistoryStep`].
+#[must_use = "finish the accepted step with .done()"]
 pub struct HistoryCommit<'a> {
-	rules: &'a mut Option<&'static str>,
+	rules: &'a mut Rules,
+	accepted: &'a mut bool,
 }
 
 impl HistoryCommit<'_> {
-	/// Record a failed step rule.
+	/// Record the first failed step rule.
 	pub fn rule(&mut self, result: Result<(), &'static str>) {
-		if let Err(rule) = result {
-			self.rules.get_or_insert(rule);
-		}
+		self.rules.rule(result);
 	}
 
 	/// Break `rule` unless `holds`.
 	pub fn require(&mut self, holds: bool, rule: &'static str) {
-		self.rule(if holds { Ok(()) } else { Err(rule) });
+		self.rules.require(holds, rule);
 	}
 
 	/// Finish the accepted step.
 	pub fn done(self) -> crate::Transition {
-		crate::Transition::accepted()
+		*self.accepted = true;
+		crate::Transition::new()
 	}
 }
 
 /// A model advanced one event at a time without requiring its state to implement `Clone`, `Eq`,
-/// or `Hash`.
+/// or `Hash`. An unaudited search can keep a state when a level has just one history
+/// with one distinct offer. Other branches rebuild accepted prefixes by calling
+/// [`init`](History::init) and [`step`](History::step) again. The same history must
+/// always give the same results.
 pub trait History {
 	/// What the environment offers.
 	type Event: Clone + Eq + fmt::Debug;
@@ -123,7 +120,7 @@ pub trait History {
 	fn init(&self, _cx: &mut Rules) -> Self::State;
 
 	/// Push every event that may extend `history`, given the current state. Equal offers are
-	/// evaluated once at their first position.
+	/// evaluated once at their first position. Each offer is compared linearly against its prefix.
 	fn events(&self, history: &[Self::Event], state: &Self::State, out: &mut Vec<Self::Event>);
 
 	/// Take `event`, consuming `state`. Call [`HistoryStep::refuse`] before doing any work when the
@@ -142,16 +139,73 @@ pub trait History {
 	}
 }
 
+/// A state and the first rule broken while producing it.
+struct Reached<S> {
+	state: S,
+	broken: Option<&'static str>,
+}
+
+fn init<H: History>(model: &H) -> Reached<H::State> {
+	let mut rules = Rules::new();
+	let state = blame(|| model.init(&mut rules), || context("`init`", &[(); 0], None));
+	Reached {
+		state,
+		broken: rules.broken(),
+	}
+}
+
+/// Only `accept` or `done` authorizes reading the staged state.
+fn advance<H: History>(model: &H, state: H::State, prefix: &[H::Event], event: &H::Event) -> Option<Reached<H::State>> {
+	let mut output = None;
+	let mut rules = Rules::new();
+	let mut accepted = false;
+	let cx = HistoryStep {
+		output: &mut output,
+		commit: HistoryCommit {
+			rules: &mut rules,
+			accepted: &mut accepted,
+		},
+	};
+	let _ = blame(
+		|| model.step(state, event, cx),
+		|| context("`step`", &prefix, Some(event)),
+	);
+	accepted.then(|| Reached {
+		state: output.expect("accepted step stored its state"),
+		broken: rules.broken(),
+	})
+}
+
+/// Only replay a prefix already accepted by this search. A find ignores rules throughout.
+fn rebuild<H: History>(model: &H, prefix: &[H::Event], mode: impl Mode) -> H::State {
+	let clean = |reached: Reached<H::State>, path: &[H::Event]| {
+		if let Some(rule) = reached.broken
+			&& mode.rule(ViolationKind::StepRule, || Err(rule)).is_some()
+		{
+			panic!("replay/invariant after {path:?}: previously accepted prefix now breaks rule {rule:?}");
+		}
+		reached.state
+	};
+	let mut state = clean(init(model), &[]);
+	for (i, event) in prefix.iter().enumerate() {
+		let path = &prefix[..=i];
+		let next = advance(model, state, &prefix[..i], event).unwrap_or_else(|| {
+			panic!("accepted history refused while rebuilding {path:?}: replay must be deterministic")
+		});
+		state = clean(next, path);
+	}
+	state
+}
+
 /// A cursor that takes chosen history events while checking offers, step rules, invariants, and
 /// quiet states. A failed event leaves the cursor at its last accepted prefix.
 pub fn walk_history<H: History>(model: H) -> HistoryWalk<H> {
-	let mut rules = Rules::new();
-	let state = model.init(&mut rules);
+	let Reached { state, broken } = init(&model);
 	HistoryWalk {
 		model,
 		state: Some(state),
 		events: Vec::new(),
-		init_rule: rules.broken(),
+		init_rule: broken,
 		checked: false,
 	}
 }
@@ -167,8 +221,9 @@ pub struct HistoryWalk<H: History> {
 
 /// Why a [`HistoryWalk`] could not take an event or check a terminal state.
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Eq)]
 pub enum HistoryWalkError<E> {
-	/// The event was offered but refused by [`History::step`].
+	/// The event was not offered, or [`History::step`] refused it.
 	Disabled(Box<crate::Refusal<E>>),
 	/// Initialization, a step rule, or an invariant failed.
 	Violation(Box<Violation<Vec<E>>>),
@@ -236,40 +291,40 @@ impl<E: fmt::Debug> fmt::Debug for HistoryWalkError<E> {
 
 impl<E: fmt::Debug> std::error::Error for HistoryWalkError<E> {}
 
+const INVALID_WALK: &str = "cannot use a history walk after its model failed to rebuild the accepted prefix";
+
 impl<H: History> HistoryWalk<H> {
 	/// Take one offered event, preserving the prefix when it is refused or breaks a rule.
+	///
+	/// If the step or invariant panics, the cursor tries to rebuild its prefix and resumes
+	/// the original panic even if rebuilding also panics. Discard the cursor if rebuilding fails.
 	pub fn step(&mut self, event: H::Event) -> Result<&H::State, HistoryWalkError<H::Event>> {
 		self.check_init()?;
-		let mut offered = Vec::new();
-		blame(
-			|| {
-				self.model.events(
-					&self.events,
-					self.state.as_ref().expect("history walk state"),
-					&mut offered,
-				)
-			},
-			|| context("`events`", &self.events, None),
-		);
+		let offered = self.offers();
 		if !offered.contains(&event) {
 			return Err(HistoryWalkError::Disabled(Box::new(crate::Refusal {
-				step: self.events.len() + 1,
+				step: self.taken() + 1,
 				event,
 				offered: Some(offered),
 			})));
 		}
-		let event_for_error = event.clone();
-		let prefix = self.events.clone();
-		match self.apply(event, &prefix) {
-			Ok(()) => {
-				self.events.push(event_for_error);
-				Ok(self.state.as_ref().expect("history walk state"))
+		let state = self.state.take().expect(INVALID_WALK);
+		let restore = || rebuild(&self.model, &self.events, Check);
+		let next = match catch_unwind(AssertUnwindSafe(|| self.apply(state, &event))) {
+			Ok(Ok(next)) => next,
+			Ok(Err(error)) => {
+				self.state = Some(restore());
+				return Err(error);
 			}
-			Err(error) => {
-				self.restore(&prefix);
-				Err(error)
+			Err(payload) => {
+				// A poisoned model may panic again. Keep the original callback and payload.
+				self.state = catch_unwind(AssertUnwindSafe(restore)).ok();
+				resume_unwind(payload);
 			}
-		}
+		};
+		self.events.push(event);
+		self.state = Some(next);
+		Ok(self.state())
 	}
 
 	/// Take events in order up to the first refusal or broken rule.
@@ -278,38 +333,24 @@ impl<H: History> HistoryWalk<H> {
 		for event in events {
 			self.step(event)?;
 		}
-		Ok(self.state.as_ref().expect("history walk state"))
+		Ok(self.state())
 	}
 
 	/// Check that no offered event is accepted and that [`History::quiet`] permits stopping.
 	pub fn check_quiet(&mut self) -> Result<(), HistoryWalkError<H::Event>> {
 		self.check_init()?;
-		let mut offered = Vec::new();
-		blame(
-			|| {
-				self.model.events(
-					&self.events,
-					self.state.as_ref().expect("history walk state"),
-					&mut offered,
-				)
-			},
-			|| context("`events`", &self.events, None),
-		);
-		let prefix = self.events.clone();
-		for event in offered {
-			match self.probe(&event, &prefix) {
-				Ok(true) => {
-					return Err(HistoryWalkError::NotQuiet(Box::new(crate::NotQuiet {
-						taken: self.events.len(),
-						event,
-					})));
-				}
-				Ok(false) => {}
-				Err(error) => return Err(error),
+		for event in self.offers() {
+			let state = rebuild(&self.model, &self.events, Check);
+			// Acceptance prevents quiet even when a post-step rule would fail.
+			if advance(&self.model, state, &self.events, &event).is_some() {
+				return Err(HistoryWalkError::NotQuiet(Box::new(crate::NotQuiet {
+					taken: self.taken(),
+					event,
+				})));
 			}
 		}
 		let quiet = blame(
-			|| self.model.quiet(self.state.as_ref().expect("history walk state")),
+			|| self.model.quiet(self.state()),
 			|| context("`quiet`", &self.events, None),
 		);
 		quiet.map_err(|rule| self.violation(rule, ViolationKind::Quiet, None))
@@ -317,17 +358,31 @@ impl<H: History> HistoryWalk<H> {
 
 	/// The accepted state at the cursor.
 	pub fn state(&self) -> &H::State {
-		self.state.as_ref().expect("history walk state")
+		self.state.as_ref().expect(INVALID_WALK)
 	}
 
 	/// Consume the cursor into its accepted state.
 	pub fn into_state(self) -> H::State {
-		self.state.expect("history walk state")
+		self.state.expect(INVALID_WALK)
 	}
 
 	/// The accepted event prefix.
 	pub fn events(&self) -> &[H::Event] {
 		&self.events
+	}
+
+	/// The number of accepted events.
+	pub fn taken(&self) -> usize {
+		self.events.len()
+	}
+
+	fn offers(&self) -> Vec<H::Event> {
+		let mut offered = Vec::new();
+		blame(
+			|| self.model.events(&self.events, self.state(), &mut offered),
+			|| context("`events`", &self.events, None),
+		);
+		offered
 	}
 
 	fn check_init(&mut self) -> Result<(), HistoryWalkError<H::Event>> {
@@ -336,7 +391,7 @@ impl<H: History> HistoryWalk<H> {
 		}
 		if !self.checked {
 			let result = blame(
-				|| self.model.invariant(self.state.as_ref().expect("history walk state")),
+				|| self.model.invariant(self.state()),
 				|| context("`invariant`", &self.events, None),
 			);
 			if let Err(rule) = result {
@@ -347,78 +402,40 @@ impl<H: History> HistoryWalk<H> {
 		Ok(())
 	}
 
-	fn apply(&mut self, event: H::Event, prefix: &[H::Event]) -> Result<(), HistoryWalkError<H::Event>> {
-		let mut output = None;
-		let mut broken = None;
-		let cx = HistoryStep::new(&mut output, &mut broken);
-		let _ = blame(
-			|| {
-				self.model
-					.step(self.state.take().expect("history walk state"), &event, cx)
-			},
-			|| context("`step`", &prefix, Some(&event)),
-		);
-		let Some(next) = output else {
+	fn apply(&self, state: H::State, event: &H::Event) -> Result<H::State, HistoryWalkError<H::Event>> {
+		let Some(next) = advance(&self.model, state, &self.events, event) else {
 			return Err(HistoryWalkError::Disabled(Box::new(crate::Refusal {
-				step: prefix.len() + 1,
-				event,
+				step: self.taken() + 1,
+				event: event.clone(),
 				offered: None,
 			})));
 		};
-		self.state = Some(next);
-		if let Some(rule) = broken {
+		if let Some(rule) = next.broken {
 			return Err(self.violation(rule, ViolationKind::StepRule, Some(event)));
 		}
 		let invariant = blame(
-			|| self.model.invariant(self.state.as_ref().expect("history walk state")),
-			|| context("`invariant`", &prefix, Some(&event)),
+			|| self.model.invariant(&next.state),
+			|| context("`invariant`", &self.path(Some(event)), None),
 		);
 		if let Err(rule) = invariant {
 			return Err(self.violation(rule, ViolationKind::Invariant, Some(event)));
 		}
-		Ok(())
+		Ok(next.state)
 	}
 
-	fn probe(&self, event: &H::Event, prefix: &[H::Event]) -> Result<bool, HistoryWalkError<H::Event>> {
-		let state = self.rebuild(prefix);
-		let mut output = None;
-		let mut _broken = None;
-		let cx = HistoryStep::new(&mut output, &mut _broken);
-		let _ = blame(
-			|| self.model.step(state, event, cx),
-			|| context("`step`", &prefix, Some(event)),
-		);
-		let Some(_next) = output else { return Ok(false) };
-		// An offered event that is accepted makes the state non-quiet even if its
-		// post-step rule or invariant is broken. `step` reports those failures when
-		// the caller explicitly takes the event.
-		Ok(true)
-	}
-
-	fn rebuild(&self, prefix: &[H::Event]) -> H::State {
-		let mut rules = Rules::new();
-		let mut state = self.model.init(&mut rules);
-		assert!(rules.broken().is_none(), "history init became nondeterministic");
-		for event in prefix {
-			let mut output = None;
-			let mut broken = None;
-			let cx = HistoryStep::new(&mut output, &mut broken);
-			let _ = self.model.step(state, event, cx);
-			state = output.expect("accepted history failed while rebuilding");
-			assert!(broken.is_none(), "accepted history broke a rule while rebuilding");
-		}
-		state
-	}
-
-	fn restore(&mut self, prefix: &[H::Event]) {
-		self.state = Some(self.rebuild(prefix));
-		self.checked = true;
-	}
-
-	fn violation(&self, rule: &'static str, kind: ViolationKind, last: Option<H::Event>) -> HistoryWalkError<H::Event> {
+	fn path(&self, last: Option<&H::Event>) -> Vec<H::Event> {
 		let mut events = self.events.clone();
-		events.extend(last);
-		HistoryWalkError::Violation(Box::new(Breach { rule, kind }.violation(events, None)))
+		events.extend(last.cloned());
+		events
+	}
+
+	fn violation(
+		&self,
+		rule: &'static str,
+		kind: ViolationKind,
+		last: Option<&H::Event>,
+	) -> HistoryWalkError<H::Event> {
+		HistoryWalkError::Violation(Box::new(Breach { rule, kind }.violation(self.path(last), None)))
 	}
 }
 
@@ -584,7 +601,7 @@ type CheckResult<E> = Result<Report<Vec<E>>, Error<Vec<E>>>;
 /// A goal predicate panicked while a worker was evaluating a history.
 type GoalPanic = (usize, Payload);
 
-type NativeStepResult<H, S> = Result<(Verdict<H>, Option<S>), GoalPanic>;
+type Evaluated<H, S> = Result<(Verdict<H>, Option<S>), GoalPanic>;
 
 /// A terminal history's quiet verdict and goals reached there.
 type Settled<H> = (Result<(), H>, Vec<usize>);
@@ -717,9 +734,8 @@ impl<H: History, G> Histories<'_, H, DepthPolicy, Full, G> {
 	///
 	/// # Panics
 	///
-	/// If initialization fails to establish the empty history, if a terminal history breaks a rule while
-	/// settling, or if a refused step breaks a rule
-	/// broke a rule, or past 2^32 histories kept to extend.
+	/// If an accepted prefix changes acceptance or breaks a step rule while being rebuilt,
+	/// if an audit detects a difference, or past 2^32 histories kept to extend.
 	///
 	/// If the model panics, such as by a production `debug_assert!`, again with a `String` naming
 	/// the history it was evaluating before the original message. A payload that is not a string
@@ -827,13 +843,18 @@ enum Verdict<H> {
 	Accepted(Vec<usize>),
 }
 
-/// The events two evaluations of one history offered, the second only when auditing, kept to
-/// reuse their buffers.
-struct Scratch<E>([Vec<E>; 2]);
+/// Reuse both offer buffers across evaluations, the second only for audits.
+struct Scratch<E> {
+	offered: Vec<E>,
+	repeated: Vec<E>,
+}
 
 impl<E> Default for Scratch<E> {
 	fn default() -> Self {
-		Self([Vec::new(), Vec::new()])
+		Self {
+			offered: Vec::new(),
+			repeated: Vec::new(),
+		}
 	}
 }
 
@@ -849,129 +870,132 @@ struct Evaluator<'a, H, D, G> {
 	goals: &'a [(Cow<'static, str>, G)],
 }
 
+/// How much of one history matters to the search.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visit {
+	/// Only decide whether a parent is terminal.
+	Probe,
+	/// Check the history without extending it.
+	Check,
+	/// Also ask what the history offers.
+	Extend,
+}
+
+impl Visit {
+	fn new(probe: bool, keep: bool) -> Self {
+		if probe {
+			Self::Probe
+		} else if keep {
+			Self::Extend
+		} else {
+			Self::Check
+		}
+	}
+}
+
 impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D, G> {
-	/// Initialize a native history and evaluate its rules and offers without replaying a path.
-	fn init_native(
+	/// Consume an available parent, or rebuild its accepted prefix just in time for this offer.
+	fn evaluate_once(
 		&self,
 		path: &[H::Event],
-		want_events: bool,
+		parent: Option<H::State>,
+		visit: Visit,
 		hits: &[Option<Vec<H::Event>>],
 		offered: &mut Vec<H::Event>,
-	) -> Result<(Verdict<D::Hit>, H::State), GoalPanic> {
-		let mut rules = Rules::new();
-		let state = blame(|| self.model.init(&mut rules), || context("`init`", &path, None));
-		if let Some(rule) = rules.broken()
+	) -> Evaluated<D::Hit, H::State> {
+		offered.clear();
+		let Reached { state, broken } = match path.split_last() {
+			None => init(self.model),
+			Some((event, prefix)) => {
+				let state = parent.unwrap_or_else(|| rebuild(self.model, prefix, self.mode));
+				let Some(next) = advance(self.model, state, prefix, event) else {
+					return Ok((Verdict::Disabled, None));
+				};
+				next
+			}
+		};
+		if let Some(rule) = broken
 			&& let Some(hit) = self.mode.rule(ViolationKind::StepRule, || Err(rule))
 		{
-			return Ok((Verdict::Broken(hit), state));
+			return Ok((Verdict::Broken(hit), None));
 		}
-		self.evaluate_state(path, state, want_events, hits, offered)
-	}
-
-	/// Evaluate an already-owned native state, returning it so a caller can extend it once more.
-	fn evaluate_state(
-		&self,
-		path: &[H::Event],
-		state: H::State,
-		want_events: bool,
-		hits: &[Option<Vec<H::Event>>],
-		offered: &mut Vec<H::Event>,
-	) -> Result<(Verdict<D::Hit>, H::State), GoalPanic> {
-		offered.clear();
+		if visit == Visit::Probe {
+			return Ok((Verdict::Accepted(Vec::new()), None));
+		}
 		let invariant = || blame(|| self.model.invariant(&state), || context("`invariant`", &path, None));
 		if let Some(hit) = self.mode.rule(ViolationKind::Invariant, invariant) {
-			return Ok((Verdict::Broken(hit), state));
+			return Ok((Verdict::Broken(hit), None));
 		}
-		if want_events {
+		if visit == Visit::Extend {
 			blame(
 				|| self.model.events(path, &state, offered),
 				|| context("`events`", &path, None),
 			);
 		}
 		let holding = self.holding(path, &state, false, hits)?;
-		Ok((Verdict::Accepted(holding), state))
+		Ok((
+			Verdict::Accepted(holding),
+			(!self.audit && visit == Visit::Extend).then_some(state),
+		))
 	}
 
-	/// Apply one event to an owned native state without reconstructing its prefix.
-	#[allow(
-		clippy::too_many_arguments,
-		reason = "the evaluator keeps the hot step path allocation-free"
-	)]
-	fn step_native(
+	/// Audits always start both evaluations from scratch and drop one state before the next.
+	fn evaluate(
 		&self,
 		path: &[H::Event],
-		state: H::State,
-		event: &H::Event,
-		check: bool,
-		want_events: bool,
+		parent: Option<H::State>,
+		visit: Visit,
 		hits: &[Option<Vec<H::Event>>],
-		offered: &mut Vec<H::Event>,
-	) -> NativeStepResult<D::Hit, H::State> {
-		let mut output = None;
-		let mut broken = None;
-		let cx = HistoryStep::new(&mut output, &mut broken);
-		let _ = blame(
-			|| self.model.step(state, event, cx),
-			|| context("`step`", &path, Some(event)),
-		);
-		let Some(state) = output else {
-			return Ok((Verdict::Disabled, None));
-		};
-		offered.clear();
-		if check
-			&& let Some(rule) = broken
-			&& let Some(hit) = self.mode.rule(ViolationKind::StepRule, || Err(rule))
-		{
-			return Ok((Verdict::Broken(hit), Some(state)));
+		Scratch { offered, repeated }: &mut Scratch<H::Event>,
+	) -> Evaluated<D::Hit, H::State> {
+		let (verdict, state) = self.evaluate_once(path, parent, visit, hits, offered)?;
+		if self.audit {
+			let (second, _) = self.evaluate_once(path, None, visit, hits, repeated)?;
+			match (&verdict, &second) {
+				(Verdict::Disabled, Verdict::Disabled) => {}
+				_ if visit == Visit::Probe => assert_eq!(verdict, second, "replay after {path:?}"),
+				(Verdict::Disabled, _) | (_, Verdict::Disabled) => {
+					assert_eq!(verdict, second, "replay after {path:?}");
+				}
+				(Verdict::Broken(_), _) | (_, Verdict::Broken(_)) => {
+					assert_eq!(verdict, second, "replay/invariant after {path:?}");
+				}
+				(Verdict::Accepted(a), Verdict::Accepted(b)) => {
+					let differs = self.differ(a, b);
+					assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
+					assert_eq!(offered, repeated, "events after {path:?}");
+				}
+			}
 		}
-		if !check {
-			return Ok((Verdict::Accepted(Vec::new()), Some(state)));
+		// A step rule past a bound can disagree under audit, but never decides the check.
+		if visit == Visit::Probe && matches!(verdict, Verdict::Broken(_)) {
+			return Ok((Verdict::Accepted(Vec::new()), None));
 		}
-		let invariant = || {
-			blame(
-				|| self.model.invariant(&state),
-				|| context("`invariant`", &path, Some(event)),
-			)
-		};
-		if let Some(hit) = self.mode.rule(ViolationKind::Invariant, invariant) {
-			return Ok((Verdict::Broken(hit), Some(state)));
-		}
-		if want_events {
-			blame(
-				|| self.model.events(path, &state, offered),
-				|| context("`events`", &path, None),
-			);
-		}
-		let holding = self.holding(path, &state, false, hits)?;
-		Ok((Verdict::Accepted(holding), Some(state)))
+		Ok((verdict, state))
 	}
 
-	fn replay_native_clean(&self, path: &[H::Event]) -> H::State {
-		let mut _rules = Rules::new();
-		let mut state = self.model.init(&mut _rules);
-		for event in path {
-			let mut output = None;
-			let mut _broken = None;
-			let cx = HistoryStep::new(&mut output, &mut _broken);
-			let _ = blame(
-				|| self.model.step(state, event, cx),
-				|| context("`step`", &path, Some(event)),
-			);
-			state = output.expect("accepted history refused while rebuilding");
-		}
-		state
-	}
-
-	fn settle_native(
+	fn settle(
 		&self,
 		path: &[H::Event],
-		state: &H::State,
+		parent: Option<H::State>,
 		hits: &[Option<Vec<H::Event>>],
 	) -> Result<Settled<D::Hit>, GoalPanic> {
-		let quiet = || blame(|| self.model.quiet(state), || context("`quiet`", &path, None));
-		let verdict = self.mode.rule(ViolationKind::Quiet, quiet).map_or(Ok(()), Err);
-		Ok((verdict, self.holding(path, state, true, hits)?))
+		let once = |parent: Option<H::State>| -> Result<_, GoalPanic> {
+			let state = parent.unwrap_or_else(|| rebuild(self.model, path, self.mode));
+			let quiet = || blame(|| self.model.quiet(&state), || context("`quiet`", &path, None));
+			let verdict = self.mode.rule(ViolationKind::Quiet, quiet).map_or(Ok(()), Err);
+			Ok((verdict, self.holding(path, &state, true, hits)?))
+		};
+		let settled = once(parent)?;
+		if self.audit {
+			let second = once(None)?;
+			assert_eq!(settled.0, second.0, "replay/quiet after {path:?}");
+			let differs = self.differ(&settled.1, &second.1);
+			assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
+		}
+		Ok(settled)
 	}
+
 	/// The goals holding of `observation`, told whether it is known to be terminal. Witnessed goals are skipped
 	/// unless auditing, so an audit compares every goal on every replay.
 	fn holding(
@@ -984,7 +1008,7 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 		let mut holding = Vec::new();
 		for (index, ((name, goal), hit)) in self.goals.iter().zip(hits).enumerate() {
 			if self.audit || hit.is_none() {
-				let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+				let result = catch_unwind(AssertUnwindSafe(|| {
 					blame(
 						|| goal(self.model, observation, terminal),
 						|| context(format_args!("goal {name:?}"), &path, None),
@@ -1007,155 +1031,6 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 			.map(|(_, (name, _))| name.as_ref())
 			.collect()
 	}
-
-	/// Every replay and the rule it broke, if the [`Mode`] checks rules, naming its history if it panics.
-	fn replay(&self, path: &[H::Event]) -> (Result<H::State, Disabled>, Option<D::Hit>) {
-		let mut init_rules = Rules::new();
-		let mut state = blame(|| self.model.init(&mut init_rules), || context("`init`", &path, None));
-		if let Some(rule) = init_rules.broken()
-			&& let Some(hit) = self.mode.rule(ViolationKind::StepRule, || Err(rule))
-		{
-			return (Ok(state), Some(hit));
-		}
-		for event in path {
-			let mut output = None;
-			let mut broken = None;
-			let cx = HistoryStep::new(&mut output, &mut broken);
-			let _ = blame(
-				|| self.model.step(state, event, cx),
-				|| context("`step`", &path, Some(event)),
-			);
-			if let Some(rule) = broken
-				&& let Some(hit) = self.mode.rule(ViolationKind::StepRule, || Err(rule))
-			{
-				return (
-					Ok(output.expect("a rule-breaking step must accept its state")),
-					Some(hit),
-				);
-			}
-			state = match output {
-				Some(next) => next,
-				None => return (Err(Disabled), None),
-			};
-		}
-		(Ok(state), None)
-	}
-
-	/// Replay `path` and check it, leaving the events it offers, if wanted, in `offered`. The
-	/// observation is dropped before another replay, as it can own the production object itself
-	/// and need not support equality or formatting.
-	fn evaluate_once(
-		&self,
-		path: &[H::Event],
-		want_events: bool,
-		hits: &[Option<Vec<H::Event>>],
-		offered: &mut Vec<H::Event>,
-	) -> Result<Verdict<D::Hit>, GoalPanic> {
-		offered.clear();
-		let (Ok(observation), broken) = self.replay(path) else {
-			return Ok(Verdict::Disabled);
-		};
-		if let Some(hit) = broken {
-			return Ok(Verdict::Broken(hit));
-		}
-		let invariant = || {
-			blame(
-				|| self.model.invariant(&observation),
-				|| context("`invariant`", &path, None),
-			)
-		};
-		if let Some(hit) = self.mode.rule(ViolationKind::Invariant, invariant) {
-			return Ok(Verdict::Broken(hit));
-		}
-		if want_events {
-			blame(
-				|| self.model.events(path, &observation, offered),
-				|| context("`events`", &path, None),
-			);
-		}
-		Ok(Verdict::Accepted(self.holding(path, &observation, false, hits)?))
-	}
-
-	/// Evaluate `path`, appending the events it offers, if wanted and accepted, to `offers`.
-	fn evaluate(
-		&self,
-		path: &[H::Event],
-		want_events: bool,
-		hits: &[Option<Vec<H::Event>>],
-		scratch: &mut Scratch<H::Event>,
-		offers: &mut Vec<H::Event>,
-	) -> Result<Verdict<D::Hit>, GoalPanic> {
-		let Scratch([offered, repeated]) = scratch;
-		let verdict = self.evaluate_once(path, want_events, hits, offered)?;
-		if self.audit {
-			// The first observation is dropped before the second replay runs. Require identical
-			// acceptance, verdicts, goal answers, and offered events.
-			let second = self.evaluate_once(path, want_events, hits, repeated)?;
-			match (&verdict, &second) {
-				(Verdict::Disabled, Verdict::Disabled) => {}
-				(Verdict::Disabled, _) | (_, Verdict::Disabled) => {
-					assert_eq!(verdict, second, "replay after {path:?}");
-				}
-				(Verdict::Broken(_), _) | (_, Verdict::Broken(_)) => {
-					assert_eq!(verdict, second, "replay/invariant after {path:?}");
-				}
-				(Verdict::Accepted(a), Verdict::Accepted(b)) => {
-					let differs = self.differ(a, b);
-					assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
-					assert_eq!(offered, repeated, "events after {path:?}");
-				}
-			}
-		}
-		if matches!(verdict, Verdict::Accepted(_)) {
-			offers.append(offered);
-		}
-		Ok(verdict)
-	}
-
-	/// Replay a terminal history again for its quiet rule, where checked, and quiet goals.
-	fn settle_quiet(&self, path: &[H::Event], hits: &[Option<Vec<H::Event>>]) -> Result<Settled<D::Hit>, GoalPanic> {
-		let once = || -> Result<_, GoalPanic> {
-			let (result, broken) = self.replay(path);
-			let Some(observation) = result.ok() else {
-				return Ok(None);
-			};
-			if let Some(rule) = broken {
-				panic!(
-					"an accepted history broke rule {rule:?} on another replay after {path:?}: replay must be deterministic"
-				);
-			}
-			let quiet = || blame(|| self.model.quiet(&observation), || context("`quiet`", &path, None));
-			let verdict = self.mode.rule(ViolationKind::Quiet, quiet).map_or(Ok(()), Err);
-			Ok(Some((verdict, self.holding(path, &observation, true, hits)?)))
-		};
-		let settled = once()?;
-		if self.audit {
-			let second = once()?;
-			assert_eq!(settled.is_some(), second.is_some(), "replay/quiet after {path:?}");
-			if let (Some((a, x)), Some((b, y))) = (&settled, &second) {
-				assert_eq!(a, b, "replay/quiet after {path:?}");
-				let differs = self.differ(x, y);
-				assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
-			}
-		}
-		Ok(settled.unwrap_or_else(|| {
-			panic!("an accepted history no longer replays after {path:?}: replay must be deterministic")
-		}))
-	}
-
-	/// Whether `path` replays, checking nothing else of it.
-	fn accepts(&self, path: &[H::Event]) -> bool {
-		// Only acceptance matters here: a rule this history breaks is not a shortest one.
-		let once = || {
-			let (result, broken) = self.replay(path);
-			(result.is_ok(), broken)
-		};
-		let first = once();
-		if self.audit {
-			assert_eq!(first, once(), "replay after {path:?}");
-		}
-		first.0
-	}
 }
 
 /// Record `path` as the witness of each goal in `holding` without one, returning whether any
@@ -1168,8 +1043,9 @@ fn witness<E: Clone>(hits: &mut [Option<Vec<E>>], holding: &[usize], path: &[E])
 	!holding.is_empty()
 }
 
-/// Each event of `offers` at its first position.
-fn distinct<E: Eq + fmt::Debug>(offers: &[E]) -> Vec<&E> {
+/// Keep first occurrences in order. `Event` only requires `Eq`, so each offer scans its
+/// prefix linearly and a parent with all distinct offers takes quadratic time.
+fn distinct<E: Eq>(offers: &[E]) -> Vec<&E> {
 	offers
 		.iter()
 		.enumerate()
@@ -1240,17 +1116,8 @@ struct Extended<E, H> {
 	quiet: Option<Settled<H>>,
 	/// What panicked: the child after `children`, or the quiet rule where every offer was refused.
 	panic: Option<Payload>,
-	/// Goal predicate panics in the order they occurred.
-	goal_panics: Vec<GoalPanic>,
-}
-
-/// A native history state kept by the serial incremental search. States never cross a worker
-/// boundary. A parent owns its state until the last offer consumes it, which makes single-offer
-/// chains advance without rebuilding their prefix.
-struct IncrementalEntry<E, S> {
-	path: Vec<E>,
-	state: Option<S>,
-	offers: Vec<E>,
+	/// A worker stops at the first goal panic. An earlier parent may have reached that goal.
+	goal_panic: Option<GoalPanic>,
 }
 
 impl<E, H> Default for Extended<E, H> {
@@ -1259,7 +1126,7 @@ impl<E, H> Default for Extended<E, H> {
 			children: Vec::new(),
 			quiet: None,
 			panic: None,
-			goal_panics: Vec::new(),
+			goal_panic: None,
 		}
 	}
 }
@@ -1268,8 +1135,8 @@ impl<E, H> Default for Extended<E, H> {
 /// first shortest witness, and stopping at what the evaluator's [`Mode`] says, once more than
 /// `histories` are accepted, or when `progress` says.
 ///
-/// Whether a history is terminal is known only once its children are replayed, after its
-/// observation is dropped, so a terminal one is replayed again to ask what needs that.
+/// Levels retain parent links and flat offer buffers. A single-parent, single-offer chain
+/// can move one live state forward. Otherwise only the current evaluation needs a state.
 ///
 /// `ahead` may extend a level's first parents before the search reaches them, such as on several
 /// threads. The search takes what it found in the order one thread would find it, and evaluates
@@ -1281,23 +1148,6 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	progress: &mut Hook<'_>,
 	ahead: impl Fn(&Level<'_, H::Event>) -> Vec<Extended<H::Event, D::Hit>>,
 ) -> Outcome<H::Event, D::Hit> {
-	if !evaluator.audit
-		&& ahead(&Level {
-			nodes: &[],
-			parents: 0..0,
-			slot: 0,
-			budget: 0,
-			offers: &[],
-			ends: &[],
-			keep: false,
-			past: false,
-			room: 0,
-			hits: &[],
-		})
-		.is_empty()
-	{
-		return search_incremental(evaluator, limit, histories, progress);
-	}
 	// The longest histories checked, and the longest replayed: under `max_depth`, one event more,
 	// each only to settle whether the history it extends is terminal.
 	let (depth, last) = match limit {
@@ -1320,43 +1170,30 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	let mut scratch = Scratch::default();
 	let mut hits = vec![None; evaluator.goals.len()];
 	let mut path = Vec::new();
-	let mut current_offers: Vec<H::Event> = Vec::new();
-	let mut current_ends: Vec<usize> = Vec::new();
 	let mut stats = Stats {
 		queue: usize::from(last > 0),
 		..Stats::START
 	};
-	let root = if evaluator.audit {
-		evaluator
-			.evaluate(&path, last > 0, &hits, &mut scratch, &mut current_offers)
-			.map(|verdict| (verdict, None))
-	} else {
-		evaluator
-			.init_native(&path, last > 0, &hits, &mut current_offers)
-			.map(|(verdict, state)| (verdict, Some(state)))
-	};
-	let (root_verdict, mut root_state) = root.unwrap_or_else(|(_, payload)| resume_unwind(payload));
-	match root_verdict {
-		Verdict::Disabled => panic!("the empty history is disabled: a history model must accept it"),
-		Verdict::Broken(hit) => return Outcome::Hit(hit, stats, path),
-		Verdict::Accepted(holding) => {
-			if witness(&mut hits, &holding, &path)
-				&& let Some(hit) = mode.found()
-			{
-				return Outcome::Hit(hit, stats, path);
-			}
-			if last > 0 {
-				current_ends.push(current_offers.len());
-			}
-		}
+	let visit = Visit::new(false, last > 0);
+	let (root, mut carried) = evaluator
+		.evaluate(&path, None, visit, &hits, &mut scratch)
+		.unwrap_or_else(|(_, payload)| resume_unwind(payload));
+	if let Verdict::Broken(hit) = root {
+		return Outcome::Hit(hit, stats, path);
 	}
-
+	if let Verdict::Accepted(holding) = root
+		&& witness(&mut hits, &holding, &path)
+		&& let Some(hit) = mode.found()
+	{
+		return Outcome::Hit(hit, stats, path);
+	}
+	let mut current_offers = std::mem::take(&mut scratch.offered);
+	let mut current_ends = vec![current_offers.len()];
 	let mut nodes: Vec<Node<H::Event>> = Vec::new();
 	// The indices of the histories one event shorter than those being built.
 	let mut level = 0..1;
 	let mut next_offers: Vec<H::Event> = Vec::new();
 	let mut next_ends: Vec<usize> = Vec::new();
-	let mut carried_state = None;
 	// The histories accepted of each length.
 	let mut levels = vec![1];
 	// The first bound passed, and the first history past it, reported once every admitted history is
@@ -1373,8 +1210,6 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 		next_offers.clear();
 		next_ends.clear();
 		let mut extended = Vec::new().into_iter();
-		let single_parent_level = level.len() == 1;
-		let mut next_state = None;
 		// Extending a parent replays each child, and settling a terminal one replays it, which may be
 		// all a level does.
 		let count = |stats: &Stats| stats.generated + stats.refused + stats.quiet;
@@ -1382,21 +1217,16 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 		// extended after calling it.
 		let mut due = progress.now(count(&stats));
 		for parent in level.clone() {
-			write_path(&nodes, parent, &mut path);
+			if carried.is_some() && parent != 0 {
+				// The sole parent extended the previous sole path by one event.
+				path.push(nodes[parent - 1].event.clone());
+			} else {
+				write_path(&nodes, parent, &mut path);
+			}
+			debug_assert_eq!(path.len(), length - 1);
 			let slot = parent - level.start;
 			let parent_events = offered(&current_offers, &current_ends, slot);
-			let event_count = distinct(parent_events).len();
-			let mut parent_state = if !evaluator.audit {
-				if length == 1 && parent == 0 {
-					root_state.take()
-				} else if single_parent_level {
-					carried_state.take()
-				} else {
-					None
-				}
-			} else {
-				None
-			};
+			let mut parent_state = carried.take();
 			// Poll before dispatch, then drain the whole batch in order. The budget covers
 			// all its offers and possible quiet replays, so no poll skips a completed rule.
 			if extended.len() == 0 && (slot == 0 || progress.is_set() && pending.is_none()) {
@@ -1434,14 +1264,12 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 				children,
 				quiet: settled,
 				mut panic,
-				goal_panics,
+				mut goal_panic,
 			} = extended.next().unwrap_or_default();
 			let mut children = children.into_iter();
-			let mut goal_panics = goal_panics.into_iter();
 			let mut enabled = false;
 			let mut events = distinct(parent_events).into_iter();
-			let mut event_index = 0;
-			let mut child_offers = Vec::new();
+			let chain = level.len() == 1 && events.len() == 1;
 			loop {
 				// Before each child, and before a parent with none.
 				let replayed = count(&stats);
@@ -1460,7 +1288,6 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 				let Some(event) = events.next() else {
 					break;
 				};
-				event_index += 1;
 				path.push(event.clone());
 				// A child past a bound, whose rules are not checked.
 				let beyond = past || histories.is_some_and(|n| stats.distinct >= n);
@@ -1476,7 +1303,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 						verdict
 					}
 					None => {
-						if let Some((goal, payload)) = goal_panics.next()
+						if let Some((goal, payload)) = goal_panic.take()
 							&& (past || !probe)
 							&& (evaluator.audit || hits[goal].is_none())
 						{
@@ -1490,51 +1317,16 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 						{
 							resume_unwind(payload);
 						}
-						if !probe {
-							if !evaluator.audit {
-								let state = if event_index == event_count {
-									parent_state
-										.take()
-										.unwrap_or_else(|| evaluator.replay_native_clean(&path[..path.len() - 1]))
-								} else {
-									evaluator.replay_native_clean(&path[..path.len() - 1])
-								};
-								let (verdict, child_state) = evaluator
-									.step_native(&path, state, event, true, want_events, &hits, &mut child_offers)
-									.unwrap_or_else(|(_, payload)| resume_unwind(payload));
-								if single_parent_level
-									&& event_count == 1
-									&& want_events
-									&& matches!(verdict, Verdict::Accepted(_))
-								{
-									next_state = child_state;
-								}
-								if want_events && matches!(verdict, Verdict::Accepted(_)) {
-									next_offers.append(&mut child_offers);
-								}
-								verdict
-							} else {
-								evaluator
-									.evaluate(&path, want_events, &hits, &mut scratch, &mut next_offers)
-									.unwrap_or_else(|(_, payload)| resume_unwind(payload))
-							}
-						} else if !evaluator.audit {
-							let state = if event_index == event_count {
-								parent_state
-									.take()
-									.unwrap_or_else(|| evaluator.replay_native_clean(&path[..path.len() - 1]))
-							} else {
-								evaluator.replay_native_clean(&path[..path.len() - 1])
-							};
-							evaluator
-								.step_native(&path, state, event, false, false, &hits, &mut child_offers)
-								.unwrap_or_else(|(_, payload)| resume_unwind(payload))
-								.0
-						} else if evaluator.accepts(&path) {
-							Verdict::Accepted(Vec::new())
-						} else {
-							Verdict::Disabled
+						let visit = Visit::new(probe, keep);
+						let state = if events.len() == 0 { parent_state.take() } else { None };
+						let (verdict, child) = evaluator
+							.evaluate(&path, state, visit, &hits, &mut scratch)
+							.unwrap_or_else(|(_, payload)| resume_unwind(payload));
+						if chain {
+							carried = child;
 						}
+						next_offers.append(&mut scratch.offered);
+						verdict
 					}
 				};
 				if verdict == Verdict::Disabled {
@@ -1587,12 +1379,11 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 					break;
 				}
 			}
-			// The parent's children settled whether it is terminal, which alone costs a second
-			// replay, so nothing else is stored.
+			// Settle a terminal parent only when the search checks quiet rules or goals.
 			if !enabled {
 				stats.quiet += 1;
 				if evaluator.settles {
-					if let Some((goal, payload)) = goal_panics.next()
+					if let Some((goal, payload)) = goal_panic.take()
 						&& (evaluator.audit || hits[goal].is_none())
 					{
 						resume_unwind(payload);
@@ -1600,16 +1391,8 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 					let (verdict, holding) = match (settled, panic) {
 						(Some((verdict, holding)), _) => (verdict, holding),
 						(None, Some(payload)) => resume_unwind(payload),
-						(None, None) if !evaluator.audit => {
-							let state = parent_state
-								.take()
-								.unwrap_or_else(|| evaluator.replay_native_clean(&path));
-							evaluator
-								.settle_native(&path, &state, &hits)
-								.unwrap_or_else(|(_, payload)| resume_unwind(payload))
-						}
 						(None, None) => evaluator
-							.settle_quiet(&path, &hits)
+							.settle(&path, parent_state, &hits)
 							.unwrap_or_else(|(_, payload)| resume_unwind(payload)),
 					};
 					if let Err(hit) = verdict {
@@ -1632,252 +1415,13 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 		if stats.distinct > before {
 			levels.push(stats.distinct - before);
 		}
-		let next_level = level.end..nodes.len() + 1;
-		carried_state = (next_level.len() == 1).then_some(next_state).flatten();
-		level = next_level;
+		level = level.end..nodes.len() + 1;
 		std::mem::swap(&mut current_offers, &mut next_offers);
 		std::mem::swap(&mut current_ends, &mut next_ends);
 		if level.is_empty() {
 			break;
 		}
 		stats.queue = stats.queue.max(level.len());
-	}
-	match exceeded {
-		Some((bound, trace)) => Outcome::Exceeded(Box::new(Exceeded {
-			bound,
-			stats,
-			levels,
-			trace,
-		})),
-		None => Outcome::Complete(stats, hits),
-	}
-}
-
-fn search_incremental<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
-	evaluator: &Evaluator<'_, H, D, G>,
-	limit: Limit,
-	histories: Option<usize>,
-	progress: &mut Hook<'_>,
-) -> Outcome<H::Event, D::Hit> {
-	let (depth, last) = match limit {
-		Limit::MaxDepth(depth) => (depth, depth.saturating_add(1)),
-		Limit::UpTo(depth) => (depth, depth),
-	};
-	if histories == Some(0) {
-		return Outcome::Exceeded(Box::new(Exceeded {
-			bound: Bound::Histories(0),
-			stats: Stats {
-				distinct: 0,
-				queue: 0,
-				..Stats::START
-			},
-			levels: vec![0],
-			trace: Vec::new(),
-		}));
-	}
-	let mut hits = vec![None; evaluator.goals.len()];
-	let mut stats = Stats {
-		queue: usize::from(last > 0),
-		..Stats::START
-	};
-	let mut root_offers = Vec::new();
-	let (root_verdict, root_state) = evaluator
-		.init_native(&[], last > 0, &hits, &mut root_offers)
-		.unwrap_or_else(|(_, payload)| resume_unwind(payload));
-	if let Verdict::Broken(hit) = root_verdict {
-		return Outcome::Hit(hit, stats, Vec::new());
-	}
-	if let Verdict::Accepted(holding) = &root_verdict
-		&& witness(&mut hits, holding, &[])
-		&& let Some(hit) = evaluator.mode.found()
-	{
-		return Outcome::Hit(hit, stats, Vec::new());
-	}
-	let mut current = vec![IncrementalEntry {
-		path: Vec::new(),
-		state: Some(root_state),
-		offers: root_offers,
-	}];
-	let mut levels = vec![1];
-	let mut exceeded: Option<(Bound, Vec<H::Event>)> = None;
-	let count = |stats: &Stats| stats.generated + stats.refused + stats.quiet;
-	let mut due;
-	for length in 1..=last {
-		let keep = length < last;
-		let past = length > depth || exceeded.is_some();
-		let before = stats.distinct;
-		let extending = Stats {
-			depth: length - 1,
-			..stats
-		};
-		if progress.explore(extending, &levels) {
-			return stopped(
-				extending,
-				levels,
-				current.first().map_or_else(Vec::new, |entry| entry.path.clone()),
-			);
-		}
-		due = progress.due(count(&stats), POLL);
-		let mut next = Vec::new();
-		let mut pending = None;
-		for mut parent in current {
-			if count(&stats) == due {
-				let extending = Stats {
-					depth: length - 1,
-					..stats
-				};
-				if progress.explore(extending, &levels) && pending.is_none() {
-					return stopped(extending, levels, parent.path.clone());
-				}
-				due = progress.due(count(&stats), POLL);
-			}
-			let distinct_offers: Vec<_> = distinct(&parent.offers).into_iter().cloned().collect();
-			if distinct_offers.is_empty() {
-				stats.quiet += 1;
-				if evaluator.settles {
-					let clean = parent
-						.state
-						.take()
-						.unwrap_or_else(|| evaluator.replay_native_clean(&parent.path));
-					let settled = evaluator
-						.settle_native(&parent.path, &clean, &hits)
-						.unwrap_or_else(|(_, payload)| resume_unwind(payload));
-					if let Err(hit) = settled.0 {
-						return Outcome::Hit(hit, stats, parent.path);
-					}
-					if witness(&mut hits, &settled.1, &parent.path)
-						&& let Some(hit) = evaluator.mode.found()
-					{
-						return Outcome::Hit(hit, stats, parent.path);
-					}
-				}
-				continue;
-			}
-			let mut enabled = false;
-			let offer_count = distinct_offers.len();
-			for (index, event) in distinct_offers.into_iter().enumerate() {
-				if count(&stats) == due {
-					let extending = Stats {
-						depth: length - 1,
-						..stats
-					};
-					if progress.explore(extending, &levels) && pending.is_none() {
-						return stopped(extending, levels, parent.path.clone());
-					}
-					due = progress.due(count(&stats), POLL);
-				}
-				let mut child_path = parent.path.clone();
-				child_path.push(event.clone());
-				let beyond = past || histories.is_some_and(|n| stats.distinct >= n);
-				let probe = beyond || pending.is_some();
-				let want_events = keep && !probe;
-				let state = if index + 1 == offer_count {
-					parent
-						.state
-						.take()
-						.unwrap_or_else(|| evaluator.replay_native_clean(&parent.path))
-				} else {
-					evaluator.replay_native_clean(&parent.path)
-				};
-				let mut child_offers = Vec::new();
-				let (mut verdict, child_state) = evaluator
-					.step_native(
-						&child_path,
-						state,
-						&event,
-						!probe,
-						want_events,
-						&hits,
-						&mut child_offers,
-					)
-					.unwrap_or_else(|(_, payload)| resume_unwind(payload));
-				if beyond && !matches!(verdict, Verdict::Disabled) {
-					verdict = Verdict::Accepted(Vec::new());
-				}
-				match verdict {
-					Verdict::Disabled => stats.refused += 1,
-					Verdict::Broken(hit) => {
-						stats.generated += 1;
-						if !beyond {
-							stats.distinct += 1;
-							stats.depth = length;
-						}
-						pending.get_or_insert((hit, child_path.clone()));
-						enabled = true;
-					}
-					Verdict::Accepted(holding) => {
-						enabled = true;
-						stats.generated += 1;
-						if beyond {
-							exceeded.get_or_insert_with(|| {
-								let bound = match histories {
-									Some(n) if stats.distinct >= n => Bound::Histories(n),
-									_ => Bound::Depth(depth),
-								};
-								(bound, child_path.clone())
-							});
-						} else {
-							stats.distinct += 1;
-							stats.depth = length;
-							if witness(&mut hits, &holding, &child_path)
-								&& let Some(hit) = evaluator.mode.found()
-							{
-								return Outcome::Hit(hit, stats, child_path);
-							}
-							if want_events {
-								let child_state = child_state.expect("accepted native step state");
-								next.push(IncrementalEntry {
-									path: child_path,
-									state: (offer_count == 1).then_some(child_state),
-									offers: child_offers,
-								});
-							}
-						}
-					}
-				}
-				if enabled && (pending.is_some() || exceeded.is_some()) {
-					break;
-				}
-			}
-			if !enabled {
-				if count(&stats) == due {
-					let extending = Stats {
-						depth: length - 1,
-						..stats
-					};
-					if progress.explore(extending, &levels) && pending.is_none() {
-						return stopped(extending, levels, parent.path.clone());
-					}
-					due = progress.due(count(&stats), POLL);
-				}
-				stats.quiet += 1;
-				if evaluator.settles {
-					let clean = evaluator.replay_native_clean(&parent.path);
-					let settled = evaluator
-						.settle_native(&parent.path, &clean, &hits)
-						.unwrap_or_else(|(_, payload)| resume_unwind(payload));
-					if let Err(hit) = settled.0 {
-						return Outcome::Hit(hit, stats, parent.path);
-					}
-					if witness(&mut hits, &settled.1, &parent.path)
-						&& let Some(hit) = evaluator.mode.found()
-					{
-						return Outcome::Hit(hit, stats, parent.path);
-					}
-				}
-			}
-		}
-		if let Some((hit, path)) = pending {
-			return Outcome::Hit(hit, stats, path);
-		}
-		if stats.distinct > before {
-			levels.push(stats.distinct - before);
-		}
-		if next.is_empty() {
-			break;
-		}
-		stats.queue = stats.queue.max(next.len());
-		current = next;
 	}
 	match exceeded {
 		Some((bound, trace)) => Outcome::Exceeded(Box::new(Exceeded {

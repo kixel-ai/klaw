@@ -33,5 +33,4 @@ Refine the `Checker` / `Histories` builder surface landed in [PR #213](https://g
 ## Related
 
 - [/quest/m4/release-0-10-0.md](/quest/m4/release-0-10-0.md) - gated on this quest before publishing `0.10.0`
-- [/quest/m4/fix-history-engine-and-tests.md](/quest/m4/fix-history-engine-and-tests.md) - companion `0.10.0` History cleanup
 - [/quest/m4/simplify-tasks-cancel-offers.md](/quest/m4/simplify-tasks-cancel-offers.md) - companion `0.10.0` Tasks cleanup

@@ -5,6 +5,18 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+### Fixed
+
+- History search keeps compact parent links and bounds live states across wide levels. Scoped
+  workers finish before a level is released, even if a thread panics.
+- History steps require `accept` or `HistoryCommit::done` to take effect. `HistoryCommit` is now
+  `#[must_use]`. Searches and walks report the same panic prefix, and `walk_history` restores
+  the accepted prefix after a step or invariant panic when the model can rebuild it.
+
+### Added
+
+- `HistoryWalk::taken` counts accepted events. `HistoryWalkError` supports `Clone`, `PartialEq` and `Eq`.
+
 ## [0.9.0] - 2026-12-29
 
 This release completes the m3 API overhaul. Builders make unsound or incomplete searches harder to express, while the machine, history, and task APIs expose explicit transitions and replayable counterexamples.

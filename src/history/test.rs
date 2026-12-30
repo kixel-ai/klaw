@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use common::{
@@ -18,7 +19,7 @@ use common::{
 
 use super::*;
 use crate::tests::{SHARDS, shards};
-use crate::{Bound, Parallel, SearchPhase};
+use crate::{Bound, Disabled, Parallel, SearchPhase};
 
 #[test]
 fn distinct_uses_equality_when_debug_differs() {
@@ -98,6 +99,210 @@ fn native_history_steps_consume_non_clone_state_and_walk_checks_rules() {
 	walk.check_quiet().unwrap();
 }
 
+/// Eight branches, each with one distinct offer. Odd branches refuse it and
+/// settle immediately. Even branches settle one level later.
+#[derive(Default)]
+struct Branches {
+	inits: AtomicUsize,
+	live: AtomicUsize,
+	peak: AtomicUsize,
+	fault: Option<ViolationKind>,
+}
+
+#[derive(Debug)]
+struct Branch<'a> {
+	live: &'a AtomicUsize,
+	path: Vec<u8>,
+}
+
+impl Drop for Branch<'_> {
+	fn drop(&mut self) {
+		self.live.fetch_sub(1, Ordering::Relaxed);
+	}
+}
+
+impl<'a> History for &'a Branches {
+	type Event = u8;
+	type State = Branch<'a>;
+
+	fn init(&self, _: &mut Rules) -> Self::State {
+		self.inits.fetch_add(1, Ordering::Relaxed);
+		let live = self.live.fetch_add(1, Ordering::Relaxed) + 1;
+		self.peak.fetch_max(live, Ordering::Relaxed);
+		Branch {
+			live: &self.live,
+			path: vec![],
+		}
+	}
+
+	fn events(&self, path: &[u8], state: &Self::State, out: &mut Vec<u8>) {
+		assert_eq!(state.path, path);
+		match path {
+			[] => out.extend(0..8),
+			[_] => out.extend([8, 8]),
+			_ => {}
+		}
+	}
+
+	fn step(&self, mut state: Self::State, event: &u8, cx: HistoryStep<'_, Self::State>) -> crate::Transition {
+		if state.path.first().is_some_and(|b| b % 2 == 1) {
+			return cx.refuse();
+		}
+		state.path.push(*event);
+		let (next, mut commit) = cx.commit(state);
+		commit.require(
+			self.fault != Some(ViolationKind::StepRule) || next.path != [2, 8],
+			"Step",
+		);
+		commit.done()
+	}
+
+	fn invariant(&self, state: &Self::State) -> Result<(), &'static str> {
+		if self.fault == Some(ViolationKind::Invariant) && state.path == [2, 8] {
+			Err("Invariant")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn quiet(&self, state: &Self::State) -> Result<(), &'static str> {
+		assert_eq!(state.path.len(), if state.path[0] % 2 == 1 { 1 } else { 2 });
+		if self.fault == Some(ViolationKind::Quiet) && state.path == [3] {
+			Err("Quiet")
+		} else {
+			Ok(())
+		}
+	}
+}
+
+#[test]
+fn wide_single_offer_levels_keep_only_working_states() {
+	for threads in [1, 2, 4] {
+		let model = Branches::default();
+		let search = || history(&model).max_depth(2);
+		let report = on(search(), threads).check().unwrap();
+		assert_eq!(
+			report.stats,
+			Stats {
+				distinct: 13,
+				generated: 12,
+				depth: 2,
+				queue: 8,
+				refused: 4,
+				quiet: 8
+			}
+		);
+		// Eight first steps including one on the initial state, eight second
+		// attempts, and eight quiet checks. No eager worker replay.
+		assert_eq!(model.inits.load(Ordering::Relaxed), 8 + 8 + 8);
+		assert_eq!(model.live.load(Ordering::Relaxed), 0);
+		// The root can coexist with one sibling. Workers own one state each.
+		assert!(model.peak.load(Ordering::Relaxed) <= threads.max(2));
+		model.inits.store(0, Ordering::Relaxed);
+		assert_eq!(on(search(), threads).find(|_, _| false), Ok(None));
+		assert_eq!(model.inits.load(Ordering::Relaxed), 8 + 8);
+		assert_eq!(on(search(), threads).find_quiet(|_, _| true), Ok(Some(vec![1])));
+		assert_eq!(search().check(), Ok(report));
+	}
+}
+
+#[test]
+fn incremental_bounds_stops_and_walks_match_the_tree() {
+	let model = Branches::default();
+	let search = || history(&model).max_depth(2);
+	let bounded = search().max_histories(10).check();
+	let Err(Error::Exceeded(limit)) = &bounded else {
+		panic!("{bounded:?}")
+	};
+	assert_eq!(limit.bound, Bound::Histories(10));
+	assert_eq!(limit.levels, [1, 8, 1]);
+	assert_eq!(limit.trace, [2, 8]);
+	let stop = |progress: &Progress<'_>| {
+		assert_eq!(progress.phase, SearchPhase::Explore);
+		if progress.stats.depth == 2 {
+			ControlFlow::Break(())
+		} else {
+			ControlFlow::Continue(())
+		}
+	};
+	let stopped = search().on_progress(stop).check();
+	let Err(Error::Exceeded(limit)) = &stopped else {
+		panic!("{stopped:?}")
+	};
+	assert_eq!(limit.bound, Bound::Stopped);
+	assert_eq!(limit.levels, [1, 8, 4]);
+	assert_eq!(limit.trace, [0, 8]);
+	for threads in [1, 2, 4] {
+		assert_eq!(on(search().max_histories(10), threads).check(), bounded);
+		assert_eq!(on(search().on_progress(stop), threads).check(), stopped);
+		assert_eq!(on(search().audit(), threads).check(), search().check());
+	}
+
+	let mut walk = walk_history(&model);
+	walk.step(1).unwrap();
+	let refused = walk.step(8).unwrap_err();
+	assert_eq!(refused.clone(), refused);
+	assert_eq!(refused.refusal().unwrap().step, 2);
+	assert_eq!(walk.taken(), 1);
+	assert_eq!(walk.state().path, [1]);
+	walk.check_quiet().unwrap();
+
+	for kind in [ViolationKind::StepRule, ViolationKind::Invariant, ViolationKind::Quiet] {
+		let model = Branches {
+			fault: Some(kind),
+			..Branches::default()
+		};
+		let search = || history(&model).max_depth(2);
+		let expected = search().check().unwrap_err();
+		assert_eq!(on(search(), 2).check(), Err(expected.clone()));
+		let mut walk = walk_history(&model);
+		let (prefix, error) = if kind == ViolationKind::Quiet {
+			walk.step(3).unwrap();
+			(3, walk.check_quiet().unwrap_err())
+		} else {
+			(2, walk.run([2, 8]).unwrap_err())
+		};
+		let violation = error.violation().unwrap();
+		assert_eq!(violation.kind, kind);
+		assert_eq!(violation.trace(), expected.violation().unwrap().trace());
+		assert_eq!(walk.events(), [prefix]);
+		assert_eq!(walk.state().path, [prefix]);
+		assert_eq!(walk.taken(), 1);
+	}
+}
+
+#[test]
+fn an_unfinished_commit_cannot_enable_an_event() {
+	struct Unfinished;
+	impl History for Unfinished {
+		type Event = ();
+		type State = u8;
+		fn init(&self, _: &mut Rules) -> u8 {
+			0
+		}
+		fn events(&self, _: &[()], _: &u8, out: &mut Vec<()>) {
+			out.push(());
+		}
+		fn step(&self, state: u8, _: &(), cx: HistoryStep<'_, u8>) -> crate::Transition {
+			let (_, mut commit) = cx.commit(state + 1);
+			commit.require(false, "Unfinished");
+			// Simulate returning a token from some other transition.
+			crate::Transition::new()
+		}
+		fn quiet(&self, state: &u8) -> Result<(), &'static str> {
+			assert_eq!(*state, 0);
+			Ok(())
+		}
+	}
+	let stats = history(Unfinished).max_depth(1).audit().check().unwrap().stats;
+	assert_eq!((stats.distinct, stats.refused, stats.quiet), (1, 1, 1));
+	assert_eq!(history(Unfinished).up_to(1).find(|_, state| *state == 1), Ok(None));
+	let mut walk = walk_history(Unfinished);
+	assert!(walk.step(()).unwrap_err().refusal().is_some());
+	assert_eq!(walk.taken(), 0);
+	walk.check_quiet().unwrap();
+}
+
 #[test]
 #[should_panic(expected = "`threads` must be greater than zero")]
 fn history_threads_reject_zero() {
@@ -125,14 +330,7 @@ fn threads_match_the_serial_search(shard: usize) {
 					context()
 				);
 				if many.is_ok() || threads == 1 {
-					let many_log = unwrap_log(log);
-					if threads == 1 {
-						assert_eq!(many_log, one_log, "{}", context());
-					} else {
-						assert_eq!(many_log.invariants, one_log.invariants, "{}", context());
-						assert_eq!(many_log.quiets, one_log.quiets, "{}", context());
-						assert_eq!(many_log.goals, one_log.goals, "{}", context());
-					}
+					assert_eq!(unwrap_log(log), one_log, "{}", context());
 				}
 			}
 
@@ -152,10 +350,7 @@ fn threads_match_the_serial_search(shard: usize) {
 				assert_eq!(many, one, "seed {seed} max depth {depth} threads {threads}");
 				// Past the bound, each thread also stops at a history's first accepted extension.
 				if !matches!(many, Err(Error::Violation(_))) {
-					let many_log = unwrap_log(log);
-					assert_eq!(many_log.invariants, one_log.invariants, "{}", context());
-					assert_eq!(many_log.quiets, one_log.quiets, "{}", context());
-					assert_eq!(many_log.goals, one_log.goals, "{}", context());
+					assert_eq!(unwrap_log(log), one_log, "{}", context());
 				}
 			}
 		}
@@ -321,21 +516,6 @@ impl ReplayHistory for Script<'_> {
 /// How a check ended: what it returned, or the message or history it panicked with.
 type Ended = Result<Result<Stats, Error<Vec<u8>>>, String>;
 
-fn ended_kind(ended: &Ended) -> String {
-	match ended {
-		Ok(Ok(_)) => "pass".to_string(),
-		Ok(Err(error)) => error.rule().unwrap_or("exceeded").to_string(),
-		Err(message) if message.starts_with("klaw: ") => message.split('`').nth(1).unwrap().to_string(),
-		Err(message) if message.contains("replay/quiet") => "replay/quiet".to_string(),
-		Err(message) if message.contains("replay/invariant") => "replay/invariant".to_string(),
-		Err(message) if message.contains("events after") => "events".to_string(),
-		Err(message) if message.contains("replay after") => "replay".to_string(),
-		Err(message) if message.contains("invariant") => "invariant".to_string(),
-		Err(message) if message.contains("quiet") => "quiet".to_string(),
-		Err(message) => message.split(" after").next().unwrap().to_string(),
-	}
-}
-
 fn ended(check: impl FnOnce() -> Result<Stats, Error<Vec<u8>>>) -> Ended {
 	catch_unwind(AssertUnwindSafe(check)).map_err(|payload: Box<dyn Any + Send>| {
 		(payload.downcast_ref::<String>().cloned())
@@ -421,8 +601,7 @@ fn threads_match_the_serial_search_past_faults(shard: usize) {
 					for threads in [2, 5] {
 						let (many, again) = play(script(), max_depth, audit, Some(threads));
 						assert_eq!(
-							ended_kind(&many),
-							ended_kind(&one),
+							many, one,
 							"{faults:?} max depth {max_depth} audit {audit} threads {threads}"
 						);
 						if matches!(many, Ok(Ok(_))) {

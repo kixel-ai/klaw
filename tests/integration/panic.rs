@@ -418,13 +418,14 @@ fn checker_resumes_a_payload_that_is_not_a_string() {
 	}
 }
 
-/// Offers `A` and `B` up to two events; histories of two events are quiet.
+/// Offer enough first events to run the second step on workers. Pairs are quiet.
 struct Pair(Fault);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ev {
 	A,
 	B,
+	Other(u8),
 }
 
 /// Whether `history` is the one every fault panics at: the shortest ending `[B, B]`.
@@ -438,6 +439,9 @@ impl ReplayHistory for Pair {
 
 	fn events(&self, history: &[Ev], _: &Vec<Ev>, out: &mut Vec<Ev>) {
 		assert!(!(self.0 == Fault::Events && doomed(history)), "events boom");
+		if history.is_empty() {
+			out.extend((0..6).map(Ev::Other));
+		}
 		if history.len() < 2 {
 			out.extend([Ev::A, Ev::B]);
 		}
@@ -465,40 +469,47 @@ impl ReplayHistory for Pair {
 #[test]
 fn history_names_the_shortest_panicking_native_history() {
 	let cases = [
-		(Fault::Step, "`replay`", "replay boom"),
-		(Fault::Invariant, "`invariant`", "invariant boom"),
-		(Fault::Quiet, "`quiet`", "quiet boom"),
-		(Fault::Events, "`events`", "events boom"),
+		(Fault::Step, "klaw: `step` panicked on B after events [B]: replay boom"),
+		(
+			Fault::Invariant,
+			"klaw: `invariant` panicked after events [B, B]: invariant boom",
+		),
+		(Fault::Quiet, "klaw: `quiet` panicked after events [B, B]: quiet boom"),
+		(
+			Fault::Events,
+			"klaw: `events` panicked after events [B, B]: events boom",
+		),
 	];
 	let goal = |pair: &NativeModel<Pair>, history: &ReplayState<Ev, Vec<Ev>>| {
 		assert!(!(pair.0.0 == Fault::Goal && doomed(history)), "goal boom");
 		false
 	};
-	for (fault, what, boom) in cases {
-		let expected = format!(
-			"klaw: {} panicked{} after events [B, B]: {boom}",
-			if what == "`replay`" { "`step`" } else { what },
-			if matches!(what, "`replay`" | "`invariant`") {
-				" on B"
-			} else {
-				""
-			},
-		);
+	for (fault, expected) in cases {
 		// At depth 3, `[B, B]` is extended, and quiet because nothing extends it.
 		let depth = 3;
+		for audit in [false, true] {
+			let search = || {
+				let search = native_history(Pair(fault)).up_to(depth);
+				if audit { search.audit() } else { search }
+			};
+			assert_eq!(message(|| drop(search().check())), expected);
+			assert_eq!(message(|| drop(search().threads(2).check())), expected);
+		}
+		let mut walk = klaw::walk_history(NativeModel(Pair(fault)));
+		walk.step(Ev::B).unwrap();
 		assert_eq!(
-			message(|| drop(native_history(Pair(fault)).up_to(depth).check())),
+			message(|| {
+				walk.step(Ev::B).unwrap();
+				walk.check_quiet().unwrap();
+			}),
 			expected
 		);
-		let audited = if what == "`invariant`" {
-			expected.replace(" panicked on B after", " panicked after")
-		} else {
-			expected.clone()
-		};
-		assert_eq!(
-			message(|| drop(native_history(Pair(fault)).up_to(depth).audit().check())),
-			audited
-		);
+		if matches!(fault, Fault::Step | Fault::Invariant) {
+			assert_eq!(walk.events(), &[Ev::B]);
+			assert_eq!(walk.state(), &[Ev::B]);
+			walk.step(Ev::A).unwrap();
+			assert_eq!(walk.taken(), 2);
+		}
 		if matches!(fault, Fault::Step | Fault::Events) {
 			// A search for a goal checks no rules.
 			assert_eq!(
@@ -532,6 +543,70 @@ fn history_names_the_shortest_panicking_native_history() {
 fn history_resumes_a_payload_that_is_not_a_string() {
 	let payload = catch_unwind(|| drop(native_history(Pair(Fault::Payload)).up_to(2).check())).unwrap_err();
 	assert_eq!(payload.downcast_ref::<Boom>(), Some(&Boom(7)));
+	let mut walk = klaw::walk_history(NativeModel(Pair(Fault::Payload)));
+	let payload = catch_unwind(AssertUnwindSafe(|| {
+		walk.run([Ev::B, Ev::B]).unwrap();
+	}))
+	.unwrap_err();
+	assert_eq!(payload.downcast_ref::<Boom>(), Some(&Boom(7)));
+	assert_eq!(walk.state(), &[Ev::B]);
+}
+
+#[test]
+fn history_names_the_callback_that_panics_during_rebuild() {
+	use klaw::{History, HistoryStep, Rules, Transition, history, walk_history};
+	use std::cell::Cell;
+
+	struct Repeat<'a>(&'a Cell<Option<usize>>);
+	impl History for Repeat<'_> {
+		type Event = u8;
+		type State = usize;
+
+		fn init(&self, _: &mut Rules) -> usize {
+			assert!(self.0.get() != Some(0), "init boom");
+			0
+		}
+
+		fn events(&self, _: &[u8], _: &usize, out: &mut Vec<u8>) {
+			out.push(7);
+		}
+
+		fn step(&self, count: usize, _: &u8, cx: HistoryStep<'_, usize>) -> Transition {
+			if self.0.get() == Some(count + 1) {
+				// This failure also poisons subsequent initialization.
+				self.0.set(Some(0));
+				panic!("step boom");
+			}
+			cx.accept(count + 1)
+		}
+	}
+
+	let fault = Cell::new(Some(0));
+	let init = "klaw: `init` panicked after events []: init boom";
+	assert_eq!(message(|| drop(walk_history(Repeat(&fault)))), init);
+	assert_eq!(message(|| drop(history(Repeat(&fault)).up_to(2).check())), init);
+	fault.set(None);
+	let mut walk = walk_history(Repeat(&fault));
+	walk.run([7, 7, 7]).unwrap();
+	for (at, expected) in [(0, init), (2, "klaw: `step` panicked on 7 after events [7]: step boom")] {
+		fault.set(Some(at));
+		assert_eq!(message(|| walk.check_quiet().unwrap()), expected);
+		assert_eq!(*walk.state(), 3);
+	}
+	fault.set(Some(4));
+	assert_eq!(
+		message(|| {
+			walk.step(7).unwrap();
+		}),
+		"klaw: `step` panicked on 7 after events [7, 7, 7]: step boom"
+	);
+	assert_eq!(walk.events(), [7, 7, 7]);
+	assert!(
+		message(|| {
+			walk.state();
+		})
+		.contains("failed to rebuild the accepted prefix")
+	);
 }
 
 /// Counts to 3 by one or two, with a `Hash` or an `Eq` that panics at 2.

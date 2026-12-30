@@ -22,7 +22,3 @@ Add `Histories::key(|state| ...)` gated by `AuditReady` (`.audit()` or `.assume_
   - Add a `Tasks` test/example showing exponential poll/cancel tree collapsing cleanly via `.key(...)`.
   - Update `llms.txt`, `skills/klaw/SKILL.md`, and rustdoc.
 - Verify with `nix develop --command quest gate just ci`, `just eval-check`, and `just site-check`.
-
-## Related
-
-- [/quest/m4/fix-history-engine-and-tests.md](/quest/m4/fix-history-engine-and-tests.md) - unifies the `History` BFS engine that this builds upon

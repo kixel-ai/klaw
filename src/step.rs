@@ -13,7 +13,7 @@ use crate::{Disabled, Machine, Stats, ViolationKind};
 pub struct Transition(());
 
 impl Transition {
-	pub(crate) const fn accepted() -> Self {
+	pub(crate) const fn new() -> Self {
 		Self(())
 	}
 }

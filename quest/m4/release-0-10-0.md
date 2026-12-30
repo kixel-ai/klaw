@@ -14,12 +14,11 @@ Cut, verify, and publish `klaw 0.10.0` once all `m4` History engine, builder API
   - Builder type-state markers and traits moved from crate root to `klaw::builder` (`Full`, `Parallel`, `Identity`, `Symmetry`, `Quotient`, `Exact`/`Unaudited`/`Audited`/`Assumed`, `NoGoals`/`WithGoals`, `NoProperties`/`GraphProperties`/`LivenessProperties`/`MixedProperties`, and sealed traits)
   - `Checker::with_properties(props)` accepting `IntoIterator<Item: IntoProperty>` (`&[Property]`, `[p1, p2]`, `Vec<Property>`) and `Checker::property` accepting `Property` or `&Property`, panicking immediately on empty `with_properties` or duplicate property names
   - Simplified `Tasks::offer_with_cancels(max_cancels, out)`, `offer_into(map, out)`, and `offer_cancels_into(max_cancels, map, out)` counting cancelled tasks directly on `Tasks` with `out` consistently last
-  - Unified compact `History` BFS engine, fail-closed `HistoryStep`/`HistoryCommit::done()` acceptance, fixed `History` and `walk_history` panic context and unwind handling, unwind-safe `HistoryPool`, `HistoryWalkError: Clone + PartialEq + Eq`, `#[must_use]` on `HistoryCommit`, `HistoryWalk::taken`, and removal of false parallel `SearchPhase::Replay` progress ticks
+  - Unified compact `History` BFS engine, fail-closed `HistoryStep`/`HistoryCommit::done()` acceptance, fixed `History` and `walk_history` panic context and unwind handling, scoped History workers that join before a level is released, `HistoryWalkError: Clone + PartialEq + Eq`, `#[must_use]` on `HistoryCommit`, `HistoryWalk::taken`, and removal of false parallel `SearchPhase::Replay` progress ticks
 - Verify `llms.txt`, `skills/klaw/SKILL.md`, and `README.md` doctests and links, inspect `cargo package --list`, let `.github/workflows/release.yml` publish `0.10.0` on merge, redeploy `klaw.kixel.me` (`just deploy-site`), and update [moq-dev/moq#14949](https://github.com/moq-dev/moq/issues/14949) (noting it supersedes [moq-dev/moq#14641](https://github.com/moq-dev/moq/issues/14641) as well) so `moq-dev/moq` migrates straight from `0.7.0` to `0.10.0`.
 
 ## Required
 
-- [/quest/m4/fix-history-engine-and-tests.md](/quest/m4/fix-history-engine-and-tests.md) - unifies the History engine, fixes panic context and HistoryWalkError derives, and restores strict differential tests
 - [/quest/m4/polish-builder-api-and-docs.md](/quest/m4/polish-builder-api-and-docs.md) - finalizes Checker property registration, klaw::builder markers, and docs
 - [/quest/m4/simplify-tasks-cancel-offers.md](/quest/m4/simplify-tasks-cancel-offers.md) - finalizes Tasks offer helper signatures
 

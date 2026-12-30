@@ -304,38 +304,61 @@ impl Oracle {
 		(checked, found)
 	}
 
-	/// Whether a search that covered every history replayed exactly the accepted and refused
-	/// histories, each once, and the terminal ones once more where it checks `quiet`.
-	fn expect_coverage(&self, log: &Log, _quiet: bool) -> Result<(), String> {
-		let mut errors = Vec::new();
-		let accepted: BTreeSet<_> = (log.replays.iter())
-			.filter(|(_, (_, ok))| *ok)
-			.map(|(h, _)| h)
+	/// Each distinct offer and the root are evaluated once. Rebuilding a state invokes
+	/// every prefix again, including the root. Compute that cost from the enumerated
+	/// tree, independently of traversal order. Graph machines already own their inputs.
+	fn expected_replays(&self, search: Coverage) -> BTreeMap<Vec<u8>, (usize, bool)> {
+		let mut counts: BTreeMap<_, _> = self
+			.accepted
+			.keys()
+			.map(|h| (h.clone(), (1, true)))
+			.chain(self.refused.iter().map(|h| (h.clone(), (1, false))))
 			.collect();
-		let refused: BTreeSet<_> = (log.replays.iter())
-			.filter(|(_, (_, ok))| !*ok)
-			.map(|(h, _)| h)
+		let Coverage::History { quiet } = search else {
+			return counts;
+		};
+		let fanout: BTreeMap<_, _> = self
+			.offers
+			.iter()
+			.map(|(h, events)| (h.as_slice(), events.iter().collect::<BTreeSet<_>>().len()))
 			.collect();
-		let missing: Vec<_> = (self.accepted.keys()).filter(|h| !accepted.contains(h)).collect();
-		let extra: Vec<_> = accepted.iter().filter(|h| !self.accepted.contains_key(**h)).collect();
-		let unrefused: Vec<_> = self.refused.iter().filter(|h| !refused.contains(h)).collect();
-		let wrongly: Vec<_> = refused.iter().filter(|h| !self.refused.contains(**h)).collect();
-		for (what, list) in [
-			("missing", format!("{missing:?}")),
-			("extra", format!("{extra:?}")),
-			("refusals not seen", format!("{unrefused:?}")),
-			("refusals not expected", format!("{wrongly:?}")),
-		] {
-			if list != "[]" {
-				errors.push(format!("{what}: {list}"));
+		for (&path, &offers) in &fanout {
+			let carried = path.split_last().is_none_or(|(_, parent)| {
+				fanout[parent] == 1 && self.accepted.keys().filter(|h| h.len() == parent.len()).count() == 1
+			});
+			let uses = offers + usize::from(quiet && self.terminals.contains(path));
+			// A carried state can serve one offer, or the quiet check if there are none.
+			let rebuilds = uses.saturating_sub(usize::from(carried));
+			for end in 0..=path.len() {
+				counts.get_mut(&path[..end]).unwrap().0 += rebuilds;
 			}
 		}
-		if errors.is_empty() {
+		counts
+	}
+
+	fn expect_coverage(&self, log: &Log, search: Coverage) -> Result<(), String> {
+		let expected = self.expected_replays(search);
+		if expected == log.replays {
 			Ok(())
 		} else {
-			Err(errors.join("; "))
+			Err(format!("expected {expected:?}, got {:?}", log.replays))
 		}
 	}
+
+	/// A serial search that stopped early can only omit evaluations.
+	fn expect_partial(&self, log: &Log, quiet: bool) {
+		let expected = self.expected_replays(Coverage::History { quiet });
+		for (path, &(count, accepted)) in &log.replays {
+			let (max, want) = expected[path];
+			assert_eq!(accepted, want, "acceptance of {path:?}");
+			assert!(count <= max, "{path:?} replayed {count} times, expected at most {max}");
+		}
+	}
+}
+
+enum Coverage {
+	Graph,
+	History { quiet: bool },
 }
 
 /// How a [`Graphed`] machine tells states apart.
@@ -518,8 +541,8 @@ fn summary(result: &Result<Stats, Broken>) -> Result<(usize, usize), &Broken> {
 }
 
 /// Every small drawn model at every depth up to three: `check` and `find` report what the
-/// enumeration of its sequences says, replay each history at most once (a terminal one
-/// twice) and, when they cover every history, exactly the accepted and refused ones, and agree
+/// enumeration of its sequences says, rebuild only the necessary prefixes, evaluate
+/// exactly the accepted and refused histories on complete searches, and agree
 /// exactly with the graph checker on a machine keyed by the full history.
 #[test]
 fn verdicts_match_every_small_native_history() {
@@ -551,13 +574,15 @@ fn verdicts_match_every_small_native_history() {
 				.expect_check(&Tiny { seed }, &checked.clone().map_err(bare))
 				.and_then(|()| {
 					if complete {
-						oracle.expect_coverage(&log, true)?;
+						oracle.expect_coverage(&log, Coverage::History { quiet: true })?;
 						if log.invariants != oracle.accepted.len() {
 							return Err(format!("{} invariant checks", log.invariants));
 						}
 						if log.quiets != oracle.terminals.len() {
 							return Err(format!("{} quiet checks", log.quiets));
 						}
+					} else {
+						oracle.expect_partial(&log, true);
 					}
 					Ok(())
 				});
@@ -583,7 +608,9 @@ fn verdicts_match_every_small_native_history() {
 			match (&checked, covered) {
 				(Err(want), Err(Error::Violation(got))) => assert_eq!(*want, *got),
 				(Ok(stats), result) => {
-					oracle.expect_coverage(&calls.lock().unwrap(), true).unwrap();
+					oracle
+						.expect_coverage(&calls.lock().unwrap(), Coverage::History { quiet: true })
+						.unwrap();
 					// Each goal is asked at most once of each history it applies to.
 					let most = oracle.accepted.len() + oracle.terminals.len();
 					assert!(calls.lock().unwrap().goals <= most, "{}", context());
@@ -644,9 +671,12 @@ fn verdicts_match_every_small_native_history() {
 				);
 				let verdict = match &found {
 					None if log.goals != *asked => Err(format!("asked the goal {} times, not {asked}", log.goals)),
-					None => oracle.expect_coverage(&log, quiet),
+					None => oracle.expect_coverage(&log, Coverage::History { quiet }),
 					Some(_) if log.goals > *asked => Err("asked twice".to_string()),
-					Some(_) => Ok(()),
+					Some(_) => {
+						oracle.expect_partial(&log, quiet);
+						Ok(())
+					}
 				};
 				if let Err(error) = verdict {
 					panic!("find quiet {quiet}: {error}\n{}", context());
@@ -733,7 +763,7 @@ impl Probe for Wide {
 fn threads_claiming_several_histories_match_the_serial_search() {
 	let (mut passed, mut broke) = (0, 0);
 	for seed in 0..40 {
-		let (one, _one_log) = check(Wide { seed }, 4);
+		let (one, one_log) = check(Wide { seed }, 4);
 		*(if one.is_ok() { &mut passed } else { &mut broke }) += 1;
 		for threads in [2, 5] {
 			let (model, log) = Recorded::new(Wide { seed });
@@ -748,7 +778,7 @@ fn threads_claiming_several_histories_match_the_serial_search() {
 				"seed {seed}"
 			);
 			if many.is_ok() {
-				let _ = unwrap_log(log);
+				assert_eq!(unwrap_log(log), one_log, "seed {seed} threads {threads}");
 			}
 		}
 	}
@@ -767,7 +797,7 @@ fn comparisons_catch_merged_and_rechecked_histories() {
 			let caught = oracle
 				.expect_check(&Tiny { seed }, &result)
 				.and_then(|()| match result {
-					Ok(_) => oracle.expect_coverage(&log.lock().unwrap(), false),
+					Ok(_) => oracle.expect_coverage(&log.lock().unwrap(), Coverage::Graph),
 					Err(_) => Ok(()),
 				});
 			merged += usize::from(caught.is_err());
@@ -775,7 +805,11 @@ fn comparisons_catch_merged_and_rechecked_histories() {
 			let (result, log) = graph_check(Tiny { seed }, depth, Variant::Twice);
 			if result.is_ok() {
 				passes += 1;
-				let _ = oracle.expect_coverage(&log.lock().unwrap(), false);
+				let log = log.lock().unwrap();
+				oracle
+					.expect_coverage(&log, Coverage::Graph)
+					.expect_err("a second replay must be caught");
+				assert!(log.replays[&vec![]].0 >= 2);
 			}
 		}
 	}
@@ -785,7 +819,17 @@ fn comparisons_catch_merged_and_rechecked_histories() {
 	// The exact graph search replays an offer repeated under one history once each time.
 	let (result, log) = graph_check(Offers, 1, Variant::Exact);
 	assert!(result.is_ok());
-	let _ = Oracle::new(&Offers, 1).expect_coverage(&log.lock().unwrap(), false);
+	let log = log.lock().unwrap();
+	Oracle::new(&Offers, 1)
+		.expect_coverage(&log, Coverage::Graph)
+		.expect_err("repeated offers must be caught");
+	let repeated: Vec<_> = log
+		.replays
+		.iter()
+		.filter(|(_, (n, _))| *n > 1)
+		.map(|(h, _)| h.as_slice())
+		.collect();
+	assert_eq!(repeated, [[0], [2]]);
 }
 
 /// Two histories observing the same, `[0]` and `[1]`, of which only the second leads to a
@@ -1200,7 +1244,7 @@ fn quiet_terminal_histories() {
 			"case {index}"
 		);
 		if got.is_ok() {
-			assert_eq!(oracle.expect_coverage(&log, true), Ok(()));
+			assert_eq!(oracle.expect_coverage(&log, Coverage::History { quiet: true }), Ok(()));
 			// Only the terminal histories shorter than the depth are replayed again.
 			assert_eq!(log.replays[&vec![0]].0, 2);
 			assert_eq!(log.replays[&vec![1, 2]].0, 1);
@@ -1512,15 +1556,24 @@ fn find_stops_at_its_witness() {
 		(found.unwrap(), replays.get())
 	};
 
-	// Every history up to depth 3, once each.
-	assert_eq!(replays(3, false, |_| false).0, None);
-	assert_eq!(replays(3, false, |seen| seen == [0, 0, 0]).0, Some(vec![0, 0, 0]));
-	assert_eq!(replays(3, false, |seen| seen == [0]).0, Some(vec![0]));
-	assert_eq!(replays(3, false, |seen| seen == [1, 0]).0, Some(vec![1, 0]));
-	// The terminal history, before and after it is known to be terminal.
-	assert_eq!(replays(3, false, |seen| seen == [2]).0, Some(vec![2]));
-	assert_eq!(replays(3, true, |seen| seen == [2]).0, Some(vec![2]));
-	assert_eq!(replays(3, true, |seen| seen != [2]).0, None);
+	// The final root offer consumes the root. Later children rebuild every prefix.
+	let first = 1 + 2 * 2 + 1;
+	let second = first + 6 * 3;
+	let third = second + 18 * 4;
+	assert_eq!(replays(3, false, |_| false), (None, third));
+	assert_eq!(
+		replays(3, false, |seen| seen == [0, 0, 0]),
+		(Some(vec![0, 0, 0]), second + 4)
+	);
+	assert_eq!(replays(3, false, |seen| seen == [0]), (Some(vec![0]), 3));
+	assert_eq!(
+		replays(3, false, |seen| seen == [1, 0]),
+		(Some(vec![1, 0]), first + 4 * 3)
+	);
+	// Settling the terminal history rebuilds the root and [2].
+	assert_eq!(replays(3, false, |seen| seen == [2]), (Some(vec![2]), first));
+	assert_eq!(replays(3, true, |seen| seen == [2]), (Some(vec![2]), second + 2));
+	assert_eq!(replays(3, true, |seen| seen != [2]), (None, third + 2));
 }
 
 /// Each predicate is asked once of each history it applies to, and may borrow a local, though the
@@ -1601,7 +1654,8 @@ fn threads_and_bounds_come_in_any_order() {
 				let plain = run!($depth(depth).max_histories(most));
 				let one = run!($depth(depth).max_histories(most).audit());
 				assert_eq!(one.0, plain.0);
-				assert!(one.1 >= plain.1, "an audit must not replay fewer histories");
+				// Each root offer has its own fresh initialization under audit.
+				assert_eq!(one.1, 2 * (plain.1 + 1), "audit replays every path twice");
 				let label = match &one.0 {
 					Ok(_) => "pass".to_string(),
 					Err(Error::Exceeded(exceeded)) => format!("{:?}", exceeded.bound),
@@ -1621,7 +1675,10 @@ fn threads_and_bounds_come_in_any_order() {
 					let context = format!("longest {longest} depth {depth} most {most} order {order}: {label}");
 					assert_eq!(many.0, one.0, "{context}");
 					// A failing check may replay more of its last level.
-					assert!(many.1 > 0, "{context}");
+					match one.0 {
+						Ok(_) => assert_eq!(many.1, one.1, "{context}"),
+						Err(_) => assert!(many.1 >= one.1, "{context}"),
+					}
 				}
 				ended.insert(label);
 			}};
@@ -1880,6 +1937,7 @@ fn max_depth_matches_a_deeper_enumeration() {
 				.map_err(Unpassed::from);
 			assert_eq!(checked, want_check, "{}", context());
 			let log = log.lock().unwrap();
+			oracle.expect_partial(&log, true);
 			if !matches!(checked, Err(Unpassed::Broken(_))) {
 				// Every terminal history ran its quiet rule, and none past the bound its invariant.
 				let within = oracle.accepted.keys().filter(|h| h.len() <= bound).count();

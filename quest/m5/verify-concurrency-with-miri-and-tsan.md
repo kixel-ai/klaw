@@ -24,5 +24,4 @@ Wire the existing `cfg!(miri)` test suites into CI (with multi-seed preemption r
 
 ## Related
 
-- [/quest/m4/fix-history-engine-and-tests.md](/quest/m4/fix-history-engine-and-tests.md) - fixes `HistoryPool::run` unwind safety ahead of Miri/TSan checks
 - [/quest/m5/harden-ci-gates-and-lints.md](/quest/m5/harden-ci-gates-and-lints.md) - pairs compile-time `unsafe_code = "deny"` with runtime UB verification
