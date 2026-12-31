@@ -74,8 +74,8 @@ where
 /// abstract progress. State predicates and liveness properties can express projected progress
 /// explicitly over this adapter.
 ///
-/// Each visited state stores the concrete value, an Option<&'static str> initialization marker, and
-/// cloned P and E values. The marker is ignored by equality, hashing, and debug output.
+/// Each visited state stores the concrete value, a one-byte initialization marker, and cloned P and
+/// E values. The marker is ignored by equality, hashing, and debug output.
 /// Non-capturing function items are zero-sized, while function pointers and Arc-backed closures
 /// contribute one pointer each.
 #[must_use]
@@ -88,7 +88,7 @@ where
 	concrete: C,
 	project: P,
 	mapping: E,
-	init_error: Option<&'static str>,
+	init_mismatch: bool,
 	abstract_state: PhantomData<fn() -> A>,
 }
 
@@ -122,17 +122,11 @@ where
 	P: Clone + Fn(&C) -> A,
 {
 	let projected = project(&concrete);
-	let abstract_error = abstract_init.invariant().err();
-	let init_error = if projected != abstract_init {
-		Some("RefinementInit")
-	} else {
-		abstract_error
-	};
 	Refinement {
 		concrete,
 		project,
 		mapping: Existential,
-		init_error,
+		init_mismatch: projected != abstract_init,
 		abstract_state: PhantomData,
 	}
 }
@@ -156,7 +150,7 @@ where
 			concrete: self.concrete,
 			project: self.project,
 			mapping: Mapped(map, PhantomData),
-			init_error: self.init_error,
+			init_mismatch: self.init_mismatch,
 			abstract_state: PhantomData,
 		}
 	}
@@ -167,7 +161,7 @@ where
 			concrete: self.concrete,
 			project: self.project,
 			mapping: EarlyQuiet(self.mapping),
-			init_error: self.init_error,
+			init_mismatch: self.init_mismatch,
 			abstract_state: PhantomData,
 		}
 	}
@@ -317,7 +311,7 @@ where
 			concrete: self.concrete.clone(),
 			project: self.project.clone(),
 			mapping: self.mapping.clone(),
-			init_error: self.init_error,
+			init_mismatch: self.init_mismatch,
 			abstract_state: PhantomData,
 		}
 	}
@@ -393,26 +387,29 @@ where
 			}
 			return cx.refuse();
 		};
-		let (concrete_rule, abstract_rule) = {
-			let concrete_next = taken.next.unwrap_or(&self.concrete);
-			let concrete_rule = taken.broken;
-			let concrete_transition = concrete_rule
-				.is_none()
-				.then(|| self.concrete.transition(event, concrete_next).err())
-				.flatten();
-			let concrete_valid = concrete_rule.is_none() && concrete_transition.is_none();
-			let concrete_invariant = concrete_valid && concrete_next.invariant().is_ok();
-			let abstract_rule = (concrete_valid && concrete_invariant)
-				.then(|| self.abstract_step(&self.concrete, event, concrete_next))
-				.and_then(Result::err);
-			(concrete_rule, abstract_rule)
+		let concrete_next = taken.next.unwrap_or(&self.concrete);
+		let concrete_rule = taken.broken;
+		let abstract_rule = if concrete_rule.is_none() {
+			// The projection runs before deferred concrete validation when an abstract rule fails.
+			// Projections must therefore handle concrete states whose invariant is broken.
+			match self.abstract_step(&self.concrete, event, concrete_next) {
+				Ok(()) => None,
+				Err(rule)
+					if self.concrete.transition(event, concrete_next).is_ok() && concrete_next.invariant().is_ok() =>
+				{
+					Some(rule)
+				}
+				Err(_) => None,
+			}
+		} else {
+			None
 		};
 		let concrete_next = spare.unwrap_or_else(|| self.concrete.clone());
 		let mut commit = cx.replace(Refinement {
 			concrete: concrete_next,
 			project: self.project.clone(),
 			mapping: self.mapping.clone(),
-			init_error: self.init_error,
+			init_mismatch: self.init_mismatch,
 			abstract_state: PhantomData,
 		});
 		if let Some(rule) = concrete_rule {
@@ -429,10 +426,10 @@ where
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
-		if let Some(rule) = self.init_error {
-			return Err(rule);
-		}
 		self.concrete.invariant()?;
+		if self.init_mismatch {
+			return Err("RefinementInit");
+		}
 		self.abstract_state(&self.concrete).invariant()
 	}
 

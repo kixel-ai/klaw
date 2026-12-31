@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::mem::size_of;
+
 use klaw::{Error, Fair, Fairness, Machine, Property, Step, checker, refinement, walk};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -122,7 +125,10 @@ fn rejects_a_concrete_step_without_an_abstract_match() {
 	let Error::Violation(violation) = error else {
 		panic!("expected violation");
 	};
-	assert_eq!(violation.rule, "RefinementStep");
+	assert_eq!(
+		(violation.rule.as_ref(), violation.kind),
+		("RefinementStep", klaw::ViolationKind::StepRule)
+	);
 	assert_eq!(violation.trace().events, [ConcreteEvent::Inc]);
 }
 
@@ -404,6 +410,28 @@ fn preserves_concrete_transition_and_invariant_kinds() {
 }
 
 #[test]
+fn concrete_initial_invariant_precedes_projected_initial_invariant() {
+	let error = checker(refinement(
+		RuleConcrete { value: 1, kind: 2 },
+		AbstractRule {
+			value: 1,
+			break_transition: false,
+			break_invariant: true,
+		},
+		abstract_invariant_project,
+	))
+	.check()
+	.unwrap_err();
+	let Error::Violation(violation) = error else {
+		panic!("expected violation");
+	};
+	assert_eq!(
+		(violation.rule.as_ref(), violation.kind),
+		("ConcreteInvariant", klaw::ViolationKind::Invariant)
+	);
+}
+
+#[test]
 fn reports_abstract_transition_and_invariant_rules() {
 	let transition = checker(refinement(
 		RuleConcrete { value: 0, kind: 0 },
@@ -419,7 +447,10 @@ fn reports_abstract_transition_and_invariant_rules() {
 	let Error::Violation(transition) = transition else {
 		panic!("expected violation");
 	};
-	assert_eq!(transition.rule, "AbstractTransition");
+	assert_eq!(
+		(transition.rule.as_ref(), transition.kind),
+		("AbstractTransition", klaw::ViolationKind::StepRule)
+	);
 
 	let invariant = checker(refinement(
 		RuleConcrete { value: 0, kind: 0 },
@@ -435,7 +466,71 @@ fn reports_abstract_transition_and_invariant_rules() {
 	let Error::Violation(invariant) = invariant else {
 		panic!("expected violation");
 	};
-	assert_eq!(invariant.rule, "AbstractInvariant");
+	assert_eq!(
+		(invariant.rule.as_ref(), invariant.kind),
+		("AbstractInvariant", klaw::ViolationKind::StepRule)
+	);
+}
+
+thread_local! {
+	static TRANSITION_CALLS: Cell<usize> = const { Cell::new(0) };
+	static INVARIANT_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CallCountConcrete(u8);
+
+impl Machine for CallCountConcrete {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		if self.0 == 0 {
+			out.push(());
+		}
+	}
+
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		cx.update(|next| next.0 = 1)
+	}
+
+	fn transition(&self, _: &(), _: &Self) -> Result<(), &'static str> {
+		TRANSITION_CALLS.with(|calls| calls.set(calls.get() + 1));
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		INVARIANT_CALLS.with(|calls| calls.set(calls.get() + 1));
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+fn reset_call_counts() {
+	TRANSITION_CALLS.with(|calls| calls.set(0));
+	INVARIANT_CALLS.with(|calls| calls.set(0));
+}
+
+#[test]
+fn valid_steps_check_concrete_transition_and_invariant_once() {
+	let mut cursor = walk(refinement(
+		CallCountConcrete(0),
+		Abstract(0),
+		|concrete: &CallCountConcrete| Abstract(concrete.0),
+	));
+	cursor.run([]).unwrap();
+	reset_call_counts();
+	cursor.step(()).unwrap();
+	assert_eq!(TRANSITION_CALLS.with(Cell::get), 1);
+	assert_eq!(INVARIANT_CALLS.with(Cell::get), 1);
+}
+
+#[test]
+fn refinement_stores_a_compact_initialization_marker() {
+	type Compact = klaw::Refinement<CallCountConcrete, Abstract, fn(&CallCountConcrete) -> Abstract>;
+	assert_eq!(size_of::<Compact>(), 16);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
