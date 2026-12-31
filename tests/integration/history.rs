@@ -331,7 +331,7 @@ impl Oracle {
 			let carried = path.split_last().is_none_or(|(_, parent)| {
 				fanout[parent] == 1 && self.accepted.keys().filter(|h| h.len() == parent.len()).count() == 1
 			});
-			let uses = offers + usize::from(quiet && self.terminals.contains(path));
+			let uses = offers + usize::from(quiet && self.terminals.contains(path) && offers > 0);
 			// A carried state can serve one offer, or the quiet check if there are none.
 			let rebuilds = uses.saturating_sub(usize::from(carried));
 			for end in 0..=path.len() {
@@ -1196,6 +1196,148 @@ impl Probe for Ends {
 	}
 }
 
+#[derive(Clone, Copy)]
+struct BufferedQuietOrder {
+	quiet_panic: bool,
+	quiet_failure: bool,
+	early_failure: bool,
+}
+
+impl ReplayHistory for BufferedQuietOrder {
+	type Event = u8;
+	type Observation = Vec<u8>;
+
+	fn events(&self, history: &[u8], _: &Vec<u8>, out: &mut Vec<u8>) {
+		match history {
+			[] => out.extend([0, 1]),
+			[0] if self.quiet_failure => {}
+			[0] if self.quiet_panic => out.push(2),
+			[1] if self.quiet_failure || self.early_failure => {}
+			[1] if self.quiet_panic => {}
+			[1] => out.push(2),
+			_ => {}
+		}
+	}
+
+	fn replay(&self, history: &[u8], _: &mut ReplayRules) -> Result<Vec<u8>, Disabled> {
+		Ok(history.to_vec())
+	}
+
+	fn invariant(&self, history: &Vec<u8>) -> Result<(), &'static str> {
+		if (self.early_failure && history.as_slice() == [0])
+			|| (self.quiet_panic && history.as_slice() == [0, 2])
+			|| (!self.early_failure && !self.quiet_panic && history.as_slice() == [1, 2])
+		{
+			Err("Bad")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn quiet(&self, history: &Vec<u8>) -> Result<(), &'static str> {
+		if history.as_slice() == [0] && self.quiet_failure {
+			Err("Deadlock")
+		} else if history.as_slice() == [1] && self.quiet_panic {
+			panic!("quiet panic")
+		} else {
+			Ok(())
+		}
+	}
+}
+
+#[test]
+fn buffered_quiet_failure_keeps_shortest_precedence() {
+	for threads in [None, Some(4)] {
+		let search = native_history(BufferedQuietOrder {
+			quiet_panic: false,
+			quiet_failure: true,
+			early_failure: false,
+		})
+		.up_to(2);
+		let result = match threads {
+			None => search.check(),
+			Some(threads) => search.threads(threads).check(),
+		}
+		.map_err(broke);
+		assert_eq!(result, Err(broken("Deadlock", vec![0])));
+	}
+}
+
+#[test]
+fn buffered_quiet_panic_keeps_shortest_precedence() {
+	for threads in [None, Some(4)] {
+		let result = catch_unwind(AssertUnwindSafe(|| {
+			let search = native_history(BufferedQuietOrder {
+				quiet_panic: true,
+				quiet_failure: false,
+				early_failure: false,
+			})
+			.up_to(2);
+			match threads {
+				None => search.check(),
+				Some(threads) => search.threads(threads).check(),
+			}
+		}));
+		assert!(result.is_err());
+	}
+}
+
+#[test]
+fn earlier_failure_hides_buffered_quiet_panic() {
+	for threads in [None, Some(4)] {
+		let search = native_history(BufferedQuietOrder {
+			quiet_panic: true,
+			quiet_failure: false,
+			early_failure: true,
+		})
+		.up_to(2);
+		let result = match threads {
+			None => search.check(),
+			Some(threads) => search.threads(threads).check(),
+		}
+		.map_err(broke);
+		assert_eq!(result, Err(broken("Bad", vec![0])));
+	}
+}
+
+struct KeyedOfferLeak;
+
+impl ReplayHistory for KeyedOfferLeak {
+	type Event = u8;
+	type Observation = Vec<u8>;
+
+	fn events(&self, history: &[u8], _: &Vec<u8>, out: &mut Vec<u8>) {
+		match history {
+			[] => out.extend([0, 1, 2]),
+			[1] => out.push(9),
+			_ => {}
+		}
+	}
+
+	fn replay(&self, history: &[u8], _: &mut ReplayRules) -> Result<Vec<u8>, Disabled> {
+		Ok(history.to_vec())
+	}
+
+	fn quiet(&self, history: &Vec<u8>) -> Result<(), &'static str> {
+		if history.as_slice() == [2] {
+			Err("Deadlock")
+		} else {
+			Ok(())
+		}
+	}
+}
+
+#[test]
+fn keyed_serial_drops_offers_from_a_merged_sibling() {
+	let result = native_history(KeyedOfferLeak)
+		.up_to(2)
+		.key(|history| history.first().map_or(255, |event| event / 2))
+		.assume_sound()
+		.check()
+		.map_err(broke);
+	assert_eq!(result, Err(broken("Deadlock", vec![2])));
+}
+
 /// Accepted terminal histories end the search nowhere, each paying one extra replay; a broken
 /// quiet rule names its own rule; and of the shortest, an invariant beats a quiet rule, which
 /// beats any longer broken rule. Each verdict matches the oracle and the graph checker.
@@ -1252,7 +1394,7 @@ fn quiet_terminal_histories() {
 		if got.is_ok() {
 			assert_eq!(oracle.expect_coverage(&log, Coverage::History { quiet: true }), Ok(()));
 			// Only the terminal histories shorter than the depth are replayed again.
-			assert_eq!(log.replays[&vec![0]].0, 2);
+			assert_eq!(log.replays[&vec![0]].0, 1);
 			assert_eq!(log.replays[&vec![1, 2]].0, 1);
 			assert_eq!(log.quiets, 2);
 		}
@@ -1580,8 +1722,8 @@ fn find_stops_at_its_witness() {
 	);
 	// Settling the terminal history rebuilds the root and [2].
 	assert_eq!(replays(3, false, |seen| seen == [2]), (Some(vec![2]), first));
-	assert_eq!(replays(3, true, |seen| seen == [2]), (Some(vec![2]), second + 2));
-	assert_eq!(replays(3, true, |seen| seen != [2]), (None, third + 2));
+	assert_eq!(replays(3, true, |seen| seen == [2]), (Some(vec![2]), second));
+	assert_eq!(replays(3, true, |seen| seen != [2]), (None, third));
 }
 
 /// Each predicate is asked once of each history it applies to, and may borrow a local, though the

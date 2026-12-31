@@ -194,8 +194,8 @@ fn wide_single_offer_levels_keep_only_working_states() {
 			}
 		);
 		// Eight first steps including one on the initial state, eight second
-		// attempts, and eight quiet checks. No eager worker replay.
-		assert_eq!(model.inits.load(Ordering::Relaxed), 8 + 8 + 8);
+		// attempts, and four quiet checks, as the four that offer nothing settle while live.
+		assert_eq!(model.inits.load(Ordering::Relaxed), 8 + 8 + 4);
 		assert_eq!(model.live.load(Ordering::Relaxed), 0);
 		// The root can coexist with one sibling. Workers own one state each.
 		assert!(model.peak.load(Ordering::Relaxed) <= threads.max(2));

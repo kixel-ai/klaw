@@ -123,6 +123,32 @@ impl History for Binary {
 	}
 }
 
+/// Every history of one event is a dead end.
+struct DeadEnds;
+
+const DEAD_ENDS: u16 = 1 << 12;
+
+impl History for DeadEnds {
+	type Event = u16;
+	type State = ();
+
+	fn init(&self, _: &mut klaw::Rules) {}
+
+	fn events(&self, history: &[u16], _: &(), out: &mut Vec<u16>) {
+		if history.is_empty() {
+			out.extend(0..DEAD_ENDS);
+		}
+	}
+
+	fn step(&self, (): (), _: &u16, cx: HistoryStep<'_, ()>) -> Transition {
+		cx.accept(())
+	}
+
+	fn quiet(&self, (): &()) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
 const HEAP_WIDTH: usize = 4096;
 const HEAP_END: usize = HEAP_WIDTH * 175;
 
@@ -195,8 +221,11 @@ fn memory_budget() {
 			.stats
 			.distinct
 	});
-	budget("history", (1 << 13) - 1, 8245, 9, || {
+	budget("history", (1 << 13) - 1, 4152, 9, || {
 		klaw::history(Binary).up_to(12).check().unwrap().stats.distinct
+	});
+	budget("history dead ends", usize::from(DEAD_ENDS) + 1, 48, 31, || {
+		klaw::history(DeadEnds).up_to(2).check().unwrap().stats.distinct
 	});
 	// Four threads used 28,443–30,281 allocations (up to 0.043/state).
 	// Round the 100.7 and 92.7 B/state peaks up with one pointer of slack

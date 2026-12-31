@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use super::{
-	DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, Scratch, Verdict, Visit, any,
-	broken, distinct, offered, quiet, search, write_path,
+	DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, QuietTag, Scratch, Verdict,
+	Visit, any, broken, distinct, offered, quiet, search, write_path,
 };
 use crate::Error;
 use crate::builder::Parallel;
@@ -124,6 +124,7 @@ where
 			mode: Check,
 			settles: true,
 			defer_find: false,
+			eager_quiet: self.key.is_none() && self.audit == super::HistoryAudit::Off && self.histories.is_none(),
 			goals: &self.goals.0,
 		};
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
@@ -161,6 +162,10 @@ where
 			mode: Find,
 			settles,
 			defer_find: self.key.is_some() && self.audit == super::HistoryAudit::Full,
+			eager_quiet: settles
+				&& self.key.is_none()
+				&& self.audit == super::HistoryAudit::Off
+				&& self.histories.is_none(),
 			goals: &goals,
 		};
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
@@ -259,6 +264,13 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	scratch: &mut Scratch<H::Event>,
 ) -> Extended<H::Event, D::Hit> {
 	let mut extended = Extended::default();
+	if level
+		.quiet_tags
+		.get(slot)
+		.is_some_and(|&tag| tag != QuietTag::Unsettled)
+	{
+		return extended;
+	}
 	// Only `extended` is read after a panic, and a verdict enters it whole.
 	let caught = catch_unwind(AssertUnwindSafe(|| {
 		write_path(level.nodes, level.parents.start + slot, path);
@@ -266,7 +278,7 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 		let visit = Visit::new(level.past, level.keep);
 		for event in distinct(offered(level.offers, level.ends, slot)) {
 			path.push(event.clone());
-			let (verdict, _, key) = match evaluator.evaluate(path, None, visit, level.hits, scratch) {
+			let (verdict, _, key, quiet) = match evaluator.evaluate(path, None, visit, level.hits, scratch) {
 				Ok(result) => result,
 				Err(panic) => {
 					extended.goal_panic = Some(panic);
@@ -280,7 +292,7 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 					&& matches!(&verdict, Verdict::Accepted(holding) if !holding.is_empty()));
 			let refused = verdict == Verdict::Disabled;
 			enabled |= !refused;
-			extended.children.push((verdict, offers, key));
+			extended.children.push((verdict, offers, key, quiet));
 			if enough && !refused {
 				return;
 			}
@@ -300,7 +312,7 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 impl<E, H> Extended<E, H> {
 	fn accepted(&self) -> usize {
 		(self.children.iter())
-			.filter(|(verdict, _, _)| matches!(verdict, Verdict::Accepted(_)))
+			.filter(|(verdict, _, _, _)| matches!(verdict, Verdict::Accepted(_)))
 			.count()
 	}
 
@@ -310,13 +322,13 @@ impl<E, H> Extended<E, H> {
 		}
 		self.children
 			.iter()
-			.any(|(verdict, _, _)| matches!(verdict, Verdict::Accepted(holding) if !holding.is_empty()))
+			.any(|(verdict, _, _, _)| matches!(verdict, Verdict::Accepted(holding) if !holding.is_empty()))
 			|| self.quiet.as_ref().is_some_and(|(_, holding)| !holding.is_empty())
 	}
 
 	/// Whether the search ends by this level, if it reaches this parent.
 	fn stops<D: Mode>(&self, mode: D) -> bool {
-		let broken = matches!(self.children.last(), Some((Verdict::Broken(_), _, _)));
+		let broken = matches!(self.children.last(), Some((Verdict::Broken(_), _, _, _)));
 		broken
 			|| self.panic.is_some()
 			|| self.goal_panic.is_some()

@@ -15,6 +15,3 @@ Update nightly `bench-regress` to guard the post-`m7` recovered RSS (including 4
 - Run one clean 5-sample x86-64 comparison + scaling refresh (`bench/compare/run.py --runs 5`, `--scaling --runs 5`, `python3 bench/charts.py`) and sync `bench/charts.py` (`KLAW = ...`), `bench/compare/README.md`, `README.md`, `src/lib.rs`, and `site/index.html` in a single PR — updating every chart and prose label to name the exact release or commit measured so post-`m7` results are never misattributed to `klaw 0.10.0`.
 - Verify with `nix develop --command quest gate just ci` and `nix develop --command just site-check`, and confirm the next `nightly.yml` run on `main` passes across `rust`, `site`, `advisories`, `tlc-oracle`, `eval-check`, `fuzz-smoke`, `bench-regress`, `miri`, and `tsan`.
 
-## Required
-
-- [recover-history-branching-throughput](/quest/m7/recover-history-branching-throughput.md) - `async-sem` History throughput recovery
