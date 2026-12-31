@@ -95,7 +95,8 @@ fn measure_klaw<M: Fair<Class: Send> + Debug + Send + Sync>(mode: &str, model: M
 /// Print how long since `start` the search that visited `distinct` states took, and its peak memory.
 fn finish(start: Instant, distinct: usize) {
 	let seconds = start.elapsed().as_secs_f64();
-	println!("pass,{distinct},{seconds:.9},{}", peak_rss());
+	let (peak, own) = peak_rss();
+	println!("pass,{distinct},{seconds:.9},{peak},{own}");
 }
 
 fn measure_stateright<M>(threads: usize, model: M)
@@ -138,7 +139,7 @@ fn measure_scaling(matching: &str, threads: usize) {
 		"pass,{},{},{inline_bytes},{seconds:.9},{}",
 		stats.distinct,
 		stats.generated,
-		peak_rss()
+		peak_rss().0
 	);
 }
 
@@ -154,14 +155,25 @@ fn run_async_sem(tool: &str) {
 }
 
 #[cfg(target_os = "linux")]
-fn peak_rss() -> usize {
+/// Peak RSS, and that less the resident pages of the executable and its libraries.
+///
+/// Identical copies of a binary can map over 1 MiB more or less of it, depending on how the kernel
+/// cached the file. That is most of a small case's RSS, so only the second number can be gated.
+fn peak_rss() -> (usize, usize) {
 	let status = std::fs::read_to_string("/proc/self/status").expect("read process status");
-	let kib = status
-		.lines()
-		.find_map(|line| line.strip_prefix("VmHWM:"))
-		.and_then(|value| value.trim().strip_suffix(" kB"))
-		.expect("process status contains VmHWM in KiB");
-	kib.trim().parse::<usize>().expect("valid VmHWM") * 1024
+	let bytes = |name: &str| {
+		let kib = status
+			.lines()
+			.find_map(|line| line.strip_prefix(name))
+			.and_then(|value| value.trim().strip_suffix(" kB"))
+			.unwrap_or_else(|| panic!("process status lacks {name} in KiB"));
+		kib.trim().parse::<usize>().expect("valid KiB") * 1024
+	};
+	let peak = bytes("VmHWM:");
+	let own = peak
+		.checked_sub(bytes("RssFile:"))
+		.expect("peak RSS covers mapped files");
+	(peak, own)
 }
 
 fn main() {

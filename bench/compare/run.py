@@ -103,12 +103,12 @@ def measure_rust(binary, case, tool):
 	start = time.perf_counter()
 	result = command(binary, case, tool, cwd=binary.parent, stdout=subprocess.PIPE, text=True)
 	wall = time.perf_counter() - start
-	verdict, states, seconds, peak_bytes = result.stdout.strip().split(",")
-	states, peak_bytes = int(states), int(peak_bytes)
+	verdict, states, seconds, peak_bytes, own_bytes = result.stdout.strip().split(",")
+	states, peak_bytes, own_bytes = int(states), int(peak_bytes), int(own_bytes)
 	seconds = float(seconds)
-	if verdict != "pass" or states <= 0 or not math.isfinite(seconds) or seconds <= 0 or peak_bytes <= 0:
+	if verdict != "pass" or states <= 0 or not math.isfinite(seconds) or seconds <= 0 or min(peak_bytes, own_bytes) <= 0:
 		raise ValueError(f"invalid measurement for {case}/{tool}")
-	return states, wall, seconds, peak_bytes
+	return states, wall, seconds, peak_bytes, own_bytes
 
 
 def measure_tlc(tla_dir, case, tool):
@@ -183,26 +183,30 @@ def scaling(binary, runs, writer):
 				sys.stdout.flush()
 
 
-BASE = "b4cbe13789cb6576ce88854d4de8da6fac3f0617"
+BASE = "0496f9457a9b4fa1eb22375ac6869744c4c4a71b"
 RUNS = 5
+# RSS here excludes mapped files, whose resident pages vary between identical binaries.
+# The four-group case repeats within 1%, so its tighter bound catches a sustained +12%.
 MAX_RSS = 1.15
+MAX_RSS_CREDIT_FOUR = 1.10
 MIN_RATE = 0.80
 CASES_TO_RUN = {
 	"credit-live": ("klaw-exact-1", "klaw-check-1"),
 	"credit-streams": ("klaw-exact-8", "klaw-check-8", "klaw-exact-live-8", "klaw-live-8"),
+	"credit-four": ("klaw-exact-live-8",),
 	"abp": ("klaw-exact-live-8", "klaw-live-8"),
 	"async-sem": HISTORY_TOOLS,
 }
 
 
-def compare(pairs):
+def compare(pairs, max_rss=MAX_RSS):
 	"""Gate on paired medians, allowing one RSS reversal and no timing reversals."""
 	if len(pairs) != RUNS:
 		raise ValueError("incomplete benchmark")
 	rss = [head[1] / base[1] for base, head in pairs]
 	rate = [head[0] / base[0] for base, head in pairs]
 	failures = []
-	if median(rss) > MAX_RSS and sum(ratio > 1 for ratio in rss) >= RUNS - 1:
+	if median(rss) > max_rss and sum(ratio > 1 for ratio in rss) >= RUNS - 1:
 		failures.append("peak RSS")
 	if median(rate) <= MIN_RATE and max(rate) < 1:
 		failures.append("throughput")
@@ -234,7 +238,7 @@ def trials(case, tool, binaries, writer):
 	for trial in range(1, RUNS + 1):
 		pair = {}
 		for rev in (("base", "head") if trial % 2 else ("head", "base")):
-			count, _, seconds, peak = measure_rust(binaries[rev], case, tool)
+			count, _, seconds, _, peak = measure_rust(binaries[rev], case, tool)
 			if count != CASES[case]:
 				raise ValueError(f"{rev} {case}/{tool}: expected {CASES[case]} states, got {count}")
 			pair[rev] = count / seconds, peak
@@ -246,14 +250,21 @@ def measure_pairs(binaries, out):
 	results = {}
 	with (out / "samples.csv").open("w", newline="") as samples:
 		writer = csv.writer(samples)
-		writer.writerow(("case", "tool", "run", "revision", "states", "states_per_second", "peak_rss_bytes"))
+		writer.writerow(("case", "tool", "run", "revision", "states", "states_per_second", "peak_own_rss_bytes"))
 		for case, tools in CASES_TO_RUN.items():
 			for tool in tools:
 				key = f"{case}/{tool}"
-				results[key] = compare(list(trials(case, tool, binaries, writer)))
+				max_rss = MAX_RSS_CREDIT_FOUR if case == "credit-four" else MAX_RSS
+				results[key] = compare(list(trials(case, tool, binaries, writer)), max_rss)
 				samples.flush()
 				print(key, results[key], flush=True)
-	summary = dict(baseline=BASE, max_rss_ratio=MAX_RSS, min_rate_ratio=MIN_RATE, results=results)
+	summary = dict(
+		baseline=BASE,
+		max_rss_ratio=MAX_RSS,
+		case_max_rss_ratio={"credit-four": MAX_RSS_CREDIT_FOUR},
+		min_rate_ratio=MIN_RATE,
+		results=results,
+	)
 	(out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 	if any(result["failures"] for result in results.values()):
 		sys.exit("benchmark regression (head/base ratios above)")
@@ -298,7 +309,7 @@ def main():
 				if tool.startswith("tlc-"):
 					states, wall, search, peak_bytes = measure_tlc(tla_dir, case, tool)
 				else:
-					states, wall, search, peak_bytes = measure_rust(binary, case, tool)
+					states, wall, search, peak_bytes, _ = measure_rust(binary, case, tool)
 				if states != CASES[case]:
 					raise ValueError(f"{case}/{tool}: expected {CASES[case]} states, got {states}")
 				writer.writerow((case, tool, run + 1, states, f"{wall:.6f}", f"{search:.6f}", f"{states / search:.1f}", peak_bytes, f"{peak_bytes / states:.1f}"))

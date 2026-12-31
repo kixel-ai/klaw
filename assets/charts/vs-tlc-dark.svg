@@ -1,56 +1,56 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 514" width="920" height="514" role="img">
 <rect width="920" height="514" rx="12" fill="#0d1117"/>
 <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#f0f6fc">klaw vs. TLC 1.7.4 on SendCreditStreams (296,373 distinct states)</text>
-<text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Both reported the same state count. TLC reports search time without JVM startup. Medians of 5 runs.</text>
+<text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Commit 0496f9457a9b4fa1eb22375ac6869744c4c4a71b. Five-run medians; TLC excludes JVM startup.</text>
 <rect x="24" y="68" width="12" height="12" rx="3" fill="#38bdf8"/>
-<text x="42" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">klaw 0.10.0 (exact Eq, default)</text>
-<rect x="230" y="68" width="12" height="12" rx="3" fill="#f97316"/>
-<text x="248" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">klaw 0.10.0 (128-bit)</text>
-<rect x="382" y="68" width="12" height="12" rx="3" fill="#6e7681"/>
-<text x="400" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">TLC 1.7.4 (64-bit)</text>
+<text x="42" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">klaw @ 0496f94 (exact Eq, default)</text>
+<rect x="280" y="68" width="12" height="12" rx="3" fill="#f97316"/>
+<text x="298" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">klaw @ 0496f94 (128-bit)</text>
+<rect x="540" y="68" width="12" height="12" rx="3" fill="#6e7681"/>
+<text x="558" y="78" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">TLC 1.7.4 (64-bit)</text>
 <rect x="20" y="94" width="432" height="400" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="38" y="120" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f0f6fc">Throughput (states / sec, higher is better)</text>
 <text x="38" y="150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Safety, 1 thread</text>
-<rect x="316" y="136" width="118" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="375.0" y="149.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 321× TLC</text>
+<rect x="316" y="136" width="118" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="375.0" y="149.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 313× TLC</text>
 <rect x="38" y="160" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="160" width="48.8" height="13" rx="4" fill="#38bdf8"/>
-<text x="288" y="170.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.95M/s (0.152s)</text>
+<rect x="38" y="160" width="50.9" height="13" rx="4" fill="#38bdf8"/>
+<text x="288" y="170.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.96M/s (0.151s)</text>
 <rect x="38" y="178" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="178" width="55.2" height="13" rx="4" fill="#f97316"/>
-<text x="288" y="188.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">2.21M/s (0.134s)</text>
+<rect x="38" y="178" width="59.7" height="13" rx="4" fill="#f97316"/>
+<text x="288" y="188.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">2.30M/s (0.129s)</text>
 <rect x="38" y="196" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="38" y="196" width="3.0" height="13" rx="4" fill="#6e7681"/>
-<text x="288" y="206.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">6.1k/s (48.8s)</text>
+<text x="288" y="206.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">6.3k/s (47.3s)</text>
 <text x="38" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Safety, 8 threads</text>
 <rect x="316" y="226" width="118" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="375.0" y="239.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 207× TLC</text>
 <rect x="38" y="250" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="250" width="190.1" height="13" rx="4" fill="#38bdf8"/>
-<text x="288" y="260.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">7.60M/s (0.039s)</text>
+<rect x="38" y="250" width="196.3" height="13" rx="4" fill="#38bdf8"/>
+<text x="288" y="260.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">7.55M/s (0.0392s)</text>
 <rect x="38" y="268" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="38" y="268" width="240.0" height="13" rx="4" fill="#f97316"/>
-<text x="288" y="278.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">9.59M/s (0.0309s)</text>
+<text x="288" y="278.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">9.23M/s (0.0321s)</text>
 <rect x="38" y="286" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="38" y="286" width="3.0" height="13" rx="4" fill="#6e7681"/>
-<text x="288" y="296.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">37k/s (8.06s)</text>
+<text x="288" y="296.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">36k/s (8.14s)</text>
 <text x="38" y="330" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Liveness (WF), 1 thread</text>
-<rect x="316" y="316" width="118" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="375.0" y="329.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 318× TLC</text>
+<rect x="316" y="316" width="118" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="375.0" y="329.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 316× TLC</text>
 <rect x="38" y="340" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="340" width="40.3" height="13" rx="4" fill="#38bdf8"/>
-<text x="288" y="350.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.61M/s (0.184s)</text>
+<rect x="38" y="340" width="42.3" height="13" rx="4" fill="#38bdf8"/>
+<text x="288" y="350.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.63M/s (0.182s)</text>
 <rect x="38" y="358" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="358" width="44.3" height="13" rx="4" fill="#f97316"/>
-<text x="288" y="368.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.77M/s (0.167s)</text>
+<rect x="38" y="358" width="43.6" height="13" rx="4" fill="#f97316"/>
+<text x="288" y="368.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">1.68M/s (0.177s)</text>
 <rect x="38" y="376" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="38" y="376" width="3.0" height="13" rx="4" fill="#6e7681"/>
-<text x="288" y="386.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">5.1k/s (58.4s)</text>
+<text x="288" y="386.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">5.2k/s (57.5s)</text>
 <text x="38" y="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Liveness (WF), 8 threads</text>
-<rect x="316" y="406" width="118" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="375.0" y="419.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 124× TLC</text>
+<rect x="316" y="406" width="118" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="375.0" y="419.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 139× TLC</text>
 <rect x="38" y="430" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="430" width="90.3" height="13" rx="4" fill="#38bdf8"/>
-<text x="288" y="440.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">3.61M/s (0.0822s)</text>
+<rect x="38" y="430" width="105.1" height="13" rx="4" fill="#38bdf8"/>
+<text x="288" y="440.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">4.04M/s (0.0733s)</text>
 <rect x="38" y="448" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="38" y="448" width="105.5" height="13" rx="4" fill="#f97316"/>
-<text x="288" y="458.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">4.22M/s (0.0703s)</text>
+<rect x="38" y="448" width="108.8" height="13" rx="4" fill="#f97316"/>
+<text x="288" y="458.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">4.18M/s (0.0708s)</text>
 <rect x="38" y="466" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="38" y="466" width="3.0" height="13" rx="4" fill="#6e7681"/>
 <text x="288" y="476.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">29k/s (10.2s)</text>
@@ -63,21 +63,21 @@
 <text x="736" y="170.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">32.1 MiB</text>
 <rect x="486" y="178" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="486" y="178" width="3.0" height="13" rx="4" fill="#f97316"/>
-<text x="736" y="188.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">16.0 MiB</text>
+<text x="736" y="188.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">15.8 MiB</text>
 <rect x="486" y="196" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="196" width="230.2" height="13" rx="4" fill="#6e7681"/>
-<text x="736" y="206.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">2.68 GiB</text>
+<rect x="486" y="196" width="233.0" height="13" rx="4" fill="#6e7681"/>
+<text x="736" y="206.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">2.70 GiB</text>
 <text x="486" y="240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Safety, 8 threads</text>
 <rect x="742" y="226" width="140" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="812.0" y="239.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 1.3% of TLC</text>
 <rect x="486" y="250" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="486" y="250" width="3.1" height="13" rx="4" fill="#38bdf8"/>
-<text x="736" y="260.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">36.8 MiB</text>
+<text x="736" y="260.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">36.5 MiB</text>
 <rect x="486" y="268" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="486" y="268" width="3.0" height="13" rx="4" fill="#f97316"/>
 <text x="736" y="278.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">20.4 MiB</text>
 <rect x="486" y="286" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="286" width="240.0" height="13" rx="4" fill="#6e7681"/>
-<text x="736" y="296.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">2.79 GiB</text>
+<rect x="486" y="286" width="239.0" height="13" rx="4" fill="#6e7681"/>
+<text x="736" y="296.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">2.77 GiB</text>
 <text x="486" y="330" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Liveness (WF), 1 thread</text>
 <rect x="742" y="316" width="140" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="812.0" y="329.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 1.2% of TLC</text>
 <rect x="486" y="340" width="240" height="13" rx="4" fill="#21262d"/>
@@ -85,19 +85,19 @@
 <text x="736" y="350.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">34.1 MiB</text>
 <rect x="486" y="358" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="486" y="358" width="3.0" height="13" rx="4" fill="#f97316"/>
-<text x="736" y="368.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">20.8 MiB</text>
+<text x="736" y="368.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">21.0 MiB</text>
 <rect x="486" y="376" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="376" width="236.6" height="13" rx="4" fill="#6e7681"/>
+<rect x="486" y="376" width="237.0" height="13" rx="4" fill="#6e7681"/>
 <text x="736" y="386.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">2.75 GiB</text>
 <text x="486" y="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#f0f6fc">Liveness (WF), 8 threads</text>
-<rect x="742" y="406" width="140" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="812.0" y="419.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 1.9% of TLC</text>
+<rect x="742" y="406" width="140" height="20" rx="10" fill="#2b1a10" stroke="#7c2d12" stroke-width="1"/><text x="812.0" y="419.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#fdba74">exact 1.8% of TLC</text>
 <rect x="486" y="430" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="430" width="4.5" height="13" rx="4" fill="#38bdf8"/>
-<text x="736" y="440.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">53.2 MiB</text>
+<rect x="486" y="430" width="4.2" height="13" rx="4" fill="#38bdf8"/>
+<text x="736" y="440.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">50.3 MiB</text>
 <rect x="486" y="448" width="240" height="13" rx="4" fill="#21262d"/>
 <rect x="486" y="448" width="3.2" height="13" rx="4" fill="#f97316"/>
 <text x="736" y="458.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#f0f6fc">38.3 MiB</text>
 <rect x="486" y="466" width="240" height="13" rx="4" fill="#21262d"/>
-<rect x="486" y="466" width="239.0" height="13" rx="4" fill="#6e7681"/>
+<rect x="486" y="466" width="240.0" height="13" rx="4" fill="#6e7681"/>
 <text x="736" y="476.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b949e">2.78 GiB</text>
 </svg>

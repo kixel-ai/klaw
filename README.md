@@ -180,42 +180,42 @@ With klaw, you don’t have to guess which order that is.
 - **Reproduce rare bugs.** Get the shortest sequence of events that breaks a safety rule.
   Replay it to see what went wrong and verify your fix.
 
-## 296,373 states in 0.152 seconds
+## 296,373 states in 0.151 seconds
 
 klaw and TLC both passed MoQ’s SendCreditStreams model and reported the same distinct state count.
-On one thread, klaw’s default exact matching checked safety **321×** as fast as TLC and liveness
-under weak fairness (`WF`) **318×** as fast. Both checks used **1.2%** of TLC’s peak memory.
+On one thread, klaw’s default exact matching at commit [0496f9457a9b4fa1eb22375ac6869744c4c4a71b](https://github.com/kixel-ai/klaw/commit/0496f9457a9b4fa1eb22375ac6869744c4c4a71b) checked safety **313×** as fast as TLC and liveness
+under weak fairness (`WF`) **316×** as fast. Both checks used **1.2%** of TLC’s peak memory.
 
 | Checker | States matched by | Safety | Liveness (`WF`) |
 | :--- | :--- | ---: | ---: |
-| **klaw** (default) | Exact `Eq` | **0.152 s**, 32.1 MiB | **0.184 s**, 34.1 MiB |
-| klaw `.fingerprint().assume_sound()` | 128-bit hash | 0.134 s, 16.0 MiB | 0.167 s, 20.8 MiB |
-| TLC 1.7.4 | 64-bit hash | 48.8 s, 2.68 GiB | 58.4 s, 2.75 GiB |
+| **klaw** (default) | Exact `Eq` | **0.151 s**, 32.1 MiB | **0.182 s**, 34.1 MiB |
+| klaw `.fingerprint().assume_sound()` | 128-bit hash | 0.129 s, 15.8 MiB | 0.177 s, 21.0 MiB |
+| TLC 1.7.4 | 64-bit hash | 47.3 s, 2.70 GiB | 57.5 s, 2.75 GiB |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-tlc-dark.svg">
   <img src="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-tlc-light.svg" alt="Search throughput and peak memory of klaw's exact and 128-bit matching and TLC on SendCreditStreams, for safety and liveness on 1 and 8 threads" width="100%">
 </picture>
 
-<sub>Medians of five runs on a shared Linux x86-64 host with klaw 0.10.0. klaw checks a compiled Rust port of the TLA+ spec, which TLC interprets.
-The table shows search time and peak RSS. TLC excludes JVM startup. Its full process took 49.3 s and 58.9 s.</sub>
+<sub>Medians of five runs on a shared Linux x86-64 host with klaw commit 0496f9457a9b4fa1eb22375ac6869744c4c4a71b. klaw checks a compiled Rust port of the TLA+ spec, which TLC interprets.
+The table shows search time and peak RSS. TLC excludes JVM startup. Its full process took 47.8 s and 58.1 s.</sub>
 
 **Against [Stateright](https://github.com/stateright/stateright)**, klaw’s 128-bit fingerprints used
-45% to 53% of Stateright’s peak memory on the three single-threaded safety checks below.
+45% to 52% of Stateright’s peak memory on the three single-threaded safety checks below.
 Stateright matches states by a 64-bit hash. Exact matching kept a copy of each state, taking
-2.9× Stateright’s peak memory on alternating bit with its heap-backed channels.
+3.0× Stateright’s peak memory on alternating bit with its heap-backed channels.
 Single-threaded search ranges overlapped on the four-group model. Exact klaw was faster on SendCreditStreams and alternating bit.
-On eight threads, Stateright checked alternating bit faster than exact klaw (0.437 s vs 0.537 s).
+On eight threads, Stateright checked alternating bit faster than exact klaw (0.439 s vs 0.496 s).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-stateright-dark.svg">
   <img src="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/vs-stateright-light.svg" alt="Single-thread safety throughput and memory per state of klaw's exact and 128-bit matching and Stateright on three models" width="100%">
 </picture>
 
-**Scaling to 8 threads** raised median throughput from 0.92 million to 6.83 million states per second
-for the same parallel search with exact matching. It checked 10.97 million states in 1.61 s (1.44–2.17 s)
-in the scaling runs and 1.30 s (1.21–1.40 s) in the separate comparison runs on this shared host.
-With fingerprints the eight-thread scaling median was 1.05 s (0.91–1.82 s).
+**Scaling to 8 threads** raised median throughput from 1.18 million to 8.50 million states per second
+for the same parallel search with exact matching. It checked 10.97 million states in 1.29 s (1.26–1.32 s)
+in the scaling runs and 1.29 s (1.22–1.39 s) in the separate comparison runs on this shared host.
+With fingerprints the eight-thread scaling median was 0.872 s (0.860–0.912 s).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kixel-ai/klaw/main/assets/charts/scaling-dark.svg">

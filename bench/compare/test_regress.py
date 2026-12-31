@@ -25,9 +25,14 @@ class Regression(unittest.TestCase):
 		with self.assertRaises(ValueError):
 			run.compare([boundary] * 4)
 
+	def test_credit_four_liveness_plus_twelve_percent_rss_fails(self):
+		self.assertIn("klaw-exact-live-8", run.CASES_TO_RUN["credit-four"])
+		base = ((1, 100), (1, 112))
+		self.assertEqual(run.compare([base] * run.RUNS, run.MAX_RSS_CREDIT_FOUR)["failures"], ["peak RSS"])
+
 	def test_failure_preserves_both_revisions(self):
 		def sample(rev, case, tool):
-			return run.CASES[case], 1, 1, 120 if rev == "head" else 100
+			return run.CASES[case], 1, 1, 100, 120 if rev == "head" else 100
 
 		with TemporaryDirectory() as directory, patch.object(run, "measure_rust", sample):
 			out = Path(directory)

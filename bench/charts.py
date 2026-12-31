@@ -9,7 +9,8 @@ from collections import defaultdict
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "assets" / "charts"
-KLAW = "klaw 0.10.0"
+COMMIT = "0496f9457a9b4fa1eb22375ac6869744c4c4a71b"
+KLAW = "klaw @ 0496f94"
 RUNS = 5
 
 THEMES = {
@@ -190,8 +191,8 @@ def make_vs_tlc(compare, t):
 	parts = heading(
 		t,
 		f"klaw vs. TLC 1.7.4 on SendCreditStreams ({exact['states']:,} distinct states)",
-		f"Both reported the same state count. TLC reports search time without JVM startup. Medians of {RUNS} runs.",
-		[(24, "exact", f"{KLAW} (exact Eq, default)"), (230, "klaw", f"{KLAW} (128-bit)"), (382, "other", "TLC 1.7.4 (64-bit)")],
+		f"Commit {COMMIT}. Five-run medians; TLC excludes JVM startup.",
+		[(24, "exact", f"{KLAW} (exact Eq, default)"), (280, "klaw", f"{KLAW} (128-bit)"), (540, "other", "TLC 1.7.4 (64-bit)")],
 	)
 	parts += panel(t, 20, 94, "Throughput (states / sec, higher is better)", fast, "sps", speed)
 	parts += panel(t, 468, 94, "Peak memory (lower is better)", small, "rss", lambda m: fmt_bytes(m["rss"]))
@@ -215,11 +216,11 @@ def make_vs_stateright(compare, t):
 	parts = heading(
 		t,
 		"klaw vs. Stateright 0.31.0 on identical Rust models (safety, 1 thread)",
-		f"The same machines and transitions. Medians of {RUNS} runs.",
+		f"Commit {COMMIT}. Five-run medians; same model and transitions.",
 		[
 			(24, "exact", f"{KLAW} (exact Eq, default)"),
-			(230, "klaw", f"{KLAW} (128-bit)"),
-			(382, "other", "Stateright (64-bit)"),
+			(280, "klaw", f"{KLAW} (128-bit)"),
+			(540, "other", "Stateright (64-bit)"),
 		],
 	)
 	parts += panel(t, 20, 94, "Throughput (states / sec, higher is better)", fast, "sps", speed)
@@ -244,7 +245,7 @@ def make_scaling(scaling, t):
 		f'<text x="24" y="34" font-family="{FONT}" font-size="17" font-weight="700" fill="{t["text"]}">'
 		f"{KLAW} multi-core scaling on SendCredit, 4 groups (10.97M states)</text>",
 		f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{t["muted"]}">'
-		f"Ratios compare median search times against threads(1). Shared host, {RUNS} runs per setting.</text>",
+		f"Commit {COMMIT}. Five runs per setting; ratios use threads(1).</text>",
 		f'<circle cx="672" cy="27" r="5" fill="{t["klaw"]}"/>',
 		f'<text x="684" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">128-bit</text>',
 		f'<circle cx="804" cy="27" r="5" fill="{t["exact"]}"/>',
