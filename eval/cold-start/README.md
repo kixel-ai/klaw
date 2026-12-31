@@ -22,13 +22,13 @@ just eval-check
 
 This grades each task's `reference/model.rs` with this checkout's klaw and runs no agent. It fails unless every
 reference gets full marks, the grade for catching the bug fails on the fixed code, and the audit and witness grades fail
-on the buggy code. `quest.toml` runs it nightly.
+on the buggy code. The `eval-check` test runs in the CI gate tier.
 
 ## Evaluate an agent
 
 ```sh
 python3 eval/cold-start/run.py --runner 'claude -p --permission-mode acceptEdits' \
-  --credential-proxy --mode one-shot --cargo-home /tmp/empty-cargo-home
+  --mode one-shot --cargo-home /tmp/empty-cargo-home
 ```
 
 `--runner` is any shell command that reads a prompt on stdin and edits files in its working directory. `--task` picks one
@@ -39,8 +39,8 @@ selected mode's required scores.
 `first_try_compile` is required. `--mode iterative` allows `cargo test` inside the isolated workspace and records the
 number of visible turns, wall time, and every grading score. Iterative runs omit `first_try_compile` from the pass gate.
 Use `--local` to replace each starter's crates.io dependency with this checkout's `klaw` and run offline. This is the
-mode used by the scheduled workflow on `main`; omit it when checking a published release. `--min-pass-rate` can set a
-lower live-run threshold, for example `--min-pass-rate 0.8`.
+mode used when checking this checkout; omit it when checking a published release. `--min-pass-rate` can set a lower
+live-run threshold, for example `--min-pass-rate 0.8`.
 
 Before starting an agent, the runner compiles each selected reference with the published dependency, or with this
 checkout when `--local` is set. `just eval-check` performs the same local reference and grader verification without
@@ -55,7 +55,9 @@ nothing, and builds that with klaw from crates.io.
 
 - The runner's environment names no path in this checkout, but nothing stops an agent from searching the disk or the web.
   The prompt only asks it not to.
-- `--credential-proxy` keeps the provider key in a separate local API proxy and gives the agent a disposable key instead.
+- Live agent evaluations are manual and on demand until there are tasks from real production Rust crates, as described in
+  [`VISION.md`](../../VISION.md). The runner passes through only supported provider keys and strips unrelated
+  `*_API_KEY` and `*_TOKEN` variables from the agent environment.
 - klaw's published source includes its examples and tests, so a used `~/.cargo/registry` can leak them. `--cargo-home DIR`
   gives each attempt its own `CARGO_HOME` inside `DIR`, which is refused if klaw's source is already in it.
 - For a strict run, `--sandbox CMD` wraps the runner in a command such as `bwrap` or `docker run` that hides the rest of the
@@ -68,7 +70,7 @@ nothing, and builds that with klaw from crates.io.
 
 Results go to `.tmp/klaw-eval/results/<time>/`: `summary.md`, `results.json`, and each task's submission and logs. The
 JSON scorecard includes the mode, local-versus-published dependency, pass rate, turns, wall time, and the individual
-scores. The scheduled [agent-eval workflow](../../.github/workflows/agent-eval.yml) uploads these files as an artifact.
+scores. Each manual run writes these files to the results directory.
 
 | Score | Yes means |
 | :--- | :--- |
@@ -82,8 +84,8 @@ scores. The scheduled [agent-eval workflow](../../.github/workflows/agent-eval.y
 
 `passed` needs every required score for the selected mode and a runner that exited 0. One-shot requires `first_try_compile`; iterative deliberately reports that score as unavailable while it checks the remaining scores. Where the submission compiles but defines an item with another name or type, the grader cannot call it, so the four grader scores are no.
 
-One run of one model is an anecdote. Repeat runs before comparing two versions of the docs. The live workflow fails and
-opens a regression issue when its configured pass-rate threshold is missed.
+One run of one model is an anecdote. Repeat runs before comparing two versions of the docs. Manual runs report failure
+when their configured pass-rate threshold is missed.
 
 ## Add a task
 

@@ -5,7 +5,6 @@ See README.md for the modes and what each score means.
 """
 
 import argparse
-import atexit
 import json
 import os
 import re
@@ -35,16 +34,15 @@ SCORES = (*REQUIRED, "uses_api")
 GRADE_SECONDS = 300
 # macOS enforces no such limit.
 GRADE_BYTES = 16 << 30 if sys.platform == "linux" else None
+AGENT_CREDENTIALS = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"}
+SECRET_SUFFIXES = ("_API_KEY", "_TOKEN")
 
 
-def build_env(base=None):
+def build_env(base=None, **overrides):
 	"""Keep provider credentials out of Cargo builds and grader subprocesses."""
 	env = dict(os.environ if base is None else base)
-	return {
-		name: value
-		for name, value in env.items()
-		if not (name.endswith("_API_KEY") or name.endswith("_TOKEN") or name in {"ANTHROPIC_API_KEY", "OPENAI_API_KEY"})
-	}
+	env.update(overrides)
+	return {name: value for name, value in env.items() if not name.endswith(SECRET_SUFFIXES)}
 
 
 def execute(command, *, timeout, memory=None, stderr=subprocess.STDOUT, **options):
@@ -95,7 +93,7 @@ class Grader:
 		command = ("cargo", "test", *offline, "--lib", *args)
 		# Reference tasks run concurrently. Only the two trees of one task should share a Cargo build lock.
 		target = (crate.parent if self.local else self.scratch) / "target"
-		env = build_env(dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_TERM_COLOR="never"))
+		env = build_env(CARGO_TARGET_DIR=str(target), CARGO_TERM_COLOR="never")
 		if self.cargo_home is not None:
 			env["CARGO_HOME"] = str(self.cargo_home)
 		return execute(command, cwd=crate, env=env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS, **options)
@@ -184,7 +182,7 @@ def verify(tasks):
 	scratch = SCRATCH / "verify"
 	scratch.mkdir(parents=True, exist_ok=True)
 	if not os.environ.get("CARGO_NET_OFFLINE"):
-		subprocess.run(("cargo", "fetch", "--locked"), cwd=ROOT, check=True)
+		subprocess.run(("cargo", "fetch", "--locked"), cwd=ROOT, env=build_env(), check=True)
 	grader = Grader(scratch, local=True)
 	references = [(task / "reference" / "model.rs").read_text(encoding="utf-8") for task in tasks]
 	workers = int(os.environ.get("QUEST_WORKERS", len(tasks)))
@@ -203,24 +201,16 @@ def verify(tasks):
 	return failed
 
 
-def agent_env(workspace, cargo_home, *, local, proxy_url=None):
-	"""This environment without whatever names this checkout."""
+def agent_env(workspace, cargo_home, *, local):
+	"""Hide checkout paths and pass only the allowlisted provider credentials."""
 	env = {
 		name: value
 		for name, value in os.environ.items()
-		if name == "PATH" or str(ROOT) not in value
+		if (name == "PATH" or str(ROOT) not in value)
+		and (not name.endswith(SECRET_SUFFIXES) or name in AGENT_CREDENTIALS)
 	}
-	if proxy_url is not None:
-		env = {
-			name: value
-			for name, value in env.items()
-			if not (name.endswith("_API_KEY") or name.endswith("_TOKEN"))
-		}
 	env["PATH"] = os.pathsep.join(entry for entry in env["PATH"].split(os.pathsep) if str(ROOT) not in entry)
 	env["PWD"] = str(workspace)
-	if proxy_url is not None:
-		env["ANTHROPIC_API_KEY"] = "klaw-eval-proxy"
-		env["ANTHROPIC_BASE_URL"] = proxy_url
 	if cargo_home is not None:
 		env["CARGO_HOME"] = str(cargo_home)
 	if local:
@@ -228,55 +218,11 @@ def agent_env(workspace, cargo_home, *, local, proxy_url=None):
 	return env
 
 
-def drop_credentials():
-	for name in tuple(os.environ):
-		if name.endswith("_API_KEY") or name.endswith("_TOKEN"):
-			os.environ.pop(name, None)
-
-
-def start_proxy():
-	"""Start the credential-holding proxy and return its process and URL."""
-	proxy = subprocess.Popen(
-		(sys.executable, str(EVAL / "anthropic_proxy.py")),
-		stdin=subprocess.DEVNULL,
-		stdout=subprocess.PIPE,
-		stderr=subprocess.STDOUT,
-		text=True,
-		start_new_session=True,
-	)
-	ready = proxy.stdout.readline() if proxy.stdout is not None else ""
-	if not ready.startswith("ready "):
-		proxy.kill()
-		proxy.wait()
-		sys.exit(f"Anthropic credential proxy failed to start: {ready}")
-	url = ready.removeprefix("ready ").strip()
-	drop_credentials()
-	def stop():
-		if proxy.poll() is None:
-			proxy.kill()
-			proxy.wait()
-	atexit.register(stop)
-	return proxy, url
-
-
-def stop_external_proxy(pid):
-	try:
-		command = Path(f"/proc/{pid}/cmdline").read_bytes()
-	except FileNotFoundError:
-		return
-	if b"anthropic_proxy.py" not in command:
-		sys.exit(f"credential proxy PID {pid} is not the expected proxy")
-	try:
-		os.kill(pid, signal.SIGKILL)
-	except ProcessLookupError:
-		pass
-
-
 def preflight(tasks, *, local, cargo_home=None):
 	"""Require the prompted API to work before paying for a run."""
 	with tempfile.TemporaryDirectory(prefix="agent-eval-") as temp:
 		# Its own Cargo home, so the agents find no klaw source it downloads.
-		env = build_env(dict(os.environ, CARGO_TARGET_DIR=f"{temp}/target"))
+		env = build_env(CARGO_TARGET_DIR=f"{temp}/target")
 		if not local:
 			# Published-crate preflight gets a clean registry so examples and source cannot leak to the agent.
 			env["CARGO_HOME"] = f"{temp}/home"
@@ -311,8 +257,6 @@ def evaluate(tasks, args):
 		args.cargo_home.mkdir(parents=True, exist_ok=True)
 		if leaks := list(args.cargo_home.glob("**/registry/*/*/klaw-*")):
 			sys.exit(f"--cargo-home holds klaw's source, which the agent could read: {leaks[0]}")
-	if args.credential_proxy_url:
-		drop_credentials()
 	preflight(tasks, local=args.local, cargo_home=args.cargo_home)
 	started = datetime.now(timezone.utc)
 	out = args.out or SCRATCH / "results" / started.strftime("%Y%m%dT%H%M%SZ")
@@ -334,7 +278,6 @@ def evaluate(tasks, args):
 			shutil.copytree(ROOT / "skills" / "klaw", sandbox_root / "skills" / "klaw")
 		resolver = temp / "resolv.conf"
 		resolver.write_bytes(Path("/etc/resolv.conf").read_bytes())
-		proxy, proxy_url = start_proxy() if args.credential_proxy else (None, args.credential_proxy_url)
 		# Graded only after every agent is done, so none finds a grader or a copy of klaw that grading downloads.
 		attempts = []
 		for task in tasks:
@@ -388,7 +331,7 @@ def evaluate(tasks, args):
 				code, output = execute(
 					command,
 					cwd=workspace,
-					env=agent_env(workspace, cargo_home, local=args.local, proxy_url=proxy_url),
+					env=agent_env(workspace, cargo_home, local=args.local),
 					stdin=stdin,
 					timeout=args.timeout,
 				)
@@ -407,11 +350,6 @@ def evaluate(tasks, args):
 			turns = max([int(value) for value in telemetry + markers], default=None)
 			attempts.append((task, submission, {"runner_exit": code, "seconds": seconds, "turns": turns, "ran_cargo": ran_cargo}))
 			shutil.rmtree(workspace)
-		if proxy is not None:
-			proxy.terminate()
-			proxy.wait()
-		if args.credential_proxy_pid is not None:
-			stop_external_proxy(args.credential_proxy_pid)
 
 		grader = Grader(temp / "grade", local=args.local, cargo_home=args.cargo_home if args.local else None)
 		grader.scratch.mkdir()
@@ -453,17 +391,10 @@ def main():
 	parser.add_argument("--timeout", type=float, default=1800, help="seconds the runner gets for each task (default 1800)")
 	parser.add_argument("--cargo-home", type=Path, help="holds a CARGO_HOME for each attempt; must not hold klaw's source")
 	parser.add_argument("--sandbox", default="", metavar="CMD", help="command that wraps the runner; {workspace} is its directory")
-	parser.add_argument("--credential-proxy", action="store_true", help="proxy Anthropic API calls so agents never receive the provider key")
-	parser.add_argument("--credential-proxy-url", help="use an already-running credential proxy at this URL")
-	parser.add_argument("--credential-proxy-pid", type=int, help="PID of an external credential proxy to stop before grading")
 	parser.add_argument("--out", type=Path, help="new directory for the results (default .tmp/klaw-eval/results/<time>)")
 	args = parser.parse_args()
 	if not 0 <= args.min_pass_rate <= 1:
 		parser.error("--min-pass-rate must be between 0 and 1")
-	if args.credential_proxy and args.credential_proxy_url:
-		parser.error("--credential-proxy and --credential-proxy-url are mutually exclusive")
-	if args.credential_proxy_pid is not None and not args.credential_proxy_url:
-		parser.error("--credential-proxy-pid requires --credential-proxy-url")
 	chosen = [tasks[name] for name in dict.fromkeys(args.task or tasks)]
 	for task in chosen:
 		if f'klaw = "{requirement()}"' not in (task / "starter" / "Cargo.toml").read_text(encoding="utf-8"):
