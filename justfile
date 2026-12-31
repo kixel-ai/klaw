@@ -117,6 +117,7 @@ fuzz-smoke:
 
 # Check the cold-start agent eval's reference solutions against this checkout; see eval/cold-start/README.md.
 eval-check:
+    python3 eval/cold-start/test_run.py
     python3 eval/cold-start/run.py --verify-reference
 
 # Assemble klaw.kixel.me and isolate the vector mascot from the shared logo.

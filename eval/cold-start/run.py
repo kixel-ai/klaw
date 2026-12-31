@@ -47,15 +47,18 @@ def build_env(base=None):
 	}
 
 
-def execute(command, *, timeout, memory=None, **options):
-	"""Run `command` in its own process group, returning its exit code (`None` on timeout) and output."""
+def execute(command, *, timeout, memory=None, stderr=subprocess.STDOUT, **options):
+	"""Run `command` in its own process group, returning its exit code (`None` on timeout) and output.
+
+	The output includes stderr unless `stderr` names a file for it.
+	"""
 	if memory is not None:
 		command = ("sh", "-c", 'ulimit -v "$0" && exec "$@"', str(memory >> 10), *command)
 	# A file, as a process the command leaves behind could hold a pipe open.
 	with tempfile.TemporaryFile() as log:
 		try:
 			process = subprocess.Popen(
-				command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, **options
+				command, stdout=log, stderr=stderr, start_new_session=True, **options
 			)
 		except FileNotFoundError as error:
 			return 127, f"{error}\n"
@@ -87,7 +90,7 @@ class Grader:
 		self.local = local
 		self.cargo_home = cargo_home
 
-	def cargo(self, crate, *args, memory=None):
+	def cargo(self, crate, *args, **options):
 		offline = ("--offline",) if self.local else ()
 		command = ("cargo", "test", *offline, "--lib", *args)
 		# Reference tasks run concurrently. Only the two trees of one task should share a Cargo build lock.
@@ -95,12 +98,17 @@ class Grader:
 		env = build_env(dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_TERM_COLOR="never"))
 		if self.cargo_home is not None:
 			env["CARGO_HOME"] = str(self.cargo_home)
-		return execute(command, cwd=crate, env=env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS, memory=memory)
+		return execute(command, cwd=crate, env=env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS, **options)
 
 	def tests(self, crate, prefix, log):
 		"""Run the tests under `prefix`, returning whether each passed. One that never finished is absent."""
-		code, output = self.cargo(crate, "--", prefix, memory=GRADE_BYTES)
-		log.append(output if code is not None else f"{output}\ntimed out after {GRADE_SECONDS}s")
+		# Apart from stdout, or a late compiler warning could split the line that reports a result.
+		with tempfile.TemporaryFile() as errors:
+			code, output = self.cargo(crate, "--", prefix, memory=GRADE_BYTES, stderr=errors)
+			errors.seek(0)
+			log.append(errors.read().decode(errors="replace") + output)
+		if code is None:
+			log.append(f"timed out after {GRADE_SECONDS}s")
 		found = re.findall(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)$", output, re.MULTILINE)
 		return code == 0, {name: result == "ok" for name, result in found if name.startswith(prefix)}
 
