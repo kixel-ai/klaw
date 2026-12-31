@@ -228,67 +228,41 @@ impl<M: Machine, Q: Hash> Record<M, Q, Wide> for Again<Q> {
 /// (including fingerprints) with their final numbers, freeing the hash slots.
 pub(super) trait Share<Q>: Recall<Q> {
 	type Numbered: Matching<Q, Probe = Self::Probe, Note = Number, Shard: Send>;
-	type Shared;
+	type Shared: IntoIterator<Item = Vec<(Self::Key, Number)>>;
 
-	/// Keep only the final node number. Worker-local numbering has been resolved at the
-	/// level barrier, so retaining its worker is dead weight during liveness analysis.
 	fn share(visited: Visited<Q, Self::Numbered>) -> Self::Shared;
 
-	fn recall_shared(kept: Self::Shared, states: Vec<u32>) -> HashMap<u32, Self::Key>;
-}
-
-/// A retained chunk keeps keys and their final node numbers in separate arrays. In particular,
-/// wide fingerprints do not pay tuple padding for every number.
-pub(super) struct SharedChunk<K> {
-	keys: Vec<K>,
-	numbers: Vec<u32>,
-}
-
-impl<K> SharedChunk<K> {
-	fn from_pairs(pairs: Vec<(K, u32)>) -> Self {
-		let (keys, numbers) = pairs.into_iter().unzip();
-		Self { keys, numbers }
+	fn recall_shared(kept: Self::Shared, states: Vec<u32>) -> HashMap<u32, Self::Key> {
+		let wanted: BTreeSet<_> = states.into_iter().collect();
+		kept.into_iter()
+			.flatten()
+			.filter_map(|(key, number)| wanted.contains(&number.index).then_some((number.index, key)))
+			.collect()
 	}
 }
 
 impl<Q: Clone + Eq + Hash + Send> Share<Q> for Exact {
 	type Numbered = Numbered<Self>;
-	type Shared = Vec<SharedChunk<Q>>;
+	type Shared = Vec<Vec<(Q, Number)>>;
 
 	fn share(visited: Visited<Q, Numbered<Self>>) -> Self::Shared {
-		visited
-			.into_chunks()
-			.into_iter()
-			.map(|chunk| SharedChunk::from_pairs(chunk.into_iter().map(|(key, number)| (key, number.index)).collect()))
-			.collect()
-	}
-
-	fn recall_shared(kept: Self::Shared, states: Vec<u32>) -> HashMap<u32, Self::Key> {
-		let wanted: BTreeSet<_> = states.into_iter().collect();
-		kept.into_iter()
-			.flat_map(|chunk| chunk.keys.into_iter().zip(chunk.numbers))
-			.filter_map(|(key, number)| wanted.contains(&number).then_some((number, key)))
-			.collect()
+		let mut chunks = visited.into_chunks();
+		for chunk in &mut chunks {
+			chunk.shrink_to_fit();
+		}
+		chunks
 	}
 }
 
 impl<Q: Hash> Share<Q> for Wide {
 	type Numbered = Numbered<Self>;
-	type Shared = Vec<SharedChunk<[u64; 2]>>;
+	type Shared = Vec<Vec<([u64; 2], Number)>>;
 
 	fn share(visited: Visited<Q, Numbered<Self>>) -> Self::Shared {
-		visited
-			.into_chunks()
-			.into_iter()
-			.map(|chunk| SharedChunk::from_pairs(chunk.into_iter().map(|(key, number)| (key, number.index)).collect()))
-			.collect()
-	}
-
-	fn recall_shared(kept: Self::Shared, states: Vec<u32>) -> HashMap<u32, Self::Key> {
-		let wanted: BTreeSet<_> = states.into_iter().collect();
-		kept.into_iter()
-			.flat_map(|chunk| chunk.keys.into_iter().zip(chunk.numbers))
-			.filter_map(|(key, number)| wanted.contains(&number).then_some((number, key)))
-			.collect()
+		let mut chunks = visited.into_chunks();
+		for chunk in &mut chunks {
+			chunk.shrink_to_fit();
+		}
+		chunks
 	}
 }

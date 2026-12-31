@@ -123,6 +123,51 @@ impl History for Binary {
 	}
 }
 
+const HEAP_WIDTH: usize = 4096;
+const HEAP_END: usize = HEAP_WIDTH * 175;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct HeapLanes {
+	at: usize,
+	end: usize,
+	bytes: Vec<u8>,
+}
+
+impl Machine for HeapLanes {
+	type Event = usize;
+
+	fn events(&self, out: &mut Vec<usize>) {
+		if self.at < HEAP_WIDTH {
+			out.extend([self.at * 2, self.at * 2 + 1]);
+		} else if self.at < self.end {
+			out.extend([
+				(self.at / HEAP_WIDTH) * HEAP_WIDTH + (self.at + 1) % HEAP_WIDTH,
+				self.at + HEAP_WIDTH,
+			]);
+		}
+	}
+
+	fn step(&self, event: &usize, cx: Step<'_, Self>) -> Transition {
+		cx.update(|next| next.at = *event)
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.at >= self.end { Ok(()) } else { Err("unfinished") }
+	}
+}
+
+impl Fair for HeapLanes {
+	type Class = bool;
+
+	fn fairness(&self, _: &usize, next: &Self, out: &mut Vec<Fairness<bool>>) {
+		if self.at < HEAP_WIDTH {
+			out.push(Fairness::Weak(false));
+		} else if next.at == self.at + HEAP_WIDTH {
+			out.push(Fairness::Weak(true));
+		}
+	}
+}
+
 #[test]
 fn memory_budget() {
 	let small = || {
@@ -181,4 +226,17 @@ fn memory_budget() {
 				.distinct
 		});
 	}
+	let heap = || {
+		checker(HeapLanes {
+			at: 1,
+			end: HEAP_END,
+			bytes: vec![0; 32],
+		})
+		.threads(4)
+	};
+	let done = || Property::eventually("finished", |s: &HeapLanes| s.at >= HEAP_END);
+	let states = HEAP_END + HEAP_WIDTH - 1;
+	budget("heap exact liveness", states, states * 4, 180, || {
+		heap().property(done()).live().unwrap().stats.distinct
+	});
 }

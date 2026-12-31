@@ -18,5 +18,4 @@ Update nightly `bench-regress` to guard the post-`m7` recovered RSS (including 4
 ## Required
 
 - [rewrite-history-key-dedup](/quest/m7/rewrite-history-key-dedup.md) - keyed history engine rewrite
-- [recover-parallel-liveness-rss](/quest/m7/recover-parallel-liveness-rss.md) - exact 8-thread liveness RSS recovery
 - [recover-history-branching-throughput](/quest/m7/recover-history-branching-throughput.md) - `async-sem` History throughput recovery
