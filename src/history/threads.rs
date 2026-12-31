@@ -266,8 +266,8 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 		let visit = Visit::new(level.past, level.keep);
 		for event in distinct(offered(level.offers, level.ends, slot)) {
 			path.push(event.clone());
-			let verdict = match evaluator.evaluate(path, None, visit, level.hits, scratch) {
-				Ok((verdict, _)) => verdict,
+			let (verdict, _, key) = match evaluator.evaluate(path, None, visit, level.hits, scratch) {
+				Ok(result) => result,
 				Err(panic) => {
 					extended.goal_panic = Some(panic);
 					return;
@@ -280,11 +280,6 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 					&& matches!(&verdict, Verdict::Accepted(holding) if !holding.is_empty()));
 			let refused = verdict == Verdict::Disabled;
 			enabled |= !refused;
-			let key = if visit != Visit::Probe && evaluator.key.is_some() && matches!(verdict, Verdict::Accepted(_)) {
-				evaluator.key_path(path)
-			} else {
-				None
-			};
 			extended.children.push((verdict, offers, key));
 			if enough && !refused {
 				return;

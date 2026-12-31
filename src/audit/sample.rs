@@ -6,14 +6,14 @@ const SAMPLED: usize = 256;
 
 /// Keep the first 256 permanently, plus a reservoir of the same size over the rest.
 /// Store state or key numbers so sampling a deep path never has to format or copy it.
-pub(super) struct Sample<T> {
+pub(crate) struct Sample<T> {
 	first: Vec<(T, Digest, usize)>,
 	later: Vec<(T, Digest, usize)>,
 	random: u64,
 }
 
 impl<T: Clone + Eq> Sample<T> {
-	pub(super) fn new() -> Self {
+	pub(crate) fn new() -> Self {
 		Self {
 			first: Vec::new(),
 			later: Vec::new(),
@@ -23,7 +23,7 @@ impl<T: Clone + Eq> Sample<T> {
 
 	/// The number of one kept that equals `new` but not its `hash`. A hash table
 	/// finds such a conflict only if the two happen to probe the same place.
-	pub(super) fn conflict(&self, new: &T, hash: Digest) -> Option<usize> {
+	pub(crate) fn conflict(&self, new: &T, hash: Digest) -> Option<usize> {
 		self.first
 			.iter()
 			.chain(&self.later)
@@ -31,7 +31,7 @@ impl<T: Clone + Eq> Sample<T> {
 	}
 
 	/// Called once per new state or key, numbered consecutively from zero.
-	pub(super) fn keep(&mut self, new: &T, hash: Digest, index: usize) {
+	pub(crate) fn keep(&mut self, new: &T, hash: Digest, index: usize) {
 		let entry = || (new.clone(), hash, index);
 		if self.first.len() < SAMPLED {
 			self.first.push(entry());
@@ -45,6 +45,11 @@ impl<T: Clone + Eq> Sample<T> {
 				self.later[slot as usize] = entry();
 			}
 		}
+	}
+
+	/// Values retained by the fixed-prefix and reservoir sample.
+	pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
+		self.first.iter().chain(&self.later).map(|(value, _, _)| value)
 	}
 
 	/// Fixed-seed SplitMix64. Reject the incomplete range to avoid modulo bias.

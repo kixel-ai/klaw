@@ -1,9 +1,8 @@
 //! Exact bounded history search over models whose state need not be cloneable or hashable.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::ops::{ControlFlow, Range};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
@@ -16,56 +15,13 @@ use crate::progress::Hook;
 use crate::search::{Check, Find, Mode};
 use crate::{Bound, Counterexample, Error, Exceeded, Progress, Report, Stats, Violation, ViolationKind};
 
+mod key;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HistoryAudit {
 	Off,
 	Full,
 	Merges,
-}
-
-trait StateKey: Send {
-	fn hash_value(&self) -> u64;
-	fn same(&self, other: &dyn StateKey) -> bool;
-	fn clone_box(&self) -> Box<dyn StateKey>;
-	fn as_any(&self) -> &dyn std::any::Any;
-}
-
-struct TypedKey<K>(K);
-
-impl<K> StateKey for TypedKey<K>
-where
-	K: Clone + Eq + Hash + Send + 'static,
-{
-	fn hash_value(&self) -> u64 {
-		let mut hasher = std::collections::hash_map::DefaultHasher::new();
-		self.0.hash(&mut hasher);
-		hasher.finish()
-	}
-
-	fn same(&self, other: &dyn StateKey) -> bool {
-		other
-			.as_any()
-			.downcast_ref::<TypedKey<K>>()
-			.is_some_and(|other| self.0 == other.0)
-	}
-
-	fn clone_box(&self) -> Box<dyn StateKey> {
-		Box::new(Self(self.0.clone()))
-	}
-
-	fn as_any(&self) -> &dyn std::any::Any {
-		self
-	}
-}
-
-type KeyFn<'a, S> = dyn Fn(&S) -> Box<dyn StateKey> + Sync + 'a;
-
-fn project_key<K, F, S>(f: F) -> impl Fn(&S) -> Box<dyn StateKey> + Sync
-where
-	K: Clone + Eq + Hash + Send + 'static,
-	F: Fn(&S) -> K + Sync,
-{
-	move |state| Box::new(TypedKey(f(state)))
 }
 
 /// Rules recorded while a history initializes or takes one event.
@@ -608,7 +564,7 @@ pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::build
 	goals: Goals<Goal<'a, H>>,
 	model: H,
 	audit: HistoryAudit,
-	key: Option<Box<KeyFn<'a, H::State>>>,
+	key: Option<Box<dyn key::Store<H::State> + 'a>>,
 	/// The most histories admitted.
 	histories: Option<usize>,
 	/// Called on the thread running the search.
@@ -660,7 +616,7 @@ type CheckResult<E> = Result<Report<Vec<E>>, Error<Vec<E>>>;
 /// A goal predicate panicked while a worker was evaluating a history.
 type GoalPanic = (usize, Payload);
 
-type Evaluated<H, S> = Result<(Verdict<H>, Option<S>), GoalPanic>;
+type Evaluated<H, S> = Result<(Verdict<H>, Option<S>, Option<key::Token>), GoalPanic>;
 
 /// A terminal history's quiet verdict and goals reached there.
 type Settled<H> = (Result<(), H>, Vec<usize>);
@@ -792,7 +748,7 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Exact> {
 			goals: self.goals,
 			model: self.model,
 			audit: self.audit,
-			key: Some(Box::new(project_key(f))),
+			key: Some(key::project(f)),
 			histories: self.histories,
 			progress: self.progress,
 			depth: self.depth,
@@ -1011,148 +967,7 @@ struct Node<E> {
 	event: E,
 }
 
-struct KeyRepresentative<E> {
-	key: Box<dyn StateKey>,
-	path: Vec<E>,
-	depth: usize,
-}
-
-struct KeyTable<E> {
-	entries: Vec<KeyRepresentative<E>>,
-	buckets: HashMap<u64, Vec<usize>>,
-}
-
-impl<E> Default for KeyTable<E> {
-	fn default() -> Self {
-		Self {
-			entries: Vec::new(),
-			buckets: HashMap::new(),
-		}
-	}
-}
-
-struct KeyAdmission {
-	first: bool,
-	audit_representative: Option<usize>,
-}
-
-impl<E> KeyTable<E> {
-	fn admit(
-		&mut self,
-		key: Box<dyn StateKey>,
-		path: &[E],
-		depth: usize,
-		per_depth: bool,
-		audit: bool,
-		audit_merges: bool,
-	) -> KeyAdmission
-	where
-		E: Clone + fmt::Debug,
-	{
-		let hash = blame(|| key.hash_value(), || context("history key hash", &path, None));
-		let indexes = if audit {
-			(0..self.entries.len()).collect::<Vec<_>>()
-		} else {
-			self.buckets
-				.get(&hash)
-				.into_iter()
-				.flatten()
-				.copied()
-				.collect::<Vec<_>>()
-		};
-		let mut matching = Vec::new();
-		for index in indexes {
-			let entry = &self.entries[index];
-			if blame(
-				|| entry.key.same(&*key),
-				|| context("history key equality", &path, None),
-			) {
-				assert_eq!(
-					blame(|| entry.key.hash_value(), || context("history key hash", &path, None)),
-					hash,
-					"equal history keys hash differently"
-				);
-				matching.push(index);
-			}
-		}
-		let same_depth = matching
-			.iter()
-			.copied()
-			.find(|&index| self.entries[index].depth == depth);
-		let admission = if per_depth {
-			same_depth
-		} else {
-			matching.first().copied()
-		};
-		let audit_representative = if audit {
-			if audit_merges && per_depth {
-				same_depth
-			} else {
-				matching.first().copied()
-			}
-		} else {
-			None
-		};
-		if admission.is_some() {
-			return KeyAdmission {
-				first: false,
-				audit_representative,
-			};
-		}
-		let index = self.entries.len();
-		self.entries.push(KeyRepresentative {
-			key,
-			path: path.to_vec(),
-			depth,
-		});
-		self.buckets.entry(hash).or_default().push(index);
-		KeyAdmission {
-			first: true,
-			audit_representative,
-		}
-	}
-
-	fn representative(&self, index: usize) -> &[E] {
-		&self.entries[index].path
-	}
-}
-
-enum StepObservation {
-	Disabled,
-	Broken(ViolationKind, &'static str),
-	Accepted {
-		key: Option<Box<dyn StateKey>>,
-		goals: Vec<bool>,
-	},
-}
-
-struct BehaviorObservation<E> {
-	offers: Vec<E>,
-	steps: Vec<(E, StepObservation)>,
-	quiet: Option<Result<(), &'static str>>,
-	goals: Vec<bool>,
-	terminal_goals: Vec<bool>,
-}
-
-fn step_same<E: fmt::Debug>(a: &StepObservation, b: &StepObservation, path: &[E]) -> bool {
-	match (a, b) {
-		(StepObservation::Disabled, StepObservation::Disabled) => true,
-		(StepObservation::Broken(ak, ar), StepObservation::Broken(bk, br)) => ak == bk && ar == br,
-		(StepObservation::Accepted { key: ak, goals: ag }, StepObservation::Accepted { key: bk, goals: bg }) => {
-			let same_key = match (ak, bk) {
-				(None, None) => true,
-				(Some(a), Some(b)) => {
-					blame(|| a.same(&**b), || context("history key equality", &path, None))
-						&& blame(|| a.hash_value(), || context("history key hash", &path, None))
-							== blame(|| b.hash_value(), || context("history key hash", &path, None))
-				}
-				_ => false,
-			};
-			same_key && ag == bg
-		}
-		_ => false,
-	}
-}
+use key::{BehaviorObservation, StepObservation};
 
 /// Result of evaluating one history, after its observation is dropped.
 #[derive(Debug, PartialEq, Eq)]
@@ -1188,7 +1003,7 @@ struct Evaluator<'a, H: History, D, G> {
 	/// Whether to compare behavior only when a keyed state merges into a representative.
 	audit_merges: bool,
 	/// The optional state projection.
-	key: Option<&'a KeyFn<'a, H::State>>,
+	key: Option<&'a dyn key::Store<H::State>>,
 	/// Whether to check the rules.
 	mode: D,
 	/// Whether to settle a terminal history for its quiet rule or quiet goals.
@@ -1226,41 +1041,19 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 		(!self.defer_find).then(|| self.mode.found()).flatten()
 	}
 
-	fn state_key(&self, state: &H::State, path: &[H::Event]) -> Option<Box<dyn StateKey>> {
-		let key = self.key?;
-		let value = blame(|| key(state), || context("`key`", &path, None));
-		let clone = blame(|| value.clone_box(), || context("history key clone", &path, None));
-		assert!(
-			blame(|| value.same(&*clone), || context("history key equality", &path, None)),
-			"history key clone is not equal to its original"
-		);
-		let value_hash = blame(|| value.hash_value(), || context("history key hash", &path, None));
-		let clone_hash = blame(|| clone.hash_value(), || context("history key clone hash", &path, None));
-		assert_eq!(value_hash, clone_hash, "history key clone hashes differently");
-		Some(value)
+	fn state_key(&self, state: &H::State, path: &[H::Event]) -> Option<key::Token> {
+		self.key
+			.map(|key| blame(|| key.project(state), || context("`key`", &path, None)))
 	}
 
-	fn key_path(&self, path: &[H::Event]) -> Option<Box<dyn StateKey>> {
-		self.key?;
-		let first = self.state_key(&rebuild(self.model, path, self.mode), path);
-		if self.audit {
-			let second = self.state_key(&rebuild(self.model, path, self.mode), path);
-			if let (Some(first), Some(second)) = (&first, &second) {
-				assert!(
-					blame(
-						|| first.same(&**second),
-						|| context("history key equality", &path, None)
-					),
-					"history key is nondeterministic after {path:?}"
-				);
-				assert_eq!(
-					blame(|| first.hash_value(), || context("history key hash", &path, None)),
-					blame(|| second.hash_value(), || context("history key hash", &path, None)),
-					"history key hashes differently after {path:?}"
-				);
-			}
-		}
-		first
+	fn audit_leaf_goals(&self, path: &[H::Event], representative: &[H::Event]) {
+		let actual = rebuild(self.model, path, self.mode);
+		let expected = rebuild(self.model, representative, self.mode);
+		assert_eq!(
+			self.goal_answers(path, &actual, false),
+			self.goal_answers(representative, &expected, false),
+			"goals differ for histories {representative:?} and {path:?}"
+		);
 	}
 
 	fn goal_answers(&self, path: &[H::Event], state: &H::State, terminal: bool) -> Vec<bool> {
@@ -1368,7 +1161,7 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 					panic!("step event {event:?} missing for histories {representative:?} and {path:?}")
 				});
 			assert!(
-				step_same(actual, expected, path),
+				key::step_same(actual, expected, path, self.key),
 				"step behavior differs for histories {representative:?} and {path:?}"
 			);
 		}
@@ -1384,6 +1177,13 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 			actual.terminal_goals, expected.terminal_goals,
 			"terminal goals differ for histories {representative:?} and {path:?}"
 		);
+		if let Some(key) = self.key {
+			for (_, observation) in actual.steps.iter().chain(&expected.steps) {
+				if let StepObservation::Accepted { key: Some(token), .. } = observation {
+					key.discard(*token);
+				}
+			}
+		}
 	}
 
 	/// Consume an available parent, or rebuild its accepted prefix just in time for this offer.
@@ -1401,7 +1201,7 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 			Some((event, prefix)) => {
 				let state = parent.unwrap_or_else(|| rebuild(self.model, prefix, self.mode));
 				let Some(next) = advance(self.model, state, prefix, event) else {
-					return Ok((Verdict::Disabled, None));
+					return Ok((Verdict::Disabled, None, None));
 				};
 				next
 			}
@@ -1409,14 +1209,14 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 		if let Some(rule) = broken
 			&& let Some(hit) = self.mode.rule(ViolationKind::StepRule, || Err(rule))
 		{
-			return Ok((Verdict::Broken(hit), None));
+			return Ok((Verdict::Broken(hit), None, None));
 		}
 		if visit == Visit::Probe {
-			return Ok((Verdict::Accepted(Vec::new()), None));
+			return Ok((Verdict::Accepted(Vec::new()), None, None));
 		}
 		let invariant = || blame(|| self.model.invariant(&state), || context("`invariant`", &path, None));
 		if let Some(hit) = self.mode.rule(ViolationKind::Invariant, invariant) {
-			return Ok((Verdict::Broken(hit), None));
+			return Ok((Verdict::Broken(hit), None, None));
 		}
 		if visit == Visit::Extend {
 			blame(
@@ -1425,9 +1225,13 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 			);
 		}
 		let holding = self.holding(path, &state, false, hits)?;
+		let key = (self.key.is_some() && visit != Visit::Probe)
+			.then(|| self.state_key(&state, path))
+			.flatten();
 		Ok((
 			Verdict::Accepted(holding),
 			(!self.audit && visit == Visit::Extend).then_some(state),
+			key,
 		))
 	}
 
@@ -1440,9 +1244,9 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 		hits: &[Option<Vec<H::Event>>],
 		Scratch { offered, repeated }: &mut Scratch<H::Event>,
 	) -> Evaluated<D::Hit, H::State> {
-		let (verdict, state) = self.evaluate_once(path, parent, visit, hits, offered)?;
+		let (verdict, state, key) = self.evaluate_once(path, parent, visit, hits, offered)?;
 		if self.audit {
-			let (second, _) = self.evaluate_once(path, None, visit, hits, repeated)?;
+			let (second, _, second_key) = self.evaluate_once(path, None, visit, hits, repeated)?;
 			match (&verdict, &second) {
 				(Verdict::Disabled, Verdict::Disabled) => {}
 				_ if visit == Visit::Probe => assert_eq!(verdict, second, "replay after {path:?}"),
@@ -1456,14 +1260,30 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 					let differs = self.differ(a, b);
 					assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
 					assert_eq!(offered, repeated, "events after {path:?}");
+					match (key, second_key) {
+						(Some(first), Some(second)) => {
+							assert!(
+								blame(
+									|| self.key.expect("key token").same(first, second),
+									|| context("history key equality", &path, None),
+								),
+								"history key is nondeterministic after {path:?}"
+							);
+						}
+						(None, None) => {}
+						_ => panic!("history key presence differs after {path:?}"),
+					}
 				}
+			}
+			if let Some(second) = second_key {
+				self.key.expect("key token").discard(second);
 			}
 		}
 		// A step rule past a bound can disagree under audit, but never decides the check.
 		if visit == Visit::Probe && matches!(verdict, Verdict::Broken(_)) {
-			return Ok((Verdict::Accepted(Vec::new()), None));
+			return Ok((Verdict::Accepted(Vec::new()), None, None));
 		}
-		Ok((verdict, state))
+		Ok((verdict, state, key))
 	}
 
 	fn settle(
@@ -1631,7 +1451,7 @@ struct Extended<E, H> {
 	goal_panic: Option<GoalPanic>,
 }
 
-type Child<E, H> = (Verdict<H>, Vec<E>, Option<Box<dyn StateKey>>);
+type Child<E, H> = (Verdict<H>, Vec<E>, Option<key::Token>);
 
 impl<E, H> Default for Extended<E, H> {
 	fn default() -> Self {
@@ -1688,10 +1508,14 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 		..Stats::START
 	};
 	let visit = Visit::new(false, last > 0);
-	let (root, mut carried) = evaluator
+	let (root, mut carried, root_key) = evaluator
 		.evaluate(&path, None, visit, &hits, &mut scratch)
 		.unwrap_or_else(|(_, payload)| resume_unwind(payload));
-	let mut key_table = KeyTable::default();
+	let mut key_paths = evaluator
+		.audit
+		.then(|| evaluator.key.map(|_| key::Paths::default()))
+		.flatten();
+	let mut key_nodes = evaluator.audit.then(|| evaluator.key.map(|_| Vec::new())).flatten();
 	let reduced = evaluator.key.is_some() && (!evaluator.audit || evaluator.audit_merges);
 	if let Verdict::Broken(hit) = root {
 		return Outcome::Hit(hit, stats, path);
@@ -1702,15 +1526,16 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	{
 		return Outcome::Hit(hit, stats, path);
 	}
-	if matches!(root, Verdict::Accepted(_)) && evaluator.key.is_some() {
-		let _ = key_table.admit(
-			evaluator.key_path(&path).expect("key configured"),
-			&path,
-			0,
-			per_depth_keys,
-			evaluator.audit,
-			evaluator.audit_merges,
+	if let (Some(key), Some(token)) = (evaluator.key, root_key)
+		&& matches!(root, Verdict::Accepted(_))
+	{
+		let admission = blame(
+			|| key.admit(token, 0, per_depth_keys, evaluator.audit, evaluator.audit_merges),
+			|| context("history key equality", &path, None),
 		);
+		if let Some(entry) = admission.entry {
+			key.set_path(entry, 0);
+		}
 	}
 	let mut current_offers = std::mem::take(&mut scratch.offered);
 	let mut current_ends = vec![current_offers.len()];
@@ -1847,7 +1672,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 						}
 						let visit = Visit::new(probe, keep);
 						let state = if events.len() == 0 { parent_state.take() } else { None };
-						let (verdict, child) = evaluator
+						let (verdict, child, child_key) = evaluator
 							.evaluate(&path, state, visit, &hits, &mut scratch)
 							.unwrap_or_else(|(_, payload)| resume_unwind(payload));
 						if chain {
@@ -1856,35 +1681,49 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 						if want_events {
 							child_offers = std::mem::take(&mut scratch.offered);
 						}
-						let child_key = if !probe && evaluator.key.is_some() && matches!(verdict, Verdict::Accepted(_))
-						{
-							evaluator.key_path(&path)
-						} else {
-							None
-						};
 						(verdict, child_key)
 					}
 				};
 				let (verdict, child_key) = verdict;
 				let mut admitted = true;
+				let mut child_key_path = None;
 				if !probe {
-					if let Some(key) = child_key {
-						let admission = key_table.admit(
-							key,
-							&path,
-							length,
-							per_depth_keys,
-							evaluator.audit,
-							evaluator.audit_merges,
+					if let (Some(key), Some(token)) = (evaluator.key, child_key) {
+						let admission = blame(
+							|| key.admit(token, length, per_depth_keys, evaluator.audit, evaluator.audit_merges),
+							|| context("history key equality", &path, None),
 						);
 						if evaluator.audit
-							&& keep
 							&& let Some(representative) = admission.audit_representative
 						{
-							evaluator.audit_merge(&path, key_table.representative(representative));
+							let mut representative_path = Vec::new();
+							key_paths
+								.as_ref()
+								.expect("key paths")
+								.write(key.path(representative), &mut representative_path);
+							if keep {
+								evaluator.audit_merge(&path, &representative_path);
+							} else {
+								evaluator.audit_leaf_goals(&path, &representative_path);
+							}
 						}
 						if !admission.first {
 							admitted = !reduced;
+						}
+						if evaluator.audit && (admission.first || admitted) {
+							let parent_key_path = if parent == 0 {
+								0
+							} else {
+								key_nodes.as_ref().expect("key nodes")[parent - 1]
+							};
+							let path_id = key_paths
+								.as_mut()
+								.expect("key paths")
+								.push(parent_key_path, event.clone());
+							if let Some(entry) = admission.entry {
+								key.set_path(entry, path_id);
+							}
+							child_key_path = Some(path_id);
 						}
 						if reduced_cap && admission.first {
 							beyond = true;
@@ -1936,6 +1775,12 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 								parent,
 								event: event.clone(),
 							});
+							if evaluator.audit && evaluator.key.is_some() {
+								key_nodes
+									.as_mut()
+									.expect("key nodes")
+									.push(child_key_path.expect("admitted keyed history path"));
+							}
 						}
 					}
 				}

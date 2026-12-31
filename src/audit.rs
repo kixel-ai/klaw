@@ -16,7 +16,7 @@ mod behavior;
 mod determinism;
 pub(super) mod policy;
 mod reduction;
-mod sample;
+pub(crate) mod sample;
 
 use agreement::Agreement;
 use behavior::{Behavior, Names, Observed, Successor};

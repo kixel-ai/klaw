@@ -1654,3 +1654,184 @@ fn history_key_parallel_workers_match_serial() {
 		.check();
 	assert_eq!(parallel_cap, serial_cap);
 }
+
+#[test]
+fn unaudited_keying_does_not_replay_steps_for_projection() {
+	use std::sync::Arc;
+
+	struct Model {
+		steps: Arc<AtomicUsize>,
+	}
+	struct State {
+		path: Vec<u8>,
+		_marker: Arc<()>,
+	}
+	impl History for Model {
+		type Event = u8;
+		type State = State;
+
+		fn init(&self, _: &mut Rules) -> State {
+			State {
+				path: Vec::new(),
+				_marker: Arc::new(()),
+			}
+		}
+
+		fn events(&self, _: &[u8], state: &State, out: &mut Vec<u8>) {
+			if state.path.len() < 3 {
+				out.extend([0, 1]);
+			}
+		}
+
+		fn step(&self, mut state: State, event: &u8, cx: HistoryStep<'_, State>) -> crate::Transition {
+			self.steps.fetch_add(1, Ordering::Relaxed);
+			state.path.push(*event);
+			cx.accept(state)
+		}
+
+		fn quiet(&self, state: &State) -> Result<(), &'static str> {
+			(state.path.len() == 3).then_some(()).ok_or("Deadlock")
+		}
+	}
+
+	fn run(keyed: bool, threads: usize) -> (Stats, usize) {
+		let steps = Arc::new(AtomicUsize::new(0));
+		let model = Model { steps: steps.clone() };
+		let report = if keyed {
+			let search = history(model).up_to(3).key(|state| state.path.clone()).assume_sound();
+			if threads == 1 {
+				search.check()
+			} else {
+				search.threads(threads).check()
+			}
+		} else {
+			let search = history(model).up_to(3);
+			if threads == 1 {
+				search.check()
+			} else {
+				search.threads(threads).check()
+			}
+		};
+		(report.unwrap().stats, steps.load(Ordering::Relaxed))
+	}
+
+	assert_eq!(run(true, 1), run(false, 1));
+	assert_eq!(run(true, 3), run(false, 3));
+}
+
+#[test]
+fn keyed_audit_key_equality_checks_are_bounded_by_sampling() {
+	use std::hash::{Hash, Hasher};
+	use std::sync::Arc;
+
+	#[derive(Clone)]
+	struct Key {
+		value: usize,
+		equalities: Arc<AtomicUsize>,
+	}
+	impl PartialEq for Key {
+		fn eq(&self, other: &Self) -> bool {
+			self.equalities.fetch_add(1, Ordering::Relaxed);
+			self.value == other.value
+		}
+	}
+	impl Eq for Key {}
+	impl Hash for Key {
+		fn hash<H: Hasher>(&self, hasher: &mut H) {
+			self.value.hash(hasher);
+		}
+	}
+
+	struct Model {
+		equalities: Arc<AtomicUsize>,
+	}
+	struct State {
+		value: usize,
+		equalities: Arc<AtomicUsize>,
+	}
+	impl History for Model {
+		type Event = ();
+		type State = State;
+
+		fn init(&self, _: &mut Rules) -> State {
+			State {
+				value: 0,
+				equalities: self.equalities.clone(),
+			}
+		}
+
+		fn events(&self, _: &[()], state: &State, out: &mut Vec<()>) {
+			if state.value < 4096 {
+				out.push(());
+			}
+		}
+
+		fn step(&self, state: State, _: &(), cx: HistoryStep<'_, State>) -> crate::Transition {
+			cx.accept(State {
+				value: state.value + 1,
+				equalities: state.equalities,
+			})
+		}
+	}
+
+	let equalities = Arc::new(AtomicUsize::new(0));
+	let report = history(Model {
+		equalities: equalities.clone(),
+	})
+	.up_to(4096)
+	.key(|state| Key {
+		value: state.value,
+		equalities: state.equalities.clone(),
+	})
+	.audit()
+	.check();
+	assert!(report.is_ok());
+	assert!(equalities.load(Ordering::Relaxed) < 4096 * 600);
+}
+
+#[test]
+fn keyed_leaf_goal_audits_run_at_up_to_bound() {
+	struct Model;
+	struct State(u8);
+	impl History for Model {
+		type Event = u8;
+		type State = State;
+
+		fn init(&self, _: &mut Rules) -> State {
+			State(0)
+		}
+
+		fn events(&self, _: &[u8], state: &State, out: &mut Vec<u8>) {
+			if state.0 == 0 {
+				out.extend([0, 1]);
+			}
+		}
+
+		fn step(&self, state: State, event: &u8, cx: HistoryStep<'_, State>) -> crate::Transition {
+			match (state.0, *event) {
+				(0, 0) => cx.accept(State(1)),
+				(0, 1) => cx.accept(State(2)),
+				_ => cx.refuse(),
+			}
+		}
+
+		fn quiet(&self, _: &State) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	for audit in [HistoryAudit::Full, HistoryAudit::Merges] {
+		let result = catch_unwind(AssertUnwindSafe(|| {
+			let search = history(Model)
+				.up_to(1)
+				.cover("one", |_, state| state.0 == 1)
+				.key(|state: &State| (state.0 != 0) as u8);
+			match audit {
+				HistoryAudit::Full => search.audit().check(),
+				HistoryAudit::Merges => search.audit_merges().check(),
+				HistoryAudit::Off => unreachable!(),
+			}
+		}));
+		assert!(result.is_err(), "leaf goal mismatch escaped {audit:?}");
+	}
+}

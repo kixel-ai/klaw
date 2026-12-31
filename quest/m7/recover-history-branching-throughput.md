@@ -18,5 +18,4 @@ Isolate the cause of the 33% `async-sem` `History` throughput regression between
 
 ## Related
 
-- [rewrite-history-key-dedup](/quest/m7/rewrite-history-key-dedup.md) - shares `src/history.rs` search loop
 - [repin-bench-baseline](/quest/m7/repin-bench-baseline.md) - re-pins nightly `BASE` and refreshes charts once all `m7` perf quests land
