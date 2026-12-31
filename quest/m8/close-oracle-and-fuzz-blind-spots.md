@@ -17,7 +17,7 @@ Fix the false-pass depth check in `tests/tlc_oracle.rs` and expand TLC cross-che
   - Add randomized fuzzing for all 9 `Graph` properties (`Checker::properties()`), `canonical()`, `Error::Vacuous` (not unconditionally `.allow_vacuous()`), `LassoFairness`, multi-property `live()`, `max_states`/`max_depth` on `live()`/`properties()`, `Histories::key` (with `max_histories`, `max_depth`, `audit`, `audit_merges`, `threads`), and `Refinement`.
   - Replace the single hardcoded 3-task `TaskProgram::new()` in `task_history_has_an_independent_schedule_oracle` (`tests/fuzz.rs:660-874`) with seeded randomized async task/waker/cancellation programs controlled by `KLAW_FUZZ_SEEDS`.
   - Expand `safety_fuzz_smoke` to branching graphs (`transition`, `commit.require`, `quiet`, `fingerprint`, `canonical`, `cover`, `find`, `max_states`) and expand `panic_fuzz_smoke` across `transition`, `quiet`, `fairness`, `Property`, `cover`, `canonical`/`quotient`, and `.live()`/`.properties()`.
-- **Verification:** Run `nix develop --command quest gate just ci`, `just tlc-oracle`, and `just fuzz-smoke`.
+- **Verification:** Add `Refinement` back to the `just fuzz-smoke` blast-radius line in `AGENTS.md` once `Refinement` fuzzing is in `tests/fuzz.rs`, and run `nix develop --command quest gate just ci`, `just tlc-oracle`, and `just fuzz-smoke`.
 
 ## Required
 

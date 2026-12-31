@@ -23,8 +23,8 @@ Passes are shared through Kixel Quest's remote task cache, which only `main` and
 
 | Command | Tier | What it runs |
 | :--- | :--- | :--- |
-| `just ci` | Gate | Every gate test in `quest.toml`, skipping cached passes for unchanged inputs (`--no-cache` reruns all) |
-| `just check` / `just test` | Gate | The lint, manifest, Clippy and doc checks or the unit, integration, doctest and example suites |
+| `just ci` | Gate | Every gate test in `quest.toml` (including `wasm-check`, `bench-check`, `eval-check`, and `tlc-oracle`), skipping cached passes for unchanged inputs (`--no-cache` reruns all) |
+| `just check` / `just test` | Gate | Subset: lint/manifest/Clippy/doc/quest checks, or unit/integration/doctest/example suites (run `just --list` for all recipes) |
 | `just eval-check` | Gate | Grades `eval/cold-start/`'s reference models against this checkout |
 | `just tlc-oracle` | Gate | Compares klaw's verdicts with TLC's on random graphs (fetches a JVM) |
 | `just fix` | Local | Formatters (`quest fmt`), `cargo shear --fix`, and `cargo sort --no-format` |
