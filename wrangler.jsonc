@@ -2,7 +2,6 @@
 	"name": "klaw-kixel-me",
 	"compatibility_date": "2026-12-11",
 	"assets": { "directory": "./.tmp/klaw-site" },
-	"routes": [{ "pattern": "klaw.kixel.me", "custom_domain": true }],
 	"workers_dev": false,
 	"preview_urls": false
 }
