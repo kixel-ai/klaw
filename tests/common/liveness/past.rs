@@ -17,13 +17,17 @@ pub enum Rule {
 
 impl Rule {
 	pub fn property(self, name: &'static str) -> Property<'static, Walk, klaw::Graph> {
+		self.strict(name).allow_vacuous()
+	}
+
+	/// As [`property`](Self::property), but one that never applies is an error.
+	pub fn strict(self, name: &'static str) -> Property<'static, Walk, klaw::Graph> {
 		let at = |set| move |w: &Walk| has(set, w.at);
-		let property = match self {
+		match self {
 			Self::Once(when, earlier) => Property::once(name, at(when), at(earlier)),
 			Self::Historically(when, always) => Property::historically(name, at(when), at(always)),
 			Self::Since(when, kept, since) => Property::since(name, at(when), at(kept), at(since)),
-		};
-		property.allow_vacuous()
+		}
 	}
 
 	pub fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {
