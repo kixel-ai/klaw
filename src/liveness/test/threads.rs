@@ -1413,6 +1413,8 @@ fn a_panicking_class_leaves_its_siblings_running() {
 		call: Call,
 		/// The call panics once, on the second worker.
 		armed: AtomicBool,
+		/// The first worker has claimed states of the wide level, which the second waits for.
+		claimed: AtomicBool,
 		/// The second worker has let go of the lock.
 		unwound: AtomicBool,
 		/// The first worker began a step at the wide level, then another.
@@ -1512,7 +1514,12 @@ fn a_panicking_class_leaves_its_siblings_running() {
 				return;
 			}
 			if thread::current().id() == self.1.first {
+				self.1.claimed.store(true, Ordering::SeqCst);
 				wait(|| self.1.unwound.load(Ordering::SeqCst));
+			} else {
+				// Or it could claim every state before the first worker starts, leaving that one no
+				// step to label, and then wait for it forever.
+				wait(|| self.1.claimed.load(Ordering::SeqCst));
 			}
 			out.push(0);
 		}
@@ -1544,6 +1551,7 @@ fn a_panicking_class_leaves_its_siblings_running() {
 				first: thread::current().id(),
 				call,
 				armed: AtomicBool::new(true),
+				claimed: AtomicBool::new(false),
 				unwound: AtomicBool::new(false),
 				began: AtomicBool::new(false),
 				labeled: AtomicBool::new(false),
