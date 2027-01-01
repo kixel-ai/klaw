@@ -13,16 +13,16 @@ import functools
 import json
 import re
 import shutil
-import subprocess
 import sys
 import threading
 import urllib.error
 import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Self
+from typing import Iterator, Self
 from urllib.parse import urlencode, urljoin, urlparse
 
+from metadata import deployment_commit
 from playwright.sync_api import (
 	Browser,
 	Error as PlaywrightError,
@@ -47,7 +47,7 @@ MARKERS = {
 	"deploy.json": ('"commit"', '"version"'),
 }
 PLAYGROUND = ("site.js", "worker.js", "klaw_playground.wasm")
-ARTIFACTS = (*MARKERS, "index.html", *PLAYGROUND)
+ARTIFACTS = (*MARKERS, "index.html", "style.css", *PLAYGROUND)
 # How often, and how many seconds apart, a live readback looks for the new deployment.
 READBACK_ATTEMPTS = 5
 READBACK_INTERVAL = 5.0
@@ -119,6 +119,22 @@ def fetch(url: str) -> tuple[int, bytes]:
 		fail(f"{url} could not be fetched: {error}")
 
 
+def readback_attempts(query: str) -> Iterator[int]:
+	"""Only a live readback can see a deployment still propagating."""
+	for attempt in range(1, (READBACK_ATTEMPTS if query else 1) + 1):
+		if attempt > 1:
+			threading.Event().wait(READBACK_INTERVAL)
+		yield attempt
+
+
+def mismatch(url: str, status: int, body: bytes, expected: bytes) -> str:
+	if status != 200:
+		return f"{url} returned HTTP {status}, expected 200"
+	if body != expected:
+		return f"{url} differs from the artifact used for deployment"
+	return ""
+
+
 def fetch_artifacts(base_url: str, expected: dict[str, bytes], query: str) -> None:
 	"""Read every endpoint back, waiting for a live deployment to reach the edge.
 
@@ -127,121 +143,103 @@ def fetch_artifacts(base_url: str, expected: dict[str, bytes], query: str) -> No
 	every artifact that is still stale, and passes only once each has matched. A local check
 	reads once, where any difference is a defect.
 	"""
-	attempts = READBACK_ATTEMPTS if query else 1
 	stale = dict.fromkeys(expected, "")
-	for attempt in range(attempts):
-		if attempt:
-			threading.Event().wait(READBACK_INTERVAL)
+	for attempt in readback_attempts(query):
 		for name in list(stale):
 			url = urljoin(base_url, f"{name}{query}")
-			status, body = fetch(url)
-			if status != 200:
-				stale[name] = f"{url} returned HTTP {status}, expected 200"
-			elif body != expected[name]:
-				stale[name] = f"{url} differs from the artifact used for deployment"
+			if reason := mismatch(url, *fetch(url), expected[name]):
+				stale[name] = reason
 			else:
 				del stale[name]
 		if not stale:
 			print(f"HTTP artifacts: {len(expected)} exact 200 responses")
 			return
-	fail(f"after {attempts} readback attempts: {'; '.join(stale.values())}")
-
-
-def wait_for(page: Page, expression: str, description: str, timeout: float = 30_000) -> None:
-	try:
-		page.wait_for_function(expression, timeout=timeout)
-	except PlaywrightTimeoutError as error:
-		fail(f"timed out waiting for {description}: {error}")
-
-
-def text(page: Page, selector: str) -> str:
-	return page.locator(selector).inner_text()
+	fail(f"after {attempt} readback attempts: {'; '.join(stale.values())}")
 
 
 def playground_check(page: Page) -> None:
-	wait_for(page, "() => !document.querySelector('.lab').hidden", "the live playground")
-	wait_for(page, "() => document.querySelectorAll('.pills button').length > 0", "the model list")
+	lab = page.locator("#how .lab")
+	lab.wait_for()
+	pills = lab.get_by_role("group", name="Model", exact=True).get_by_role("button")
+	pills.first.wait_for()
+	templates = page.locator("#how template[data-code]")
+	ids = sorted(templates.evaluate_all("nodes => nodes.map(node => node.dataset.code)"))
+	models = sorted(pills.evaluate_all("nodes => nodes.map(node => node.value)"))
+	if not ids or models != ids:
+		fail(f"expected playground models {ids}, found {models}")
 
-	model_count = page.locator(".pills button").count()
-	expected_model_count = page.locator("template[data-code]").count()
-	if expected_model_count == 0 or model_count != expected_model_count:
-		fail(f"expected all {expected_model_count} playground models, found {model_count}")
-	if page.locator(".lab .pills button").count() != model_count:
-		fail("the visible playground model list changed while loading")
+	headline = lab.get_by_role("status")
+	proof = lab.locator(".proof")
+	fixed = lab.get_by_role("button", name="Fixed", exact=True)
+	buggy = lab.get_by_role("button", name="Buggy", exact=True)
 
-	# Every model must expose a failing trace, then a passing witness, when the marked line
-	# is toggled. This waits for the worker's response instead of sleeping on a fixed delay.
-	for index in range(model_count):
-		pill = page.locator(".pills button").nth(index)
-		model_name = pill.inner_text()
+	def counterexample():
+		headline.get_by_text("broken", exact=False).wait_for()
+		proof.get_by_role("list", name="Shortest counterexample").wait_for()
+
+	for pill in pills.all():
 		pill.click()
-		wait_for(
-			page,
-			"() => !document.querySelector('.headline').textContent.includes('Checking')",
-			f"the buggy {model_name} result",
-		)
-		buggy = text(page, ".headline")
-		if "broken" not in buggy.lower() or page.locator(".proof .steps").count() == 0:
-			fail(f"{model_name} did not render a buggy counterexample trace: {buggy!r}")
+		counterexample()
+		fixed.click()
+		headline.get_by_text("Every rule holds", exact=True).wait_for()
+		proof.get_by_role("group", name="Verified reachable").wait_for()
+		proof.get_by_role("list", name="Witness trace").wait_for()
+		buggy.click()
+		counterexample()
 
-		page.locator(".variant button[data-variant='fixed']").click()
-		wait_for(
-			page,
-			"() => document.querySelector('.headline').textContent.includes('Every rule holds')",
-			f"the fixed {model_name} result",
-		)
-		if page.locator(".proof .witnesses").count() == 0 or page.locator(".proof .steps").count() == 0:
-			fail(f"{model_name} did not render a fixed witness trace")
-
-		# Switching back exercises the worker's request replacement and makes sure the buggy
-		# trace remains available after a fixed witness was rendered.
-		page.locator(".variant button[data-variant='buggy']").click()
-		wait_for(
-			page,
-			"() => document.querySelector('.headline').textContent.toLowerCase().includes('broken')",
-			f"the restored buggy {model_name} result",
-		)
-
-	# A model with no reachability goals still has a verdict, but no trace to pick.
-	page.evaluate("() => render({outcome: 'passed', stats: {distinct: 1}, witnesses: []}, model.unit)")
-	if not page.locator(".proof .summary").is_visible() or page.locator(".proof .witnesses, .proof .steps").count():
+	# Inject the two cases the controls can't produce at the real worker's message
+	# boundary. Leave the page and its module scope untouched.
+	(worker,) = (worker for worker in page.workers if urlparse(worker.url).path.endswith("/worker.js"))
+	worker.evaluate("""() => {
+		const send = self.postMessage.bind(self);
+		self.postMessage = data => {
+			self.postMessage = send;
+			data.trace.witnesses = [];
+			send(data);
+		};
+	}""")
+	fixed.click()
+	headline.get_by_text("Every rule holds", exact=True).wait_for()
+	if not proof.locator(".summary").is_visible() or proof.locator(".witnesses, .steps").count():
 		fail("a passing result with no witnesses should show only its summary")
 
-	# Only the Rust panic hook supplies the bad request detail. A generic WASM trap
-	# or the previous result must not count as successful recovery.
-	page.evaluate("() => worker.postMessage('malformed')")
-	wait_for(page, "() => worker === null && headline.textContent.includes('The search failed.')", "worker failure")
-	if 'bad request "malformed"' not in text(page, ".headline"):
-		fail(f"missing WASM panic detail: {text(page, '.headline')!r}")
-	page.locator(".variant button[data-variant='buggy']").click()
-	wait_for(page, "() => headline.textContent.includes('broken') && proof.querySelector('.steps') !== null", "the respawned worker")
-	print(f"Chromium playground: all {model_count} models, buggy traces, fixed witnesses, WASM panic/respawn")
+	# A malformed request must reach the Rust panic hook. A new worker must then
+	# serve the next click, even though the trapped WASM instance cannot run again.
+	worker.evaluate("""() => self.dispatchEvent(new MessageEvent("message", {data: "malformed"}))""")
+	headline.get_by_text("The search failed.", exact=False).wait_for()
+	if 'bad request "malformed"' not in headline.inner_text():
+		fail(f"missing WASM panic detail: {headline.inner_text()!r}")
+	with page.expect_worker():
+		buggy.click()
+	counterexample()
+	print(f"Chromium playground: all {len(models)} models, buggy traces, fixed witnesses, WASM panic/respawn")
 
 
 def layout_check(page: Page, version: str) -> None:
 	"""Check the generated sections, and that no common width scrolls the page sideways."""
-	if text(page, ".releases article:first-child h3") != version:
+	if page.locator("#releases article").first.locator("h3").inner_text() != version:
 		fail(f"the newest release shown is not {version}")
-	fills = page.locator(".bars .fill").evaluate_all("fills => fills.map(fill => fill.getBoundingClientRect().width)")
-	if not fills or min(fills) < 2 or not page.locator(".plot").is_visible():
+	benchmarks = page.locator("#benchmarks")
+	fills = benchmarks.locator(".bars .fill").evaluate_all("fills => fills.map(fill => fill.getBoundingClientRect().width)")
+	if not fills or min(fills) < 2 or not benchmarks.locator(".plot").is_visible():
 		fail(f"a benchmark figure is not drawn: bar widths {fills}")
-	page.locator("details > summary").click()
-	if not page.locator("details table").is_visible():
+	benchmarks.get_by_text("Measurements", exact=True).click()
+	if not benchmarks.get_by_role("group", name="Measurements").get_by_role("table").is_visible():
 		fail("the benchmark measurements did not open")
 	for width in (360, 390, 600, 768, 901, 1024, 1280, 1920):
 		page.set_viewport_size({"width": width, "height": 900})
-		over = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+		over = page.locator("html").evaluate("root => root.scrollWidth - root.clientWidth")
 		if over > 0:
 			fail(f"the page is {over}px wider than a {width}px window")
 	print("Layout: releases, benchmark figures and measurements, no sideways scroll")
 
 
 def javascript_disabled_check(page: Page) -> None:
-	if not page.locator(".static").is_visible():
+	static = page.locator("#how .static")
+	if not static.is_visible():
 		fail("the JavaScript-disabled page did not render its static fallback")
-	if "Can a canceled job still complete?" not in page.locator("body").inner_text():
+	if "Can a canceled job still complete?" not in static.inner_text():
 		fail("the JavaScript-disabled page is missing the static model explanation")
-	static = page.locator(".static")
 	if static.locator(".code pre code .line").count() == 0:
 		fail("the JavaScript-disabled page is missing the example code")
 	if not static.locator(".run[data-run='broken'] .graph").is_visible():
@@ -250,40 +248,61 @@ def javascript_disabled_check(page: Page) -> None:
 		fail("the JavaScript-disabled page is missing the counterexample trace")
 	if static.locator(".verdict").count() != 2 or any(not static.locator(".verdict").nth(index).is_visible() for index in range(2)):
 		fail("the JavaScript-disabled page is missing a search verdict")
-	if not page.locator(".bars").first.is_visible() or not page.locator(".releases article").first.is_visible():
+	if not page.locator("#benchmarks .bars").first.is_visible() or not page.locator("#releases article").first.is_visible():
 		fail("the JavaScript-disabled page is missing the benchmarks or releases")
-	if page.locator(".lab").is_visible():
+	if page.locator("#how .lab").is_visible():
 		fail("the live playground should stay hidden with JavaScript disabled")
 	print("JavaScript-disabled fallback: rendered")
 
 
 def browser_check(browser: Browser, base_url: str, expected: dict[str, bytes], query: str, *, javascript: bool) -> None:
+	"""A live retry needs one complete, fresh navigation, including the worker's own fetch."""
+	for attempt in readback_attempts(query):
+		stale = browser_attempt(browser, base_url, expected, query, javascript=javascript)
+		if not stale:
+			return
+	fail(f"after {attempt} Chromium readback attempts: {'; '.join(stale)}")
+
+
+def browser_attempt(browser: Browser, base_url: str, expected: dict[str, bytes], query: str, *, javascript: bool) -> list[str]:
 	origin = urlparse(base_url)
 	errors: list[str] = []
+	blocked: list[str] = []
+	stale: list[str] = []
 	# The edge may serve Chromium different bytes than the direct HTTP readback.
-	required = {base_url + query: expected["index.html"]}
+	required = {base_url + query: expected["index.html"], urljoin(base_url, "style.css") + query: expected["style.css"]}
 	if javascript:
 		required.update({urljoin(base_url, name) + query: expected[name] for name in PLAYGROUND})
 	missing = set(required)
 
-	def check_response(response: Response) -> None:
-		if response.status >= 400:
+	# Reading a body inside a response callback can yield to other Playwright events,
+	# even returning control to goto() before the comparison has finished.
+	responses: list[Response] = []
+
+	def record_response(response: Response) -> None:
+		if response.url in required:
+			responses.append(response)
+		elif response.status >= 400:
 			errors.append(f"{response.url}: HTTP {response.status}")
-		elif response.url in required:
-			if response.status != 200 or response.body() != required[response.url]:
-				errors.append(f"{response.url} differs from the staged artifact")
+
+	def check_responses() -> None:
+		while responses:
+			response = responses.pop()
+			body = response.body() if response.status == 200 else b""
+			if reason := mismatch(response.url, response.status, body, required[response.url]):
+				stale.append(reason)
 			missing.discard(response.url)
 
 	def route_request(route: Route) -> None:
 		request = route.request
 		parsed = urlparse(request.url)
 		if parsed.scheme in ("http", "https") and (parsed.scheme, parsed.netloc) != (origin.scheme, origin.netloc):
-			errors.append(f"blocked external browser request: {request.url}")
+			blocked.append(f"blocked external browser request: {request.url}")
 			route.abort()
 			return
 		for name, value in request.all_headers().items():
 			if CREDENTIAL_HEADER.fullmatch(name) or CREDENTIAL_VALUE.search(value):
-				errors.append(f"credential-bearing request header on {request.url}: {name}")
+				blocked.append(f"credential-bearing request header on {request.url}: {name}")
 				route.abort()
 				return
 		# Relative URLs, including the worker's WASM fetch, do not inherit the page query.
@@ -299,19 +318,35 @@ def browser_check(browser: Browser, base_url: str, expected: dict[str, bytes], q
 		page.on("console", lambda message: errors.append(f"console: {message.text}") if message.type == "error" else None)
 		page.on("pageerror", lambda error: errors.append(f"page: {error}"))
 		page.on("requestfailed", lambda request: errors.append(f"{request.url}: {request.failure}"))
-		context.on("response", check_response)
-		page.goto(base_url + query, wait_until="load", timeout=30_000)
-		if errors:
-			fail(f"browser load failed: {errors}")
-		if javascript:
-			playground_check(page)
-			layout_check(page, json.loads(expected["deploy.json"])["version"])
-		else:
-			javascript_disabled_check(page)
+		context.on("response", record_response)
+		try:
+			page.goto(base_url + query, wait_until="load", timeout=30_000)
+			check_responses()
+			# The worker and its WASM fetch may finish after the page's load event.
+			while missing and not (stale or errors or blocked):
+				try:
+					context.wait_for_event("response", predicate=lambda response: response.url in missing)
+				except PlaywrightTimeoutError:
+					fail(f"Chromium did not load the expected deployment URLs: {sorted(missing)}")
+				check_responses()
+			if not (stale or errors or blocked):
+				if javascript:
+					playground_check(page)
+					layout_check(page, json.loads(expected["deploy.json"])["version"])
+				else:
+					javascript_disabled_check(page)
+				check_responses()  # Including the respawned worker.
+		except (RuntimeError, PlaywrightError):
+			check_responses()
+			if not stale:
+				raise
+	if blocked:
+		fail(f"browser request blocked: {blocked}")
+	if stale:
+		return stale
 	if errors:
 		fail(f"browser errors: {errors}")
-	if missing:
-		fail(f"Chromium did not load the expected deployment URLs: {sorted(missing)}")
+	return []
 
 
 def verify(base_url: str, expected: dict[str, bytes], query: str) -> None:
@@ -342,10 +377,8 @@ def main() -> int:
 	try:
 		expected = read_staged(args.site_dir)
 		metadata = json.loads(expected["deploy.json"])
-		if not args.url and not args.commit:
-			args.commit = subprocess.run(
-				["git", "rev-parse", "HEAD"], cwd=ROOT, check=True, capture_output=True, text=True
-			).stdout.strip()
+		if not args.commit:
+			args.commit = deployment_commit(local=not args.url)
 		for name, expected_value in (("commit", args.commit), ("version", args.version)):
 			if expected_value and metadata.get(name) != expected_value:
 				fail(f"staged deploy.json {name} is {metadata.get(name)!r}, expected {expected_value!r}")

@@ -9,12 +9,12 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
-from datetime import date
 from html import escape
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import benchmarks
+from metadata import deployment_commit, releases
 
 site = Path(__file__).resolve().parent
 root = site.parent
@@ -26,11 +26,7 @@ out.mkdir(parents=True)
 # Keep the deployed asset self-describing. The release workflow checks this readback against
 # the commit and package version it just published, while local checks can diagnose stale output.
 version = tomllib.loads((root / "Cargo.toml").read_text())["package"]["version"]
-commit = os.environ.get("KLAW_SITE_COMMIT")
-if not commit:
-	commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
-if not commit:
-	raise ValueError("git returned an empty commit for the site deployment metadata")
+commit = deployment_commit()
 (out / "deploy.json").write_text(json.dumps({"commit": commit, "version": version}, sort_keys=True) + "\n")
 
 # Only publish the assets we ship, even when the checkout has local files.
@@ -290,38 +286,19 @@ def models():
 	)
 
 
-# The page shows this many of the newest releases and links to the rest.
-RELEASES = 4
-
-
-def releases():
-	"""The newest releases, each by the summary that opens its section of CHANGELOG.md."""
-	log = (root / "CHANGELOG.md").read_text()
-	sections = re.findall(r"^## \[(\d+\.\d+\.\d+)\] - (\S+)\n(.*?)(?=^## |\Z)", log, re.MULTILINE | re.DOTALL)[:RELEASES]
-	if not sections or sections[0][0] != version:
-		raise ValueError(f"Expected CHANGELOG.md to open with {version}")
-	html = ""
-	for number, day, body in sections:
-		summary = " ".join(body.strip().split("\n\n")[0].split())
-		if not summary or summary.startswith(("#", "-", "|", "`" * 3)):
-			raise ValueError(f"Expected {number} in CHANGELOG.md to open with a summary")
-		summary = re.sub(r"`([^`]+)`", r"<code>\1</code>", escape(summary, quote=False))
-		when = date.fromisoformat(day)
-		html += (
-			f'<article><h3>{number}</h3><time datetime="{day}">{when:%B} {when.day}, {when.year}</time><p>{summary}</p>'
-			f'<a class="text-link" href="https://github.com/kixel-ai/klaw/releases/tag/v{number}" '
-			f'aria-label="Release notes for {number}">Release notes <svg aria-hidden="true"><use href="#external"/></svg></a></article>'
-		)
-	return html
-
-
 playground()
 page = (site / "index.html").read_text()
 values = {"version": version, **benchmarks.values()}
 if unused := values.keys() - set(re.findall(r"\{\{ (\S+) \}\}", page)):
 	raise ValueError(f"site/index.html does not use {sorted(unused)}")
 page = re.sub(r"\{\{ (\S+) \}\}", lambda match: escape(values[match[1]]), page)
-blocks = {"code": snippet(example), "runs": runs(), "models": models(), "releases": releases(), **benchmarks.blocks()}
+blocks = {
+	"code": snippet(example),
+	"runs": runs(),
+	"models": models(),
+	"releases": releases((root / "CHANGELOG.md").read_text(), version),
+	**benchmarks.blocks(),
+}
 for name, html in blocks.items():
 	placeholder = f"<!-- build:{name} -->"
 	if page.count(placeholder) != 1:

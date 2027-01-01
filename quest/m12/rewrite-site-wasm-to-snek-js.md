@@ -35,7 +35,3 @@ Non-goals: degrading the `klaw.kixel.me` homepage `semaphore` snippet from real 
 ## Required
 
 - [rattle-klaw-history-and-async-tasks.md](/quest/m10/rattle-klaw-history-and-async-tasks.md) - provides native-Rattle `History` and `Tasks` used by `semaphore`
-
-## Related
-
-- [unify-site-charts-and-harden-browser-verify.md](/quest/m8/unify-site-charts-and-harden-browser-verify.md) - hardens `site/verify_browser.py` used to verify this cutover

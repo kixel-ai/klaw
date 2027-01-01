@@ -240,7 +240,6 @@ small { color: var(--dim); font-size: .88em }
 .cards p { font-size: 1rem }
 
 /* Benchmarks. Color names the checker in every figure: klaw in orange, whatever it is measured against in gray. */
-#benchmarks { --klaw: #ee7330; --other: #6c7394 }
 #benchmarks > h3 { margin: 4.5rem 0 .5rem; font-size: 1.75rem }
 .versus { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4.5rem; align-items: center }
 .versus .charts { margin: 0; grid-template-columns: minmax(0, 1fr) }
@@ -254,10 +253,12 @@ small { color: var(--dim); font-size: .88em }
 .bars figcaption span { font-size: .88rem; font-weight: 500 }
 .group { margin-top: .95rem }
 .group h4 { margin: 0 0 .3rem; color: var(--dim); font-size: .88rem; font-weight: 600 }
-.bar { position: relative; display: grid; grid-template-columns: 6.6rem minmax(0, 1fr) 4.3rem; align-items: center; gap: .7rem; padding-block: .17rem; font-size: .88rem; line-height: 1.3 }
+.bar { position: relative; display: grid; grid-template-columns: 4.8rem minmax(0, 1fr) 4.3rem; align-items: center; gap: .7rem; padding-block: .25rem; font-size: .88rem; line-height: 1.3 }
+.versus .bar { grid-template-columns: 2.3rem minmax(0, 1fr) 4.3rem }
 .bar .value { font: 600 .84rem/1.3 var(--mono); text-align: right }
 .other :is(.name, .value) { color: var(--dim) }
-.fill { display: block; height: .7rem; min-width: 2px; border-radius: 0 4px 4px 0 }
+.track { background: #1b2037; border-radius: 4px }
+.fill { display: block; height: .8rem; min-width: 2px; border-radius: inherit }
 .klaw .fill { background: var(--klaw) }
 .other .fill { background: var(--other) }
 .tip { display: none; position: absolute; white-space: nowrap; z-index: 2; right: 0; bottom: calc(100% + .2rem); border: 1px solid #3b415e; border-radius: .5rem; padding: .35rem .7rem; background: #1a2038; color: var(--text); font: .76rem/1.5 var(--mono); pointer-events: none }
@@ -265,14 +266,14 @@ small { color: var(--dim); font-size: .88em }
 .plot text { stroke: none; font-family: Space, system-ui, sans-serif }
 .plot .tick { fill: var(--dim); font-size: 13px }
 .plot .amount { fill: var(--text); font-size: 14px; font-weight: 700 }
+.plot > .amount { paint-order: stroke; stroke: #0c1021; stroke-width: 4 }
 .plot .end { text-anchor: end }
 .plot .middle { text-anchor: middle }
 .plot .rule { stroke: var(--line); stroke-width: 1 }
 .plot .cross { stroke: #59607f; stroke-width: 1 }
-.plot .line { stroke-width: 2 }
-.plot .line.klaw { stroke: var(--klaw) }
-.plot circle { stroke: #0c1021; stroke-width: 2 }
-.plot circle.klaw { fill: var(--klaw) }
+.plot .area { fill: var(--klaw); fill-opacity: .13 }
+.plot .line { stroke: var(--klaw); stroke-width: 3; stroke-linejoin: round }
+.plot circle { fill: var(--klaw); stroke: #0c1021; stroke-width: 2 }
 .plot .box { fill: #1a2038; stroke: #3b415e; stroke-width: 1 }
 .plot .hit { fill: transparent; stroke: none }
 .readout { visibility: hidden; pointer-events: none }

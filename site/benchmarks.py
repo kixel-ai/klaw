@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
 
-from charts import COMMIT, NEWER_THAN, fmt_bytes, medians
+from charts import COMMIT, SERIES, THREADS, fmt_bytes, medians, rate_ticks, thread_x
 
 compare = medians("compare/results.csv", ("case", "tool"))
 scaling = medians("compare/scaling.csv", ("checker",))
@@ -16,7 +16,6 @@ CASES = {
 	"credit-four": "SendCredit, 4 groups",
 	"abp": "Alternating bit",
 }
-THREADS = (1, 2, 4, 8)
 
 
 def seconds(run):
@@ -95,35 +94,36 @@ def vs_stateright():
 
 def scale():
 	"""Throughput by thread count on a linear axis, so a straight line is perfect scaling."""
-	width, height, left, right, top, bottom = 480, 300, 46, 104, 14, 44
+	width, height, left, right, top, bottom = 480, 300, 50, 48, 16, 50
 	runs = [scaling[(f"threads-{n}",)] for n in THREADS]
-	step = 5e6
-	peak = (max(run["sps"] for run in runs) // step + 1) * step
+	ticks = rate_ticks(runs)
 
 	def x(threads):
-		return left + (width - left - right) * (threads - 1) / (THREADS[-1] - 1)
+		return thread_x(threads, left, width - right)
 
 	def y(sps):
-		return height - bottom - (height - bottom - top) * sps / peak
+		return height - bottom - (height - bottom - top) * sps / ticks[-1]
 
 	parts = []
-	for tick in range(int(peak / step) + 1):
-		at = y(tick * step)
+	for tick in ticks:
+		at = y(tick)
 		parts.append(f'<path class="rule" d="M{left} {at:.1f}H{x(THREADS[-1]):.1f}"/>')
-		parts.append(f'<text class="tick end" x="{left - 9}" y="{at + 4:.1f}">{tick * step / 1e6:.0f}{"M" if tick else ""}</text>')
+		parts.append(f'<text class="tick end" x="{left - 9}" y="{at + 5:.1f}">{tick / 1e6:.0f}{"M" if tick else ""}</text>')
 	for n in THREADS:
-		parts.append(f'<text class="tick middle" x="{x(n):.1f}" y="{height - bottom + 20}">{n}</text>')
+		parts.append(f'<text class="tick middle" x="{x(n):.1f}" y="{height - bottom + 23}">{n}</text>')
 	middle = (x(THREADS[0]) + x(THREADS[-1])) / 2
 	parts.append(f'<text class="tick middle" x="{middle:.1f}" y="{height - 4}">threads</text>')
 	points = [(x(n), y(run["sps"])) for n, run in zip(THREADS, runs)]
-	parts.append(f'<path class="line klaw" d="M{"L".join(f"{a:.1f} {b:.1f}" for a, b in points)}"/>')
-	parts += [f'<circle class="klaw" cx="{a:.1f}" cy="{b:.1f}" r="5"/>' for a, b in points]
-	a, b = points[-1]
-	parts.append(f'<text class="amount" x="{a + 14:.1f}" y="{b + 4:.1f}">{rate(runs[-1])}/s</text>')
+	line = "M" + "L".join(f"{a:.1f} {b:.1f}" for a, b in points)
+	parts.append(f'<path class="area" d="{line}V{height - bottom}H{left}Z"/>')
+	parts.append(f'<path class="line" d="{line}"/>')
+	for (a, b), run in zip(points, runs):
+		parts.append(f'<circle cx="{a:.1f}" cy="{b:.1f}" r="6"/>')
+		parts.append(f'<text class="amount middle" x="{a:.1f}" y="{b - 16:.1f}">{rate(run)}</text>')
 	# Hovering a thread count reads out its run. The table below has the same numbers.
 	for i, n in enumerate(THREADS):
 		edges = [x(THREADS[max(i - 1, 0)]), x(n), x(THREADS[min(i + 1, len(THREADS) - 1)])]
-		start, end = (edges[0] + edges[1]) / 2 - (14 if i == 0 else 0), (edges[1] + edges[2]) / 2 + (14 if i == 3 else 0)
+		start, end = (edges[0] + edges[1]) / 2 - (14 if i == 0 else 0), (edges[1] + edges[2]) / 2 + (14 if n == THREADS[-1] else 0)
 		box = min(max(x(n) - 76, 0), width - 152)
 		readout = (
 			f'<text class="amount" x="{box + 12:.1f}" y="{top + 38}">{rate(runs[i])}/s</text>'
@@ -192,7 +192,8 @@ def values():
 		"bench.memory": f"{memory_share:.1%}",
 		"bench.commit": COMMIT,
 		"bench.short": COMMIT[:7],
-		"bench.newer-than": NEWER_THAN,
+		"bench.klaw": SERIES["klaw"],
+		"bench.other": SERIES["other"],
 		"bench.big-states": f"{eight['states'] / 1e6:.2f} million",
 		"bench.big-seconds": f"{eight['sec']:#.2g}",
 		"bench.one": f"{one['sps'] / 1e6:.2f}",

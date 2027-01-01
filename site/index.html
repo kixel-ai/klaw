@@ -17,7 +17,7 @@
 	<meta name="twitter:card" content="summary_large_image">
 	<link rel="preload" href="fonts/SpaceGrotesk.woff2" as="font" type="font/woff2" crossorigin>
 	<link rel="stylesheet" href="style.css">
-	<script src="site.js" defer></script>
+	<script type="module" src="site.js"></script>
 </head>
 <body>
 	<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
@@ -168,7 +168,7 @@
 			</div>
 			<p class="method">Ask for proof that a pass means something: <code>.cover()</code> fails unless the cases you name are reachable, and <code>.audit()</code> checks the model itself. For bigger models, <code>.parallel()</code> uses every core, and <code>.canonical()</code> and <code>.quotient()</code> merge equivalent states.</p>
 		</section>
-		<section class="wrap" id="benchmarks">
+		<section class="wrap" id="benchmarks" style="--klaw: {{ bench.klaw }}; --other: {{ bench.other }}">
 			<div class="versus">
 				<div>
 					<p class="label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V14M12 20V9M20 20V4"/></svg>Benchmarks</p>
@@ -185,13 +185,13 @@
 					<h3>{{ bench.big-states }} states in {{ bench.big-seconds }} seconds</h3>
 					<p>That’s MoQ’s model with a fourth group, on eight threads. The same search goes from {{ bench.one }} million states a second on one thread to {{ bench.eight }} million on eight.</p>
 				</div>
-				<figure class="bars"><figcaption><strong>States per second by threads</strong> <span>higher is better</span></figcaption><!-- build:scale --></figure>
+				<figure class="bars"><figcaption><strong>States per second</strong> <span>higher is better</span></figcaption><!-- build:scale --></figure>
 			</div>
 			<details>
 				<summary>Measurements</summary>
 				<div class="scroll" tabindex="0" role="group" aria-label="Measurements"><!-- build:measurements --></div>
 			</details>
-			<p class="method">Medians of five runs at klaw commit <a href="https://github.com/kixel-ai/klaw/commit/{{ bench.commit }}">{{ bench.short }}</a>, which is newer than {{ bench.newer-than }} and had 128-bit matching as an option, against TLC 1.7.4 and Stateright 0.31.0. Other work shared the Linux x86-64 host, so treat close times as ties. Against TLC, klaw checks a compiled Rust port of the TLA+ spec, which TLC interprets, and TLC’s time excludes JVM startup. Memory is peak RSS. Every checker here matches states by a hash, so a collision could hide one.</p>
+			<p class="method">Medians of five runs of klaw at commit <a href="https://github.com/kixel-ai/klaw/commit/{{ bench.commit }}">{{ bench.short }}</a> with 128-bit matching, TLC 1.7.4 and Stateright 0.31.0. Other work shared the Linux x86-64 host, so treat close times as ties. Against TLC, klaw checks a compiled Rust port of the TLA+ spec, which TLC interprets, and TLC’s time excludes JVM startup. Memory is peak RSS. Every checker here matches states by a hash, so a collision could hide one.</p>
 			<a class="text-link" href="https://github.com/kixel-ai/klaw/tree/main/bench/compare#methodology">See how it’s measured <svg aria-hidden="true"><use href="#external"/></svg></a>
 		</section>
 		<section class="wrap" id="releases">
