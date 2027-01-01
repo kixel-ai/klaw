@@ -1,5 +1,6 @@
-"""Check the published runtime surface and the two consumers outside the workspace."""
+"""Check the published runtime surface, the release's summary, and the two consumers outside the workspace."""
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -20,6 +21,12 @@ if "features" in root:
 	raise SystemExit("Cargo.toml must have no [features]")
 
 version = root["package"]["version"]
+
+# klaw.kixel.me shows this paragraph, and builds only after the release is published.
+opening = re.search(rf"^## \[{re.escape(version)}\] - \d{{4}}-\d\d-\d\d\n+(.*)", Path("CHANGELOG.md").read_text(), re.MULTILINE)
+if not opening or not re.match(r"[A-Z`]", opening[1]) or opening[1].startswith("```"):
+	raise SystemExit(f"CHANGELOG.md: expected a dated {version} section that opens with a summary paragraph")
+
 major_minor = ".".join(version.split(".")[:2])
 tasks = sorted(Path("eval/cold-start/tasks").iterdir())
 if not tasks:

@@ -29,6 +29,7 @@
 [hidden] { display: none !important }
 ::selection { background: #ffae71; color: var(--bg) }
 body, h1, h2, p { margin: 0 }
+ol { list-style: none; margin: 0; padding: 0 }
 button, a { color: inherit; font: inherit; cursor: pointer; transition: color .18s, background-color .18s, border-color .18s }
 a { text-decoration: none }
 button { padding: 0; border: none; background: none }
@@ -111,12 +112,12 @@ p { color: var(--dim); font-size: 1.14rem; text-wrap: pretty }
 section { border-bottom: 1px solid var(--line); padding-block: 5.25rem }
 h2 { font-size: clamp(2.3rem, 3.85vw, 3.45rem); line-height: 1.08; margin: .4em 0 }
 .text-link { gap: .55em; width: fit-content; color: var(--orange); margin-top: 1.3em; font-weight: 700 }
-ol { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4rem; list-style: none; margin: 3.5rem 0 0; padding: 0 }
-li svg { width: 5rem; height: 3rem; color: var(--mint) }
-li circle { fill: var(--bg) }
-li .end { stroke: var(--orange); stroke-width: 3 }
+#why ol { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4rem; margin-top: 3.5rem }
+#why li svg { width: 5rem; height: 3rem; color: var(--mint) }
+#why circle { fill: var(--bg) }
+#why .end { stroke: var(--orange); stroke-width: 3 }
 h3 { letter-spacing: -.035em; font-size: 1.55rem; margin: 1rem 0 .5rem }
-li p { font-size: 1.075rem }
+#why li p { font-size: 1.075rem }
 .intro-text { max-width: 48rem }
 strong { color: var(--text) }
 .demo { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 27rem); gap: 3rem; margin-top: 2.5rem }
@@ -217,16 +218,87 @@ pre code { display: block; width: max-content; min-width: 100%; font: inherit }
 .task.stuck { color: #1a0a12; background: var(--red); font-weight: 700 }
 .lab .method { margin-top: 1.35rem }
 .method code { font: .92em var(--mono); color: var(--text) }
-#benchmarks { display: grid; grid-template-columns: 1fr 42%; column-gap: 9%; align-items: center }
-table { width: 100%; border-collapse: collapse; text-align: right; font-size: 1.1rem }
-th, td { padding: .8rem 0; border-bottom: 1px solid var(--line) }
+.method a { text-decoration: underline; text-underline-offset: .2em }
+table { width: 100%; border-collapse: collapse; text-align: right; font-size: .9rem; white-space: nowrap; font-variant-numeric: tabular-nums }
+th, td { padding: .5rem 1.4rem; border-bottom: 1px solid var(--line) }
+th { font-weight: 600 }
 th:first-child { text-align: left }
-thead { color: var(--dim); font-size: .95rem }
+thead th { position: sticky; top: 0; background: #0c1021; color: var(--dim) }
 td { font-family: var(--mono) }
-tbody tr:first-child { color: var(--mint) }
-.chart { grid-column: 1 / -1; margin-top: 2.5rem; overflow-x: auto }
-.chart img { display: block; width: 100%; min-width: 40rem; height: auto }
-.method { grid-column: 1 / -1; margin-top: 2rem; max-width: 56rem; font-size: .95rem }
+small { color: var(--dim); font-size: .88em }
+.model th { padding-top: 1.3rem; color: var(--mint) }
+.method { margin-top: 2rem; max-width: 56rem; font-size: .95rem }
+.version { color: var(--dim); font-weight: 600; display: flex; align-items: center; gap: .6em }
+.version strong { border: 1px solid #ffffff45; border-radius: 2rem; padding: .12em .7em; background: #10132899; font: 700 .84rem/1.5 var(--mono) }
+.version:hover strong { border-color: currentColor; color: inherit }
+
+.cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-top: 2.4rem }
+.cards a { border: 1px solid var(--line); border-radius: .8rem; padding: 1.4rem 1.5rem 1.5rem; background: #0c1021 }
+.cards a:hover { border-color: var(--mint); color: inherit }
+.cards code { color: var(--mint); font: 600 .84rem/1.4 var(--mono) }
+.cards h3 { font-size: 1.32rem; margin: .55rem 0 .4rem }
+.cards p { font-size: 1rem }
+
+/* Benchmarks. Color names the checker in every figure: klaw in hues, whatever it is measured against in gray. */
+#benchmarks { --exact: #ee7330; --digest: #1fa98a; --other: #6c7394 }
+#benchmarks > h3 { margin: 4.5rem 0 .5rem; font-size: 1.75rem }
+.versus { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4.5rem; align-items: center }
+.versus .charts { margin: 0; grid-template-columns: minmax(0, 1fr) }
+.scaling { margin-top: 4.5rem }
+.scaling h3 { margin: 0 0 .6rem; font-size: 1.75rem; line-height: 1.2; text-wrap: balance }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1rem; margin-top: 1.8rem }
+.bars { border: 1px solid var(--line); border-radius: .8rem; padding: 1.25rem 1.4rem 1.4rem; background: #0c1021; min-width: 0 }
+.bars figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 1rem; padding: 0; border: none; font: 600 1rem/1.5 Space, system-ui, sans-serif }
+/* Side-by-side cards stack their captions alike, so their charts line up. */
+#benchmarks > .charts figcaption { flex-direction: column }
+.bars figcaption span { font-size: .88rem; font-weight: 500 }
+.group { margin-top: .95rem }
+.group h4 { margin: 0 0 .3rem; color: var(--dim); font-size: .88rem; font-weight: 600 }
+.bar { position: relative; display: grid; grid-template-columns: 6.6rem minmax(0, 1fr) 4.3rem; align-items: center; gap: .7rem; padding-block: .17rem; font-size: .88rem; line-height: 1.3 }
+.bar .value { font: 600 .84rem/1.3 var(--mono); text-align: right }
+.other :is(.name, .value) { color: var(--dim) }
+.fill { display: block; height: .7rem; min-width: 2px; border-radius: 0 4px 4px 0 }
+.exact .fill { background: var(--exact) }
+.digest .fill { background: var(--digest) }
+.other .fill { background: var(--other) }
+.tip { display: none; position: absolute; white-space: nowrap; z-index: 2; right: 0; bottom: calc(100% + .2rem); border: 1px solid #3b415e; border-radius: .5rem; padding: .35rem .7rem; background: #1a2038; color: var(--text); font: .76rem/1.5 var(--mono); pointer-events: none }
+.plot { display: block; width: 100%; height: auto; margin-top: .9rem; overflow: visible }
+.plot text { stroke: none; font-family: Space, system-ui, sans-serif }
+.plot .tick { fill: var(--dim); font-size: 13px }
+.plot .amount { fill: var(--text); font-size: 14px; font-weight: 700 }
+.plot .end { text-anchor: end }
+.plot .middle { text-anchor: middle }
+.plot .rule { stroke: var(--line); stroke-width: 1 }
+.plot .cross { stroke: #59607f; stroke-width: 1 }
+.plot .line { stroke-width: 2 }
+.plot .line.exact { stroke: var(--exact) }
+.plot .line.digest { stroke: var(--digest) }
+.plot circle { stroke: #0c1021; stroke-width: 2 }
+.plot circle.exact { fill: var(--exact) }
+.plot circle.digest { fill: var(--digest) }
+.plot .box { fill: #1a2038; stroke: #3b415e; stroke-width: 1 }
+.plot .hit { fill: transparent; stroke: none }
+.readout { visibility: hidden; pointer-events: none }
+.probe:hover .readout { visibility: visible }
+@media (hover: hover) {
+	.bar:hover .tip { display: block }
+	.bar:hover .fill { filter: brightness(1.18) }
+}
+details { margin-top: 2.5rem; border: 1px solid var(--line); border-radius: .8rem; overflow: hidden }
+details > summary { padding: .85rem 1.4rem; font-weight: 700; cursor: pointer }
+details > summary:hover { color: var(--mint) }
+details > summary:focus-visible { outline-offset: -3px }
+.scroll { max-height: 32rem; overflow: auto; border-top: 1px solid var(--line) }
+.scroll:focus-visible { outline-offset: -3px }
+
+.releases { margin-top: 2.2rem }
+.releases article { display: grid; grid: "version summary notes" auto "date summary notes" 1fr / 11rem minmax(0, 1fr) auto; gap: .1rem 2.5rem; border-top: 1px solid var(--line); padding-block: 1.7rem }
+.releases h3 { grid-area: version; margin: 0; font-size: 1.75rem; line-height: 1.2 }
+.releases article:first-child h3 { color: var(--mint) }
+.releases time { grid-area: date; color: var(--dim); font-size: .95rem }
+.releases p { grid-area: summary }
+.releases .text-link { grid-area: notes; align-self: start; margin: .15rem 0 0; font-size: .98rem }
+.releases code { color: var(--text); font: .92em var(--mono) }
 .skill-link { padding-block: 1.5rem; border-bottom: 1px solid var(--line) }
 .skill-link .text-link { display: inline-flex; margin-top: 0; margin-left: .4rem }
 footer { gap: 2rem; padding-block: 2rem; color: var(--dim) }
@@ -238,9 +310,10 @@ footer img { max-width: 5.5rem }
 }
 @media (min-width: 901px) and (max-width: 1150px) {
 	.wrap { width: 88% }
+	nav { gap: 1.25rem }
 	.actions { font-size: .9rem; gap: .7em }
 	.scene { left: 52% }
-	ol { gap: 2.5rem }
+	#why ol { gap: 2.5rem }
 }
 @media (max-width: 900px) {
 	.wrap { width: min(88%, 40rem) }
@@ -253,7 +326,10 @@ footer img { max-width: 5.5rem }
 	h1 { font-size: clamp(2.5rem, 9.9vw, 4.4rem); margin-block: .35em }
 	.intro .label, .actions { justify-content: center }
 	.actions { margin-top: 1.55rem }
-	#benchmarks { display: block }
+	.versus { grid-template-columns: minmax(0, 1fr); gap: 2rem }
+	.cards { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+	.releases article { grid: "version date" auto "summary summary" auto "notes notes" auto / auto 1fr; align-items: baseline; gap: .6rem 1.1rem; padding-block: 1.6rem }
+	.releases .text-link { margin: 0 }
 	.demo { grid-template-columns: minmax(0, 1fr); gap: 2rem }
 	.stage { grid-template-columns: minmax(0, 1fr); gap: 1.25rem }
 	.stage .code { height: 18rem }
@@ -263,12 +339,11 @@ footer img { max-width: 5.5rem }
 	.variant { align-self: stretch }
 	.variant button { flex: 1 }
 	.search { width: 100%; max-width: 30rem; margin-inline: auto }
-	table { margin-top: 1.5rem }
 	section { padding-block: 4rem }
-	ol { grid-template-columns: auto; gap: 2rem; margin-top: 2.5rem }
-	li { display: grid; grid-template-columns: 4.6rem 1fr; gap: .5rem 1.35rem }
-	li p { grid-column: 2 }
-	h3 { margin: 0; align-self: center }
+	#why ol { grid-template-columns: auto; gap: 2rem; margin-top: 2.5rem }
+	#why li { display: grid; grid-template-columns: 4.6rem 1fr; gap: .5rem 1.35rem }
+	#why li p { grid-column: 2 }
+	#why h3 { margin: 0; align-self: center }
 }
 @media (max-width: 590px) {
 	.brand img { width: min(29vw, 7rem) }
@@ -280,9 +355,9 @@ footer img { max-width: 5.5rem }
 	.actions > span:not(:empty) { margin-top: .7rem }
 	.primary { justify-content: center; min-height: 3rem; padding-inline: 1.4em }
 	.actions > span { font-size: .85rem }
-	p, li p { font-size: 1.025rem }
-	li { display: block }
-	h3 { margin: .4rem 0 }
+	p, #why li p { font-size: 1.025rem }
+	#why li { display: block }
+	#why h3 { margin: .4rem 0 }
 	.hero { --sky: 218vw }
 	h1 { font-size: clamp(2rem, 10.5vw, 3.7rem) }
 	section { padding-block: 3.25rem }
@@ -304,8 +379,12 @@ footer img { max-width: 5.5rem }
 	.changes { font-size: .7rem; gap: .1rem .7rem }
 	.variant button { min-height: 2.5rem }
 	.stage pre { font-size: .7rem }
-	table { font-size: clamp(.8rem, 3.7vw, 1rem) }
-	thead { font-size: .85rem }
+	.version { min-height: 2.75rem; margin-top: .5rem }
+	.cards { grid-template-columns: minmax(0, 1fr); gap: .8rem; margin-top: 1.8rem }
+	.cards a { padding: 1.1rem 1.2rem }
+	.bars { padding: 1.1rem }
+	.plot > .tick { font-size: 17px }
+	.plot > .amount { font-size: 18px }
 	footer { gap: 1.1rem; font-size: .9rem }
 	footer img { max-width: 4.3rem }
 }

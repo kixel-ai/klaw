@@ -175,7 +175,8 @@ nix develop --command quest gate python3 bench/compare/run.py --scaling --runs 5
 python3 bench/charts.py
 ```
 
-The first command regenerates [results.csv](results.csv) for the comparison tables (`just bench` runs `bench/compare/run.py` directly, skipping TLC if `tlc` is not on `PATH`). The second regenerates [scaling.csv](scaling.csv) for the scaling chart. Its one-thread rows use the parallel search, matching the 8-thread scaling comparison rather than the serial search in the comparison tables. `python3 bench/charts.py` draws all six charts from both files.
+The first command regenerates [results.csv](results.csv) for the comparison tables (`just bench` runs `bench/compare/run.py` directly, skipping TLC if `tlc` is not on `PATH`). The second regenerates [scaling.csv](scaling.csv) for the scaling chart. Its one-thread rows use the parallel search, matching the 8-thread scaling comparison rather than the serial search in the comparison tables. `python3 bench/charts.py` draws all six charts from both files, and `site/benchmarks.py` draws the figures on `klaw.kixel.me` from them.
+Update `COMMIT`, `KLAW` and `NEWER_THAN` in `bench/charts.py` to name the revision measured.
 Pass `--skip-tlc` to run only `klaw` and `stateright`, or `--case <name>` (repeatable: `credit-live`, `credit-streams`, `credit-four`, `abp`, `async-sem`) to run specific workloads.
 
 ### Fingerprint matching ROI

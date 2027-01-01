@@ -33,6 +33,7 @@
 					<a href="#how">How it works</a>
 					<a href="#why">Why klaw</a>
 					<a href="#benchmarks">Benchmarks</a>
+					<a href="#releases">Releases</a>
 					<a href="https://docs.rs/klaw/">Docs <svg aria-hidden="true"><use href="#external"/></svg></a>
 					<a class="github" href="https://github.com/kixel-ai/klaw">
 						<svg viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="M12 .8C5.7.8.6 5.9.6 12.2c0 5 3.3 9.3 7.8 10.8.6.1.8-.2.8-.5v-2.1c-3.2.7-3.9-1.4-3.9-1.4-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.1.1 1.7 1.2 1.7 1.2 1 1.7 2.7 1.2 3.4.9.1-.7.4-1.2.7-1.5-2.5-.3-5.2-1.3-5.2-5.6 0-1.2.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3 0 0 1-.3 3.2 1.2a11.4 11.4 0 0 1 5.7 0C17.1 5.2 18 5.5 18 5.5c.7 1.5.3 2.7.2 3 .7.8 1.2 1.9 1.2 3.1 0 4.4-2.7 5.3-5.2 5.6.4.4.7 1.1.7 2.1v3.2c0 .3.2.6.8.5 4.5-1.5 7.7-5.8 7.7-10.8C23.4 5.9 18.3.8 12 .8Z"/></svg>
@@ -48,6 +49,7 @@
 						<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></svg>
 						<span>Copy agent prompt</span>
 					</button>
+					<a class="version" href="#releases"><strong>{{ version }}</strong> What’s new</a>
 					<span role="status"></span>
 				</div>
 			</div>
@@ -129,25 +131,76 @@
 				</li>
 			</ol>
 		</section>
-		<section id="benchmarks" class="wrap">
-			<div>
-				<p class="label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V14M12 20V9M20 20V4"/></svg>TLA+ benchmark</p>
-				<h2><span>296,373</span> states<br> in 0.151 seconds</h2>
-				<p>klaw and TLC both passed MoQ’s SendCreditStreams model and reported the same distinct state count. On one thread, klaw’s default exact matching at commit <a href="https://github.com/kixel-ai/klaw/commit/0496f9457a9b4fa1eb22375ac6869744c4c4a71b">0496f94</a> checked safety <strong>313×</strong> as fast as TLC and liveness <strong>316×</strong> as fast. Both checks used <strong>1.2%</strong> of TLC’s peak memory.</p>
+		<section class="wrap" id="checks">
+			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>What it checks</p>
+			<h2>From one rule to a whole protocol.</h2>
+			<div class="cards">
+				<a href="https://github.com/kixel-ai/klaw/blob/main/examples/job_cancel.rs">
+					<code>.check()</code>
+					<h3>Rules and deadlocks</h3>
+					<p>Test a rule in every reachable state and step. A state with nothing left to do fails too, unless you allow it.</p>
+				</a>
+				<a href="https://github.com/kixel-ai/klaw/blob/main/examples/graph_properties.rs">
+					<code>.properties()</code>
+					<h3>Recovery and deadlines</h3>
+					<p>Check that recovery stays possible, a goal arrives within <i>n</i> steps, or an event only follows the one it needs.</p>
+				</a>
+				<a href="https://github.com/kixel-ai/klaw/blob/main/examples/liveness_fairness.rs">
+					<code>.live()</code>
+					<h3>Liveness</h3>
+					<p>Check that the right thing eventually happens, even in cycles, under the weak and strong fairness you declare.</p>
+				</a>
+				<a href="https://github.com/kixel-ai/klaw/blob/main/examples/refinement.rs">
+					<code>klaw::refinement</code>
+					<h3>Refinement</h3>
+					<p>Hold a detailed protocol to a simple one. Every step must match one the simple version allows, or change nothing it tracks.</p>
+				</a>
+				<a href="https://github.com/kixel-ai/klaw/blob/main/examples/history.rs">
+					<code>klaw::history</code>
+					<h3>Code you can’t clone</h3>
+					<p>Run a live object through every sequence of events up to a depth, and merge the ones an audited key says are equal.</p>
+				</a>
+				<a href="https://github.com/kixel-ai/klaw/blob/main/examples/async_tasks.rs">
+					<code>klaw::Tasks</code>
+					<h3>Async Rust</h3>
+					<p>Poll and cancel real futures in every order to catch lost wakeups and unsafe cancellation, without a runtime.</p>
+				</a>
 			</div>
-			<table aria-label="Safety and liveness checks on MoQ’s SendCreditStreams model">
-				<thead>
-					<tr><th scope="col">Checker</th><th scope="col">Safety</th><th scope="col">Liveness</th><th scope="col">Memory</th></tr>
-				</thead>
-				<tbody>
-					<tr><th scope="row">klaw, exact</th><td>0.151 s</td><td>0.182 s</td><td>34.1 MiB</td></tr>
-					<tr><th scope="row">klaw, 128-bit</th><td>0.129 s</td><td>0.177 s</td><td>21.0 MiB</td></tr>
-					<tr><th scope="row">TLC, 64-bit</th><td>47.3 s</td><td>57.5 s</td><td>2.75 GiB</td></tr>
-				</tbody>
-			</table>
-			<div class="chart"><img src="vs-tlc-dark.svg" width="920" height="514" loading="lazy" alt="Search throughput and peak memory of klaw’s exact and 128-bit matching and TLC on SendCreditStreams, for safety and liveness on 1 and 8 threads"></div>
-			<p class="method">The table shows medians of five single-thread runs with klaw commit <a href="https://github.com/kixel-ai/klaw/commit/0496f9457a9b4fa1eb22375ac6869744c4c4a71b">0496f94</a> and TLC 1.7.4 on a shared Linux x86-64 host. klaw checks a compiled Rust port of the TLA+ spec, which TLC interprets. TLC’s search time excludes JVM startup. Memory is the liveness check’s peak RSS. A hash collision can hide a state in the 128-bit and 64-bit runs. klaw’s default compares states exactly.</p>
-			<a class="text-link" href="https://github.com/kixel-ai/klaw/tree/main/bench/compare#methodology">See the measurements <svg aria-hidden="true"><use href="#external"/></svg></a>
+			<p class="method">Ask for proof that a pass means something: <code>.cover()</code> fails unless the cases you name are reachable, and <code>.audit()</code> checks the model itself. For bigger models, <code>.parallel()</code> uses every core, <code>.canonical()</code> and <code>.quotient()</code> merge equivalent states, and <code>.fingerprint()</code> saves memory.</p>
+		</section>
+		<section class="wrap" id="benchmarks">
+			<div class="versus">
+				<div>
+					<p class="label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V14M12 20V9M20 20V4"/></svg>Benchmarks</p>
+					<h2><span>{{ bench.states }}</span> states<br> in {{ bench.seconds }} seconds</h2>
+					<p>klaw and TLC, the TLA+ checker, both passed MoQ’s SendCreditStreams model with the same number of distinct states. On one thread, klaw’s default exact matching checked safety <strong>{{ bench.safety }}</strong> as fast as TLC and liveness <strong>{{ bench.liveness }}</strong> as fast, in <strong>{{ bench.memory }}</strong> of the memory.</p>
+				</div>
+				<div class="charts"><!-- build:vs-tlc --></div>
+			</div>
+			<h3>Against Stateright, on the same Rust models</h3>
+			<p class="intro-text">klaw’s default compares states exactly. Its 128-bit fingerprints save memory, and Stateright matches states by a 64-bit hash.</p>
+			<div class="charts"><!-- build:vs-stateright --></div>
+			<div class="versus scaling">
+				<div>
+					<h3>{{ bench.big-states }} states in {{ bench.big-seconds }} seconds</h3>
+					<p>That’s MoQ’s model with a fourth group, on eight threads with 128-bit fingerprints. Exact matching goes from {{ bench.one }} million states a second on one thread to {{ bench.eight }} million on eight.</p>
+				</div>
+				<figure class="bars"><figcaption><strong>States per second by threads</strong> <span>higher is better</span></figcaption><!-- build:scale --></figure>
+			</div>
+			<details>
+				<summary>Measurements</summary>
+				<div class="scroll" tabindex="0" role="group" aria-label="Measurements"><!-- build:measurements --></div>
+			</details>
+			<p class="method">Medians of five runs at klaw commit <a href="https://github.com/kixel-ai/klaw/commit/{{ bench.commit }}">{{ bench.short }}</a>, which is newer than {{ bench.newer-than }}, against TLC 1.7.4 and Stateright 0.31.0. Other work shared the Linux x86-64 host, so treat close times as ties. Against TLC, klaw checks a compiled Rust port of the TLA+ spec, which TLC interprets, and TLC’s time excludes JVM startup. Memory is peak RSS. A hash collision can hide a state in the 128-bit and 64-bit runs.</p>
+			<a class="text-link" href="https://github.com/kixel-ai/klaw/tree/main/bench/compare#methodology">See how it’s measured <svg aria-hidden="true"><use href="#external"/></svg></a>
+		</section>
+		<section class="wrap" id="releases">
+			<p class="label"><svg aria-hidden="true"><use href="#branch"/></svg>Releases</p>
+			<h2>What’s new.</h2>
+			<div class="releases">
+<!-- build:releases -->
+			</div>
+			<p class="method">Add the latest to your project with <code>cargo add --dev klaw</code>. Upgrading? The <a href="https://github.com/kixel-ai/klaw/blob/main/CHANGELOG.md">changelog</a> has a migration guide for every breaking release since 0.7.</p>
 		</section>
 		<div class="wrap skill-link">
 			<p>For coding agents: <a class="text-link" href="/SKILL.md">read SKILL.md</a> or <a class="text-link" href="/llms.txt">llms.txt</a></p>

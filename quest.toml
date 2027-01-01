@@ -49,7 +49,7 @@ zizmor --offline --quiet .github
 [tests.manifest-check]
 tier = "gate"
 phase = "fast"
-paths = [".github/scripts/manifests.py", "Cargo.toml", "eval/cold-start/tasks/", "site/wasm/Cargo.lock"]
+paths = [".github/scripts/manifests.py", "CHANGELOG.md", "Cargo.toml", "eval/cold-start/tasks/", "site/wasm/Cargo.lock"]
 run = "python3 .github/scripts/manifests.py"
 
 # Queries no live database (only crates.io for crates not yet cached); advisories runs in the nightly tier.
@@ -142,7 +142,10 @@ cpu_features = true
 paths = [
     "site/",
     "assets/klaw.svg",
-    "assets/charts/vs-tlc-dark.svg",
+    "bench/charts.py",
+    "bench/compare/results.csv",
+    "bench/compare/scaling.csv",
+    "CHANGELOG.md",
     "justfile",
     "examples/",
     "tests/site_graph.rs",

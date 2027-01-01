@@ -7,6 +7,9 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [0.10.0] - 2026-12-30
 
+Refinement checking holds a concrete machine to an abstract protocol, and histories can share states by an audited key.
+Breaking changes tidy where the builder types live and how properties and task offers are passed.
+
 ### Migrating from 0.9.0
 
 - **Breaking** — Import builder markers and builder traits from `klaw::builder` instead of the
@@ -45,7 +48,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [0.9.0] - 2026-12-29
 
-This release completes the m3 API overhaul. Builders make unsound or incomplete searches harder to express, while the machine, history, and task APIs expose explicit transitions and replayable counterexamples.
+The compiler now rejects many unsound or incomplete searches, and a reduced search must choose an audit or opt out.
+Breaking changes give machine and history steps a typed context to finish, and one pool can hold tasks of different types.
 
 ### Migrating from 0.8.0
 

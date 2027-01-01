@@ -1,6 +1,6 @@
-"""Stage the public files for klaw.kixel.me: the vector logo in assets/klaw.svg, a benchmark chart, the code and
-state graphs of examples/job_cancel.rs, which tests/site_graph.rs exports, the live models of site/wasm, and the
-plain-text docs agents read."""
+"""Stage the public files for klaw.kixel.me: the vector logo in assets/klaw.svg, the code and state graphs of
+examples/job_cancel.rs, which tests/site_graph.rs exports, the live models of site/wasm, the benchmark figures
+site/benchmarks.py draws, the releases in CHANGELOG.md, and the plain-text docs agents read."""
 
 import json
 import os
@@ -9,9 +9,12 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+from datetime import date
 from html import escape
 from pathlib import Path
 from xml.etree import ElementTree as ET
+
+import benchmarks
 
 site = Path(__file__).resolve().parent
 root = site.parent
@@ -70,7 +73,6 @@ for path in sorted((root / "examples").glob("*.rs")):
 
 logo = root / "assets/klaw.svg"
 shutil.copyfile(logo, out / "klaw.svg")
-shutil.copyfile(root / "assets/charts/vs-tlc-dark.svg", out / "vs-tlc-dark.svg")
 
 # Draw only the crab from the lockup. The sticker outline stays on the wordmark.
 svg = "http://www.w3.org/2000/svg"
@@ -288,9 +290,39 @@ def models():
 	)
 
 
+# The page shows this many of the newest releases and links to the rest.
+RELEASES = 4
+
+
+def releases():
+	"""The newest releases, each by the summary that opens its section of CHANGELOG.md."""
+	log = (root / "CHANGELOG.md").read_text()
+	sections = re.findall(r"^## \[(\d+\.\d+\.\d+)\] - (\S+)\n(.*?)(?=^## |\Z)", log, re.MULTILINE | re.DOTALL)[:RELEASES]
+	if not sections or sections[0][0] != version:
+		raise ValueError(f"Expected CHANGELOG.md to open with {version}")
+	html = ""
+	for number, day, body in sections:
+		summary = " ".join(body.strip().split("\n\n")[0].split())
+		if not summary or summary.startswith(("#", "-", "|", "`" * 3)):
+			raise ValueError(f"Expected {number} in CHANGELOG.md to open with a summary")
+		summary = re.sub(r"`([^`]+)`", r"<code>\1</code>", escape(summary, quote=False))
+		when = date.fromisoformat(day)
+		html += (
+			f'<article><h3>{number}</h3><time datetime="{day}">{when:%B} {when.day}, {when.year}</time><p>{summary}</p>'
+			f'<a class="text-link" href="https://github.com/kixel-ai/klaw/releases/tag/v{number}" '
+			f'aria-label="Release notes for {number}">Release notes <svg aria-hidden="true"><use href="#external"/></svg></a></article>'
+		)
+	return html
+
+
 playground()
 page = (site / "index.html").read_text()
-for name, html in (("code", snippet(example)), ("runs", runs()), ("models", models())):
+values = {"version": version, **benchmarks.values()}
+if unused := values.keys() - set(re.findall(r"\{\{ (\S+) \}\}", page)):
+	raise ValueError(f"site/index.html does not use {sorted(unused)}")
+page = re.sub(r"\{\{ (\S+) \}\}", lambda match: escape(values[match[1]]), page)
+blocks = {"code": snippet(example), "runs": runs(), "models": models(), "releases": releases(), **benchmarks.blocks()}
+for name, html in blocks.items():
 	placeholder = f"<!-- build:{name} -->"
 	if page.count(placeholder) != 1:
 		raise ValueError(f"Expected one {placeholder} in site/index.html")

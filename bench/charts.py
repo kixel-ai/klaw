@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "assets" / "charts"
 COMMIT = "0496f9457a9b4fa1eb22375ac6869744c4c4a71b"
 KLAW = "klaw @ 0496f94"
+# The last release before COMMIT, which lacks what changed since.
+NEWER_THAN = "0.10.0"
 RUNS = 5
 
 THEMES = {
@@ -69,7 +71,7 @@ def esc(text):
 
 
 def medians(path, key):
-	"""Return the median of each measure over the runs sharing the columns `key` names."""
+	"""Return the median of each measure, and the range of times, over the runs sharing the columns `key` names."""
 	rows = defaultdict(list)
 	with (ROOT / "bench" / path).open(encoding="utf-8") as f:
 		for r in csv.DictReader(f):
@@ -82,10 +84,19 @@ def medians(path, key):
 	for k, rs in rows.items():
 		if sorted(int(r["run"]) for r in rs) != list(range(1, RUNS + 1)):
 			raise ValueError(f"{path}: expected runs 1–{RUNS} for {k}")
-		sec = median(rs, "search_seconds" if "search_seconds" in rs[0] else "seconds")
+		times = [float(r["search_seconds" if "search_seconds" in r else "seconds"]) for r in rs]
+		sec = statistics.median(times)
 		rss = median(rs, "peak_rss_bytes")
 		states = int(rs[0]["states"])
-		med[k] = {"states": states, "sec": sec, "sps": median(rs, "states_per_second"), "rss": rss, "bps": rss / states}
+		med[k] = {
+			"states": states,
+			"sec": sec,
+			"fastest": min(times),
+			"slowest": max(times),
+			"sps": median(rs, "states_per_second"),
+			"rss": rss,
+			"bps": rss / states,
+		}
 	return med
 
 

@@ -219,6 +219,24 @@ def playground_check(page: Page) -> None:
 	print(f"Chromium playground: all {model_count} models, buggy traces, fixed witnesses, WASM panic/respawn")
 
 
+def layout_check(page: Page, version: str) -> None:
+	"""Check the generated sections, and that no common width scrolls the page sideways."""
+	if text(page, ".releases article:first-child h3") != version:
+		fail(f"the newest release shown is not {version}")
+	fills = page.locator(".bars .fill").evaluate_all("fills => fills.map(fill => fill.getBoundingClientRect().width)")
+	if not fills or min(fills) < 2 or not page.locator(".plot").is_visible():
+		fail(f"a benchmark figure is not drawn: bar widths {fills}")
+	page.locator("details > summary").click()
+	if not page.locator("details table").is_visible():
+		fail("the benchmark measurements did not open")
+	for width in (360, 390, 600, 768, 901, 1024, 1280, 1920):
+		page.set_viewport_size({"width": width, "height": 900})
+		over = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+		if over > 0:
+			fail(f"the page is {over}px wider than a {width}px window")
+	print("Layout: releases, benchmark figures and measurements, no sideways scroll")
+
+
 def javascript_disabled_check(page: Page) -> None:
 	if not page.locator(".static").is_visible():
 		fail("the JavaScript-disabled page did not render its static fallback")
@@ -233,6 +251,8 @@ def javascript_disabled_check(page: Page) -> None:
 		fail("the JavaScript-disabled page is missing the counterexample trace")
 	if static.locator(".verdict").count() != 2 or any(not static.locator(".verdict").nth(index).is_visible() for index in range(2)):
 		fail("the JavaScript-disabled page is missing a search verdict")
+	if not page.locator(".bars").first.is_visible() or not page.locator(".releases article").first.is_visible():
+		fail("the JavaScript-disabled page is missing the benchmarks or releases")
 	if page.locator(".lab").is_visible():
 		fail("the live playground should stay hidden with JavaScript disabled")
 	print("JavaScript-disabled fallback: rendered")
@@ -286,9 +306,7 @@ def browser_check(browser: Browser, base_url: str, expected: dict[str, bytes], q
 			fail(f"browser load failed: {errors}")
 		if javascript:
 			playground_check(page)
-			chart = page.locator('img[src="vs-tlc-dark.svg"]')
-			chart.scroll_into_view_if_needed()
-			chart.evaluate("image => image.decode()")
+			layout_check(page, json.loads(expected["deploy.json"])["version"])
 		else:
 			javascript_disabled_check(page)
 	if errors:

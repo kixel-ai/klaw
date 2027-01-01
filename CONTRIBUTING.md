@@ -46,6 +46,7 @@ The `publish` job stages and hashes the `.crate` before uploading it. Both Cargo
 crates.io trusts only `.github/workflows/release.yml` in the `crates-io` environment, which only `main` may deploy to.
 
 Record notable changes in `CHANGELOG.md`. A release's PR bumps `Cargo.toml` and dates that version's `## [X.Y.Z]` section. Packaging fails if the section is missing or empty.
+Open the section with a one- or two-sentence summary, which `just ci` requires and `klaw.kixel.me` shows.
 A new minor version also updates `llms.txt` and each `eval/cold-start/tasks/*/starter/Cargo.toml`.
 `just ci` checks that each starter requires klaw's major.minor version and that `site/wasm/Cargo.lock` records the exact version from the root manifest.
 `site/wasm/` is a workspace of its own, so a change to klaw's version or dependencies also needs `cargo update --manifest-path site/wasm/Cargo.toml --workspace`. Run `just site-check` after that update because `just ci` does not run the nightly site test.
