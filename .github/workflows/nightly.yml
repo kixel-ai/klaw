@@ -22,7 +22,7 @@ jobs:
         suite: [rust, site, advisories, tlc-oracle, eval-check, fuzz-smoke, bench-regress, miri, miri-2, tsan]
     env:
       SUITE: ${{ matrix.suite }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -48,16 +48,20 @@ jobs:
           auth: oidc
       # GitHub cancels a job at its limit, which alert.yml skips. A step at its limit fails.
       - id: run
+        name: Run ${{ matrix.suite == 'site' && 'site and site-browser-check in headless Chromium' || matrix.suite }}
         timeout-minutes: ${{ startsWith(matrix.suite, 'miri') && 45 || matrix.suite == 'tsan' && 30 || 20 }}
         # The arm64 queue covers the three lints. Keep the Rust checks on x86_64 too,
         # including any new tasks unless they get their own runner.
         run: |
           case "$SUITE" in
-            rust) args=(--tier nightly --skip lint --skip actionlint --skip quest-check
-                        --skip site --skip advisories --skip tlc-oracle --skip eval-check
-                        --skip fuzz-smoke --skip bench-regress --skip miri --skip miri-2 --skip tsan) ;;
-            # Chromium needs the staged files for this commit, even on a cached pass.
-            site) args=(--only site --no-cache) ;;
+            rust)
+              args=(--tier nightly --skip lint --skip actionlint --skip quest-check)
+              suites=$(yq -er '.jobs.nightly.strategy.matrix.suite[]' .github/workflows/nightly.yml)
+              while read -r suite; do
+                if [[ "$suite" != rust ]]; then args+=(--skip "$suite"); fi
+              done <<< "$suites" ;;
+            # Include Chromium in the same 20-minute step and Quest result as the fresh build.
+            site) args=(--only site --no-cache --env site:KLAW_SITE_BROWSER=1) ;;
             *) args=(--only "$SUITE") ;;
           esac
           nix develop --command quest test --all "${args[@]}" --report "$RUNNER_TEMP/quest-report"
@@ -72,18 +76,18 @@ jobs:
           # A run that fails while building has nothing to upload.
           if-no-files-found: ${{ steps.run.outcome == 'success' && 'error' || 'warn' }}
 
-      - name: Verify the site in headless Chromium
-        if: ${{ matrix.suite == 'site' && steps.run.outcome == 'success' }}
-        run: nix develop --command just site-browser-check
       - name: Post to Kixel Quest
         if: ${{ always() && steps.run.outcome != 'skipped' }}
         continue-on-error: true
         env:
           QUEST_INGEST_URL: https://kixel.quest
           STATUS: ${{ job.status }}
+          RESULT: ${{ steps.run.outcome }}
           STARTED: ${{ steps.start.outputs.at }}
         run: |
           args=(--job "nightly-$SUITE" --status "$STATUS" --started-at "$STARTED")
-          # quest test writes no reports when it stops before running anything.
-          if [ -d "$RUNNER_TEMP/quest-report" ]; then args+=(--report "$RUNNER_TEMP/quest-report"); fi
+          # A later artifact upload can fail even when every reported test passed.
+          if [[ "$STATUS" == "$RESULT" && -d "$RUNNER_TEMP/quest-report" ]]; then
+            args+=(--report "$RUNNER_TEMP/quest-report")
+          fi
           nix develop --command quest ci post "${args[@]}"

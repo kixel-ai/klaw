@@ -14,6 +14,10 @@ on:
         description: "Release tag to deploy without publishing (for example, v0.10.0)"
         required: false
         type: string
+      recover:
+        description: "Repeat post-publish jobs only if crates.io has this exact main commit (leave tag empty)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,17 +28,40 @@ concurrency:
 
 jobs:
   plan:
-    if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main' && inputs.tag == ''
+    if: github.repository == 'kixel-ai/klaw' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       publish: ${{ steps.plan.outputs.publish }}
-      version: ${{ steps.plan.outputs.version }}
+      version: ${{ steps.tag.outputs.version || steps.plan.outputs.version }}
+      commit: ${{ steps.tag.outputs.commit || github.sha }}
+      recovered: ${{ steps.recover.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Only a manual deployment needs the tag and its ancestry.
+          fetch-depth: ${{ inputs.tag != '' && '0' || '1' }}
+      - id: tag
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RECOVER: ${{ inputs.recover }}
+        run: |
+          [[ "$RECOVER" != true ]] || { echo "Choose either tag or recover" >&2; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected vX.Y.Z" >&2; exit 1; }
+          gh release view "$TAG" --json isDraft | jq -e '.isDraft == false'
+          commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          version=$(git show "$commit:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
+          [[ "$TAG" == "v$version" ]] || { echo "$TAG does not match Cargo.toml version $version" >&2; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - id: plan
+        if: inputs.tag == ''
+        env:
+          RECOVER: ${{ inputs.recover }}
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           state=$(curl --fail --silent --show-error --header 'Cache-Control: no-cache' https://index.crates.io/kl/aw/klaw |
@@ -47,10 +74,24 @@ jobs:
           echo "klaw $version: $state"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if [ "$state" = new ]; then
+            [[ "$RECOVER" != true ]] || { echo "Cannot recover an unpublished version" >&2; exit 1; }
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else
             echo "publish=false" >> "$GITHUB_OUTPUT"
+            if [[ "$RECOVER" != true ]]; then
+              echo "Already published. Re-run failed jobs on the original run, or dispatch recover on the published commit." >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
+      # Reproduce the publisher's archive without entering the crates-io environment.
+      # attest checks both its digest and the downloaded crate's clean VCS commit before any tag or deploy.
+      - id: recover
+        if: inputs.recover
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          cargo package --locked
+          sha256=$(sha256sum < "target/package/klaw-$VERSION.crate")
+          echo "sha256=${sha256%% *}" >> "$GITHUB_OUTPUT"
 
   package:
     needs: plan
@@ -106,7 +147,9 @@ jobs:
 
   attest:
     needs: [plan, publish]
-    if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main' && needs.plan.outputs.publish == 'true'
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.publish.result == 'success' || needs.plan.outputs.recovered != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -119,7 +162,7 @@ jobs:
           persist-credentials: false
       - name: Verify published klaw archive
         env:
-          EXPECTED_SHA256: ${{ needs.publish.outputs.sha256 }}
+          EXPECTED_SHA256: ${{ needs.publish.outputs.sha256 || needs.plan.outputs.recovered }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: .github/scripts/verify-crate.sh "$VERSION" "$EXPECTED_SHA256"
       - name: Attest klaw archive
@@ -127,10 +170,10 @@ jobs:
         with:
           subject-path: ${{ runner.temp }}/klaw-${{ needs.plan.outputs.version }}.crate
 
-  # Runs only after this run published, so it tags exactly the commit crates.io received.
+  # Recovery skips publish. Only tag the commit whose crate attest verified.
   github-release:
-    needs: [plan, publish]
-    if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main' && needs.plan.outputs.publish == 'true'
+    needs: [plan, attest]
+    if: "!cancelled() && needs.attest.result == 'success'"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -144,27 +187,29 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          tag=$(git ls-remote origin "refs/tags/v$VERSION")
-          if [ -n "$tag" ]; then
-            echo "v$VERSION is already tagged: $tag"
-            exit 0
+          tag="v$VERSION"
+          existing=$(git ls-remote origin "refs/tags/$tag")
+          if [[ -n "$existing" ]]; then
+            git fetch --no-tags --depth=1 origin "refs/tags/$tag"
+            [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$GITHUB_SHA" ]] || { echo "$tag points elsewhere" >&2; exit 1; }
+            if gh release view "$tag" --json isDraft | jq -e '.isDraft == false'; then exit 0; fi
           fi
           .github/scripts/release-notes.sh "$VERSION" CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
 
-  # Runs only after this run published, so the site never advertises an unreleased API.
-  deploy-site:
-    needs: [plan, publish]
-    if: github.repository_owner == 'kixel-ai' && needs.plan.outputs.publish == 'true'
+  # The chosen release builds only static assets, on a runner without deployment secrets.
+  build-site:
+    needs: [plan, attest]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.attest.result == 'success' || inputs.tag != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    environment: site
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.plan.outputs.commit }}
       - uses: kixel-ai/quest/.github/actions/setup-nix@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
       - name: Install quest
         run: |
@@ -172,143 +217,62 @@ jobs:
           echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
       - name: Build and check the site
         env:
-          KLAW_SITE_COMMIT: ${{ github.sha }}
+          KLAW_SITE_COMMIT: ${{ needs.plan.outputs.commit }}
         run: nix develop --command just site-check
-      - name: Verify the site in headless Chromium
-        run: nix develop --command just site-browser-check
-      - name: Require Cloudflare credentials
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: klaw-site
+          path: .tmp/klaw-site/
+          if-no-files-found: error
+          overwrite: true
+
+  # Use the dispatch commit on main for the verifier, flake and Wrangler config, even for an old tag.
+  deploy-site:
+    needs: [plan, build-site]
+    if: "!cancelled() && needs.build-site.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: site
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: klaw-site
+          path: .tmp/klaw-site/
+      - uses: kixel-ai/quest/.github/actions/setup-nix@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
+      - name: Verify the release in headless Chromium
         run: |
-          missing=0
-          for name in CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN; do
-            if [ -z "${!name:-}" ]; then
-              echo "$name is required" >&2
-              missing=1
-            fi
-          done
-          [ "$missing" -eq 0 ]
+          nix develop --command python3 site/test_verify_browser.py
+          nix develop --command python3 site/verify_browser.py --commit "$COMMIT" --version "$VERSION"
+      - name: Check the release with Wrangler
+        run: nix shell --inputs-from . nixpkgs#wrangler -c wrangler deploy --dry-run
       - name: Deploy klaw.kixel.me
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: nix shell --inputs-from . nixpkgs#wrangler -c wrangler deploy
-      - name: Read back the live deployment
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: >-
-          nix develop --command python3 site/verify_browser.py
-          --url https://klaw.kixel.me/
-          --commit "$GITHUB_SHA"
-          --version "$VERSION"
-      - name: Record deployment verification
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
         run: |
+          : "${CLOUDFLARE_ACCOUNT_ID:?Missing Cloudflare account ID}"
+          : "${CLOUDFLARE_API_TOKEN:?Missing Cloudflare API token}"
+          nix shell --inputs-from . nixpkgs#wrangler -c wrangler deploy
+      - name: Read back the live deployment
+        run: |
+          nix develop --command python3 site/verify_browser.py --url https://klaw.kixel.me/ --commit "$COMMIT" --version "$VERSION"
+          files=$(nix develop --command bash -c 'cd site && python3 -c "from verify_browser import ARTIFACTS; print(\", \".join(ARTIFACTS))"')
           {
             echo "## klaw.kixel.me deployment"
             echo
             echo "| Check | Result |"
             echo "| --- | --- |"
-            echo "| Release commit | $GITHUB_SHA |"
-            echo "| Version | $VERSION |"
-            echo "| HTTP artifacts | 200 and exact staged bytes for llms.txt, SKILL.md, llms-full.txt, robots.txt, sitemap.xml, and deploy.json |"
-            echo "| Chromium playground | All models, buggy traces, fixed witnesses, and worker stop/respawn |"
-            echo "| JavaScript-disabled fallback | Rendered |"
-            echo "| External requests and console/page errors | None |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # A maintainer can redeploy a release tag without running the crates.io publish path.
-  deploy-site-manual:
-    if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.tag != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: site
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: refs/tags/${{ inputs.tag }}
-      - uses: kixel-ai/quest/.github/actions/setup-nix@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
-      - name: Install quest
-        run: |
-          nix build --inputs-from . quest --out-link "$RUNNER_TEMP/quest"
-          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
-      - id: release
-        name: Read the release version
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          case "$TAG" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "manual deployment requires a vX.Y.Z release tag, got $TAG" >&2; exit 1 ;;
-          esac
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          test "$TAG" = "v$version" || { echo "$TAG does not match Cargo.toml version $version" >&2; exit 1; }
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Build and check the site
-        env:
-          KLAW_SITE_COMMIT: ${{ steps.release.outputs.commit }}
-        run: nix develop --command just site-check
-      - name: Verify the site in headless Chromium
-        run: nix develop --command just site-browser-check
-      - name: Fetch the trusted main Wrangler config
-        run: |
-          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
-          git show "$GITHUB_SHA:wrangler.jsonc" > wrangler.release.jsonc
-      - name: Require Cloudflare credentials
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          missing=0
-          for name in CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN; do
-            if [ -z "${!name:-}" ]; then
-              echo "$name is required" >&2
-              missing=1
-            fi
-          done
-          [ "$missing" -eq 0 ]
-      - name: Check the release with Wrangler
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: nix shell --inputs-from . nixpkgs#wrangler -c wrangler deploy --config wrangler.release.jsonc --dry-run
-      - name: Deploy klaw.kixel.me
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: nix shell --inputs-from . nixpkgs#wrangler -c wrangler deploy --config wrangler.release.jsonc
-      - name: Read back the live deployment
-        env:
-          COMMIT: ${{ steps.release.outputs.commit }}
-          VERSION: ${{ steps.release.outputs.version }}
-        run: >-
-          nix develop --command python3 site/verify_browser.py
-          --url https://klaw.kixel.me/
-          --commit "$COMMIT"
-          --version "$VERSION"
-      - name: Record deployment verification
-        env:
-          COMMIT: ${{ steps.release.outputs.commit }}
-          TAG: ${{ inputs.tag }}
-          VERSION: ${{ steps.release.outputs.version }}
-        run: |
-          {
-            echo "## klaw.kixel.me manual deployment"
-            echo
-            echo "| Check | Result |"
-            echo "| --- | --- |"
-            echo "| Release tag | $TAG |"
             echo "| Release commit | $COMMIT |"
             echo "| Version | $VERSION |"
-            echo "| HTTP artifacts | 200 and exact staged bytes for llms.txt, SKILL.md, llms-full.txt, robots.txt, sitemap.xml, and deploy.json |"
+            echo "| HTTP artifacts | 200 and exact staged bytes for $files |"
             echo "| Chromium playground | All models, buggy traces, fixed witnesses, and worker stop/respawn |"
             echo "| JavaScript-disabled fallback | Rendered |"
             echo "| External requests and console/page errors | None |"

@@ -5,6 +5,7 @@ import csv
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,14 @@ import run
 
 
 class Regression(unittest.TestCase):
+	def test_regression_runner_uses_only_klaw_pins(self):
+		with TemporaryDirectory() as directory:
+			runner = run.prepare_rust(Path(directory))
+			manifest = tomllib.loads((runner / "Cargo.toml").read_text())
+			self.assertEqual(list(manifest["dependencies"]), ["klaw"])
+			self.assertEqual(run.external(runner / "Cargo.lock"), run.external(run.ROOT / "Cargo.lock"))
+			run.command("cargo", "check", "--locked", "--offline", cwd=runner)
+
 	def test_lock_pins_stateright(self):
 		pins = [version for name, version, _ in run.external(run.HERE / "Cargo.lock") if name == "stateright"]
 		self.assertEqual(pins, [run.STATERIGHT])

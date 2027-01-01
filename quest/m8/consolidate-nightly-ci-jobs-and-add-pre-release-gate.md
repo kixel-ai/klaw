@@ -7,7 +7,7 @@ Cut cold Nightly runner setup overhead in `.github/workflows/nightly.yml` from 1
 ## Plan
 
 - Decided 2027-01-01 (orchestrator, `/quest-plan`): ✅ **Merge the four fast Nightly suites (`advisories`, `eval-check`, `fuzz-smoke`, `tlc-oracle`) into one runner while keeping heavy/distinct jobs isolated, and add a mandatory pre-release verification gate in `release.yml` with an explicit `skip_async_checks` boolean escape hatch** — `nightly.yml` currently spins up 9 separate Ubuntu runners, each paying ~60–90s of cold `setup-nix` + `nix build --inputs-from . quest` + `setup-mbx` setup for suites taking 0.9s (`advisories`), 12.9s (`eval-check`), 14.1s (`fuzz-smoke`), and 52.4s (`tlc-oracle`); meanwhile `release.yml` publishes on any `Cargo.toml` push to `main` without checking `fuzz-smoke` or Nightly `miri`/`tsan` results (rejected: collapsing `miri`, `tsan`, `bench-regress`, `site`, or `rust` into one serial job; allowing `workflow_dispatch` to bypass checks silently, which would collide with routine post-fix dispatches documented in `CONTRIBUTING.md`; checking only `GITHUB_SHA` or `Cargo.toml`+`CHANGELOG.md`-only parent diffs, which would fail every routine bump because bumps also touch `Cargo.lock` and `site/wasm/Cargo.lock`).
-- **Coordinate cleanly with `/quest/m8/fix-bench-regress-and-release-workflows.md` and `/quest/m0/snapshot-tlc-oracle-and-slim-gate-tier.md`:** Do not duplicate `ubuntu-24.04` pinning, `deploy-site*` deduplication, Chromium timeout/telemetry fixes, or `package`-job `eval-check`/`tlc-oracle` wiring; layer Nightly consolidation and mandatory `fuzz-smoke` + `miri`/`tsan` pre-release verification cleanly on top.
+- **Coordinate with `/quest/m0/snapshot-tlc-oracle-and-slim-gate-tier.md`:** Build on the `package` job's `eval-check`/`tlc-oracle` wiring and preserve the Chromium timeout and reporting.
 - **Consolidate fast Nightly suites (`.github/workflows/nightly.yml`):**
   - Replace the 4 separate tiny matrix entries (`advisories`, `eval-check`, `fuzz-smoke`, `tlc-oracle`) with one `fast` matrix job sharing a single `setup-nix` + `nix build quest` + `setup-mbx` setup (~80s total test runtime instead of 4× ~75s setup overhead), running all four suites without fail-fast so every suite reports even if one fails, and posting clean suite-level results to `quest ci post`.
   - Keep `rust`, `site` (Chromium), `bench-regress`, `miri`, `miri-2`, and `tsan` as dedicated matrix jobs so heavy jobs run in parallel and failure alerts stay cleanly scoped.
@@ -22,6 +22,5 @@ Cut cold Nightly runner setup overhead in `.github/workflows/nightly.yml` from 1
 
 ## Related
 
-- [fix-bench-regress-and-release-workflows.md](/quest/m8/fix-bench-regress-and-release-workflows.md) - pins runner OS, deduplicates `deploy-site*`, and fixes Chromium timeout/telemetry
 - [snapshot-tlc-oracle-and-slim-gate-tier.md](/quest/m0/snapshot-tlc-oracle-and-slim-gate-tier.md) - moves `tlc-oracle` and `eval-check` to `nightly` and wires them into `release.yml`'s `package` job
 - [decouple-pr-sanitizers-and-speed-up-miri-tsan.md](/quest/m0/decouple-pr-sanitizers-and-speed-up-miri-tsan.md) - keeps full Miri/TSan async in Nightly and pre-release

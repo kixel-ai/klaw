@@ -11,7 +11,7 @@ Eliminate the ~4.3% self-vs-self false-positive failure rate on `credit-streams/
 ## Plan
 
 - Decided 2027-01-01 (maintainer, `/quest-plan`): ✅ **Fix the `bench-regress` memory measurement model for small multi-thread cases (#281) and add a `--profile dev` throughput regression check in one `[S]` quest** — `credit-streams/klaw-check-8` peaks around ~23 MiB where 8-worker buffer overlap fluctuates 0.69–1.46× across 5 pairs (4.3% false-positive rate comparing the pin to itself), and `VISION.md` commits to keeping dev-build runs fast for tight agent loops despite zero dev-build regression coverage after `#83`/`#127` (rejected: loosening `MAX_RSS` above `1.15`; dropping multi-thread memory gating altogether; leaving dev-build speed unmonitored).
-- Coordinate cleanly with PR `#284`'s `fix-bench-regress-and-release-workflows.md` (which drops Stateright from klaw-only regression builds and enables `mbx` caching) — keep this quest scoped to the regression gate's measurement model, dev-build case, and `bench/compare/test_regress.py`.
+- Reuse the klaw-only harness for the dev build and keep `mbx` caching enabled.
 - **Fix the `credit-streams/klaw-check-8` peak RSS flake (`bench/compare/run.py`, `bench/compare/models/runner.rs`, `bench/compare/test_regress.py`):**
   - Replace the noisy 5-pair OS `VmHWM - RssFile` memory gate on small multi-thread `credit-streams/klaw-check-8` (~23 MiB, where 8-worker buffer overlap fluctuates 0.69–1.46× — note a counting allocator also observes multi-worker buffer overlap, per `tests/memory_budget.rs`) without loosening `MAX_RSS = 1.15` (or `MAX_RSS_CREDIT_FOUR = 1.10`):
     - Move the 8-thread safety peak-RSS gate to `credit-four` (10.97M states, where tables dominate worker buffers and repeat within ~1%), keeping `credit-streams/klaw-check-8` throughput-gated with OS peak RSS reported as a diagnostic.
@@ -25,7 +25,3 @@ Eliminate the ~4.3% self-vs-self false-positive failure rate on `credit-streams/
 ## Closes
 
 - [#281](https://github.com/kixel-ai/klaw/issues/281)
-
-## Related
-
-- [fix-bench-regress-and-release-workflows.md](/quest/m8/fix-bench-regress-and-release-workflows.md) - removes Stateright from klaw-only regression builds and enables `mbx` caching

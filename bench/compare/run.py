@@ -72,10 +72,8 @@ def external(lock):
 	return {(package["name"], package["version"], package["source"]) for package in packages if "source" in package}
 
 
-def pin(runner, root):
-	"""Lock `runner`'s Stateright to Cargo.lock here, and its klaw's dependencies to `root`'s Cargo.lock."""
-	stateright, klaw = HERE / "Cargo.lock", root / "Cargo.lock"
-	lock = runner / "Cargo.lock"
+def merge_pins(lock, klaw, stateright):
+	"""Seed a cross-checker's lock with both dependency trees."""
 	shared = {package[:2] for package in external(stateright)}
 	# Each entry whole, since a checksum left out fails a locked build.
 	entries = [
@@ -83,32 +81,38 @@ def pin(runner, root):
 		if (package := tomllib.loads(entry)).get("source") and (package["name"], package["version"]) not in shared
 	]
 	lock.write_text("\n[[package]]".join((stateright.read_text(encoding="utf-8"), *entries)), encoding="utf-8")
-	# Adds klaw itself. Any other addition is a dependency neither file pins.
-	command("cargo", "update", "--workspace", cwd=runner)
-	if strays := external(lock) - external(stateright) - external(klaw):
-		raise ValueError(f"neither {stateright} nor {klaw} pins {sorted(strays)}")
 
 
-def prepare_rust(work, root=ROOT):
+def prepare_rust(work, root=ROOT, *, stateright=False):
 	runner = work / "runner"
 	# Afresh, so no source an earlier checkout left here is built.
 	shutil.rmtree(runner / "src", ignore_errors=True)
 	shutil.copytree(MODELS, runner / "src", ignore=shutil.ignore_patterns("*.tla", "*.cfg"))
-	shutil.copyfile(HERE / "main.rs", runner / "src" / "main.rs")
+	shutil.copyfile(HERE / ("main.rs" if stateright else "klaw_only.rs"), runner / "src" / "main.rs")
+	rival = f'stateright = "={STATERIGHT}"\n' if stateright else ""
 	(runner / "Cargo.toml").write_text(
 		'[package]\nname = "klaw-compare"\nversion = "0.0.0"\n'
 		'edition = "2024"\npublish = false\n\n[dependencies]\n'
-		f'klaw = {{ path = {json.dumps(str(root))} }}\n'
-		f'stateright = "={STATERIGHT}"\n'
-		"\n[workspace]\n",
+		f'klaw = {{ path = {json.dumps(str(root))} }}\n{rival}\n[workspace]\n',
 		encoding="utf-8",
 	)
-	pin(runner, root)
+	lock = runner / "Cargo.lock"
+	klaw = root / "Cargo.lock"
+	pins = external(klaw)
+	if stateright:
+		merge_pins(lock, klaw, HERE / "Cargo.lock")
+		pins |= external(HERE / "Cargo.lock")
+	else:
+		shutil.copyfile(klaw, lock)
+	# Add the local packages, refusing any external dependency the selected locks don't pin.
+	command("cargo", "update", "--workspace", cwd=runner)
+	if strays := external(lock) - pins:
+		raise ValueError(f"unlocked runner dependencies: {sorted(strays)}")
 	return runner
 
 
-def build(work, root=ROOT, checker=CHECKER):
-	runner = prepare_rust(work, root)
+def build(work, root=ROOT, checker=CHECKER, *, stateright=False):
+	runner = prepare_rust(work, root, stateright=stateright)
 	source = runner / "src" / "runner.rs"
 	text = source.read_text(encoding="utf-8")
 	if text.count(CHECKER) != 2:
@@ -322,19 +326,21 @@ def main():
 			parser.error(f"--regress requires --skip-tlc and {RUNS} runs")
 		return regress()
 	work = ROOT / ".tmp" / "klaw-compare"
-	binary = build(work)
 	writer = csv.writer(sys.stdout, lineterminator="\n")
 	if args.scaling:
-		return scaling(binary, args.runs, writer)
+		return scaling(build(work), args.runs, writer)
 
-	have_tlc = not args.skip_tlc
+	cases = args.case or CASES
+	have_tlc = not args.skip_tlc and any(case in TLC_CASES for case in cases)
 	if have_tlc and shutil.which("tlc") is None:
 		parser.error("tlc is not on PATH; pass --skip-tlc to leave it out")
+	tools_by_case = [(case, HISTORY_TOOLS if case in HISTORY_CASES else RUST_TOOLS) for case in cases]
+	binary = build(work, stateright=any(tool.startswith("stateright-") for _, tools in tools_by_case for tool in tools))
 	tla_dir = prepare_tla(work) if have_tlc else None
 
 	writer.writerow(("case", "tool", "run", "states", "wall_seconds", "search_seconds", "states_per_second", "peak_rss_bytes", "peak_bytes_per_state"))
-	for case in args.case or CASES:
-		tools = list(HISTORY_TOOLS if case in HISTORY_CASES else RUST_TOOLS)
+	for case, rust_tools in tools_by_case:
+		tools = list(rust_tools)
 		if have_tlc and case in TLC_CASES:
 			tools.extend(TLC_TOOLS)
 		for run in range(args.runs):
