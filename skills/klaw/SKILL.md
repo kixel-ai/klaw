@@ -30,9 +30,11 @@ Use `klaw::refinement(concrete, abstract_init, project)` when a shipped concrete
 stutter-simulate an abstract protocol. The adapter remains a `Machine`, so use the normal checker,
 `.audit()`, reductions, parallel searches, properties, liveness, and `walk` without a second
 engine. A step whose projected state is unchanged is accepted as a stutter. A changed projection
-must be reached by one enabled abstract event, including its `Commit` rules, `transition`, and
-`invariant`. Matching is existential over `abstract.events`; use `.map_event(...)` when a direct
-concrete-to-abstract event mapping is cheaper than trying every candidate step.
+must be reached by one enabled abstract event that keeps its `Commit` rules and `transition`. The
+checker reports the broken rule, or `RefinementStep` if no abstract step reaches the target. Concrete
+and projected invariants are checked on each visited state. Matching is existential over
+`abstract.events`; use `.map_event(...)` when a direct concrete-to-abstract event mapping is cheaper
+than trying every candidate step.
 
 The constructor checks the initial projection and abstract invariant once. A concrete quiet state
 checks the projected abstract `quiet` rule and, by default, rejects any still-enabled abstract event

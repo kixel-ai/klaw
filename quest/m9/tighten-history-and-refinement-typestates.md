@@ -17,7 +17,3 @@ Eliminate two breaking-API anti-misuse holes at compile time once the `0.10.x` b
 ## Waiting
 
 - moq-dev/moq: merge `moq-dev/moq`'s upgrade to `klaw 0.10.x` ([moq-dev/moq#14949](https://github.com/moq-dev/moq/issues/14949)) before landing breaking `0.11.0` public API changes; verify that the upgrade PR is merged (`Cargo.toml` on `moq-dev/moq` `main` depends on `klaw = "0.10"` or `#14949` has `stateReason == COMPLETED` with a merged PR, not merely closed as superseded)
-
-## Related
-
-- [/quest/m0/fix-refinement-soundness-and-stay.md](/quest/m0/fix-refinement-soundness-and-stay.md) - fixes `Refinement` soundness and `ViolationKind::Invariant` in `0.10.x`

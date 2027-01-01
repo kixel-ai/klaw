@@ -7,10 +7,21 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- `Refinement` reports a broken abstract invariant as `ViolationKind::Invariant` at every depth. Past
+  the initial state it was `ViolationKind::StepRule`.
+- `Refinement` reports `RefinementStep` before the concrete invariant when one step breaks both, with
+  or without bounds.
 - A broken `settles` or `steps_settle` reuses the search's own path as its stem, and the stem search for a broken `eventually` or `leads_to` stops at the nearest fair component. On 2.1M-state graphs with cheap steps, these failing checks took 7–16% less time on eight threads.
 
 ### Fixed
 
+- `Refinement` reports `RefinementStep` at a `max_depth` or `max_states` bound even if the step also
+  breaks the concrete invariant. The check returned `Error::Exceeded` instead.
+- `Refinement::allow_early_quiet` accepts a concrete stop while an abstract event is enabled, without
+  asking the abstract `quiet` rule, which defaults to `Err("Deadlock")`.
+- A concrete `Step::stay` under `Refinement` no longer clones, projects, or checks the invariant again.
+- `audit()` of a `Refinement` checks the projection even if the initial one mismatches, and abstract
+  steps in quiet states. It takes each abstract step half as often.
 - A serial check stops trying a state's events once one breaks a rule. A later panic can no longer hide that violation. If a model panic disappears on replay, the search stops at the original level.
 - Parallel checks report replay progress with the confirmed verdict's counts and stop recording edges once a bound is passed.
 - `Walk::outputs` keeps only successful steps' outputs when a step fails or panics.

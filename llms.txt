@@ -114,8 +114,9 @@ fn fairness(&self, event: &Self::Event, next: &Self, out: &mut Vec<Fairness<Self
 ## Refinement checking
 
 `klaw::refinement(concrete, abstract_init, project)` returns a composable `Machine` adapter. A
-concrete step whose projection changes must match one enabled abstract event and its transition and
-invariant rules. An unchanged projection is an abstract stutter. Matching is existential by default.
+concrete step whose projection changes must match one enabled abstract event and keep its step and
+transition rules. The checker reports the broken rule, or `RefinementStep` if no abstract step reaches
+the target. Concrete and projected invariants are checked on each visited state. An unchanged projection is an abstract stutter. Matching is existential by default.
 Call `.map_event(...)` to map concrete events directly, or `.allow_early_quiet()` for a specification
 that permits stopping while optional abstract events remain enabled. The adapter stores only the
 concrete state for equality and hashing, so every checker terminal, audit, reduction, parallel search,

@@ -17,7 +17,3 @@ Cut, verify, and publish `klaw 0.10.1` once the `m0` soundness, concurrency, and
 - Maintainer: Approve cutting and publishing `klaw 0.10.1` to crates.io once all `m0` fixes are merged
   - Publish `0.10.1` after `m0` lands (Recommended) - ships all `0.10.x` soundness fixes to `moq-dev/moq` and users immediately
   - Wait for `m8` verification/perf quests before cutting `0.10.1` - bundles liveness stem optimizations into the same patch release
-
-## Required
-
-- [/quest/m0/fix-refinement-soundness-and-stay.md](/quest/m0/fix-refinement-soundness-and-stay.md) - ships in `0.10.1`

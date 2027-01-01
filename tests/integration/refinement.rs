@@ -468,7 +468,7 @@ fn reports_abstract_transition_and_invariant_rules() {
 	};
 	assert_eq!(
 		(invariant.rule.as_ref(), invariant.kind),
-		("AbstractInvariant", klaw::ViolationKind::StepRule)
+		("AbstractInvariant", klaw::ViolationKind::Invariant)
 	);
 }
 
@@ -877,13 +877,11 @@ fn rich_project(concrete: &RichConcrete) -> RichAbstract {
 	}
 }
 
-fn rich_candidate_rule(edge: &RichAbstractEdge, invariant_bad: &[bool]) -> Option<&'static str> {
+fn rich_candidate_rule(edge: &RichAbstractEdge) -> Option<&'static str> {
 	if edge.step_rule {
 		Some("RichAbstractStepRule")
 	} else if edge.transition_rule {
 		Some("RichAbstractTransitionRule")
-	} else if invariant_bad[edge.target as usize] {
-		Some("RichAbstractInvariantRule")
 	} else {
 		None
 	}
@@ -929,7 +927,7 @@ fn rich_oracle(init: &RichConcrete, early_quiet: bool, explicit: bool) -> Option
 						if candidate.target != after {
 							return false;
 						}
-						if let Some(rule) = rich_candidate_rule(candidate, &init.abstract_invariant_bad) {
+						if let Some(rule) = rich_candidate_rule(candidate) {
 							matching_rule.get_or_insert(rule);
 							false
 						} else {
@@ -1043,9 +1041,7 @@ fn rich_case(seed: u32) -> RichConcrete {
 			}
 			mapping[node][edge.label as usize] = abstract_edges[before as usize]
 				.iter()
-				.find(|candidate| {
-					candidate.target == after && rich_candidate_rule(candidate, &abstract_invariant_bad).is_none()
-				})
+				.find(|candidate| candidate.target == after && rich_candidate_rule(candidate).is_none())
 				.or_else(|| abstract_edges[before as usize].first())
 				.map(|candidate| candidate.label);
 		}
@@ -1069,6 +1065,12 @@ fn observed_rich<I: Machine, M: Machine>(
 		Err(Error::Violation(violation)) => {
 			let events = violation.trace().events.clone();
 			let rule = violation.rule.to_string();
+			assert_eq!(
+				violation.kind == klaw::ViolationKind::Invariant,
+				rule == "RichAbstractInvariantRule",
+				"{rule} reported as {:?}",
+				violation.kind
+			);
 			if violation.kind == klaw::ViolationKind::Quiet {
 				let mut cursor = walk(violation.trace().init.clone());
 				cursor.run(events).unwrap();
@@ -1188,4 +1190,438 @@ fn rich_random_graph_oracle_matches_mapping_and_replays_traces() {
 			}
 		}
 	}
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+	Holds,
+	Exceeded,
+	Broken(&'static str, klaw::ViolationKind, usize),
+}
+
+fn verdict<M: Machine>(result: Result<klaw::Report<klaw::Trace<M>>, Error<klaw::Trace<M>>>) -> Verdict {
+	match result {
+		Ok(_) => Verdict::Holds,
+		Err(Error::Exceeded(_)) => Verdict::Exceeded,
+		Err(Error::Violation(violation)) => {
+			let std::borrow::Cow::Borrowed(rule) = violation.rule else {
+				panic!("expected a machine rule");
+			};
+			Verdict::Broken(rule, violation.kind, violation.trace().events.len())
+		}
+		Err(error) => panic!("unexpected error: {error}"),
+	}
+}
+
+/// Two nodes joined by the edges set in `edges`, bit `2 * from + to`, each event naming its target.
+/// An edge from a node to itself stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Small {
+	node: u8,
+	edges: u8,
+	/// A bit for each node breaking the invariant.
+	bad: u8,
+	/// The rule broken by stopping.
+	quiet: Option<&'static str>,
+	name: &'static str,
+}
+
+impl Small {
+	fn steps(self, from: u8, to: u8) -> bool {
+		self.edges >> (2 * from + to) & 1 == 1
+	}
+
+	fn stuck(self, from: u8) -> bool {
+		!self.steps(from, 0) && !self.steps(from, 1)
+	}
+
+	fn breaks(self, node: u8) -> bool {
+		self.bad >> node & 1 == 1
+	}
+}
+
+impl Machine for Small {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		out.extend([0, 1]);
+	}
+
+	fn step(&self, to: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		if !self.steps(self.node, *to) {
+			cx.refuse()
+		} else if *to == self.node {
+			cx.stay().done()
+		} else {
+			cx.update(|next| next.node = *to)
+		}
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		if self.breaks(self.node) { Err(self.name) } else { Ok(()) }
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		self.quiet.map_or(Ok(()), Err)
+	}
+}
+
+/// The one shortest verdict, by definition rather than by search. A `bounded` check
+/// admits only the initial state.
+fn small_oracle(concrete: Small, spec: Small, project: [u8; 2], early: bool, bounded: bool) -> Verdict {
+	use klaw::ViolationKind::{Invariant, Quiet, StepRule};
+
+	let invariant = |node: u8| {
+		if concrete.breaks(node) {
+			Some(concrete.name)
+		} else {
+			spec.breaks(project[node as usize]).then_some(spec.name)
+		}
+	};
+	if let Some(rule) = invariant(0) {
+		return Verdict::Broken(rule, Invariant, 0);
+	}
+	let simulates = |from: u8, to: u8| {
+		let (from, to) = (project[from as usize], project[to as usize]);
+		from == to || spec.steps(from, to)
+	};
+	let quiet = |node: u8| {
+		let node = project[node as usize];
+		if spec.stuck(node) {
+			spec.quiet
+		} else {
+			(!early).then_some("RefinementQuiet")
+		}
+	};
+	if concrete.stuck(0) {
+		return quiet(0).map_or(Verdict::Holds, |rule| Verdict::Broken(rule, Quiet, 0));
+	}
+	if concrete.steps(0, 1) {
+		if !simulates(0, 1) {
+			return Verdict::Broken("RefinementStep", StepRule, 1);
+		}
+		if bounded {
+			return Verdict::Exceeded;
+		}
+		if let Some(rule) = invariant(1) {
+			return Verdict::Broken(rule, Invariant, 1);
+		}
+		if concrete.stuck(1)
+			&& let Some(rule) = quiet(1)
+		{
+			return Verdict::Broken(rule, Quiet, 1);
+		}
+		if concrete.steps(1, 0) && !simulates(1, 0) {
+			return Verdict::Broken("RefinementStep", StepRule, 2);
+		}
+	}
+	Verdict::Holds
+}
+
+#[test]
+fn every_two_node_pair_matches_brute_force() {
+	for case in 0..1u32 << 13 {
+		let bits = |at: u32, width: u32| (case >> at & ((1 << width) - 1)) as u8;
+		let concrete = Small {
+			node: 0,
+			edges: bits(0, 4),
+			bad: bits(4, 1) << 1,
+			quiet: None,
+			name: "SmallConcrete",
+		};
+		let projected = [bits(5, 1), bits(6, 1)];
+		let spec = Small {
+			node: projected[0],
+			edges: bits(7, 4),
+			bad: bits(11, 1) << 1,
+			quiet: (bits(12, 1) == 1).then_some("Deadlock"),
+			name: "SmallAbstract",
+		};
+		let build = || {
+			refinement(concrete, spec, move |concrete: &Small| Small {
+				node: projected[concrete.node as usize],
+				..spec
+			})
+		};
+		macro_rules! compare {
+			($machine:expr, $early:expr) => {
+				let expected = small_oracle(concrete, spec, projected, $early, false);
+				let told = format!("{concrete:?} {spec:?} {projected:?} early {}", $early);
+				assert_eq!(verdict(checker($machine).check()), expected, "{told}");
+				assert_eq!(
+					verdict(checker($machine).audit().check()),
+					expected,
+					"audit {told}"
+				);
+				let expected = small_oracle(concrete, spec, projected, $early, true);
+				assert_eq!(
+					verdict(checker($machine).max_depth(0).check()),
+					expected,
+					"depth {told}"
+				);
+				assert_eq!(
+					verdict(checker($machine).max_states(1).check()),
+					expected,
+					"states {told}"
+				);
+			};
+		}
+		compare!(build(), false);
+		compare!(build().allow_early_quiet(), true);
+	}
+}
+
+/// An [`Abstract`] whose every state rejects stopping.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NeverQuiet(u8);
+
+impl Machine for NeverQuiet {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		if self.0 < 2 {
+			cx.update(|next| next.0 += 1)
+		} else {
+			cx.refuse()
+		}
+	}
+}
+
+#[test]
+fn early_quiet_skips_the_abstract_quiet_rule_only_while_an_abstract_event_is_enabled() {
+	use klaw::ViolationKind::Quiet;
+
+	// The concrete machine stops at 1, where the abstract one can still step.
+	let build = |init: u8| {
+		refinement(
+			RuleConcrete { value: 0, kind: 0 },
+			NeverQuiet(init),
+			move |concrete: &RuleConcrete| NeverQuiet(init + concrete.value),
+		)
+	};
+	assert_eq!(
+		verdict(checker(build(0)).check()),
+		Verdict::Broken("RefinementQuiet", Quiet, 1)
+	);
+	assert_eq!(
+		verdict(checker(build(0).allow_early_quiet()).audit().check()),
+		Verdict::Holds
+	);
+	// Here neither can, so the abstract rule applies.
+	assert_eq!(
+		verdict(checker(build(1).allow_early_quiet()).check()),
+		Verdict::Broken("Deadlock", Quiet, 1)
+	);
+}
+
+#[test]
+fn an_unmatched_step_is_reported_at_any_bound_before_a_broken_concrete_invariant() {
+	for kind in [0, 2] {
+		// The projection leaps by two, which no abstract step does.
+		let build = || {
+			checker(refinement(
+				RuleConcrete { value: 0, kind },
+				Abstract(0),
+				|concrete: &RuleConcrete| Abstract(2 * concrete.value),
+			))
+		};
+		let expected = Verdict::Broken("RefinementStep", klaw::ViolationKind::StepRule, 1);
+		assert_eq!(verdict(build().check()), expected);
+		assert_eq!(verdict(build().max_depth(0).check()), expected);
+		assert_eq!(verdict(build().max_states(1).check()), expected);
+		assert_eq!(verdict(build().threads(2).max_depth(0).check()), expected);
+	}
+}
+
+thread_local! {
+	static STAY_CALLS: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+}
+
+fn count_stay(call: usize) {
+	STAY_CALLS.with(|calls| {
+		let mut counts = calls.get();
+		counts[call] += 1;
+		calls.set(counts);
+	});
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Stays;
+
+impl Clone for Stays {
+	fn clone(&self) -> Self {
+		count_stay(0);
+		Self
+	}
+}
+
+impl Machine for Stays {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		count_stay(1);
+		let mut commit = cx.stay();
+		commit.emit(|| "stay");
+		commit.done()
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		count_stay(2);
+		Ok(())
+	}
+}
+
+#[test]
+fn a_concrete_stay_clones_projects_and_rechecks_nothing() {
+	let mut cursor = walk(refinement(Stays, Abstract(0), |_| {
+		count_stay(3);
+		Abstract(0)
+	}));
+	cursor.run([]).unwrap();
+	STAY_CALLS.with(|calls| calls.set([0; 4]));
+	cursor.step(()).unwrap();
+	assert_eq!(STAY_CALLS.with(Cell::get), [0, 1, 0, 0]);
+	assert_eq!(cursor.outputs(), [r#""stay""#]);
+}
+
+thread_local! {
+	/// Calls of [`Flaky::step`], and the [`Flaky`] hook that answers differently each time.
+	static FLAKY: Cell<(usize, Hook)> = const { Cell::new((0, Hook::None)) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hook {
+	None,
+	Project,
+	Map,
+	Events,
+	Step,
+}
+
+/// Count up each time `hook` is asked while it is the one that is not deterministic.
+fn flaky(hook: Hook) -> u8 {
+	FLAKY.with(|flaky| {
+		let (calls, broken) = flaky.get();
+		if hook == broken {
+			flaky.set((calls + 1, broken));
+			calls as u8
+		} else {
+			0
+		}
+	})
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Flaky(u8);
+
+impl Machine for Flaky {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		out.push(0);
+		// An event that never matches, so only an audit of every abstract step can notice it.
+		out.push(1 + flaky(Hook::Events));
+	}
+
+	fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		if self.0 != 0 {
+			cx.refuse()
+		} else if *event == 0 {
+			cx.update(|next| next.0 = 1)
+		} else {
+			cx.update(|next| next.0 = 10 + flaky(Hook::Step))
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+/// How auditing a refinement of [`Flaky`] panics if only `hook` is not deterministic, where the
+/// concrete machine starts at `value` and is projected to `offset` more.
+fn audit_flaky(hook: Hook, value: u8, offset: u8, abstract_init: Flaky) -> String {
+	FLAKY.with(|flaky| flaky.set((0, Hook::None)));
+	let machine = refinement(
+		RuleConcrete { value, kind: 0 },
+		abstract_init,
+		move |concrete: &RuleConcrete| Flaky(concrete.value - offset + flaky(Hook::Project)),
+	)
+	.map_event(|_, _, _| Some(flaky(Hook::Map)))
+	.allow_early_quiet();
+	FLAKY.with(|flaky| flaky.set((0, hook)));
+	let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let _ = checker(machine).audit().check();
+	}))
+	.expect_err("the audit missed it");
+	payload.downcast_ref::<String>().expect("a message").clone()
+}
+
+#[test]
+fn an_audit_catches_every_hook_that_is_not_deterministic() {
+	let cases = [
+		// Of the concrete step from 0 to 1.
+		(Hook::Project, 0, 0, Flaky(0), "projection is not deterministic"),
+		(Hook::Map, 0, 0, Flaky(0), "event mapping is not deterministic"),
+		(Hook::Events, 0, 0, Flaky(0), "abstract events are not deterministic"),
+		(Hook::Step, 0, 0, Flaky(0), "abstract step is not deterministic"),
+		// Of a concrete state that is already quiet.
+		(Hook::Events, 1, 1, Flaky(0), "abstract events are not deterministic"),
+		(Hook::Step, 1, 1, Flaky(0), "abstract step is not deterministic"),
+		// Where the initial projection does not match.
+		(Hook::Project, 0, 0, Flaky(9), "projection is not deterministic"),
+	];
+	for (hook, value, offset, init, expected) in cases {
+		let message = audit_flaky(hook, value, offset, init);
+		assert!(message.contains(expected), "{hook:?} from {value}: {message}");
+	}
+}
+
+thread_local! {
+	static ABSTRACT_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CountedAbstract(u8);
+
+impl Machine for CountedAbstract {
+	type Event = ();
+
+	fn events(&self, out: &mut Vec<()>) {
+		if self.0 == 0 {
+			out.push(());
+		}
+	}
+
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+		ABSTRACT_STEPS.with(|calls| calls.set(calls.get() + 1));
+		cx.update(|next| next.0 = 1)
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+#[test]
+fn an_audit_takes_each_abstract_step_twice_per_concrete_step() {
+	ABSTRACT_STEPS.with(|calls| calls.set(0));
+	checker(refinement(
+		RuleConcrete { value: 0, kind: 0 },
+		CountedAbstract(0),
+		|concrete: &RuleConcrete| CountedAbstract(concrete.value),
+	))
+	.audit()
+	.check()
+	.unwrap();
+	// The audit takes the one concrete step twice, and the search once more.
+	assert_eq!(ABSTRACT_STEPS.with(Cell::get), 2 * 2 + 1);
 }

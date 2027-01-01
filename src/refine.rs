@@ -69,7 +69,9 @@ where
 ///
 /// Construct one with refinement. The concrete state is retained as the checker state. Each
 /// accepted concrete step must either leave its projection unchanged or reach it with one accepted
-/// abstract step. By default a concrete quiet state must also have no enabled abstract event.
+/// abstract step, or the step breaks RefinementStep or the abstract rule it failed. Invariants of
+/// the concrete and projected states are checked as any invariant is, once a search admits the
+/// state. By default a concrete quiet state must also have no enabled abstract event.
 /// The adapter checks safety and step simulation. It does not inherit abstract fairness or prove
 /// abstract progress. State predicates and liveness properties can express projected progress
 /// explicitly over this adapter.
@@ -94,7 +96,7 @@ where
 
 /// Construct a refinement adapter.
 ///
-/// The initial projection and abstract invariant are checked once. A mismatch is retained as the
+/// The initial projection is compared with abstract_init once. A mismatch is retained as the
 /// constant RefinementInit violation without adding abstract state to every visited node.
 ///
 /// ```
@@ -155,7 +157,8 @@ where
 		}
 	}
 
-	/// Permit concrete stopping while abstract events remain enabled.
+	/// Permit concrete stopping while abstract events remain enabled. The abstract
+	/// [`quiet`](Machine::quiet) rule then applies only where no abstract event is enabled.
 	pub fn allow_early_quiet(self) -> Refinement<C, A, P, EarlyQuiet<E>> {
 		Refinement {
 			concrete: self.concrete,
@@ -198,104 +201,90 @@ where
 		events
 	}
 
-	fn abstract_step(&self, concrete: &C, event: &C::Event, next: &C) -> Result<(), &'static str> {
-		let before = self.abstract_state(concrete);
+	/// Match the step of `event` to `next`, or `None` if the concrete machine stayed, with an
+	/// abstract one. State invariants, concrete and abstract, are left to [`Machine::invariant`],
+	/// so a search bound that never admits `next` cannot hide a failure here.
+	fn abstract_step(&self, event: &C::Event, next: Option<&C>) -> Result<(), &'static str> {
+		let audit = crate::audit::is_running();
+		if next.is_none() && !audit {
+			return Ok(());
+		}
+		let next = next.unwrap_or(&self.concrete);
+		let before = self.abstract_state(&self.concrete);
 		let after = self.abstract_state(next);
-		if before == after {
-			if crate::audit::is_running() {
-				for abstract_event in self.abstract_events(&before) {
-					self.check_abstract_step(&before, &abstract_event);
+		let stutter = before == after;
+		if stutter && !audit {
+			return Ok(());
+		}
+
+		let map = || self.mapping.map(&self.concrete, event, next);
+		let mapped = if stutter { None } else { map() };
+		if audit && !stutter {
+			assert_eq!(mapped, map(), "refinement event mapping is not deterministic");
+		}
+		let mut matched = stutter;
+		let mut broken = None;
+		let mut spare = None;
+		for offered in self.abstract_events(&before) {
+			let candidate = !matched && (!E::EXPLICIT || mapped.as_ref() == Some(&offered));
+			// An audit takes every abstract step, even one that cannot match.
+			if !candidate && !audit {
+				continue;
+			}
+			let Some(taken) = Self::take_abstract(&before, &offered, &mut spare) else {
+				continue;
+			};
+			if !candidate || *taken.next.unwrap_or(&before) != after {
+				continue;
+			}
+			match taken.check(&before, &offered) {
+				Ok(()) if audit => matched = true,
+				Ok(()) => return Ok(()),
+				Err(rule) => {
+					broken.get_or_insert(rule);
 				}
 			}
-			return after.invariant();
 		}
-
-		let mapped = self.mapping.map(concrete, event, next);
-		if crate::audit::is_running() {
-			assert_eq!(
-				mapped,
-				self.mapping.map(concrete, event, next),
-				"refinement event mapping is not deterministic"
-			);
-		}
-		let offered = self.abstract_events(&before);
-		if crate::audit::is_running() {
-			for abstract_event in &offered {
-				self.check_abstract_step(&before, abstract_event);
-			}
-		}
-		let mut matching_rule = None;
-		let mut try_event = |abstract_event: A::Event| {
-			let first = self.take_abstract_step(&before, &abstract_event);
-			if crate::audit::is_running() {
-				assert_eq!(
-					first,
-					self.take_abstract_step(&before, &abstract_event),
-					"abstract step is not deterministic"
-				);
-			}
-			let Some((reached, broken, _)) = first else {
-				return false;
-			};
-			if reached != after {
-				return false;
-			}
-			let rule = broken.or_else(|| reached.invariant().err());
-			if let Some(rule) = rule {
-				matching_rule.get_or_insert(rule);
-				false
-			} else {
-				true
-			}
-		};
-
-		if E::EXPLICIT {
-			if let Some(event) = mapped
-				&& offered.contains(&event)
-				&& try_event(event)
-			{
-				return Ok(());
-			}
+		if matched {
+			Ok(())
 		} else {
-			if offered.into_iter().any(&mut try_event) {
-				return Ok(());
-			}
+			Err(broken.unwrap_or("RefinementStep"))
 		}
-		Err(matching_rule.unwrap_or("RefinementStep"))
 	}
 
-	fn take_abstract_step(&self, before: &A, event: &A::Event) -> Option<(A, Option<&'static str>, Vec<String>)> {
-		let mut spare = None;
-		let mut outputs = Vec::new();
-		let collected = crate::audit::is_running().then_some(&mut outputs);
-		let taken = Taken::new(before, event, &mut spare, collected).ok()?;
-		let next = taken.next.unwrap_or(before).clone();
-		let broken = taken.check(before, event).err();
-		Some((next, broken, outputs))
-	}
-
-	fn check_abstract_step(&self, before: &A, event: &A::Event) {
-		let first = self.take_abstract_step(before, event);
+	/// Take an abstract step, or `None` if refused. An audit takes it once more to compare.
+	fn take_abstract<'a>(before: &'a A, event: &A::Event, spare: &'a mut Option<A>) -> Option<Taken<'a, A>> {
+		if !crate::audit::is_running() {
+			return Taken::new(before, event, spare, None).ok();
+		}
+		let (mut other, mut outputs, mut others) = (None, Vec::new(), Vec::new());
+		let first = Taken::new(before, event, spare, Some(&mut outputs)).ok();
+		let again = Taken::new(before, event, &mut other, Some(&mut others)).ok();
+		let told = |taken: &Taken<'_, A>| (taken.next.unwrap_or(before).clone(), taken.check(before, event));
 		assert_eq!(
-			first,
-			self.take_abstract_step(before, event),
+			(first.as_ref().map(told), outputs),
+			(again.as_ref().map(told), others),
 			"abstract step is not deterministic"
 		);
+		first
 	}
 
-	fn abstract_quiet(&self, concrete: &C) -> Result<(), &'static str> {
-		let abstract_state = self.abstract_state(concrete);
-		abstract_state.invariant()?;
-		if E::CHECK_ENABLED {
-			let events = self.abstract_events(&abstract_state);
-			for event in events {
-				let mut spare = None;
-				if Taken::new(&abstract_state, &event, &mut spare, None).is_ok() {
-					return Err("RefinementQuiet");
-				}
+	fn abstract_quiet(&self) -> Result<(), &'static str> {
+		let state = self.abstract_state(&self.concrete);
+		let mut enabled = false;
+		let mut spare = None;
+		for event in self.abstract_events(&state) {
+			enabled |= Self::take_abstract(&state, &event, &mut spare).is_some();
+			if enabled && !crate::audit::is_running() {
+				break;
 			}
 		}
-		abstract_state.quiet()
+		match (enabled, E::CHECK_ENABLED) {
+			(true, true) => Err("RefinementQuiet"),
+			// Only the concrete machine stopped, so the abstract quiet rule does not apply.
+			(true, false) => Ok(()),
+			(false, _) => state.quiet(),
+		}
 	}
 }
 
@@ -387,37 +376,25 @@ where
 			}
 			return cx.refuse();
 		};
-		let concrete_next = taken.next.unwrap_or(&self.concrete);
-		let concrete_rule = taken.broken;
-		let abstract_rule = if concrete_rule.is_none() {
-			// The projection runs before deferred concrete validation when an abstract rule fails.
-			// Projections must therefore handle concrete states whose invariant is broken.
-			match self.abstract_step(&self.concrete, event, concrete_next) {
-				Ok(()) => None,
-				Err(rule)
-					if self.concrete.transition(event, concrete_next).is_ok() && concrete_next.invariant().is_ok() =>
-				{
-					Some(rule)
-				}
-				Err(_) => None,
-			}
-		} else {
-			None
-		};
-		let concrete_next = spare.unwrap_or_else(|| self.concrete.clone());
-		let mut commit = cx.replace(Refinement {
-			concrete: concrete_next,
-			project: self.project.clone(),
-			mapping: self.mapping.clone(),
-			init_mismatch: self.init_mismatch,
-			abstract_state: PhantomData,
+		// The projection runs before the concrete invariant is checked, so it must handle concrete
+		// states that break it.
+		let broken = taken.broken.or_else(|| {
+			let rule = self.abstract_step(event, taken.next).err()?;
+			// A broken concrete transition rule is reported first, by `transition`.
+			let concrete_next = taken.next.unwrap_or(&self.concrete);
+			self.concrete.transition(event, concrete_next).is_ok().then_some(rule)
 		});
-		if let Some(rule) = concrete_rule {
-			commit.rule(Err(rule));
-		}
-		if let Some(rule) = abstract_rule {
-			commit.rule(Err(rule));
-		}
+		let mut commit = match spare {
+			Some(concrete) => cx.replace(Refinement {
+				concrete,
+				project: self.project.clone(),
+				mapping: self.mapping.clone(),
+				init_mismatch: self.init_mismatch,
+				abstract_state: PhantomData,
+			}),
+			None => cx.stay(),
+		};
+		commit.rule(broken.map_or(Ok(()), Err));
 		commit.done()
 	}
 
@@ -427,15 +404,16 @@ where
 
 	fn invariant(&self) -> Result<(), &'static str> {
 		self.concrete.invariant()?;
+		let state = self.abstract_state(&self.concrete);
 		if self.init_mismatch {
 			return Err("RefinementInit");
 		}
-		self.abstract_state(&self.concrete).invariant()
+		state.invariant()
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
 		self.concrete.quiet()?;
-		self.abstract_quiet(&self.concrete)
+		self.abstract_quiet()
 	}
 }
 

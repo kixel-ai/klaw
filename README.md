@@ -137,8 +137,9 @@ If your code panics, such as on a `debug_assert!`, klaw names the shortest event
 
 `klaw::refinement(concrete, abstract_init, project)` wraps a concrete `Machine` as another
 `Machine`. A concrete step may stutter when its projection is unchanged. Otherwise the adapter
-requires one enabled abstract step to reach the projected target, including the abstract step rule
-and invariant. The default existential matching tries every abstract event. Use
+requires one enabled abstract step to reach the projected target without breaking an abstract step or
+transition rule. It reports the broken rule, or `RefinementStep` if no abstract step reaches the
+target. Concrete and projected invariants are checked on each visited state. The default existential matching tries every abstract event. Use
 `.map_event(|concrete, event, next| ...)` when a direct event mapping avoids trying every candidate abstract step.
 
 The initial projection and abstract invariant are checked at construction. A concrete terminal
