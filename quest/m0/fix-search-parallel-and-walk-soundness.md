@@ -27,10 +27,6 @@ Fix the deterministic serial-vs-parallel divergence after violations in `src/sea
 - linux - `just tsan` and Linux `VmHWM` peak RSS checks require Linux
 - x86_64 - `just tsan` requires x86_64
 
-## Required
-
-- [/quest/m0/fail-closed-miri-tsan-filters.md](/quest/m0/fail-closed-miri-tsan-filters.md) - ensures Miri and TSan filters fail closed before relying on them
-
 ## Related
 
 - [/quest/m8/release-0-10-1.md](/quest/m8/release-0-10-1.md) - ships these fixes in `0.10.1`

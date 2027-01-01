@@ -30,5 +30,4 @@ Replace prose rules in `AGENTS.md` with fail-closed mechanical checks in `clippy
 
 ## Related
 
-- [/quest/m0/fail-closed-miri-tsan-filters.md](/quest/m0/fail-closed-miri-tsan-filters.md) - ensures Miri and TSan filters fail closed on zero matched tests
 - [/quest/m8/harden-ci-and-release-gates.md](/quest/m8/harden-ci-and-release-gates.md) - also updates `quest.toml` CI gates and `miri`/`tsan` paths

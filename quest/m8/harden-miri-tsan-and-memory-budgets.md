@@ -21,7 +21,3 @@ Close sanitizer and memory-budget blind spots across `src/tasks.rs`, `src/refine
 
 - linux - `just tsan` requires Linux
 - x86_64 - `just tsan` requires x86_64
-
-## Required
-
-- [/quest/m0/fail-closed-miri-tsan-filters.md](/quest/m0/fail-closed-miri-tsan-filters.md) - ensures every added Miri and TSan filter fails loudly on 0 matches

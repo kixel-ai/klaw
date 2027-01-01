@@ -21,10 +21,6 @@ Eliminate the `PoisonError` worker-panic race and partial-mutation risk in `src/
 - linux - `just tsan` and Linux `VmHWM` peak RSS checks require Linux
 - x86_64 - `just tsan` requires x86_64
 
-## Required
-
-- [/quest/m0/fail-closed-miri-tsan-filters.md](/quest/m0/fail-closed-miri-tsan-filters.md) - ensures Miri and TSan filters fail closed before relying on them
-
 ## Related
 
 - [/quest/m8/optimize-liveness-stems-and-recall.md](/quest/m8/optimize-liveness-stems-and-recall.md) - follows this quest in `lasso.rs` and `threads.rs`

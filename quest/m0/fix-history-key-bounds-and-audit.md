@@ -29,10 +29,6 @@ Fix the bound-contract, merge-audit depth, token-leak, parallel `defer_find`, an
 - linux - `just tsan` and Linux `VmHWM` peak RSS checks require Linux
 - x86_64 - `just tsan` requires x86_64
 
-## Required
-
-- [/quest/m0/fail-closed-miri-tsan-filters.md](/quest/m0/fail-closed-miri-tsan-filters.md) - ensures Miri and TSan filters fail closed before relying on them
-
 ## Related
 
 - [/quest/m7/history-one-step-lookahead.md](/quest/m7/history-one-step-lookahead.md) - also edits `src/history.rs` and `src/history/threads.rs` (disabled when `key.is_some()`)

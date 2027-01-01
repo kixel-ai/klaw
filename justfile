@@ -62,13 +62,17 @@ miri:
             history::test::max_histories_match_a_listing::
             history::test::a_callback_stops_a_history_search_where_told
         )
+        run_miri() {
+            MIRIFLAGS="$1" cargo miri test --locked --lib -- --test-threads 1 "$2" |
+                awk -v filter="$2" -f tests/require-pass.awk
+        }
         for test in "${tests[@]}"; do
-            MIRIFLAGS="$base_flags" cargo miri test --locked --lib -- --test-threads 1 "$test"
+            run_miri "$base_flags" "$test"
         done
         for seed in $(seq 0 15); do
             flags="$preempt_flags -Zmiri-seed=$seed"
-            MIRIFLAGS="$flags" cargo miri test --locked --lib -- --test-threads 1 parallel::test::a_ring_is_never_lost
-            MIRIFLAGS="$flags" cargo miri test --locked --lib -- --test-threads 1 parallel::crew::test::crew_completes_turns_before_halting
+            run_miri "$flags" parallel::test::a_ring_is_never_lost
+            run_miri "$flags" parallel::crew::test::crew_completes_turns_before_halting
         done
     '
 
@@ -87,10 +91,15 @@ tsan:
         export RUSTFLAGS="-Zsanitizer=thread"
         export TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}halt_on_error=1:exitcode=1"
         common=(--locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib)
-        cargo test "${common[@]}" -- parallel::test::
-        cargo test "${common[@]}" -- liveness::test::
-        cargo test "${common[@]}" -- history::test::threads
-        cargo test "${common[@]}" -- history::test::history_key_parallel_workers_match_serial
+        tests=(
+            parallel::test::
+            liveness::test::
+            history::test::threads
+            history::test::history_key_parallel_workers_match_serial
+        )
+        for test in "${tests[@]}"; do
+            cargo test "${common[@]}" -- "$test" | awk -v filter="$test" -f tests/require-pass.awk
+        done
     '
 
 # Run the comparison benchmarks documented in bench/compare/README.md. TLC is used when it is installed.

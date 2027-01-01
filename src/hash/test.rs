@@ -126,8 +126,13 @@ mod model {
 
 	#[test]
 	fn aes_matches_the_standard() {
+		#[cfg(target_arch = "aarch64")]
+		let has_aes = std::arch::is_aarch64_feature_detected!("aes");
+		#[cfg(target_arch = "x86_64")]
+		let has_aes = std::arch::is_x86_feature_detected!("aes");
 		let engine = crate::hash::Engine::detect();
-		if matches!(engine, crate::hash::Engine::Portable) {
+		assert_eq!(matches!(engine, crate::hash::Engine::Aes(_)), has_aes);
+		if !has_aes {
 			return;
 		}
 		let sbox = sbox();
@@ -216,7 +221,7 @@ fn finish_reads_without_resetting() {
 fn every_input_bit_flips_every_output_bit_evenly() {
 	const SAMPLES: usize = 256;
 	let lengths: &[usize] = if cfg!(miri) {
-		&[]
+		&[1]
 	} else {
 		&[1, 7, 8, 15, 16, 17, 32, 33, 48, 64]
 	};
