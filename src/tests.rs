@@ -638,3 +638,32 @@ fn errors_debug_as_they_display() {
 		"AtOne broken by a lasso of 0 steps that then",
 	);
 }
+
+#[test]
+fn panic_reconstruction_stops_at_the_panicking_level() {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+	#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+	struct Chain(u8);
+
+	impl Machine for Chain {
+		type Event = ();
+
+		fn events(&self, out: &mut Vec<()>) {
+			if self.0 == 2 && ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0 {
+				panic!("original panic");
+			}
+			assert!(self.0 <= 2, "replay expanded a deeper level");
+			out.push(());
+		}
+
+		fn step(&self, (): &(), cx: Step<'_, Self>) -> Transition {
+			cx.update(|next| next.0 += 1)
+		}
+	}
+
+	let panic = std::panic::catch_unwind(|| checker(Chain(0)).check()).unwrap_err();
+	assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 2);
+	assert_eq!(panic.downcast_ref::<&str>(), Some(&"original panic"));
+}

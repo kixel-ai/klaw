@@ -121,7 +121,7 @@ impl<M: Machine> Target<M> {
 }
 
 /// A broken quiet rule is a step shorter than any failure on an outgoing edge. A bound
-/// yields to either, and a state bound cutting a level needs the serial admission prefix.
+/// yields to either, even if the bound cut off observations from another state.
 enum Stop<M, H> {
 	Hit(H, Target<M>),
 	// Without links, only the bound is known until the replay.
@@ -136,7 +136,7 @@ pub(crate) enum Restart {
 		speculative: bool,
 	},
 	Boundary,
-	Trace(Stats, Option<Bound>),
+	Trace(usize, Option<Bound>),
 	Stopped(Stats, Vec<usize>),
 }
 
@@ -169,7 +169,7 @@ impl Restart {
 	pub(crate) fn completed(self) {
 		match self {
 			Restart::Trace(..) | Restart::Stopped(..) | Restart::Boundary => {
-				panic!("a second search did not reach the state bound: check determinism")
+				panic!("a second search did not reach the bound: check determinism")
 			}
 			Restart::Panic {
 				payload,
@@ -223,13 +223,9 @@ where
 			assert_eq!(replayed, levels, "the interrupted level changed: check determinism");
 			return Search::Exceeded(Bound::Stopped, stats, levels, end);
 		}
-		if let Err(Restart::Trace(stats, bound)) = result {
-			// The linked pass must observe the same bound. A state limit can still
-			// cut the level before a speculative failure, requiring serial admission.
-			if progress.is_set() && (bound.is_some() || self.bounds.states.is_none()) {
-				progress.tell(stats, crate::SearchPhase::Replay);
-			}
-			let depth = stats.depth;
+		if let Err(Restart::Trace(depth, bound)) = result {
+			// The interrupted turn has incomplete counts and may have raced a panic
+			// or a state limit. Only checked() announces the confirmed verdict.
 			let mut run = self;
 			run.bounds.depth = Some(self.bounds.depth.map_or(depth + 1, |d| d.min(depth + 1)));
 			result = run.pass::<K, _>(workers, goal, names, nodes, &mut Hook::default(), &mut visited);
@@ -257,8 +253,10 @@ where
 		let mut local = Default::default();
 		let mut silent = Hook::default();
 		let (run, resumed) = restart.resume(self, progress, &mut silent);
+		let observe =
+			|offer: &Offer<'_, M>, depth, index, at: Option<&At>| goal.offer(&mut local, offer, depth, index, at);
 		let result = run.search(
-			Some(|offer: &Offer<'_, M>, depth, index, at: Option<&At>| goal.offer(&mut local, offer, depth, index, at)),
+			(!goal.empty()).then_some(observe),
 			names,
 			&mut Visited::<C::Key, K>::default(),
 			nodes,
@@ -307,6 +305,7 @@ where
 			crew: Crew::new(threads),
 			stop: Mutex::new(None),
 			invalid: Padded::default(),
+			missed: AtomicBool::new(false),
 			panic: Mutex::new(None),
 		};
 		*lock(&shared.stations[0].visited) = std::mem::take(visited);
@@ -350,7 +349,7 @@ where
 								speculative: observing && self.mode.found().is_none(),
 							},
 							None if G::LINKS || shared.overflowed() => Restart::Boundary,
-							None => Restart::Trace(stats, None),
+							None => Restart::Trace(stats.depth, None),
 						});
 					}
 					let Some(counts) = &shared.counts else { break };
@@ -425,7 +424,11 @@ where
 					return match stop {
 						None => Ok(Search::Done(stats)),
 						Some(Stop::Hit(hit, target)) => Ok(Search::Hit(hit, stats, target.end(nodes))),
-						Some(Stop::Past(bound, None)) => Err(Restart::Trace(stats, Some(bound))),
+						Some(Stop::Past(bound, None)) => Err(Restart::Trace(stats.depth, Some(bound))),
+						// A different state may precede the cut in serial order.
+						// Don't lose a panic on its suppressed edge. Wait for the
+						// whole level so a known violation still wins over the cut.
+						Some(Stop::Past(_, Some(_))) if shared.missed.load(Ordering::Relaxed) => Err(Restart::Boundary),
 						Some(Stop::Past(bound, Some(target))) => {
 							Ok(Search::Exceeded(bound, stats, levels, target.end(nodes)))
 						}
@@ -529,7 +532,6 @@ struct Bin<M: Machine, C: Canonical<M>, K: Matching<C::Key>> {
 	edges: Vec<(usize, Number)>,
 	/// A bit for each state, set if it was not visited before.
 	new: u64,
-	skip: u64,
 }
 
 impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
@@ -543,7 +545,6 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 			from: Vec::new(),
 			edges: Vec::new(),
 			new: 0,
-			skip: 0,
 		}
 	}
 
@@ -567,7 +568,6 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 			let to = if let Some(bound) = last {
 				let Some(to) = visited.find(&key, probe) else {
 					shared.past(bound, || self.parents[i], state);
-					self.skip |= 1 << i;
 					continue;
 				};
 				to
@@ -624,8 +624,10 @@ struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G> {
 	counts: Option<Mutex<Stats>>,
 	crew: Crew,
 	stop: Mutex<Option<Stop<M, D::Hit>>>,
-	/// A cut or failed invariant can leave an unchecked entry. Stop offering steps.
+	/// Stop offering steps once a bound is passed or an entry may be unchecked.
 	invalid: Padded<AtomicBool>,
+	/// A cut prevented a different source from offering a visited edge.
+	missed: AtomicBool,
 	panic: Mutex<Option<(Panic, bool)>>,
 }
 
@@ -745,6 +747,7 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G: Observe<M>> S
 			});
 			Stop::Past(bound, target)
 		});
+		self.invalid.store(true, Ordering::Relaxed);
 	}
 
 	fn hit(&self, hit: D::Hit, index: u32, event: Option<u32>, state: &M) {
@@ -964,7 +967,7 @@ where
 					return Err(Stopped);
 				}
 				shared.goal.expand(&mut self.local, index, &state);
-				if G::LINKS && (K::Note::NUMBERED || turn.steps) && turn.active > 1 {
+				if G::LINKS && (K::Note::NUMBERED || turn.steps) && turn.active > 1 && turn.last.is_none() {
 					// Keep one worker-local arena slot until every bin edge from this state is
 					// consumed. This avoids an allocation for each source state.
 					let source = self.reserve_source();
@@ -1030,6 +1033,16 @@ where
 		events.clear();
 		state.events(&mut events);
 		let mut quiet = true;
+		let mut past = false;
+		let observe = || {
+			if !shared.invalid.load(Ordering::Relaxed) {
+				return true;
+			}
+			if turn.last.is_some() {
+				shared.missed.store(true, Ordering::Relaxed);
+			}
+			false
+		};
 		for (position, event) in events.drain(..).enumerate() {
 			if self.spare.is_none() {
 				self.spare = self.spares.pop();
@@ -1064,22 +1077,38 @@ where
 				shared.hit(hit, index, Some(via().event), after);
 				break;
 			}
+			// This source's own cut is in event order. Only transitions and
+			// find goals still matter, exactly as in a serial search.
+			if STEPS && past {
+				continue;
+			}
 			let Some(next) = taken.next else {
-				if STEPS && turn.steps && !shared.invalid.load(Ordering::Relaxed) {
+				if STEPS && turn.steps && observe() {
 					offer(&mut self.local);
 				}
 				continue;
 			};
 			let key = shared.run.canonical.key(next);
 			let probe = K::probe(shared.engine, &key);
-			if let Some(visited) = &mut turn.visited {
+			// When a bound can cut the observed steps, look them up in event order.
+			// A later bin could otherwise hide an earlier edge or publish one past the cut.
+			if turn.visited.is_some() || (STEPS && turn.last.is_some()) {
 				let (to, new) = if let Some(bound) = turn.last {
-					let Some(to) = visited.find(&key, probe) else {
+					let to = match &turn.visited {
+						Some(visited) => visited.find(&key, probe),
+						None => {
+							let part = part::<C::Key, K>(probe, turn.active);
+							lock(&shared.stations[part].visited).find(&key, probe)
+						}
+					};
+					let Some(to) = to else {
 						shared.past(bound, via, next);
+						past = true;
 						continue;
 					};
 					(to, false)
 				} else {
+					let visited = turn.visited.as_mut().expect("only a single worker admits inline");
 					let number = K::Note::new(self.index, turn.base + self.next.len());
 					match visited.note(&key, probe, number) {
 						Ok(()) => {
@@ -1091,7 +1120,7 @@ where
 					}
 				};
 				drop(key);
-				if STEPS && !shared.invalid.load(Ordering::Relaxed) {
+				if STEPS && observe() {
 					if K::Note::NUMBERED {
 						let slot = shared.goal.reserve(&mut self.local);
 						shared.goal.edge(
@@ -1234,7 +1263,6 @@ where
 	fn keep(&mut self, mut bin: Bin<M, C, K>, depth: usize, steps: bool) -> Result<(), Stopped> {
 		let shared = self.shared;
 		let new = std::mem::take(&mut bin.new);
-		let skip = std::mem::take(&mut bin.skip);
 		let checked = !bin.from.is_empty();
 		if !checked {
 			shared.admit(new.count_ones() as usize)?;
@@ -1246,7 +1274,7 @@ where
 		}
 		for (i, ((source, event), after)) in bin.from.drain(..).zip(&bin.states).enumerate() {
 			let source = source as usize;
-			if skip >> i & 1 == 0 && !shared.invalid.load(Ordering::Relaxed) {
+			if !shared.invalid.load(Ordering::Relaxed) {
 				let before = self.sources[source].as_ref().expect("source arena slot");
 				if K::Note::NUMBERED {
 					let (slot, to) = bin.edges[i];

@@ -210,7 +210,7 @@ assert!(report.witness("woken").is_some());
 
 ## Builder rules
 
-Parallel checker runs preserve the verdict, distinct reachable count on a complete search, shortest safety and witness lengths, and shortest fair lasso stems. Ties can vary, including which rule fails at the same depth. Replay the returned events to check the result. Use the serial checker for offer order. If `.max_states(n)` cuts through a level, workers use the serial admission prefix.
+Parallel checker runs preserve the verdict, distinct reachable count on a complete search, shortest safety and witness lengths, and shortest fair lasso stems. Ties can vary, including which rule fails at the same depth. Replay the returned events to check the result. Use the serial checker for offer order. If `.max_states(n)` cuts through a level, workers use the serial admission prefix. A depth cut can also restart exploration in serial order if it suppresses a step observation from another state.
 
 Start with `checker(init)` or `history(model)`, and end with one of `check`, `find*`, `live`, or `properties`. What goes between, such as `.parallel()` or `.threads(n)`, `.canonical(key)` or `.quotient(key)`, `.cover*()`, the bounds, and the audit, goes in any order, except as below.
 

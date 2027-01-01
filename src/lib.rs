@@ -405,8 +405,8 @@ pub struct Stats {
 	/// The longest of the shortest paths to a state, in steps.
 	pub depth: usize,
 	/// The most states waiting to be expanded at once. A [parallel](Checker::threads)
-	/// pass counts the widest level. A state limit cutting a level uses the serial
-	/// reconstruction's queue.
+	/// pass counts the widest level. When a state or depth limit requires
+	/// [serial reconstruction](Checker::threads), its queue is counted instead.
 	pub queue: usize,
 	/// Offered events refused by [`Machine::step`] or [`History::step`].
 	pub refused: usize,
@@ -1119,9 +1119,10 @@ impl<'a, M: Machine + Send + Sync, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> 
 	/// [`Stats::queue`] counts the widest level on a parallel pass. Counts at a violation
 	/// reflect the work done in its level. Under a [`quotient`](Checker::quotient),
 	/// [`Stats::generated`] and [`Stats::refused`] count the steps of whichever representative
-	/// a worker reached first. If [`max_states`](Checker::max_states) cuts a level, one
-	/// thread searches again from the initial state to admit the serial prefix. This
-	/// can cost a full serial search. Progress restarts and can still be interrupted.
+	/// a worker reached first. If [`max_states`](Checker::max_states) cuts a level or a
+	/// depth limit hides a step observation from another state, one thread can
+	/// search again from the initial state to recover the serial prefix. This can
+	/// cost a full serial search. Progress restarts and can still be interrupted.
 	///
 	/// A [`check`](Checker::check) without coverage goals omits parent links during its initial
 	/// pass, rebuilding them only when a failure or interruption needs a trace. A check with

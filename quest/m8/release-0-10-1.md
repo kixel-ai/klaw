@@ -22,5 +22,4 @@ Cut, verify, and publish `klaw 0.10.1` once the `m0` soundness, concurrency, and
 
 - [/quest/m0/fix-history-key-bounds-and-audit.md](/quest/m0/fix-history-key-bounds-and-audit.md) - ships in `0.10.1`
 - [/quest/m0/fix-refinement-soundness-and-stay.md](/quest/m0/fix-refinement-soundness-and-stay.md) - ships in `0.10.1`
-- [/quest/m0/fix-search-parallel-and-walk-soundness.md](/quest/m0/fix-search-parallel-and-walk-soundness.md) - ships in `0.10.1`
 - [/quest/m0/fix-liveness-threads-poison-and-determinism.md](/quest/m0/fix-liveness-threads-poison-and-determinism.md) - ships in `0.10.1`

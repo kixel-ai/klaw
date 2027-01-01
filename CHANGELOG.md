@@ -5,6 +5,13 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+### Fixed
+
+- A serial check stops trying a state's events once one breaks a rule. A later panic can no longer hide that violation. If a model panic disappears on replay, the search stops at the original level.
+- Parallel checks report replay progress with the confirmed verdict's counts and stop recording edges once a bound is passed.
+- `Walk::outputs` keeps only successful steps' outputs when a step fails or panics.
+- Progress polling no longer overflows near `usize::MAX`. The serial search's 2³² state and event limits no longer blame model callbacks.
+
 ## [0.10.0] - 2026-12-30
 
 Refinement checking holds a concrete machine to an abstract protocol, and histories can share states by an audited key.

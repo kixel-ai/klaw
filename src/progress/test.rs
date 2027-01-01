@@ -384,3 +384,75 @@ fn stops_exactly_where_told(shard: usize) {
 }
 
 shards!(stops_exactly_where_told);
+
+#[test]
+fn no_poll_wraps_at_the_end_of_the_counter() {
+	for hook in [super::Hook::new(|_| ControlFlow::Continue(())), super::Hook::default()] {
+		assert_eq!(hook.due(usize::MAX, 1), usize::MAX);
+		assert_eq!(hook.due(usize::MAX - 1, 4096), usize::MAX);
+	}
+}
+
+#[test]
+fn no_edge_predicate_after_a_step_past_the_depth_limit() {
+	use std::sync::Mutex;
+
+	// The two back edges would share a bin with the step past the bound.
+	let net = Net {
+		at: 0,
+		spec: Arc::new(Spec {
+			edges: vec![(0, 1), (0, 2), (1, 2), (1, 3), (1, 0)],
+			broken: vec![],
+			merged: 0,
+		}),
+	};
+	for threads in [1, 2] {
+		let calls = Mutex::new(Vec::new());
+		let result = spread(checker(net.clone()), threads)
+			.max_depth(1)
+			.property(Property::steps_settle("edges", |from: &Net, to: &Net| {
+				calls.lock().unwrap().push((from.at, to.at));
+				true
+			}))
+			.live();
+		let Err(Error::Exceeded(end)) = result else {
+			panic!("expected a depth cut")
+		};
+		assert_eq!(end.bound, Bound::Depth(1));
+		assert_eq!(end.trace.events, [0, 3]);
+		// The order is known, so there is no serial reconstruction.
+		assert_eq!(calls.into_inner().unwrap(), [(0, 1), (0, 2), (1, 2)]);
+	}
+}
+
+/// The worker claims 2 before 1. A cut at 1 must not turn 2's quiet failure
+/// into a cancellable restart, even if 3 has an edge left to observe.
+#[test]
+fn a_depth_cut_preserves_a_pending_violation() {
+	let net = Net {
+		at: 0,
+		spec: Arc::new(Spec {
+			edges: vec![(0, 3), (0, 1), (0, 2), (1, 4), (3, 0)],
+			broken: vec![(Rule::Quiet, 2)],
+			merged: u8::MAX,
+		}),
+	};
+	let mut roots = 0;
+	let result = spread(checker(net), 1)
+		.max_depth(1)
+		.property(Property::settles("states", |_: &Net| true))
+		.on_progress(|p| {
+			if p.stats.depth == 0 {
+				roots += 1;
+				if roots > 1 {
+					return ControlFlow::Break(());
+				}
+			}
+			ControlFlow::Continue(())
+		})
+		.live();
+	let failure = crate::tests::violation(result);
+	assert_eq!(failure.kind, ViolationKind::Quiet);
+	assert_eq!(failure.trace().events, [2]);
+	assert_eq!(roots, 1);
+}

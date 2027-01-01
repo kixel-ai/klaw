@@ -232,9 +232,22 @@ impl<M: Machine> Walk<M> {
 			return Err(refusal(event, Some(std::mem::take(&mut self.offered))));
 		}
 
-		let emitted = self.outputs.len();
+		// Keep the successful prefix even if the caller catches a model panic.
+		struct Pending<'a> {
+			start: usize,
+			outputs: &'a mut Vec<String>,
+		}
+		impl Drop for Pending<'_> {
+			fn drop(&mut self) {
+				self.outputs.truncate(self.start);
+			}
+		}
+		let pending = Pending {
+			start: self.outputs.len(),
+			outputs: &mut self.outputs,
+		};
 		let step = blame(
-			|| Taken::new(&self.state, &event, &mut self.spare, Some(&mut self.outputs)),
+			|| Taken::new(&self.state, &event, &mut self.spare, Some(pending.outputs)),
 			|| context("`step`", &self.trace.events, Some(&event)),
 		);
 		let Ok(taken) = step else {
@@ -254,13 +267,14 @@ impl<M: Machine> Walk<M> {
 		});
 		let moved = taken.next.is_some();
 		if let Err((rule, kind)) = result {
-			self.outputs.truncate(emitted);
+			drop(pending);
 			return Err(self.violation(rule, kind, Some(event)));
 		}
 		if moved {
 			std::mem::swap(&mut self.state, self.spare.as_mut().expect("the next state"));
 		}
 		self.trace.events.push(event);
+		std::mem::forget(pending);
 		Ok(())
 	}
 

@@ -151,25 +151,20 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 	/// A check without goals records links only when reconstructing a failure.
 	pub(crate) fn check<K: Matching<C::Key>>(self, progress: &mut Hook<'_>) -> Result<Stats, Error<Trace<M>>> {
 		let goal = None::<fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>;
+		let at = At::new();
 		// The visited set is a temporary, so it and the frontier are freed before a replay
 		// allocates its own.
 		let first = std::panic::catch_unwind(AssertUnwindSafe(|| {
-			self.search(
-				goal,
-				Names::NONE,
-				&mut Visited::<C::Key, K>::default(),
-				&mut (),
-				progress,
-			)
+			self.explore(goal, &mut Visited::<C::Key, K>::default(), &mut (), &at, progress)
 		}));
 		let first = first.unwrap_or_else(|payload| {
-			if progress.panicked() {
+			let Some(depth) = at.depth.get() else {
 				// Not the model, so no events led to it.
 				std::panic::resume_unwind(payload);
-			}
+			};
 			// The model panicked, so search again keeping each state's way in, to name the events
-			// to where it does. A search that now passes the panic is not deterministic.
-			self.search(
+			// to where it does. Never expand a deeper level if the panic disappears.
+			self.until(ReplayLimit::Verdict(depth)).search(
 				goal,
 				Names::NONE,
 				&mut Visited::<C::Key, K>::default(),
@@ -209,9 +204,7 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 		result: Search<M, Breach>,
 		progress: &mut Hook<'_>,
 	) -> Result<Stats, Error<Trace<M>>> {
-		if let Search::Hit(_, stats, _) | Search::Exceeded(_, stats, _, _) = &result
-			&& !progress.replayed()
-		{
+		if let Search::Hit(_, stats, _) | Search::Exceeded(_, stats, _, _) = &result {
 			progress.tell(*stats, SearchPhase::Replay);
 		}
 		self.verdict(nodes, result)
@@ -340,7 +333,7 @@ impl Tree for Vec<Node> {
 	}
 
 	fn blame<M: Machine>(&self, init: &M, at: &At, names: Names<'_>, payload: panic::Payload) -> ! {
-		if matches!(at.what.get(), What::Progress) {
+		if at.depth.get().is_none() {
 			std::panic::resume_unwind(payload);
 		}
 		// Replaying steps the model already took; one that now panics is not deterministic, so
@@ -411,12 +404,30 @@ impl<M: Machine, Q, K: Matching<Q>> Record<M, Q, K> for Visited<Q, K> {
 /// What a search is evaluating: `what` of state `index`, or of its step by its `event`th event.
 /// Each is set apart, since a search sets them on every step.
 pub(crate) struct At {
+	/// The level being expanded, even when checking a child a step deeper.
+	/// Progress callbacks and index limits have no model path to replay.
+	depth: Cell<Option<usize>>,
 	pub(crate) what: Cell<What>,
 	pub(crate) index: Cell<u32>,
 	pub(crate) event: Cell<Option<u32>>,
 }
 
 impl At {
+	fn new() -> Self {
+		Self {
+			depth: Cell::new(Some(0)),
+			what: Cell::new(What::Invariant),
+			index: Cell::new(0),
+			event: Cell::new(None),
+		}
+	}
+
+	#[cold]
+	fn overflow(&self, message: &'static str) -> ! {
+		self.depth.set(None);
+		panic!("{message}")
+	}
+
 	pub(crate) fn state(&self, index: u32, event: Option<u32>) {
 		self.index.set(index);
 		self.event.set(event);
@@ -455,7 +466,6 @@ pub(crate) enum What {
 	/// The goal at this index, or else the one a `find*` seeks.
 	Goal(Option<usize>),
 	Quiet,
-	Progress,
 }
 
 impl What {
@@ -482,7 +492,6 @@ impl What {
 			Self::Goal(Some(i)) => return format!("goal {:?}", (names.goal)(i)),
 			Self::Goal(None) => "a goal",
 			Self::Quiet => "`quiet`",
-			Self::Progress => "`on_progress`",
 		}
 		.to_owned()
 	}
@@ -503,20 +512,13 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		tree: &mut impl Tree,
 		progress: &mut Hook<'_>,
 	) -> Search<M, D::Hit> {
-		self.blame(tree, names, |tree, at| match self.start(record, tree, at) {
-			Ok(level) => self.explore(level, goal, record, tree, at, progress),
-			Err(search) => search,
-		})
+		self.blame(tree, names, |tree, at| self.explore(goal, record, tree, at, progress))
 	}
 
 	/// Run `search`, which records in an [`At`] what it evaluates, naming the events to there if
 	/// it panics and `tree` keeps them.
 	pub(crate) fn blame<T, W: Tree>(self, tree: &mut W, names: Names<'_>, search: impl FnOnce(&mut W, &At) -> T) -> T {
-		let at = At {
-			what: Cell::new(What::Invariant),
-			index: Cell::new(0),
-			event: Cell::new(None),
-		};
+		let at = At::new();
 		// The search is abandoned once the model panics, so nothing half-updated is observed.
 		match std::panic::catch_unwind(AssertUnwindSafe(|| search(tree, &at))) {
 			Ok(result) => result,
@@ -561,16 +563,19 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		})
 	}
 
-	/// Search on from a whole `level`, recording in `at` what it evaluates.
-	pub(crate) fn explore<K: Matching<C::Key>>(
+	/// Search from the initial state, recording in `at` what it evaluates.
+	fn explore<K: Matching<C::Key>>(
 		self,
-		level: Level<M>,
 		mut goal: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 		record: &mut impl Record<M, C::Key, K>,
 		tree: &mut impl Tree,
 		at: &At,
 		progress: &mut Hook<'_>,
 	) -> Search<M, D::Hit> {
+		let level = match self.start(record, tree, at) {
+			Ok(level) => level,
+			Err(search) => return search,
+		};
 		let Self {
 			bounds,
 			canonical,
@@ -629,14 +634,16 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					return Search::Done(stats);
 				}
 				stats.depth += 1;
+				at.depth.set(Some(stats.depth));
 				levels.push(stats.distinct - level_end);
 				level_end = stats.distinct;
 				due = progress.now(expanded).min(due);
 			}
 			at.state(index, None);
 			if expanded == due {
-				mark(What::Progress);
+				at.depth.set(None);
 				let stops = bounds.replay.is_some() || progress.explore(stats, &levels);
+				at.depth.set(Some(stats.depth));
 				// A rule already broken is reported once the level is done, as if never told to stop.
 				if stops && deeper.is_none() {
 					// Cloned, as moving it would cost every state a check of whether it was.
@@ -675,7 +682,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					mark(What::Transition);
 					if let Some(hit) = mode.rule(taken.kind(), || taken.check(&state, &event)) {
 						deeper = Some((hit, Offer::step(&state, &event, after).end(index)));
-						continue;
+						break;
 					}
 					// A check asks below instead, once `next` is known to keep the invariant.
 					if let Some(hit) = mode.found() {
@@ -728,11 +735,11 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					continue;
 				}
 				let (Some(child), Some(to)) = (child, new) else {
-					panic!("more than 2^32 states");
+					at.overflow("more than 2^32 states");
 				};
 				let next = spare.take().expect("stepped");
 				let Ok(position) = u32::try_from(position) else {
-					panic!("more than 2^32 events");
+					at.overflow("more than 2^32 events");
 				};
 				tree.add(index, position);
 				stats.distinct += 1;
@@ -745,7 +752,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 						last: None,
 					};
 					deeper = Some((hit, end));
-					continue;
+					break;
 				}
 				// Recorded once the invariant holds, so a property's step predicate never sees a
 				// state that breaks it.

@@ -24,7 +24,7 @@ pub struct Progress<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchPhase {
 	/// Exploring states or histories. Parallel exploration can restart from the
-	/// initial state when a state bound cuts a level or a speculative goal panics.
+	/// initial state when a bound cuts a level or a speculative goal panics.
 	Explore,
 	/// Rebuilding a trace for a verdict already reached, from recorded links or by a
 	/// second search. The callback's answer changes nothing here.
@@ -41,10 +41,6 @@ pub(crate) struct Hook<'a> {
 	callback: Option<Box<Callback<'a>>>,
 	/// The levels it was last told of while exploring, which the later phases tell again.
 	levels: Vec<usize>,
-	/// Whether the callback was called and never returned.
-	calling: bool,
-	/// Whether the replay phase was already announced before a reconstruction pass.
-	replay: bool,
 }
 
 impl<'a> Hook<'a> {
@@ -52,8 +48,6 @@ impl<'a> Hook<'a> {
 		Self {
 			callback: Some(Box::new(callback)),
 			levels: Vec::new(),
-			calling: false,
-			replay: false,
 		}
 	}
 
@@ -64,8 +58,6 @@ impl<'a> Hook<'a> {
 	/// Restart progress bookkeeping for a fresh fallback search.
 	pub(crate) fn restart(&mut self) {
 		self.levels.clear();
-		self.calling = false;
-		self.replay = false;
 	}
 
 	/// When to call back next, `count` states or histories in, to do so at once: past every one
@@ -76,12 +68,11 @@ impl<'a> Hook<'a> {
 
 	/// As [`now`](Hook::now), at the next multiple of `every`, a power of two.
 	pub(crate) fn due(&self, count: usize, every: usize) -> usize {
-		self.now((count | (every - 1)) + 1)
-	}
-
-	/// Whether a panic came from the callback.
-	pub(crate) fn panicked(&self) -> bool {
-		self.calling
+		if self.is_set() {
+			(count | (every - 1)).saturating_add(1)
+		} else {
+			usize::MAX
+		}
 	}
 
 	/// Tell the callback how far exploring got, returning whether it breaks.
@@ -94,9 +85,6 @@ impl<'a> Hook<'a> {
 
 	/// Tell the callback of a later `phase`, returning whether it breaks.
 	pub(crate) fn tell(&mut self, stats: Stats, phase: SearchPhase) -> bool {
-		if phase == SearchPhase::Replay {
-			self.replay = true;
-		}
 		if self.levels.is_empty() {
 			// The search ended at the initial state, before exploring.
 			self.levels.push(stats.distinct);
@@ -109,17 +97,11 @@ impl<'a> Hook<'a> {
 			levels: &self.levels,
 			phase,
 		};
-		self.calling = true;
 		let breaks = callback(&progress).is_break();
-		self.calling = false;
 		if breaks {
 			self.callback = None;
 		}
 		breaks
-	}
-
-	pub(crate) fn replayed(&self) -> bool {
-		self.replay
 	}
 
 	/// The levels last told of, once the search is over.

@@ -290,8 +290,13 @@ impl Machine for Fragile {
 	}
 
 	fn step(&self, by: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		let mut commit = cx.replace(Self {
+			n: self.n + by,
+			..*self
+		});
+		commit.emit(|| by);
 		self.meets("step", self.n + by);
-		cx.update(|next| next.n += by)
+		commit.done()
 	}
 
 	fn transition(&self, _: &u8, next: &Self) -> Result<(), &'static str> {
@@ -341,4 +346,17 @@ fn a_panic_names_where_the_walk_was() {
 		message(|| drop(walk(Fragile { n: 3, bad: "invariant" }).run([]))),
 		"klaw: `invariant` panicked after events []: invariant boom"
 	);
+}
+
+#[test]
+fn a_panicking_step_keeps_only_the_successful_prefix_outputs() {
+	for bad in ["step", "transition", "invariant"] {
+		let mut walk = walk(Fragile { n: 0, bad });
+		let panic = catch_unwind(AssertUnwindSafe(|| drop(walk.run([1, 2]))));
+		assert!(panic.is_err());
+		assert_eq!(walk.state().n, 1);
+		assert_eq!(walk.as_trace().events, [1]);
+		assert_eq!(walk.outputs(), ["1"]);
+		assert_eq!(walk.step(1).unwrap().n, 2);
+	}
 }

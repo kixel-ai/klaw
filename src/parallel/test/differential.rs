@@ -466,3 +466,84 @@ fn bounded_counts_match() {
 		}
 	}
 }
+
+/// The second event panics. The first one has already broken a rule, so the
+/// panic must not replace the verdict, even when a bin delays the invariant.
+#[test]
+fn a_violation_ends_the_states_events() {
+	for fault in [Fault::Transition, Fault::Invariant] {
+		let init = Maze {
+			at: 0,
+			from: 0,
+			spec: Arc::new(Spec {
+				edges: vec![vec![Some(1), Some(2)], vec![Some(3), Some(2)], vec![], vec![]],
+				faults: vec![(fault, 3), (Fault::InStep, 1)],
+			}),
+		};
+		let one = crate::tests::violation(checker(init.clone()).check());
+		assert_eq!(one.trace().events, [0, 0]);
+		assert_eq!(one.stats.unwrap().generated, 3);
+		for threads in [1, 2] {
+			let many = crate::tests::violation(spread(checker(init.clone()), threads).check());
+			assert_eq!(many.kind, one.kind);
+			assert_eq!(many.trace().events, one.trace().events);
+			assert_eq!(steps(many.trace()), 2);
+		}
+	}
+}
+
+/// The bare pass takes the last two states of the frontier first and halts
+/// on 4's violation. The linked pass must also account for the first two.
+fn interrupted(panic: bool) -> Maze {
+	let mut faults = vec![(Fault::Transition, 5)];
+	if panic {
+		faults.push((Fault::InEvents, 1));
+	}
+	Maze {
+		at: 0,
+		from: 0,
+		spec: Arc::new(Spec {
+			edges: vec![
+				vec![Some(1), Some(2), Some(3), Some(4)],
+				vec![],
+				vec![],
+				vec![],
+				vec![Some(5)],
+				vec![],
+			],
+			faults,
+		}),
+	}
+}
+
+#[test]
+fn replay_reports_the_confirmed_verdict() {
+	for threads in [1, 2] {
+		let mut replays = Vec::new();
+		let search = spread(checker(interrupted(false)), threads).on_progress(|p| {
+			if p.phase == crate::SearchPhase::Replay {
+				replays.push((p.stats, p.levels.to_vec()));
+			}
+			std::ops::ControlFlow::Continue(())
+		});
+		let violation = crate::tests::violation(search.check());
+		assert_eq!(violation.trace().events, [3, 0]);
+		assert_eq!(replays, [(violation.stats.unwrap(), vec![1, 4])]);
+	}
+}
+
+#[test]
+fn no_replay_before_an_earlier_panic() {
+	for threads in [1, 2] {
+		let mut phases = Vec::new();
+		let search = spread(checker(interrupted(true)), threads).on_progress(|p| {
+			phases.push(p.phase);
+			std::ops::ControlFlow::Continue(())
+		});
+		assert_eq!(
+			caught(|| checked(search.check())),
+			"panic klaw: `events` panicked after events [0]: InEvents 1"
+		);
+		assert_eq!(phases, [crate::SearchPhase::Explore; 2]);
+	}
+}
