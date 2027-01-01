@@ -405,7 +405,7 @@ pub struct Stats {
 	/// The longest of the shortest paths to a state, in steps.
 	pub depth: usize,
 	/// The most states waiting to be expanded at once. A [parallel](Checker::threads)
-	/// pass counts the widest level. When a state or depth limit requires
+	/// pass counts the widest level. When a state limit or a panic requires
 	/// [serial reconstruction](Checker::threads), its queue is counted instead.
 	pub queue: usize,
 	/// Offered events refused by [`Machine::step`] or [`History::step`].
@@ -1119,15 +1119,18 @@ impl<'a, M: Machine + Send + Sync, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> 
 	/// [`Stats::queue`] counts the widest level on a parallel pass. Counts at a violation
 	/// reflect the work done in its level. Under a [`quotient`](Checker::quotient),
 	/// [`Stats::generated`] and [`Stats::refused`] count the steps of whichever representative
-	/// a worker reached first. If [`max_states`](Checker::max_states) cuts a level or a
-	/// depth limit hides a step observation from another state, one thread can
-	/// search again from the initial state to recover the serial prefix. This can
+	/// a worker reached first. If [`max_states`](Checker::max_states) cuts a level partway,
+	/// one thread searches again from the initial state to recover the serial prefix. This can
 	/// cost a full serial search. Progress restarts and can still be interrupted.
+	/// A search cut by [`max_depth`](Checker::max_depth), or by `max_states` between two levels,
+	/// does not search again in serial order unless a callback panics. It can ask fairness, step
+	/// predicates and goals about more steps between admitted states than one thread does.
 	///
 	/// A [`check`](Checker::check) without coverage goals omits parent links during its initial
-	/// pass, rebuilding them only when a failure or interruption needs a trace. A check with
+	/// pass, rebuilding them only when a failure, bound or interruption needs a trace. A check with
 	/// coverage goals, and every [`find`](Checker::find), keeps each state's parent and event position as
-	/// it goes. A worker panic can require serial replay. The machine must be
+	/// it goes. A worker panic can require serial replay, which `on_progress` can interrupt only
+	/// if a coverage goal panicked. The machine must be
 	/// `Send + Sync`, a [`find`](Checker::find) goal and a
 	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) closure `Sync`, and its keys
 	/// and a [`Fair::Class`] `Send`. The threads get Rust's default

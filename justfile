@@ -103,6 +103,7 @@ miri:
             hash::test::small_integers_
             parallel::test::a_ring_is_never_lost
             parallel::test::differential::every_end_is_one_threads::
+            parallel::test::cut::
             parallel::test::only_coverage_needs_links_on_a_pass
             parallel::test::threads_stay_for_the_whole_pass
             parallel::crew::test::crew_completes_turns_before_halting

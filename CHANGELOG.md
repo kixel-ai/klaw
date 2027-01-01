@@ -5,6 +5,11 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+### Changed
+
+- A parallel search that observes steps, such as `.live()`, no longer explores again in serial order when `max_depth`
+  cuts it off. Only a panic still needs that second pass.
+
 ### Fixed
 
 - A `live` or `properties` search on one thread that reaches its limit of 2^32 - 2 states reports that limit directly,

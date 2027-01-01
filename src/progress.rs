@@ -24,7 +24,7 @@ pub struct Progress<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchPhase {
 	/// Exploring states or histories. Parallel exploration can restart from the
-	/// initial state when a bound cuts a level or a speculative goal panics.
+	/// initial state when a state limit cuts a level partway or a speculative goal panics.
 	Explore,
 	/// Rebuilding a trace for a verdict already reached, from recorded links or by a
 	/// second search. The callback's answer changes nothing here.
