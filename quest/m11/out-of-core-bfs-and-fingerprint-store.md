@@ -27,4 +27,4 @@ Enable `Checker` safety searches to scale past single-machine RAM (100M–1B+ st
 
 ## Required
 
-- [compact-128-bit-tables-for-100m-states.md](/quest/m10/compact-128-bit-tables-for-100m-states.md) - establishes the 100M-state benchmark and minimizes in-RAM bytes/state before spilling
+- [compact-128-bit-tables-for-100m-states.md](/quest/m11/compact-128-bit-tables-for-100m-states.md) - establishes the 100M-state benchmark and minimizes in-RAM bytes/state before spilling

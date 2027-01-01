@@ -31,4 +31,4 @@ Close two soundness blind spots in `klaw`'s auditing and 128-bit matching path: 
 ## Related
 
 - [release-0-11-0.md](/quest/m9/release-0-11-0.md) - ships with `0.11.0`
-- [compact-128-bit-tables-for-100m-states.md](/quest/m10/compact-128-bit-tables-for-100m-states.md) - optimizes the sharded 128-bit tables after `SPLIT`
+- [compact-128-bit-tables-for-100m-states.md](/quest/m11/compact-128-bit-tables-for-100m-states.md) - optimizes the sharded 128-bit tables after `SPLIT`
