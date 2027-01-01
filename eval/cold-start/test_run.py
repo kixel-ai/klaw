@@ -15,7 +15,7 @@ from unittest import mock
 
 import run
 
-# Cargo prints a late warning to stderr between a test's name and its result, which libtest writes separately.
+# The test binary prints a late warning to stderr between a test's name and its result, which libtest writes separately.
 CARGO = """#!/bin/sh
 printf 'test grade::fixed::endless ... '
 printf 'warning: unused variable\\n' >&2
@@ -23,12 +23,17 @@ printf 'ok\\ntest grade::fixed::audit ... FAILED\\n'
 exit 1
 """
 
-# Builds the crate unless it is $FAIL_TREE's, and reports the tests in $LISTED and $RAN.
+# Cargo emits the path of this script as the compiled test binary unless the tree fails.
+# As libtest it reports $LISTED and $RAN, even if a test silently goes missing.
 GRADING_CARGO = """#!/bin/sh
 case "$*" in
-*--no-run*) [ "${PWD##*/}" != "$FAIL_TREE" ] ;;
-*--list*) printf '%s: test\\n' $LISTED ;;
-*grade::*) printf 'test %s ... ok\\n' $RAN ;;
+test*--no-run*--message-format=json*)
+	[ "${PWD##*/}" != "$FAIL_TREE" ] || exit 1
+	printf '{"reason":"compiler-artifact","profile":{"test":true},"executable":"%s"}\\n' "$0" ;;
+"--list grade::") printf '%s: test\\n' $LISTED ;;
+grade::) printf 'test %s ... ok\\n' $RAN ;;
+model::) exit 0 ;;
+*) exit 2 ;;
 esac
 """
 GRADES = ("grade::buggy::catches", "grade::buggy::same", "grade::fixed::audit", "grade::fixed::witnesses", "grade::fixed::same")
@@ -51,7 +56,7 @@ class Tests(unittest.TestCase):
 	def test_stderr_hides_no_result(self):
 		log = []
 		with fake_cargo(CARGO) as temp:
-			passed, tests = run.Grader(temp, local=False).tests(temp, "grade::", log)
+			passed, tests = run.Grader(temp, local=False).tests(temp, temp / "cargo", "grade::", log)
 		self.assertFalse(passed)
 		self.assertEqual(tests, {"grade::fixed::endless": True, "grade::fixed::audit": False})
 		self.assertIn("warning: unused variable", log[0])
@@ -72,6 +77,20 @@ class Tests(unittest.TestCase):
 			with self.subTest(missing):
 				self.assertFalse(self.grade(ran=[name for name in GRADES if name != missing])["contract"])
 		self.assertFalse(self.grade(listed=(), ran=())["contract"])
+
+	def test_contract_rejects_partial_results_on_abort_or_timeout(self):
+		execute = run.execute
+
+		def interrupted(command, **options):
+			if command[-1] == "grade::" and "--list" not in command:
+				return code, "test grade::buggy::catches ... ok\n"
+			return execute(command, **options)
+
+		for code in (-6, None):
+			with self.subTest(code), mock.patch.object(run, "execute", interrupted):
+				scores = self.grade()
+				self.assertTrue(scores["catches_bug"])
+				self.assertFalse(scores["contract"])
 
 	def test_a_commented_call_is_no_use(self):
 		uses = tomllib.loads((TASK / "task.toml").read_text(encoding="utf-8"))["uses"]

@@ -24,8 +24,11 @@ just eval-check
 
 This grades each task's `reference/model.rs` with this checkout's klaw and runs no agent. It fails unless every
 reference gets full marks, each solution in a task's `wrong/` fails the scores it should, the grade for catching the bug
-fails on the fixed code, and the audit and witness grades fail on the buggy code. The `eval-check` test runs in the CI gate
-tier. Two runs in one checkout take turns.
+fails on the fixed code, and the audit and witness grades fail on the buggy code. Nightly runs `eval-check`, and the release workflow
+requires it before publishing. `just verify` selects it for changes under `eval/cold-start/` or to the root `Cargo.toml`.
+
+Reference verification reuses a single Cargo target directory across tasks and runs the compiled test binaries directly.
+Two verifications in one checkout take turns. Live agent attempts and their grades keep separate per-task builds.
 
 ## Evaluate an agent
 

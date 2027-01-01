@@ -1,0 +1,1293 @@
+1292 cases
+no broken rule	32da73209f5d82d1	pass:3
+unreachable trigger	23ac225f4be16652	pass:3
+unanswered on an odd cycle	efa35a99c899c825	broken:LeadsTo:lasso
+broken invariant	d8b374010a418e18	broken:Invariant:2
+broken action	10d6840ab6e1b92e	broken:Action:3
+deadlock	e5b970d144a6a8d0	broken:Deadlock:3
+deadlock a step before a broken action	d380c602b7f088ad	broken:Action:2
+weakly fair exit	08de87dd15d964f7	broken:Eventually:lasso
+strongly fair exit	1e30a30b16291b9b	pass:3
+strong loop within weak next	394299c38b4516cd	broken:Eventually:lasso
+strongly fair outcome	8061cf1b144347be	pass:3
+weakly fair outcome	1dbb8ce7b48f9f6a	broken:Eventually:lasso
+seed 0, rules	bb061a3131988a0b	pass:4
+seed 0, Eventually	d74150efa3ac11b5	pass:4
+seed 0, Settles	1effc778310869c6	pass:4
+seed 0, LeadsTo	39d4b73d98061c7c	broken:LeadsTo:lasso
+seed 0, StepsSettle	d5cc4c1c61d33656	broken:StepsSettle:lasso
+seed 0, everything	a7b93f40e59807a9	broken:LeadsTo:lasso
+seed 1, rules	c3503f67de131888	pass:2
+seed 1, Eventually	ea3747e672c8f6be	pass:2
+seed 1, Settles	c334710e2906f42f	broken:Settles:lasso
+seed 1, LeadsTo	b122291d9708dba1	pass:2
+seed 1, StepsSettle	46d13d2b90c1116b	broken:StepsSettle:lasso
+seed 1, everything	0183606155fc8a96	broken:Settles:lasso
+seed 2, rules	1a4a55791d6cfe20	broken:Deadlock:0
+seed 2, Eventually	683c32a20f8a686b	pass:1
+seed 2, Settles	43f34de715348200	pass:1
+seed 2, LeadsTo	a9271f18b16d15a6	pass:1
+seed 2, StepsSettle	e26406d334dc6714	pass:1
+seed 2, everything	dbbe41f9f8de803f	pass:1
+seed 3, rules	276d4d320921d2a9	broken:Deadlock:1
+seed 3, Eventually	14f089f2ed2784bc	pass:2
+seed 3, Settles	13576269e4e05f19	pass:2
+seed 3, LeadsTo	6878bedd710a862b	pass:2
+seed 3, StepsSettle	6bdb48b3545a4049	pass:2
+seed 3, everything	3e4cd1c65cbe1356	pass:2
+seed 4, rules	d2799b98590c9e1c	pass:1
+seed 4, Eventually	9618c1bb6d80d8e2	broken:Eventually:lasso
+seed 4, Settles	f407d5652218f1c3	broken:Settles:lasso
+seed 4, LeadsTo	ed2203b6c7def1a5	pass:1
+seed 4, StepsSettle	3b44185563964c6f	pass:1
+seed 4, everything	c09662467391c63c	broken:Eventually:lasso
+seed 5, rules	8c33e7d5d663874c	broken:Action:3
+seed 5, Eventually	793a5178718832f2	pass:3
+seed 5, Settles	bb7c22af4260b733	broken:Settles:lasso
+seed 5, LeadsTo	8a411c90f6146915	pass:3
+seed 5, StepsSettle	a2e61c45a50f56ff	broken:StepsSettle:lasso
+seed 5, everything	390b6e8ee53c2c6c	broken:Action:3
+seed 6, rules	57d2c37f97937ae5	broken:Deadlock:1
+seed 6, Eventually	8bdd321da6d690f0	pass:2
+seed 6, Settles	1802de78a5375d0d	broken:Settles:lasso
+seed 6, LeadsTo	2d2bdc08d0f441ff	broken:LeadsTo:lasso
+seed 6, StepsSettle	147c9a36ed988ccd	pass:2
+seed 6, everything	3e434877a9fea6f1	broken:Deadlock:1
+seed 7, rules	6968ca3f54761f36	broken:Deadlock:0
+seed 7, Eventually	22ff58dae1b269e5	broken:Eventually:lasso
+seed 7, Settles	8ff05711dc8ea3d6	broken:Settles:lasso
+seed 7, LeadsTo	7017990ac4a7bdcc	pass:1
+seed 7, StepsSettle	586b402f05b9ff06	pass:1
+seed 7, everything	90295f45693cbe0c	broken:Deadlock:0
+seed 8, rules	16abaf5bb18a204a	broken:Invariant:1
+seed 8, Eventually	59ea5aaa655a268c	broken:Eventually:lasso
+seed 8, Settles	61e165499acbda49	broken:Settles:lasso
+seed 8, LeadsTo	89f5b529e2d9599b	pass:3
+seed 8, StepsSettle	8fbf56f9c411c119	broken:StepsSettle:lasso
+seed 8, everything	b37553789f4ce787	broken:Eventually:lasso
+seed 9, rules	eee0e35b6c584f28	pass:1
+seed 9, Eventually	9f2c93e7e58d8c1e	pass:1
+seed 9, Settles	7648b941cfefb90f	pass:1
+seed 9, LeadsTo	5807154566acf1c1	broken:LeadsTo:lasso
+seed 9, StepsSettle	d8251c6859006f0b	pass:1
+seed 9, everything	f66067b594c30cdb	broken:LeadsTo:lasso
+seed 10, rules	de5c6f800a4c3782	broken:Deadlock:2
+seed 10, Eventually	c0caab7e3afa2729	pass:4
+seed 10, Settles	71a8c9232adb49aa	broken:Settles:lasso
+seed 10, LeadsTo	c03067c5bf3976d0	broken:LeadsTo:lasso
+seed 10, StepsSettle	02e3535be80ea49a	pass:4
+seed 10, everything	ddd39c01c4a54865	broken:LeadsTo:lasso
+seed 11, rules	d2e728def9c69bdb	broken:Invariant:2
+seed 11, Eventually	76ceac16de815ea2	pass:3
+seed 11, Settles	5317a445e4b9a883	broken:Settles:lasso
+seed 11, LeadsTo	5b64aca69be40a65	broken:LeadsTo:lasso
+seed 11, StepsSettle	12fe21e8f48fc22f	pass:3
+seed 11, everything	417aee0f4d34963b	broken:Settles:lasso
+seed 12, rules	7d92f8561c8e7d17	broken:Invariant:3
+seed 12, Eventually	f9379f054d8689a1	pass:4
+seed 12, Settles	5a205899c3838ba2	broken:Settles:lasso
+seed 12, LeadsTo	bb1aad4cbb7f9ef8	broken:LeadsTo:lasso
+seed 12, StepsSettle	05f500facecf8d12	broken:StepsSettle:lasso
+seed 12, everything	b8de62092b40aaed	broken:Invariant:3
+seed 13, rules	8216b7f8875290dd	pass:1
+seed 13, Eventually	ba10e25fd400ac73	broken:Eventually:lasso
+seed 13, Settles	f6df380564b59308	broken:Settles:lasso
+seed 13, LeadsTo	d2724853a6fc28be	pass:1
+seed 13, StepsSettle	4835ea418c1741dc	pass:1
+seed 13, everything	cfe7bba6b554b917	broken:Settles:lasso
+seed 14, rules	15af724b0f1fb388	broken:Deadlock:1
+seed 14, Eventually	2c10328209bb67f3	pass:5
+seed 14, Settles	db458acca2afc588	broken:Settles:lasso
+seed 14, LeadsTo	b6d89b1ae4f65b3e	broken:LeadsTo:lasso
+seed 14, StepsSettle	b7c69462d863dc5c	broken:StepsSettle:lasso
+seed 14, everything	e57f52532b5c731a	broken:Deadlock:1
+seed 15, rules	af4f341b72714a43	broken:Invariant:0
+seed 15, Eventually	df6de5051dcf178a	pass:4
+seed 15, Settles	76aabbbf74b8bccb	broken:Settles:lasso
+seed 15, LeadsTo	2738512baafb44fd	broken:LeadsTo:lasso
+seed 15, StepsSettle	158f25131a108097	broken:StepsSettle:lasso
+seed 15, everything	0a8e92e0c33b0693	broken:Invariant:0
+seed 16, rules	cee7c6b6f659d4fa	pass:4
+seed 16, Eventually	3deebb245744db1c	pass:4
+seed 16, Settles	c502a7452b76f479	pass:4
+seed 16, LeadsTo	159dd61844f355cb	broken:LeadsTo:lasso
+seed 16, StepsSettle	a92e56d1103775e9	pass:4
+seed 16, everything	59d592c39a71a576	broken:LeadsTo:lasso
+seed 17, rules	0169527f7a52f5bd	pass:1
+seed 17, Eventually	cafc2fc7fa086c13	pass:1
+seed 17, Settles	eb070ff0dca510a8	pass:1
+seed 17, LeadsTo	d82f8fcc3e9d2f1e	pass:1
+seed 17, StepsSettle	8d6c22a61df3edbc	pass:1
+seed 17, everything	32aea6fe0a48e6a0	pass:1
+seed 18, rules	6902e04e84fab547	broken:Deadlock:1
+seed 18, Eventually	da420f8e2e805f66	pass:2
+seed 18, Settles	9e682d3087bd09d7	pass:2
+seed 18, LeadsTo	208ad62ece1f2679	pass:2
+seed 18, StepsSettle	2771a8df6be9d1d3	pass:2
+seed 18, everything	48e1c4ad6f57dee8	pass:2
+seed 19, rules	47f6192c6dad871f	broken:Invariant:1
+seed 19, Eventually	c578dc4b94dba85e	pass:4
+seed 19, Settles	4d94b585dc0dec4f	broken:Settles:lasso
+seed 19, LeadsTo	631cc2101ee34601	pass:4
+seed 19, StepsSettle	3fcd687e766ed54b	broken:StepsSettle:lasso
+seed 19, everything	c46929df291949cd	broken:StepsSettle:lasso
+seed 20, rules	399962d583f62188	pass:4
+seed 20, Eventually	19fd112c52a1bfbe	broken:Eventually:lasso
+seed 20, Settles	4f994b1839fd4f2f	broken:Settles:lasso
+seed 20, LeadsTo	3d870327a7ff36a1	pass:4
+seed 20, StepsSettle	4caf3ee6ee1e9c6b	pass:4
+seed 20, everything	8d031e3efae28230	broken:Eventually:lasso
+seed 21, rules	e36dd6feb89f07ac	broken:Action:1
+seed 21, Eventually	48651d77f315ad92	pass:4
+seed 21, Settles	439546ab9f3037d3	broken:Settles:lasso
+seed 21, LeadsTo	a2045e10b3df63f5	broken:LeadsTo:lasso
+seed 21, StepsSettle	4d4108c252d7d5df	pass:4
+seed 21, everything	0c54f80167e914cc	broken:Action:1
+seed 22, rules	5160b5d0893ce51b	broken:Deadlock:2
+seed 22, Eventually	c5a076bc3ba61ae2	pass:5
+seed 22, Settles	93a026e35ba0b7c3	broken:Settles:lasso
+seed 22, LeadsTo	8cba55350166b7a5	broken:LeadsTo:lasso
+seed 22, StepsSettle	241ea8b3ace5726f	broken:StepsSettle:lasso
+seed 22, everything	32ff648d6e2cfe7b	broken:Deadlock:2
+seed 23, rules	dee0cd8c5eea47d5	broken:Deadlock:0
+seed 23, Eventually	db261206480ba360	broken:Eventually:lasso
+seed 23, Settles	b14bbe2bedd9039d	broken:Settles:lasso
+seed 23, LeadsTo	b6ed380a5bb51fcf	pass:1
+seed 23, StepsSettle	f1aa7aa7b551aafd	pass:1
+seed 23, everything	6360c4201f79b8e1	broken:Deadlock:0
+seed 24, rules	f046745f867db691	pass:4
+seed 24, Eventually	ced4b48c7d62e697	broken:Eventually:lasso
+seed 24, Settles	03aefc4a9942db7c	broken:Settles:lasso
+seed 24, LeadsTo	dfe05b2942374be2	pass:4
+seed 24, StepsSettle	942e097ec68207c0	broken:StepsSettle:lasso
+seed 24, everything	ec0f3c9d7f23e3c3	broken:Eventually:lasso
+seed 25, rules	cf4565b30d3457ad	pass:2
+seed 25, Eventually	de3fb8039c9fa023	pass:2
+seed 25, Settles	08dfd74cc0d7ba58	broken:Settles:lasso
+seed 25, LeadsTo	6e90353f8be9aace	broken:LeadsTo:lasso
+seed 25, StepsSettle	0152429b635b738c	pass:2
+seed 25, everything	e15044f9ba85f67f	broken:Settles:lasso
+seed 26, rules	778628653ab6be73	pass:1
+seed 26, Eventually	f38c7119e425bf3a	broken:Eventually:lasso
+seed 26, Settles	341118451a39519b	broken:Settles:lasso
+seed 26, LeadsTo	ee6b678916c101cd	pass:1
+seed 26, StepsSettle	af0ad38746176247	pass:1
+seed 26, everything	47b7b7c7e52467c4	broken:Eventually:lasso
+seed 27, rules	2ae74df9c5996d31	broken:Action:2
+seed 27, Eventually	d182f80b14417f64	pass:4
+seed 27, Settles	4517afe7282b9641	pass:4
+seed 27, LeadsTo	7fd89393a52e9023	broken:LeadsTo:lasso
+seed 27, StepsSettle	4d44825b9531c311	pass:4
+seed 27, everything	6fb3f7b581b11110	broken:LeadsTo:lasso
+seed 28, rules	535ca515b989f6ba	pass:3
+seed 28, Eventually	c43b8829f6e722dc	pass:3
+seed 28, Settles	a1ed241f06365939	broken:Settles:lasso
+seed 28, LeadsTo	f8ff5180d748c88b	pass:3
+seed 28, StepsSettle	c55b73722c869ca9	pass:3
+seed 28, everything	d43c4dfeed7cd036	broken:Settles:lasso
+seed 29, rules	cc2bd43690cafe3d	broken:Action:2
+seed 29, Eventually	243fdd2263ba5493	pass:4
+seed 29, Settles	d94f0a4db4a0ca28	broken:Settles:lasso
+seed 29, LeadsTo	c6778a291698e89e	broken:LeadsTo:lasso
+seed 29, StepsSettle	ed543347b741ff3c	pass:4
+seed 29, everything	b723f5836b53e1f7	broken:Action:2
+seed 30, rules	2cd26ea0f05563c5	pass:5
+seed 30, Eventually	aa30ea423ec72250	broken:Eventually:lasso
+seed 30, Settles	afcabea9e7a82ced	broken:Settles:lasso
+seed 30, LeadsTo	2c9d5e74904a871f	pass:5
+seed 30, StepsSettle	26d89bed079e376d	broken:StepsSettle:lasso
+seed 30, everything	e2611c7b89ffce51	broken:StepsSettle:lasso
+seed 31, rules	e84a21860e82ce3d	broken:Deadlock:0
+seed 31, Eventually	059aa7bf5b079fe8	broken:Eventually:lasso
+seed 31, Settles	48669e93c6d97c65	broken:Settles:lasso
+seed 31, LeadsTo	0cb0ed320cf0b067	pass:1
+seed 31, StepsSettle	9353b568a79bb4c5	pass:1
+seed 31, everything	36a3881807eb2979	broken:Deadlock:0
+seed 32, rules	7c16c958a35eae3b	pass:2
+seed 32, Eventually	9d0d94090a7c2d85	broken:Eventually:lasso
+seed 32, Settles	c0de26c71ee261f6	broken:Settles:lasso
+seed 32, LeadsTo	46ddd21ad74075ac	pass:2
+seed 32, StepsSettle	5274e1975ba649e6	broken:StepsSettle:lasso
+seed 32, everything	4e599fba55f16299	broken:Eventually:lasso
+seed 33, rules	0d42b5131e6c34d0	pass:1
+seed 33, Eventually	dc86f1e0344d0ee6	pass:1
+seed 33, Settles	7dfd64e7ad5d1857	pass:1
+seed 33, LeadsTo	00200de5f3bf34f9	broken:LeadsTo:lasso
+seed 33, StepsSettle	cf2dba3f46b80853	pass:1
+seed 33, everything	cab2ba5cf28b8968	broken:LeadsTo:lasso
+seed 34, rules	1b32c0e912882cb1	broken:Deadlock:0
+seed 34, Eventually	66b5a147526345e4	pass:1
+seed 34, Settles	642aee35abdee9c1	pass:1
+seed 34, LeadsTo	9eebd1e228e1e3a3	broken:LeadsTo:lasso
+seed 34, StepsSettle	f42093b928960e91	pass:1
+seed 34, everything	3e275e73a24aff8e	broken:LeadsTo:lasso
+seed 35, rules	14414231d98d4b49	broken:Invariant:0
+seed 35, Eventually	f04037d519fe59dc	broken:Eventually:lasso
+seed 35, Settles	e221d88b3e0ffe39	broken:Settles:lasso
+seed 35, LeadsTo	393405ed0f226d8b	broken:LeadsTo:lasso
+seed 35, StepsSettle	a888f33eccf911a9	broken:StepsSettle:lasso
+seed 35, everything	9b43957ae8cb799f	broken:StepsSettle:lasso
+seed 36, rules	7fe9630f279989ac	pass:2
+seed 36, Eventually	90bf3ce8b55faf92	pass:2
+seed 36, Settles	708107116e263dd3	pass:2
+seed 36, LeadsTo	cef01e7682d569f5	broken:LeadsTo:lasso
+seed 36, StepsSettle	8866755c76993bdf	pass:2
+seed 36, everything	bd31d767d646aacc	broken:LeadsTo:lasso
+seed 37, rules	8be73a55ed5cf16c	pass:1
+seed 37, Eventually	a0ae9e435b1bb452	broken:Eventually:lasso
+seed 37, Settles	98aa0e15ca063693	broken:Settles:lasso
+seed 37, LeadsTo	71b75fc66f9760b5	pass:1
+seed 37, StepsSettle	9759cc4416f6bf9f	pass:1
+seed 37, everything	95779224a17e0a8c	broken:Settles:lasso
+seed 38, rules	5a3c5d43401a2581	broken:Deadlock:1
+seed 38, Eventually	7c9e4da913c79734	pass:3
+seed 38, Settles	4a501a0875a98cf1	broken:Settles:lasso
+seed 38, LeadsTo	4aa4f4eda23b2e53	broken:LeadsTo:lasso
+seed 38, StepsSettle	d2ae86a90ddff9e1	pass:3
+seed 38, everything	38f0f62df901a1e5	broken:Deadlock:1
+seed 39, rules	cf34f6d227806698	broken:Deadlock:0
+seed 39, Eventually	9b17101a1453ec03	broken:Eventually:lasso
+seed 39, Settles	944a80c07b574538	broken:Settles:lasso
+seed 39, LeadsTo	d9c1fff451daa2ee	pass:1
+seed 39, StepsSettle	3f9ceecaf9eb972c	pass:1
+seed 39, everything	c2f1f8fdaa08ea6a	broken:Deadlock:0
+seed 40, rules	9aa11d9efe655754	broken:Invariant:0
+seed 40, Eventually	a0e79a570eed87fa	broken:Eventually:lasso
+seed 40, Settles	4de2d1fb462a245b	broken:Settles:lasso
+seed 40, LeadsTo	3bb129c600dd148d	pass:2
+seed 40, StepsSettle	6b4d3e1791bf1307	pass:2
+seed 40, everything	7a5fd9948fe5239b	broken:Eventually:lasso
+seed 41, rules	3edd6629f2a5130f	pass:1
+seed 41, Eventually	4d11b28db9de8479	broken:Eventually:lasso
+seed 41, Settles	16ac52cc6dd69b1a	broken:Settles:lasso
+seed 41, LeadsTo	4084cc149a53d600	pass:1
+seed 41, StepsSettle	a9fa761f307cd1aa	pass:1
+seed 41, everything	e842511995047455	broken:Settles:lasso
+seed 42, rules	733f4360b5690be9	pass:5
+seed 42, Eventually	11245c03860b26fc	pass:5
+seed 42, Settles	87b45f80fcccfd59	broken:Settles:lasso
+seed 42, LeadsTo	3eee7523c8ca816b	broken:LeadsTo:lasso
+seed 42, StepsSettle	8998f5a1790e5d89	broken:StepsSettle:lasso
+seed 42, everything	764e1b0599fb5e96	broken:LeadsTo:lasso
+seed 43, rules	422748db765307f7	broken:Action:2
+seed 43, Eventually	c3b9ad7ee5dd8416	pass:5
+seed 43, Settles	8501e6b359fe29a7	broken:Settles:lasso
+seed 43, LeadsTo	6ceb63ac672b6dc9	broken:LeadsTo:lasso
+seed 43, StepsSettle	5f3a1831856e0c03	broken:StepsSettle:lasso
+seed 43, everything	408ef511d9832650	broken:StepsSettle:lasso
+seed 44, rules	2e7bea1afe0df1d2	pass:1
+seed 44, Eventually	79921301aa8ce354	pass:1
+seed 44, Settles	cb49944804f8f391	pass:1
+seed 44, LeadsTo	d8b0118fe77be8b3	pass:1
+seed 44, StepsSettle	9dbb3f58798e0ac1	pass:1
+seed 44, everything	cf0a9222effc0fde	pass:1
+seed 45, rules	24233bf4b976c92f	pass:3
+seed 45, Eventually	3cbc9e1a888811d9	broken:Eventually:lasso
+seed 45, Settles	c41c7329489e947a	broken:Settles:lasso
+seed 45, LeadsTo	4178b016c78285a0	broken:LeadsTo:lasso
+seed 45, StepsSettle	699d5027f7f926ca	broken:StepsSettle:lasso
+seed 45, everything	1d226f61a665c375	broken:Settles:lasso
+seed 46, rules	688c7931393a7638	pass:4
+seed 46, Eventually	ca9ce59c204fb023	broken:Eventually:lasso
+seed 46, Settles	7fa259030ca7ea58	broken:Settles:lasso
+seed 46, LeadsTo	e552b6f5d7b9dace	broken:LeadsTo:lasso
+seed 46, StepsSettle	53b6bcc32786a38c	broken:StepsSettle:lasso
+seed 46, everything	2faae47be3b1988a	broken:LeadsTo:lasso
+seed 47, rules	a6778a7be0a06842	broken:Deadlock:0
+seed 47, Eventually	b4cbb1e47a43cee9	broken:Eventually:lasso
+seed 47, Settles	e851fe0c253a386a	broken:Settles:lasso
+seed 47, LeadsTo	f5068a4207605290	pass:1
+seed 47, StepsSettle	0e43c9b29703ee5a	pass:1
+seed 47, everything	f055d7d3e1340eb0	broken:Deadlock:0
+seed 48, rules	b216aa1a823a4d02	broken:Invariant:0
+seed 48, Eventually	2ad6343d5b3549a4	pass:4
+seed 48, Settles	66321478a5a61d81	pass:4
+seed 48, LeadsTo	906aa7a7d7500963	pass:4
+seed 48, StepsSettle	253692baf751df51	broken:StepsSettle:lasso
+seed 48, everything	846e037fae76f783	broken:StepsSettle:lasso
+seed 49, rules	aa598a2d31412c11	pass:2
+seed 49, Eventually	c85c5b4ac41cfc17	pass:2
+seed 49, Settles	1fcf5b34d2731bfc	pass:2
+seed 49, LeadsTo	fc00ba137b678c62	pass:2
+seed 49, StepsSettle	4fc3ded0f4b49040	pass:2
+seed 49, everything	9988b9a4c846df8a	pass:2
+seed 50, rules	69505cc59865e8b9	broken:Deadlock:1
+seed 50, Eventually	255e81ad1259c28c	broken:Eventually:lasso
+seed 50, Settles	bd28259a7d1aae49	broken:Settles:lasso
+seed 50, LeadsTo	e53c757ac5282d9b	broken:LeadsTo:lasso
+seed 50, StepsSettle	45b9a085ba67d519	broken:StepsSettle:lasso
+seed 50, everything	51d45db3748ac046	broken:LeadsTo:lasso
+seed 51, rules	91ee37596c00977b	broken:Action:2
+seed 51, Eventually	937c6c9167603ac2	pass:5
+seed 51, Settles	e1ff4c3732b0aaa3	broken:Settles:lasso
+seed 51, LeadsTo	6919ffd918c71645	broken:LeadsTo:lasso
+seed 51, StepsSettle	9f398f650a50158f	broken:StepsSettle:lasso
+seed 51, everything	137ec2c40774da66	broken:StepsSettle:lasso
+seed 52, rules	7776a5b37def9bf9	pass:2
+seed 52, Eventually	324c9dca6922519f	broken:Eventually:lasso
+seed 52, Settles	eb336b2b1d283a04	broken:Settles:lasso
+seed 52, LeadsTo	d4aadf85ce36f71a	pass:2
+seed 52, StepsSettle	683452560411cc08	broken:StepsSettle:lasso
+seed 52, everything	5c42d5192b08e71b	broken:Eventually:lasso
+seed 53, rules	87757c9653a640d7	pass:1
+seed 53, Eventually	189d3507ec47ae61	pass:1
+seed 53, Settles	dbd380a014841b62	pass:1
+seed 53, LeadsTo	ecb4cd831fddf5b8	broken:LeadsTo:lasso
+seed 53, StepsSettle	56df4f6881aed1d2	pass:1
+seed 53, everything	ecb782fae30703ad	broken:LeadsTo:lasso
+seed 54, rules	c129e46049f51fa4	pass:3
+seed 54, Eventually	858e70c4065b2977	pass:3
+seed 54, Settles	897829d0f38e415c	broken:Settles:lasso
+seed 54, LeadsTo	ce271fc8015bb902	broken:LeadsTo:lasso
+seed 54, StepsSettle	8d0b2d08c94a85e0	pass:3
+seed 54, everything	5e13cf3901f42f1e	broken:LeadsTo:lasso
+seed 55, rules	9e82efdc6653a336	pass:1
+seed 55, Eventually	3c4dffea4ce6b5e5	broken:Eventually:lasso
+seed 55, Settles	b68bbbd8f1bb87d6	broken:Settles:lasso
+seed 55, LeadsTo	96b2fdd1d9d4a1cc	pass:1
+seed 55, StepsSettle	8d5d1f622f972306	pass:1
+seed 55, everything	e4d5c42b8f756a0c	broken:Eventually:lasso
+seed 56, rules	15f4512cceedd4c9	pass:1
+seed 56, Eventually	0b514e03d1e7450f	pass:1
+seed 56, Settles	7d91b3850f15e654	pass:1
+seed 56, LeadsTo	d8923f1c4afea1ea	pass:1
+seed 56, StepsSettle	cd78efc42352aa38	pass:1
+seed 56, everything	fd8181bd5bf30139	pass:1
+seed 57, rules	aad8cecb3a1ca378	pass:2
+seed 57, Eventually	28cc05888a1d7b4e	pass:2
+seed 57, Settles	5c2ce234c8b52c9f	broken:Settles:lasso
+seed 57, LeadsTo	57558681e6dbbf51	broken:LeadsTo:lasso
+seed 57, StepsSettle	a3970b994a90febb	pass:2
+seed 57, everything	8db51303b5da6a20	broken:Settles:lasso
+seed 58, rules	8e1d9da21d06e802	broken:Deadlock:1
+seed 58, Eventually	9f1aef57f4edb0a9	pass:3
+seed 58, Settles	c1d2c8a20f27e62a	broken:Settles:lasso
+seed 58, LeadsTo	105a6744a3861350	broken:LeadsTo:lasso
+seed 58, StepsSettle	b8d01e52e0e1491a	pass:3
+seed 58, everything	7aa1458cc1bdd0e5	broken:LeadsTo:lasso
+seed 59, rules	6bfba5d935c55225	broken:Invariant:0
+seed 59, Eventually	f294cccc68575930	pass:2
+seed 59, Settles	49424b5f2b71c54d	pass:2
+seed 59, LeadsTo	a89c1bff59784c3f	pass:2
+seed 59, StepsSettle	8d4a4259f31a0c0d	pass:2
+seed 59, everything	80ba2a4b05411add	pass:2
+seed 60, rules	3db542401663ab04	pass:2
+seed 60, Eventually	9e8be2d9ce20f24a	pass:2
+seed 60, Settles	8c20b66d8b08558b	pass:2
+seed 60, LeadsTo	aeb160aad54c5abd	broken:LeadsTo:lasso
+seed 60, StepsSettle	aca33b7796d93957	pass:2
+seed 60, everything	0da33b8d16534334	broken:LeadsTo:lasso
+seed 61, rules	aa6c13d9e83e3651	pass:1
+seed 61, Eventually	72796a46428aea57	broken:Eventually:lasso
+seed 61, Settles	877e5352b39d313c	broken:Settles:lasso
+seed 61, LeadsTo	ab68d80793744ca2	pass:1
+seed 61, StepsSettle	5170c5e503b3cb80	pass:1
+seed 61, everything	c73a08b6c91d2183	broken:Settles:lasso
+seed 62, rules	7cc55654c80481dd	broken:Deadlock:2
+seed 62, Eventually	b04b8d9199de4688	pass:3
+seed 62, Settles	54845aa10b9f5305	pass:3
+seed 62, LeadsTo	8ea0aa3283abd9c7	broken:LeadsTo:lasso
+seed 62, StepsSettle	e5b537378d185725	pass:3
+seed 62, everything	047e6c9f0a048f99	broken:Deadlock:2
+seed 63, rules	bd84f2a945df1e26	pass:1
+seed 63, Eventually	cc0fa0f88c3b08d5	broken:Eventually:lasso
+seed 63, Settles	5a70d512ef26fd66	broken:Settles:lasso
+seed 63, LeadsTo	c8c9d3bcb6a378dc	pass:1
+seed 63, StepsSettle	a65619fee29dbbb6	pass:1
+seed 63, everything	dd032e6e8d4203fc	broken:Eventually:lasso
+seed 64, rules	abf14774a2f70f5b	pass:4
+seed 64, Eventually	fcf76de5374473e5	pass:4
+seed 64, Settles	18b0600c05bcc1d6	pass:4
+seed 64, LeadsTo	f8d7a204edd5dbcc	broken:LeadsTo:lasso
+seed 64, StepsSettle	4b0100be6ce0fd06	pass:4
+seed 64, everything	60ae8832c3456ab9	broken:LeadsTo:lasso
+seed 65, rules	03e37f04e9f0606c	broken:Action:2
+seed 65, Eventually	a395f547b45b6352	pass:4
+seed 65, Settles	c21667bb49f94393	broken:Settles:lasso
+seed 65, LeadsTo	9b23b96bef8a6db5	pass:4
+seed 65, StepsSettle	c621a8a7be2d1c9f	pass:4
+seed 65, everything	0c525050b7fb849d	broken:Settles:lasso
+seed 66, rules	13ce13657c5a63b1	pass:1
+seed 66, Eventually	09bc3137c9117ae4	broken:Eventually:lasso
+seed 66, Settles	c461ed6ce26588c1	broken:Settles:lasso
+seed 66, LeadsTo	ff22d1195f6882a3	pass:1
+seed 66, StepsSettle	a67c2952d29a1d91	pass:1
+seed 66, everything	ba465f62a3f2068e	broken:Eventually:lasso
+seed 67, rules	2f54e9b68aafb851	broken:Invariant:1
+seed 67, Eventually	a2013e2aa3ed5f84	pass:4
+seed 67, Settles	de3f179388fead61	broken:Settles:lasso
+seed 67, LeadsTo	02190dd8c0bee003	broken:LeadsTo:lasso
+seed 67, StepsSettle	aff77549a920d071	pass:4
+seed 67, everything	484563764ef40f91	broken:Settles:lasso
+seed 68, rules	403509620c35e042	pass:1
+seed 68, Eventually	64c7361bce16c2e4	pass:1
+seed 68, Settles	3075481f70d560c1	pass:1
+seed 68, LeadsTo	6b362bcbedd85aa3	broken:LeadsTo:lasso
+seed 68, StepsSettle	5f7d78c75a937591	pass:1
+seed 68, everything	0a2be540a69a1e8e	broken:LeadsTo:lasso
+seed 69, rules	de84e8ca4c035980	pass:3
+seed 69, Eventually	7a91ed983e81ca36	pass:3
+seed 69, Settles	13c42293b9e523c7	broken:Settles:lasso
+seed 69, LeadsTo	8bd3602e6cf03529	broken:LeadsTo:lasso
+seed 69, StepsSettle	89149c8e3ea043e3	pass:3
+seed 69, everything	326123f4ce4cebd8	broken:Settles:lasso
+seed 70, rules	8dfc982b1db3efbd	pass:1
+seed 70, Eventually	9cd715bb4aa46c68	broken:Eventually:lasso
+seed 70, Settles	12264b435345e1e5	broken:Settles:lasso
+seed 70, LeadsTo	d67099e1995d15e7	pass:1
+seed 70, StepsSettle	2bcf1880cf0b3245	pass:1
+seed 70, everything	47e14429027b19f9	broken:Eventually:lasso
+seed 71, rules	ccba2c00841b7e28	broken:Deadlock:1
+seed 71, Eventually	ae394c92b18e2d93	pass:4
+seed 71, Settles	4165951754485528	pass:4
+seed 71, LeadsTo	2e8e14f2b640739e	broken:LeadsTo:lasso
+seed 71, StepsSettle	34058f1bf63bba3c	broken:StepsSettle:lasso
+seed 71, everything	13fd0e2d17ee2e3a	broken:Deadlock:1
+seed 72, rules	59f83f9b3a338a8d	broken:Invariant:1
+seed 72, Eventually	88b6650267fb16c3	pass:4
+seed 72, Settles	36533baf8df4e7f8	pass:4
+seed 72, LeadsTo	8296f9686cc3a2ae	broken:LeadsTo:lasso
+seed 72, StepsSettle	aff4e1faadc42bec	broken:StepsSettle:lasso
+seed 72, everything	b604b6f7d0275947	broken:LeadsTo:lasso
+seed 73, rules	142cbfb962deb36a	pass:2
+seed 73, Eventually	0cf7085889826f6c	broken:Eventually:lasso
+seed 73, Settles	9af79af9bc2ca429	broken:Settles:lasso
+seed 73, LeadsTo	1becc7f18a0ba93b	pass:2
+seed 73, StepsSettle	de66618e23335939	pass:2
+seed 73, everything	47ae1c7fa17fc87e	broken:Settles:lasso
+seed 74, rules	bb82f5eda1c23576	broken:Deadlock:0
+seed 74, Eventually	728f84c5535f0a25	pass:1
+seed 74, Settles	1d75d7474fa16816	pass:1
+seed 74, LeadsTo	6bcbdf5fb5b3fd0c	broken:LeadsTo:lasso
+seed 74, StepsSettle	d44d5a07f919ce46	pass:1
+seed 74, everything	8f5741e40b992ef9	broken:LeadsTo:lasso
+seed 75, rules	f4c61d2f080602ce	broken:Action:1
+seed 75, Eventually	83cf3be5458a9d9d	pass:2
+seed 75, Settles	efb355d75a1a6f6e	pass:2
+seed 75, LeadsTo	8262157207129ed4	broken:LeadsTo:lasso
+seed 75, StepsSettle	37f9360517fd145e	pass:2
+seed 75, everything	9c118c194becaf24	broken:LeadsTo:lasso
+seed 76, rules	4e8e15a72b598c7e	broken:Invariant:0
+seed 76, Eventually	ef395c0d3d60a570	pass:3
+seed 76, Settles	b45df5e085cb9a8d	broken:Settles:lasso
+seed 76, LeadsTo	c986f370b1887f7f	broken:LeadsTo:lasso
+seed 76, StepsSettle	742c5c53ba39624d	pass:3
+seed 76, everything	9642da885926aa02	broken:Invariant:0
+seed 77, rules	6e653f8b7232479b	pass:1
+seed 77, Eventually	717337e18f09b525	pass:1
+seed 77, Settles	ed1815d95aa56916	pass:1
+seed 77, LeadsTo	3b6e1df1c0b7fe0c	broken:LeadsTo:lasso
+seed 77, StepsSettle	9be1b3015c1a5f46	pass:1
+seed 77, everything	ebbfde0eba8bc7f9	broken:LeadsTo:lasso
+seed 78, rules	5f1215b783425ec8	broken:Deadlock:1
+seed 78, Eventually	4de119a081476433	pass:2
+seed 78, Settles	453011fb720924c8	pass:2
+seed 78, LeadsTo	733ab6ec85331e7e	broken:LeadsTo:lasso
+seed 78, StepsSettle	f41aa7d7d4306c9c	pass:2
+seed 78, everything	f5a2b55796b3395a	broken:Deadlock:1
+seed 79, rules	312765806b819a2e	broken:Deadlock:1
+seed 79, Eventually	dcb8e66d5e27d77d	pass:5
+seed 79, Settles	5d3bf0777e60bdce	pass:5
+seed 79, LeadsTo	a783848f89dda0f4	broken:LeadsTo:lasso
+seed 79, StepsSettle	d0207b8b9f3fcb7e	pass:5
+seed 79, everything	94649e3e5323f7b4	broken:Deadlock:1
+seed 80, rules	8ab8bf874da3652c	pass:1
+seed 80, Eventually	732ac142c496ab12	pass:1
+seed 80, Settles	a9b5e5940b953053	pass:1
+seed 80, LeadsTo	0824fcf920445c75	broken:LeadsTo:lasso
+seed 80, StepsSettle	7c13da645106965f	pass:1
+seed 80, everything	b86b5b720a8af261	broken:LeadsTo:lasso
+seed 81, rules	b1a5142c577e374a	pass:1
+seed 81, Eventually	eac53e4c82907d8c	pass:1
+seed 81, Settles	9d4f30cd3682df49	pass:1
+seed 81, LeadsTo	c56380ad7e905e9b	pass:1
+seed 81, StepsSettle	ea07237167679619	pass:1
+seed 81, everything	3bcf9e5ee3174c5c	pass:1
+seed 82, rules	ba82e6419460bc1b	pass:5
+seed 82, Eventually	cd632cc86c4f2fe2	pass:5
+seed 82, Settles	75e2267c8297f6c3	broken:Settles:lasso
+seed 82, LeadsTo	6efc54ce285df6a5	broken:LeadsTo:lasso
+seed 82, StepsSettle	fd0eff6a5c34216f	broken:StepsSettle:lasso
+seed 82, everything	33546aadf941c33c	broken:LeadsTo:lasso
+seed 83, rules	35e6b0b50713237c	pass:4
+seed 83, Eventually	8d11d90e24fb16cf	broken:Eventually:lasso
+seed 83, Settles	e06c6d97d3bdb914	broken:Settles:lasso
+seed 83, LeadsTo	873c7e0ad193d1aa	pass:4
+seed 83, StepsSettle	35ef86ffdbd616f8	broken:StepsSettle:lasso
+seed 83, everything	2354bd96b03be0ab	broken:StepsSettle:lasso
+seed 84, rules	b0cff81944a9e329	pass:2
+seed 84, Eventually	5d63caa014385aaf	pass:2
+seed 84, Settles	923952637eb467f4	broken:Settles:lasso
+seed 84, LeadsTo	8d96806da8cac14a	broken:LeadsTo:lasso
+seed 84, StepsSettle	17084b76c971e218	broken:StepsSettle:lasso
+seed 84, everything	c648d4d39ed5304b	broken:Settles:lasso
+seed 85, rules	74014f836327b4fd	pass:1
+seed 85, Eventually	fc7f3cd03f481d53	pass:1
+seed 85, Settles	fd90c47a75a66ce8	pass:1
+seed 85, LeadsTo	8cc1c686e81a0f5e	pass:1
+seed 85, StepsSettle	4b60ebf559032bfc	pass:1
+seed 85, everything	52cf8b785aa66ab7	pass:1
+seed 86, rules	e77d898c7b0105c9	broken:Deadlock:0
+seed 86, Eventually	e87f857c776e615c	broken:Eventually:lasso
+seed 86, Settles	e0ec5058d2ba14b9	broken:Settles:lasso
+seed 86, LeadsTo	37fe7dbaa3cc840b	pass:1
+seed 86, StepsSettle	ec2166a29255d029	pass:1
+seed 86, everything	1da2345004cb113d	broken:Deadlock:0
+seed 87, rules	afdbb13c66ead009	broken:Action:2
+seed 87, Eventually	689423e5f5f55d9c	pass:2
+seed 87, Settles	248c02d061a67bf9	broken:Settles:lasso
+seed 87, LeadsTo	752731a37b22dd4b	pass:2
+seed 87, StepsSettle	d0c1d7d1b6253569	pass:2
+seed 87, everything	b2607a31d052b67d	broken:Action:2
+seed 88, rules	7f123b8358650ad1	pass:3
+seed 88, Eventually	163264c9c7d89ed7	pass:3
+seed 88, Settles	56f6d2448bfc4ebc	pass:3
+seed 88, LeadsTo	7ae156f96bd36a22	pass:3
+seed 88, StepsSettle	d276f36086bd8100	broken:StepsSettle:lasso
+seed 88, everything	b2965a5c49d2c303	broken:StepsSettle:lasso
+seed 89, rules	339e3b6f3048f6b6	broken:Action:1
+seed 89, Eventually	bfbaccc3ac658fe8	pass:4
+seed 89, Settles	d0fcaf20a2334c65	broken:Settles:lasso
+seed 89, LeadsTo	9546fdbee84a8067	pass:4
+seed 89, StepsSettle	35e29bbeea3a84c5	pass:4
+seed 89, everything	837204cc20aac400	broken:Settles:lasso
+seed 90, rules	fb92a5e8d3711934	broken:Deadlock:2
+seed 90, Eventually	536f37e8729884c7	pass:5
+seed 90, Settles	7edf8ca275c36c0c	broken:Settles:lasso
+seed 90, LeadsTo	a7028552f3accff2	broken:LeadsTo:lasso
+seed 90, StepsSettle	cd90b113f7bf7b70	broken:StepsSettle:lasso
+seed 90, everything	3cde316e7548f093	broken:LeadsTo:lasso
+seed 91, rules	8b35624bf2008bcd	broken:Invariant:0
+seed 91, Eventually	fb1bacb31addc2b8	pass:5
+seed 91, Settles	c69176c792177495	broken:Settles:lasso
+seed 91, LeadsTo	d4383a274c3bcf17	pass:5
+seed 91, StepsSettle	ab69414fdfc582d5	pass:5
+seed 91, everything	b856ffe417ce159e	broken:Settles:lasso
+seed 92, rules	4b78e37607710a4f	pass:1
+seed 92, Eventually	e70007ac8e4a17b9	broken:Eventually:lasso
+seed 92, Settles	8290c75826e6d85a	broken:Settles:lasso
+seed 92, LeadsTo	9c8e030eedf05040	pass:1
+seed 92, StepsSettle	cfa992f098fa4fea	pass:1
+seed 92, everything	d1cb752ab6919195	broken:Eventually:lasso
+seed 93, rules	f5d5c6fb747a8d37	broken:Action:3
+seed 93, Eventually	dd0b8188fdeaec81	pass:3
+seed 93, Settles	e9bee9d5dc462902	broken:Settles:lasso
+seed 93, LeadsTo	c886fdca6be62098	broken:LeadsTo:lasso
+seed 93, StepsSettle	962612742a330a32	broken:StepsSettle:lasso
+seed 93, everything	029949684ea77c8d	broken:Action:3
+seed 94, rules	b21e418cd8dd2196	broken:Deadlock:0
+seed 94, Eventually	66f5ac2e29bda9c5	broken:Eventually:lasso
+seed 94, Settles	8749bfaa38144e36	broken:Settles:lasso
+seed 94, LeadsTo	b4aa796b899446ec	pass:1
+seed 94, StepsSettle	1820acbd86dcb426	pass:1
+seed 94, everything	db29f5ad1412126c	broken:Deadlock:0
+seed 95, rules	060c2ae2417b9383	broken:Deadlock:1
+seed 95, Eventually	be4e3b9abc77feca	pass:2
+seed 95, Settles	b72e322ecea37b0b	pass:2
+seed 95, LeadsTo	d9bedc6c18e7803d	broken:LeadsTo:lasso
+seed 95, StepsSettle	faec8b4c94c376d7	pass:2
+seed 95, everything	c1a72701e1911dd3	broken:Deadlock:1
+seed 96, rules	4b3b10e4ada6d932	pass:2
+seed 96, Eventually	f63c37ac18fadff4	broken:Eventually:lasso
+seed 96, Settles	51b93a25e3b1feb1	broken:Settles:lasso
+seed 96, LeadsTo	b45a7c60b4125b13	pass:2
+seed 96, StepsSettle	62f5c1df5c634fa1	pass:2
+seed 96, everything	e3a5b2c3e88eb73a	broken:Eventually:lasso
+seed 97, rules	1a3258a4ed615311	pass:1
+seed 97, Eventually	394e79443bfb6317	broken:Eventually:lasso
+seed 97, Settles	144ed87edee250fc	broken:Settles:lasso
+seed 97, LeadsTo	f080375d87d6c162	pass:1
+seed 97, StepsSettle	1993cdb7a39d9540	pass:1
+seed 97, everything	8d992f75541e1d43	broken:Settles:lasso
+seed 98, rules	35cb890ba9815a80	pass:2
+seed 98, Eventually	6f770a756b67634b	broken:Eventually:lasso
+seed 98, Settles	18fe8f2004c4cae0	broken:Settles:lasso
+seed 98, LeadsTo	8f9f0ea21c641346	pass:2
+seed 98, StepsSettle	3457965e9b67be34	broken:StepsSettle:lasso
+seed 98, everything	0f6f960c2065595f	broken:StepsSettle:lasso
+seed 99, rules	76852056194e8566	broken:Action:2
+seed 99, Eventually	4ff1199e35bb0e15	pass:4
+seed 99, Settles	23f5c169d7b939a6	broken:Settles:lasso
+seed 99, LeadsTo	ef200c88ea065a1c	pass:4
+seed 99, StepsSettle	5d50f0767a8cd0f6	broken:StepsSettle:lasso
+seed 99, everything	86f8d9caec7f32c8	broken:StepsSettle:lasso
+seed 100, rules	e264dd1b0d023c13	pass:1
+seed 100, Eventually	ab19e996e1f19a3d	pass:1
+seed 100, Settles	2d5d40387744158e	pass:1
+seed 100, LeadsTo	01484d7d2216e4b4	pass:1
+seed 100, StepsSettle	0228061b2a2eee3e	pass:1
+seed 100, everything	4acd86b80c2369e1	pass:1
+seed 101, rules	7a142ad32ddb20a3	pass:1
+seed 101, Eventually	88e1e7cae650fc6d	pass:1
+seed 101, Settles	33096d7e11c3729e	pass:1
+seed 101, LeadsTo	d8ae216ef246b784	broken:LeadsTo:lasso
+seed 101, StepsSettle	0f3c2320ef93a1ee	pass:1
+seed 101, everything	66c0ac5cf7434f31	broken:LeadsTo:lasso
+seed 102, rules	f1d787bc9d36dfec	pass:3
+seed 102, Eventually	f93b2086a4d6cd3f	pass:3
+seed 102, Settles	8f4102e4a7866f24	broken:Settles:lasso
+seed 102, LeadsTo	30607c4964d14f7a	pass:3
+seed 102, StepsSettle	b03256ec53bea268	broken:StepsSettle:lasso
+seed 102, everything	df22e815c017c996	broken:StepsSettle:lasso
+seed 103, rules	82c3ba94acaedb3e	pass:2
+seed 103, Eventually	6a74da76eed1ca4d	pass:2
+seed 103, Settles	458c6329545d747e	pass:2
+seed 103, LeadsTo	508f1323d5be7f24	pass:2
+seed 103, StepsSettle	aa5063ce8063800e	pass:2
+seed 103, everything	244f8625c4683e04	pass:2
+seed 104, rules	28accce16b367e28	pass:1
+seed 104, Eventually	2422d7549867fb1e	broken:Eventually:lasso
+seed 104, Settles	73ad90299db3060f	broken:Settles:lasso
+seed 104, LeadsTo	556bec2d34703ec1	pass:1
+seed 104, StepsSettle	a108ae1c422b0c0b	pass:1
+seed 104, everything	102d87e81390954c	broken:Eventually:lasso
+seed 105, rules	4c35f90362b3fa4a	broken:Action:1
+seed 105, Eventually	f8d3e34eeb3d808c	pass:5
+seed 105, Settles	8351e420a4ade849	pass:5
+seed 105, LeadsTo	ab663400ecbb679b	broken:LeadsTo:lasso
+seed 105, StepsSettle	79ec86894563af19	pass:5
+seed 105, everything	c6a33019919a7543	broken:LeadsTo:lasso
+seed 106, rules	f5549df8bb76a618	broken:Deadlock:1
+seed 106, Eventually	e94d6a3d20943283	pass:3
+seed 106, Settles	3d9d9660d76618b8	pass:3
+seed 106, LeadsTo	83151594ade9766e	broken:LeadsTo:lasso
+seed 106, StepsSettle	663e9858cb2362ac	pass:3
+seed 106, everything	c95fac8043aba407	broken:LeadsTo:lasso
+seed 107, rules	24825214e642b573	broken:Invariant:1
+seed 107, Eventually	e76b73221725343a	broken:Eventually:lasso
+seed 107, Settles	a939d62154b3b09b	broken:Settles:lasso
+seed 107, LeadsTo	63942565513b60cd	pass:3
+seed 107, StepsSettle	12704775ee2b3147	pass:3
+seed 107, everything	496af4c7cc0d6fca	broken:Eventually:lasso
+seed 108, rules	82a9c1dfedca369b	pass:1
+seed 108, Eventually	5060a019022de425	pass:1
+seed 108, Settles	65085172de45f616	pass:1
+seed 108, LeadsTo	b35e598b44588b0c	pass:1
+seed 108, StepsSettle	8d78c93a02963c46	pass:1
+seed 108, everything	3e5eb1ba60b60cf9	pass:1
+seed 109, rules	67dc2554f96a94e4	pass:2
+seed 109, Eventually	f86d87ef95098d6a	pass:2
+seed 109, Settles	f1ad8aca100ae7ab	broken:Settles:lasso
+seed 109, LeadsTo	d515a1e225bdb81d	broken:LeadsTo:lasso
+seed 109, StepsSettle	3292a866cfe86837	pass:2
+seed 109, everything	996a79eeb6aa6f94	broken:Settles:lasso
+seed 110, rules	7d916ff4315428bf	broken:Deadlock:1
+seed 110, Eventually	804af9361598d97e	pass:2
+seed 110, Settles	c385fa1306193def	pass:2
+seed 110, LeadsTo	1c3c5f40a28d7e61	broken:LeadsTo:lasso
+seed 110, StepsSettle	75f8319d036d1d2b	pass:2
+seed 110, everything	729fa1f07ba2a6a7	broken:Deadlock:1
+seed 111, rules	17675e03a3cca4b7	broken:Action:1
+seed 111, Eventually	6f624ff0b120a0d6	pass:2
+seed 111, Settles	93e870fe1fb47767	pass:2
+seed 111, LeadsTo	dd03ddc61c285489	broken:LeadsTo:lasso
+seed 111, StepsSettle	bfa43db6a622ffc3	pass:2
+seed 111, everything	013ef31e2e601d0f	broken:Action:1
+seed 112, rules	26ba2aa379fdcf86	pass:1
+seed 112, Eventually	6a4cd57d4130d558	broken:Eventually:lasso
+seed 112, Settles	9f43fe74dea94335	broken:Settles:lasso
+seed 112, LeadsTo	ba2954eaf7740077	pass:1
+seed 112, StepsSettle	149a0332081e4335	pass:1
+seed 112, everything	addb0658b931665a	broken:Eventually:lasso
+seed 113, rules	784b7779f1eb4335	broken:Action:1
+seed 113, Eventually	e4022915c1784b2b	pass:5
+seed 113, Settles	2f6ffa72ace036c0	broken:Settles:lasso
+seed 113, LeadsTo	31e8d423e72a8666	pass:5
+seed 113, StepsSettle	f293290eb2ff37d4	broken:StepsSettle:lasso
+seed 113, everything	d67eb70c0c6bcaa5	broken:Settles:lasso
+seed 114, rules	ded3f920c782dd77	pass:3
+seed 114, Eventually	8b3c5a687b6f2c96	pass:3
+seed 114, Settles	2c089fca32992327	broken:Settles:lasso
+seed 114, LeadsTo	13f21cc33fc66749	pass:3
+seed 114, StepsSettle	f3ee691aabef5d83	broken:StepsSettle:lasso
+seed 114, everything	7ada6ac4890edf78	broken:StepsSettle:lasso
+seed 115, rules	72488d95567abcda	pass:2
+seed 115, Eventually	7aea8706ad9231e1	pass:2
+seed 115, Settles	1e00f1a5f28da5e2	pass:2
+seed 115, LeadsTo	2ee23e88fde78038	broken:LeadsTo:lasso
+seed 115, StepsSettle	aac5234af34c4452	pass:2
+seed 115, everything	4f65d1f2d61a2d73	broken:LeadsTo:lasso
+seed 116, rules	3ef3d60600e64d3e	pass:1
+seed 116, Eventually	0b5576ca6896db30	broken:Eventually:lasso
+seed 116, Settles	73f9480036484b4d	broken:Settles:lasso
+seed 116, LeadsTo	d35318a0644ed23f	pass:1
+seed 116, StepsSettle	dc2d1cf45f03f20d	pass:1
+seed 116, everything	e651ad58806fe9c2	broken:Eventually:lasso
+seed 117, rules	c7113af38ae93eb8	pass:3
+seed 117, Eventually	126b28b6fcd1da8e	pass:3
+seed 117, Settles	b78f221a7df94ddf	pass:3
+seed 117, LeadsTo	6db459d1436d2391	broken:LeadsTo:lasso
+seed 117, StepsSettle	77acc9efd1e633fb	broken:StepsSettle:lasso
+seed 117, everything	9bac4922ee654d60	broken:LeadsTo:lasso
+seed 118, rules	67401e73a3d70330	broken:Deadlock:0
+seed 118, Eventually	8655d1c13c6fcc3b	broken:Eventually:lasso
+seed 118, Settles	f65dae9d82fd7570	broken:Settles:lasso
+seed 118, LeadsTo	f4e4bc9ba421ae16	pass:1
+seed 118, StepsSettle	5ee61285d3c4bde4	pass:1
+seed 118, everything	d15134a55c1e55f2	broken:Deadlock:0
+seed 119, rules	0bcf84d95059ab63	broken:Deadlock:1
+seed 119, Eventually	c73da1146d6bfa2a	pass:2
+seed 119, Settles	8a117fa0c780416b	pass:2
+seed 119, LeadsTo	0321ac657217f6dd	broken:LeadsTo:lasso
+seed 119, StepsSettle	0ef618e67f0a0cf7	pass:2
+seed 119, everything	27275fb589642e33	broken:Deadlock:1
+seed 120, rules	08f6edde354a19eb	pass:1
+seed 120, Eventually	69f91b711edf79d5	broken:Eventually:lasso
+seed 120, Settles	f8aee493e4605066	broken:Settles:lasso
+seed 120, LeadsTo	6707e33dabdccbdc	pass:1
+seed 120, StepsSettle	9e8234e01009beb6	pass:1
+seed 120, everything	1fa7b48b140d6909	broken:Eventually:lasso
+seed 121, rules	02b4efcc89f2454d	pass:1
+seed 121, Eventually	ec469026d5f27d83	broken:Eventually:lasso
+seed 121, Settles	fd94ed2cbb04f9b8	broken:Settles:lasso
+seed 121, LeadsTo	430c6c609188576e	pass:1
+seed 121, StepsSettle	d1e50477fa5cd3ac	pass:1
+seed 121, everything	e026af22dd7e0853	broken:Settles:lasso
+seed 122, rules	392caf7f38251c70	broken:Deadlock:0
+seed 122, Eventually	55d67a77b88cc97b	broken:Eventually:lasso
+seed 122, Settles	96d481909debe6b0	broken:Settles:lasso
+seed 122, LeadsTo	99cb61c94018fd56	pass:1
+seed 122, StepsSettle	020b7e34d7cd0b24	pass:1
+seed 122, everything	f2085777e2a50b6f	broken:Eventually:lasso
+seed 123, rules	f017fe2b2359727b	broken:Deadlock:0
+seed 123, Eventually	23ecb3e9a64c1bc2	pass:1
+seed 123, Settles	207ba16606004da3	pass:1
+seed 123, LeadsTo	a7965507ec16b945	pass:1
+seed 123, StepsSettle	f9e3ca57f51f688f	pass:1
+seed 123, everything	a9ad1d2ace0ca0ff	pass:1
+seed 124, rules	6f8311c925a7f07d	pass:4
+seed 124, Eventually	e3bc38823a5d78d3	pass:4
+seed 124, Settles	9acc1e8643307f68	broken:Settles:lasso
+seed 124, LeadsTo	29fd2092b5a421de	pass:4
+seed 124, StepsSettle	4d5c1b62fe4da67c	broken:StepsSettle:lasso
+seed 124, everything	e60602958aee7937	broken:Settles:lasso
+seed 125, rules	c1c2f870a42901db	pass:2
+seed 125, Eventually	81c01079abe5c665	pass:2
+seed 125, Settles	6a582edd877eb956	pass:2
+seed 125, LeadsTo	4a7f70d66f97d34c	broken:LeadsTo:lasso
+seed 125, StepsSettle	8d3fc3009b002c86	pass:2
+seed 125, everything	ada053b4eefb5639	broken:LeadsTo:lasso
+seed 126, rules	c30c53c8c44a63b5	broken:Deadlock:0
+seed 126, Eventually	93378da4b88211c0	pass:1
+seed 126, Settles	ae8628a5bc7dcc7d	pass:1
+seed 126, LeadsTo	5285b17ce5128eef	broken:LeadsTo:lasso
+seed 126, StepsSettle	517063de5718b61d	pass:1
+seed 126, everything	9e942b001bd903c1	broken:Deadlock:0
+seed 127, rules	4fe49e83522ffe18	broken:Action:2
+seed 127, Eventually	347d6c679522ba83	pass:2
+seed 127, Settles	251a7b6b2371b0b8	broken:Settles:lasso
+seed 127, LeadsTo	6a91fa9ef9f50e6e	pass:2
+seed 127, StepsSettle	b75a467cd9547aac	broken:StepsSettle:lasso
+seed 127, everything	501f69680a05ecea	broken:Action:2
+seed 128, rules	d443cd1a80e5c445	pass:1
+seed 128, Eventually	b03111f355004f1b	broken:Eventually:lasso
+seed 128, Settles	ebd1e4fb8263db50	broken:Settles:lasso
+seed 128, LeadsTo	4f33740623c1a336	pass:1
+seed 128, StepsSettle	d37a8cc39e893d04	pass:1
+seed 128, everything	21aea111052bee2e	broken:Eventually:lasso
+seed 129, rules	9b9b53bbd8a2c71f	broken:Action:2
+seed 129, Eventually	19fc3639207080e9	broken:Eventually:lasso
+seed 129, Settles	17e86ca1c0184e6a	broken:Settles:lasso
+seed 129, LeadsTo	249cf8d7a23e6890	pass:4
+seed 129, StepsSettle	2c66a588f4f6645a	pass:4
+seed 129, everything	3c7a665d4497c330	broken:Settles:lasso
+seed 130, rules	70425fd0208403db	broken:Deadlock:0
+seed 130, Eventually	2cc0b251a6ab16a2	broken:Eventually:lasso
+seed 130, Settles	63bbb205f1d6d083	broken:Settles:lasso
+seed 130, LeadsTo	6c08ba66a9013265	pass:1
+seed 130, StepsSettle	66f6b7cb13736a2f	pass:1
+seed 130, everything	78d500e0a611a5fc	broken:Eventually:lasso
+seed 131, rules	98781147a6506167	broken:Action:1
+seed 131, Eventually	5421fb34c8f1c706	pass:5
+seed 131, Settles	0349e942ecd49a77	broken:Settles:lasso
+seed 131, LeadsTo	142624e89408be59	broken:LeadsTo:lasso
+seed 131, StepsSettle	9c7c58b63955afb3	broken:StepsSettle:lasso
+seed 131, everything	6672897a33c82402	broken:StepsSettle:lasso
+seed 132, rules	ff601ccb4c6e2791	pass:5
+seed 132, Eventually	45a10563c6af1797	pass:5
+seed 132, Settles	d4e6ffb58f736e7c	broken:Settles:lasso
+seed 132, LeadsTo	b1185e943867dee2	broken:LeadsTo:lasso
+seed 132, StepsSettle	bd8c675052f94ac0	broken:StepsSettle:lasso
+seed 132, everything	a501f81dc6b5bec3	broken:Settles:lasso
+seed 133, rules	47956eea3ec553e3	pass:1
+seed 133, Eventually	34a18445804dc3ad	pass:1
+seed 133, Settles	8eeab9aa18648fde	pass:1
+seed 133, LeadsTo	63b343a3515746c4	pass:1
+seed 133, StepsSettle	e3d69b80e83aa62e	pass:1
+seed 133, everything	88e0a970b0541b71	pass:1
+seed 134, rules	fcf64d7cd25fccf3	broken:Deadlock:1
+seed 134, Eventually	0896b42ffce482ba	broken:Eventually:lasso
+seed 134, Settles	ba33154c719f9c1b	broken:Settles:lasso
+seed 134, LeadsTo	748d64906e274c4d	pass:2
+seed 134, StepsSettle	2e3e5213523d94c7	pass:2
+seed 134, everything	e6ab68a1e64ea443	broken:Deadlock:1
+seed 135, rules	323a2183e548403e	broken:Action:1
+seed 135, Eventually	eb45772f69d8a94d	pass:3
+seed 135, Settles	51c2397a0fe6117e	broken:Settles:lasso
+seed 135, LeadsTo	5cc4e97491471c24	pass:3
+seed 135, StepsSettle	93a9b1478d106d0e	pass:3
+seed 135, everything	3f3c68c8e7a09504	broken:Action:1
+seed 136, rules	cfff62730b7c3990	pass:2
+seed 136, Eventually	524ee6a2e7823ea6	pass:2
+seed 136, Settles	d5e58006bd2e2717	broken:Settles:lasso
+seed 136, LeadsTo	2e1d0402a4ad48b9	pass:2
+seed 136, StepsSettle	5875c83836d2d613	broken:StepsSettle:lasso
+seed 136, everything	8c5560d5ec42ac28	broken:Settles:lasso
+seed 137, rules	c6b084fcdaae942f	broken:Action:1
+seed 137, Eventually	db6100f00e751cd9	pass:2
+seed 137, Settles	5a5729f54ee9b57a	pass:2
+seed 137, LeadsTo	d7b366e2cdcda6a0	broken:LeadsTo:lasso
+seed 137, StepsSettle	e7fc40fa89c2d7ca	pass:2
+seed 137, everything	4c3e3c7de7f179ec	broken:LeadsTo:lasso
+seed 138, rules	56611cabab11e6a7	pass:3
+seed 138, Eventually	9ec29c94c1c5bc46	pass:3
+seed 138, Settles	e05691ff2b5c70b7	pass:3
+seed 138, LeadsTo	170487a22f114b99	broken:LeadsTo:lasso
+seed 138, StepsSettle	33894034c6718df3	pass:3
+seed 138, everything	203656f14ed2e608	broken:LeadsTo:lasso
+seed 139, rules	1b66ba3ba969dbf6	broken:Deadlock:0
+seed 139, Eventually	9c488eadc86815a5	broken:Eventually:lasso
+seed 139, Settles	91ddff0b77468a96	broken:Settles:lasso
+seed 139, LeadsTo	e0340723dd591f8c	pass:1
+seed 139, StepsSettle	c2c4b006d77858c6	pass:1
+seed 139, everything	62d71f0328edcd79	broken:Eventually:lasso
+seed 140, rules	1c4bcf637a91ffa2	broken:Invariant:0
+seed 140, Eventually	399c796676e6aa84	pass:1
+seed 140, Settles	9c695091096e8e61	pass:1
+seed 140, LeadsTo	c04346d6412ec103	broken:LeadsTo:lasso
+seed 140, StepsSettle	46081bf126bb4171	pass:1
+seed 140, everything	478f52fcb6287aee	broken:Invariant:0
+seed 141, rules	60219531e87ceb29	pass:4
+seed 141, Eventually	d3bd71abc30962af	pass:4
+seed 141, Settles	cc82d8e097877ff4	broken:Settles:lasso
+seed 141, LeadsTo	c7e006eac19dd94a	broken:LeadsTo:lasso
+seed 141, StepsSettle	02672450d6a27a18	broken:StepsSettle:lasso
+seed 141, everything	586633fca44e884b	broken:Settles:lasso
+seed 142, rules	55ee9d12e7c53525	pass:6
+seed 142, Eventually	14c9b64ecfafd230	pass:6
+seed 142, Settles	df1bce364f27304d	broken:Settles:lasso
+seed 142, LeadsTo	3e759ed67d2db73f	broken:LeadsTo:lasso
+seed 142, StepsSettle	05ac0aef8e6fa70d	broken:StepsSettle:lasso
+seed 142, everything	d4b13d0c32bb3b31	broken:LeadsTo:lasso
+seed 143, rules	76e29b9e52254908	broken:Invariant:0
+seed 143, Eventually	a8ec0a4c16325073	broken:Eventually:lasso
+seed 143, Settles	f3d3fa419efa7f08	broken:Settles:lasso
+seed 143, LeadsTo	cf670a8fe14114be	broken:LeadsTo:lasso
+seed 143, StepsSettle	583ec0b60670eddc	broken:StepsSettle:lasso
+seed 143, everything	7ab7677643f15f9a	broken:Invariant:0
+seed 144, rules	3aa8a48b840c45fa	pass:3
+seed 144, Eventually	1c97f89a67d30c1c	pass:3
+seed 144, Settles	9fbec3f38f6d8779	broken:Settles:lasso
+seed 144, LeadsTo	f059f2c6a8e9e8cb	broken:LeadsTo:lasso
+seed 144, StepsSettle	90f2c66f31d4b8e9	broken:StepsSettle:lasso
+seed 144, everything	e1952ddfe0fdbb22	broken:Settles:lasso
+seed 145, rules	ba286106f9a8e87c	pass:1
+seed 145, Eventually	5a84cc06e5f6ba02	broken:Eventually:lasso
+seed 145, Settles	9f6ffb7ab1540ae3	broken:Settles:lasso
+seed 145, LeadsTo	bf6073db23f1f685	pass:1
+seed 145, StepsSettle	cf254304e28b74cf	pass:1
+seed 145, everything	e7cba57bd663bac5	broken:Settles:lasso
+seed 146, rules	b6991d4878c3b628	broken:Deadlock:0
+seed 146, Eventually	18e263a7345b5593	pass:1
+seed 146, Settles	feb30fffba8fcd28	pass:1
+seed 146, LeadsTo	ebdb8fdb1c87eb9e	broken:LeadsTo:lasso
+seed 146, StepsSettle	3e7fc6f638d6b23c	pass:1
+seed 146, everything	b71089082dd6acf7	broken:LeadsTo:lasso
+seed 147, rules	08b8191b1a094a1c	broken:Invariant:4
+seed 147, Eventually	189f5d30a150de6f	pass:6
+seed 147, Settles	e3a789bf799dd8b4	broken:Settles:lasso
+seed 147, LeadsTo	1c7715d3fc0d4d0a	pass:6
+seed 147, StepsSettle	56c0bb71c9d37ad8	broken:StepsSettle:lasso
+seed 147, everything	8ebad626447eada9	broken:StepsSettle:lasso
+seed 148, rules	d5f6be0dacaf2459	pass:5
+seed 148, Eventually	853cb183fdb2883f	pass:5
+seed 148, Settles	9f2d5b40d6dda024	broken:Settles:lasso
+seed 148, LeadsTo	404cd4a59428807a	broken:LeadsTo:lasso
+seed 148, StepsSettle	7296b56a511d6368	broken:StepsSettle:lasso
+seed 148, everything	e00e1c5a525bb27b	broken:Settles:lasso
+seed 149, rules	b0d944f6c7de6dbc	pass:1
+seed 149, Eventually	40e5fbf54c5cf142	pass:1
+seed 149, Settles	550536666e34ce23	pass:1
+seed 149, LeadsTo	dc1fea08544b39c5	pass:1
+seed 149, StepsSettle	464eb62323ba310f	pass:1
+seed 149, everything	b5f6e1faaef3475c	pass:1
+seed 150, rules	fa93188b8bd76f1c	broken:Deadlock:0
+seed 150, Eventually	715fe09dd669fd6f	pass:1
+seed 150, Settles	79d71a793e5d35b4	pass:1
+seed 150, LeadsTo	b2a6a68dc0ccaa0a	pass:1
+seed 150, StepsSettle	3eff0e03038327d8	pass:1
+seed 150, everything	5efd2fccabeb5b06	broken:Deadlock:0
+seed 151, rules	96619158cd0ebe44	pass:2
+seed 151, Eventually	03b08cb0f25a9997	pass:2
+seed 151, Settles	5db715ad2c8df47c	broken:Settles:lasso
+seed 151, LeadsTo	39e8748bd58264e2	broken:LeadsTo:lasso
+seed 151, StepsSettle	5d714f71876730c0	pass:2
+seed 151, everything	afd94b333af559be	broken:Settles:lasso
+seed 152, rules	95eabc30a55ac445	pass:3
+seed 152, Eventually	af378babb4354f1b	pass:3
+seed 152, Settles	a1c554431c02db50	broken:Settles:lasso
+seed 152, LeadsTo	0526e34dbd60a336	pass:3
+seed 152, StepsSettle	607b610d65983d04	broken:StepsSettle:lasso
+seed 152, everything	15808b74a32f7c4f	broken:Settles:lasso
+seed 153, rules	09cedf11e70df54f	pass:1
+seed 153, Eventually	4c832718705442b9	pass:1
+seed 153, Settles	e7ea0fa19f09595a	pass:1
+seed 153, LeadsTo	01e74b586612d140	broken:LeadsTo:lasso
+seed 153, StepsSettle	57a2f741b04160ea	pass:1
+seed 153, everything	646544cb07beaa95	broken:LeadsTo:lasso
+seed 154, rules	648fe6ad493db075	broken:Deadlock:0
+seed 154, Eventually	98f07b5767bcb780	pass:1
+seed 154, Settles	da3631a094e52f3d	pass:1
+seed 154, LeadsTo	ef6c86d6d85c25af	pass:1
+seed 154, StepsSettle	50ba58832e120cdd	pass:1
+seed 154, everything	d1f4ca7c7dcb7a72	pass:1
+seed 155, rules	bff6c677fd93d5e4	broken:Invariant:1
+seed 155, Eventually	96818c2e42e5adb7	pass:5
+seed 155, Settles	ed82cdf015bba19c	broken:Settles:lasso
+seed 155, LeadsTo	c410197b32a2eb42	pass:5
+seed 155, StepsSettle	2777f318acf25f20	pass:5
+seed 155, everything	546269f5e01bd1dc	broken:Settles:lasso
+seed 156, rules	cfebbd5d07a77006	broken:Invariant:0
+seed 156, Eventually	33cda7f410ee55d8	pass:6
+seed 156, Settles	f4c1232c33e7c4b5	broken:Settles:lasso
+seed 156, LeadsTo	0fa679a24cb281f7	broken:LeadsTo:lasso
+seed 156, StepsSettle	38002315071f9cb5	broken:StepsSettle:lasso
+seed 156, everything	195a3704a8e1cbda	broken:Invariant:0
+seed 157, rules	ae8f966a57bac28c	broken:Action:2
+seed 157, Eventually	bb47f6fc7293bb32	pass:5
+seed 157, Settles	f39dd6a4f9374973	broken:Settles:lasso
+seed 157, LeadsTo	149d53f4db2f2655	pass:5
+seed 157, StepsSettle	ed5c5912a3d79a3f	broken:StepsSettle:lasso
+seed 157, everything	8c61c6ebfcac82ac	broken:Action:2
+seed 158, rules	d43c8f3f20716ede	pass:5
+seed 158, Eventually	e83e48cd39d8cbed	pass:5
+seed 158, Settles	943a1943e614e11e	broken:Settles:lasso
+seed 158, LeadsTo	39decd34c6982604	broken:LeadsTo:lasso
+seed 158, StepsSettle	a1047a14df59386e	broken:StepsSettle:lasso
+seed 158, everything	0a218e53306eada4	broken:LeadsTo:lasso
+seed 159, rules	82ed96375e161d38	pass:1
+seed 159, Eventually	ff6d3193cb333523	broken:Eventually:lasso
+seed 159, Settles	5ac2b2acdf8e7958	broken:Settles:lasso
+seed 159, LeadsTo	c073109faaa069ce	pass:1
+seed 159, StepsSettle	f52cd29a8821a28c	pass:1
+seed 159, everything	23c8e5d75c1cc58a	broken:Eventually:lasso
+lift 0, rules	2281a5790880d6bf	broken:Invariant:0
+lift 1, rules	d418fc0a60d5caaf	broken:Action:1
+lift 2, rules	cf091fe3c144f202	pass:6
+lift 3, rules	14b559d657b9944c	broken:Invariant:0
+lift 4, Eventually	3fca48b3adfc797f	broken:Eventually:lasso
+lift 5, Settles	ca4183540edb8dd2	pass:6
+lift 6, LeadsTo	bb4c0dd713682abd	broken:LeadsTo:lasso
+lift 7, StepsSettle	f89958653f7df312	broken:StepsSettle:lasso
+lift 8, rules	bdbb0177797ff2cc	pass:6
+lift 9, rules	cd721b214f005d44	pass:1
+lift 10, rules	29b453cdd48282ea	pass:1
+lift 11, rules	50f3b58370f67ea6	broken:Invariant:2
+lift 12, Eventually	b572459bc4eeb488	pass:1
+lift 13, Settles	39029c44d360a387	broken:Settles:lasso
+lift 14, LeadsTo	7f687260573f6eb5	broken:LeadsTo:lasso
+lift 15, StepsSettle	a91568f52e396a1b	pass:2
+lift 16, rules	8f9c6e840753a780	pass:1
+lift 17, rules	1eb28354901e942d	pass:2
+lift 18, rules	9f2305668caaf053	pass:2
+lift 19, rules	1becc0c1c105553c	broken:Invariant:0
+lift 20, Eventually	112f29414d6a6e50	broken:Eventually:lasso
+lift 21, Settles	ac5a8c5da4af50b0	broken:Settles:lasso
+lift 22, LeadsTo	a33540b77a68cacd	pass:3
+lift 23, StepsSettle	63820acca295acd8	pass:1
+lift 24, rules	825443f22db095ae	broken:Invariant:0
+lift 25, rules	723ac8654c8f9396	pass:4
+lift 26, rules	235f44806ab7ae0d	pass:8
+lift 27, rules	61aad1071419cb30	broken:Action:1
+lift 28, Eventually	9896e14af9a4c852	broken:Eventually:lasso
+lift 29, Settles	759b60df82b0d9de	broken:Settles:lasso
+lift 30, LeadsTo	a92b1f9819f3b95c	broken:LeadsTo:lasso
+lift 31, StepsSettle	0458d2cea70682f4	broken:StepsSettle:lasso
+lift 32, rules	7006bd6c2d808f9d	pass:1
+lift 33, rules	dcf797a48dcf652d	broken:Action:1
+lift 34, rules	80dfbee942ad5005	pass:2
+lift 35, rules	70a38a25f90a57f4	broken:Action:1
+lift 36, Eventually	3e250ec433bed5cd	broken:Eventually:lasso
+lift 37, Settles	46f33bdf24131ae3	pass:4
+lift 38, LeadsTo	67f2ac7c5b9bbf62	pass:4
+lift 39, StepsSettle	1c4921fcb9d4bca9	pass:1
+lift 40, rules	d41f93b180f7bd85	pass:1
+lift 41, rules	e6b707bef7e628f4	broken:Action:3
+lift 42, rules	e1751586858f642d	pass:7
+lift 43, rules	b4836a0aaed1faf3	pass:2
+lift 44, Eventually	a7ec00260b71c3cc	pass:2
+lift 45, Settles	733fab5d51e5a47d	pass:3
+lift 46, LeadsTo	5bd0f645d797ebc5	broken:LeadsTo:lasso
+lift 47, StepsSettle	9820c530bc2f11f2	broken:StepsSettle:lasso
+lift 48, rules	732101724ed1bae8	pass:3
+lift 49, rules	785d238351d73277	pass:3
+lift 50, rules	33bebb1f23b60f03	pass:2
+lift 51, rules	cac79629b28b84ac	pass:3
+lift 52, Eventually	6829852d51e50b99	pass:1
+lift 53, Settles	8f16c7d721bd9e95	pass:2
+lift 54, LeadsTo	332237c3cd184cbf	pass:4
+lift 55, StepsSettle	c86cf36d38c6c2df	pass:4
+lift 56, rules	334a29dbf19cb60b	pass:1
+lift 57, rules	b4e61630799f0733	pass:4
+lift 58, rules	7a6e713339669257	pass:3
+lift 59, rules	12645d473aebbc5c	pass:3
+lift 60, Eventually	44c0df013885f486	pass:6
+lift 61, Settles	f1ac7eb37466b7b7	broken:Settles:lasso
+lift 62, LeadsTo	8fa7885e90300d92	broken:LeadsTo:lasso
+lift 63, StepsSettle	8a87b074dbe07325	broken:StepsSettle:lasso
+lift 64, rules	1fd3ee49749006dc	broken:Invariant:0
+lift 65, rules	0d5f991deb6caf1c	pass:2
+lift 66, rules	42cb22fb823176d2	pass:3
+lift 67, rules	71dd1e6d82ee611d	broken:Invariant:1
+lift 68, Eventually	8ab0f4f08eed44dd	pass:2
+lift 69, Settles	7e1fecb3c0f724be	broken:Settles:lasso
+lift 70, LeadsTo	db6ac2df447185d7	broken:LeadsTo:lasso
+lift 71, StepsSettle	d16ae2cba120ca8c	pass:4
+lift 72, rules	8a1f27cddd12cf8a	broken:Invariant:0
+lift 73, rules	19ea0db67a05af9b	pass:2
+lift 74, rules	70dc354d7fd91351	pass:2
+lift 75, rules	9472b6ed8e533dfa	broken:Invariant:0
+lift 76, Eventually	ed2cf5673d1b2230	broken:Eventually:lasso
+lift 77, Settles	fa68790cc88d5d1f	broken:Settles:lasso
+lift 78, LeadsTo	8c7f53461e7f23dd	pass:3
+lift 79, StepsSettle	367831959fefb13f	pass:1
+lift 80, rules	0ccefd4f63260f63	broken:Invariant:0
+lift 81, rules	b7dad1dddb571613	broken:Action:2
+lift 82, rules	cafc6de7ed4ed866	pass:3
+lift 83, rules	93094c891ead0725	broken:Invariant:0
+lift 84, Eventually	590e0e6a987c5620	broken:Eventually:lasso
+lift 85, Settles	66fb626180945d22	broken:Settles:lasso
+lift 86, LeadsTo	e7f6b989b5d1895d	broken:LeadsTo:lasso
+lift 87, StepsSettle	7fff5bb6578e570d	broken:StepsSettle:lasso
+lift 88, rules	3a9a0fa601193414	broken:Invariant:0
+lift 89, rules	95dccf93a507d57d	pass:2
+lift 90, rules	59128cd556666135	broken:Deadlock:0
+lift 91, rules	13c88645d5ee67fb	broken:Invariant:1
+lift 92, Eventually	b3a5105531f632fc	pass:1
+lift 93, Settles	45efd3059cf41dce	broken:Settles:lasso
+lift 94, LeadsTo	06b576ea4a1d8b4c	pass:6
+lift 95, StepsSettle	fb48388ec44ff008	pass:1
+lift 96, rules	081777981344b30c	pass:3
+lift 97, rules	bd11f25443a2ce9f	broken:Action:1
+lift 98, rules	f13e33d56656e974	pass:4
+lift 99, rules	c6ad55c5b01ec0f3	pass:1
+lift 100, Eventually	c7078efd53f87340	broken:Eventually:lasso
+lift 101, Settles	92850f8b7dd189eb	pass:3
+lift 102, LeadsTo	56749ad9e448ff13	pass:2
+lift 103, StepsSettle	1de7ab69154db3e2	pass:1
+lift 104, rules	79b7e7b2ce225443	broken:Invariant:0
+lift 105, rules	7be520b22b7a5940	pass:1
+lift 106, rules	d69bd73bd7145fb9	pass:2
+lift 107, rules	6b824bb8c6e64590	broken:Invariant:0
+lift 108, Eventually	47df01f936cf4632	pass:2
+lift 109, Settles	5007e78705727635	pass:3
+lift 110, LeadsTo	34eee68ff0b12cf3	pass:1
+lift 111, StepsSettle	7f3f7cc21713161f	pass:2
+lift 112, rules	46d003617db7d2f5	pass:2
+lift 113, rules	74828db59041a144	pass:8
+lift 114, rules	1d68cf1725f674c3	pass:2
+lift 115, rules	bfb5b845af374bd4	pass:3
+lift 116, Eventually	d50356954e04dd7c	pass:8
+lift 117, Settles	f1898069024d0b5f	broken:Settles:lasso
+lift 118, LeadsTo	578f0748b7a9cfbc	pass:4
+lift 119, StepsSettle	408cd255aea798ab	pass:3
+lift 120, rules	dd2a94445fb10c4d	pass:1
+lift 121, rules	9bb3757ac585f325	pass:2
+lift 122, rules	3cdc21b49af205d0	pass:4
+lift 123, rules	6cb850d8cc56ef30	pass:1
+lift 124, Eventually	fbfe75dc09bffdd3	broken:Eventually:lasso
+lift 125, Settles	13874067ef754fb9	pass:3
+lift 126, LeadsTo	3a6405834293e336	pass:1
+lift 127, StepsSettle	efd4702997c6b484	broken:StepsSettle:lasso
+lift 128, rules	62119dcf3f8ec073	broken:Invariant:0
+lift 129, rules	dee9de43fbcd59d5	pass:1
+lift 130, rules	1db677e9d6016d70	pass:3
+lift 131, rules	0d5442138fa0fcd3	pass:3
+lift 132, Eventually	bba06b81a16b4304	pass:3
+lift 133, Settles	1dab53aa3236c3d8	broken:Settles:lasso
+lift 134, LeadsTo	ec6f27369233e9a3	pass:2
+lift 135, StepsSettle	455c2fc5adb5980e	pass:1
+lift 136, rules	50985b33097a759d	pass:8
+lift 137, rules	b19b17895750fec2	broken:Action:1
+lift 138, rules	fe1b259994c5c520	broken:Deadlock:0
+lift 139, rules	8079bad83ca08006	pass:2
+lift 140, Eventually	6975cd0c9af24ac5	broken:Eventually:lasso
+lift 141, Settles	10b449586d484102	broken:Settles:lasso
+lift 142, LeadsTo	e37389b689c92607	broken:LeadsTo:lasso
+lift 143, StepsSettle	2f1a206bcb422a1f	pass:2
+lift 144, rules	410bbe50df4d2201	broken:Invariant:0
+lift 145, rules	97b3b69efcccd55c	broken:Action:1
+lift 146, rules	9e58cee5e0a4a434	broken:Deadlock:0
+lift 147, rules	52600c476c675bb0	broken:Invariant:1
+lift 148, Eventually	ca4dfea39df44f34	pass:2
+lift 149, Settles	37535a32a99c1df0	pass:1
+lift 150, LeadsTo	8e955cd0231e205d	broken:LeadsTo:lasso
+lift 151, StepsSettle	38624ed21a8a06fd	pass:8
+lift 152, rules	d02c1ca6eb60098b	broken:Invariant:0
+lift 153, rules	868e99eca87c3539	pass:3
+lift 154, rules	4842d997a925a1ea	broken:Deadlock:0
+lift 155, rules	9b03d9b1562412cf	broken:Action:1
+lift 156, Eventually	af1efd0161dde0aa	pass:6
+lift 157, Settles	f271f34720eddc50	pass:2
+lift 158, LeadsTo	3614b3f64cb51f23	pass:4
+lift 159, StepsSettle	47b1ae22185782b1	pass:6
+refinement 0	6e9d24494ff89220	broken:RefinementStep:2
+refinement 1	c2688621c9798518	broken:Invariant:1
+refinement 2	787ae0ba5610b81a	broken:RefinementInit:0
+refinement 3	7e43d99cd80ee664	broken:Invariant:0
+refinement 4	2e69835069ce66c4	broken:Deadlock:1
+refinement 5	caf50c807145acc3	broken:RefinementInit:0
+refinement 6	9db919c07ebf7ef0	broken:RefinementInit:0
+refinement 7	c460500d9a7ec643	broken:Invariant:0
+refinement 8	8429a320eafb647a	pass:5
+refinement 9	7544ecb027a7948a	pass:1
+refinement 10	606c8c083243ed23	pass:4
+refinement 11	355da26deb8fa23f	pass:1
+refinement 12	d809a58405f3fd92	broken:Deadlock:0
+refinement 13	4acaf62a3838c60e	pass:1
+refinement 14	72ea01fb437ee2e3	broken:Action:1
+refinement 15	2e7ea43661348e19	broken:Deadlock:2
+refinement 16	794c954b8e01afe3	pass:2
+refinement 17	3433338a4fb3301c	broken:RefinementQuiet:1
+refinement 18	334c41beff319e30	pass:1
+refinement 19	c4700bef0ff950fa	pass:2
+refinement 20	e818b21c217d5836	pass:3
+refinement 21	01c7bb25d33cdfe7	pass:3
+refinement 22	f8710337a6a04261	broken:RefinementStep:1
+refinement 23	5c4cc2a467c09a34	pass:1
+refinement 24	a049fda719298293	broken:RefinementInit:0
+refinement 25	b0905d825c4e2e32	pass:5
+refinement 26	7366de25387c3e27	broken:RefinementQuiet:0
+refinement 27	a4c40d422138a1cb	broken:RefinementStep:3
+refinement 28	5308845286e440bf	broken:Action:2
+refinement 29	cecf639292234ff1	pass:1
+refinement 30	0d013ef2dcd0a093	broken:RefinementQuiet:0
+refinement 31	944bec5ce4e1cd0e	broken:Deadlock:0
+refinement 32	5a3db4cc0c8a3b29	broken:Deadlock:1
+refinement 33	63736206ff0f82c8	broken:Action:3
+refinement 34	eb49303af5687869	broken:RefinementInit:0
+refinement 35	4d4dbc95109e7dc9	broken:RefinementInit:0
+refinement 36	4dd614c9cc2e14dc	broken:RefinementInit:0
+refinement 37	39ce820be49a7102	broken:RefinementInit:0
+refinement 38	4add65e8c721da81	pass:2
+refinement 39	1cd128da87f05ffd	pass:1
+refinement 40	3554113f7d259647	broken:RefinementInit:0
+refinement 41	9e84d158b964bf37	broken:Deadlock:0
+refinement 42	7d3a63c57b17cab4	pass:1
+refinement 43	100301cbb48f445e	broken:RefinementInit:0
+refinement 44	d28f7053d764e7a6	broken:RefinementInit:0
+refinement 45	42cb23cd8b022ed8	broken:Action:1
+refinement 46	d7378922cb005e2f	broken:RefinementQuiet:0
+refinement 47	826e0d59a26623ec	broken:RefinementStep:1
+refinement 48	2d876e403d284b02	pass:1
+refinement 49	e64de6db2b75dae1	broken:RefinementQuiet:2
+refinement 50	2b37077d13197bd6	pass:3
+refinement 51	28f082a42be24b9c	pass:6
+refinement 52	ba0f7c352aaba5f1	pass:3
+refinement 53	57622bfde9c7b354	broken:Action:2
+refinement 54	f376ab4bbeb38c86	broken:Invariant:0
+refinement 55	442cba7537d3a570	pass:2
+refinement 56	64a5b5f977f196f8	broken:RefinementInit:0
+refinement 57	ee79e7b9d3f1135e	broken:Invariant:0
+refinement 58	9d255cd9dfbb12f0	broken:RefinementStep:1
+refinement 59	bde0ecb43b014190	pass:2
+refinement 60	f309a041cd6c67cd	pass:4
+refinement 61	c91c57ec72bb6840	broken:Deadlock:0
+refinement 62	acbb1424f3d36062	pass:2
+refinement 63	837a3b720af8e994	pass:1
+refinement 64	ed918276f1cd1705	pass:1
+refinement 65	14046ffebf6fcbf7	pass:3
+refinement 66	603a592536b85b4d	broken:RefinementQuiet:0
+refinement 67	b0d8924d36433f2a	broken:RefinementQuiet:2
+refinement 68	f34fdab95c62b5bb	broken:Deadlock:1
+refinement 69	3320538695cbba05	pass:1
+refinement 70	b5933803f1a9022b	pass:3
+refinement 71	53abc225ed072c48	pass:1
+refinement 72	710a6885ee852fd6	pass:5
+refinement 73	73c7051da5cd8e6d	broken:Invariant:0
+refinement 74	0540e461025f9171	pass:1
+refinement 75	6f456fe4fe64eb3a	pass:1
+refinement 76	170c5994db9bb3e2	broken:Invariant:1
+refinement 77	affa9e5720cf136b	pass:2
+refinement 78	d158c176fd8b4662	broken:Invariant:0
+refinement 79	7b939150fe779537	pass:6
+refinement 80	896ea616f5436913	broken:Action:2
+refinement 81	527db703fded7f65	broken:Action:1
+refinement 82	3b0216abbaa5ff77	broken:Invariant:0
+refinement 83	d65f0bfa802cf4f3	pass:3
+refinement 84	c378fe85a8069e57	broken:Invariant:0
+refinement 85	b9fa9786d246e9c2	broken:RefinementQuiet:1
+refinement 86	7ffafc7425fb0a5f	pass:3
+refinement 87	e90fff1014a785d6	pass:1
+refinement 88	c8db2752f23a1dc0	pass:4
+refinement 89	387dc0bc2f34e95d	broken:RefinementInit:0
+refinement 90	dcf8e9e36ac6f58a	broken:Action:2
+refinement 91	51b62d18e3aee599	pass:1
+refinement 92	dd19d8f29165e15f	broken:Invariant:1
+refinement 93	6ed87e16db306558	broken:Invariant:1
+refinement 94	b1204d1fd87e536f	broken:Action:2
+refinement 95	a2e8ea2eeb792800	broken:RefinementInit:0
+refinement 96	b7c190641834a294	pass:4
+refinement 97	7bb07d4414a71f3f	broken:Invariant:2
+refinement 98	f1666aa356bca559	pass:3
+refinement 99	e231880855e96401	pass:1
+refinement 100	4ecf0e5de1aef617	broken:RefinementStep:1
+refinement 101	e579bc96401403ce	broken:RefinementStep:2
+refinement 102	877f09859b75802a	pass:2
+refinement 103	8bf4a2c343be5542	pass:4
+refinement 104	0503a432f6402c2a	pass:1
+refinement 105	a1991232deebd6d8	broken:Invariant:1
+refinement 106	b6b9233b0a86b8b3	pass:1
+refinement 107	d2ab1a9f75391d56	broken:Invariant:2
+refinement 108	5fa8391425c328ad	broken:Action:1
+refinement 109	b3ce36520a9ddc8b	broken:RefinementInit:0
+refinement 110	3c6937f2ee461be2	broken:Action:1
+refinement 111	d543a0d808d3a88d	broken:RefinementInit:0
+refinement 112	304ea2a5c51e0e54	pass:5
+refinement 113	446c3fcc0b70725e	broken:RefinementStep:2
+refinement 114	528319bbc4579648	pass:3
+refinement 115	5c34f80c644c78ba	broken:RefinementInit:0
+refinement 116	4ad256e3f6b12fcd	pass:1
+refinement 117	5dd3b02f30a07aec	pass:1
+refinement 118	4ab18e79964d2b64	pass:2
+refinement 119	248865c918d654e1	broken:RefinementQuiet:1
+refinement 120	27c42076ced788fb	broken:Invariant:2
+refinement 121	c37d7d09e313d288	pass:3
+refinement 122	3d62a80d7cf983fa	broken:RefinementQuiet:0
+refinement 123	14e01b01c84d602d	pass:5
+refinement 124	e1153a89f3a9d7ba	pass:1
+refinement 125	6bf4d5d58e11891c	pass:1
+refinement 126	3f31552415dff210	pass:1
+refinement 127	14f0329b04125233	pass:1
+refinement 128	0f9c3d66c0a4c936	pass:3
+refinement 129	1031b5777e9f4d05	pass:2
+refinement 130	bb4ca72b6bbe34ac	pass:4
+refinement 131	4423f1af0ad30fd1	pass:2
+refinement 132	70348ffcce3c1856	broken:Invariant:0
+refinement 133	e882e844393785b6	broken:RefinementInit:0
+refinement 134	b24f11a157b56752	pass:5
+refinement 135	2154bf1a283d43ff	pass:1
+refinement 136	5ce2d77979fd8151	pass:4
+refinement 137	6d3e58f72120ecd4	pass:3
+refinement 138	926e5f015fd09722	pass:2
+refinement 139	c536dd4996f33f90	pass:1
+refinement 140	fb704a20abe1a0ee	broken:Invariant:1
+refinement 141	75a31dcbedae26fc	pass:2
+refinement 142	b12c24d448c6669c	broken:RefinementInit:0
+refinement 143	92eec1f497777304	pass:2
+refinement 144	5889984e17b80ec1	broken:RefinementInit:0
+refinement 145	f11616177c87df83	broken:RefinementStep:2
+refinement 146	4dce63b38a494615	pass:5
+refinement 147	4328cd8274b4b131	pass:4
+refinement 148	a6e978bde8b2e121	pass:3
+refinement 149	fb73663c81a63cdc	broken:Invariant:0
+refinement 150	d7acb1b34d35bda0	broken:Deadlock:0
+refinement 151	6c8ce7715d78a7f4	pass:3
+refinement 152	eb95f0c69f182fb6	broken:RefinementQuiet:0
+refinement 153	2c906d4ea4585281	broken:Deadlock:1
+refinement 154	fc0c771f2c42ec19	broken:RefinementQuiet:0
+refinement 155	d3d0879a9c394978	broken:RefinementQuiet:0
+refinement 156	3f4aa1d387b68407	pass:1
+refinement 157	2e7ca12f4c7c572b	broken:RefinementInit:0
+refinement 158	be1c4efdace84b38	broken:RefinementQuiet:0
+refinement 159	692367460f238b2d	broken:RefinementInit:0

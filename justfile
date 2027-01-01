@@ -38,7 +38,10 @@ verify base='':
         if git grep -qE "$shared" "$merge_base" -- "$file"; then sanitize=true; fi
     done <<<"$changed"
 
-    quest test --tier nightly --base "$base" \
+    # The gate already checks the snapshot and runs live TLC on fixture changes.
+    skip=(--skip tlc-oracle)
+    if ! grep -qE '^eval/cold-start/|^Cargo\.toml$' <<<"$changed"; then skip+=(--skip eval-check); fi
+    quest test --tier nightly --base "$base" "${skip[@]}" \
         --skip advisories --skip bench-regress --skip miri --skip miri-2 --skip tsan --skip site
     if picks site; then just site-check; fi
     if [[ $sanitize == true ]]; then
@@ -149,17 +152,23 @@ bench *args:
     if command -v tlc >/dev/null; then python3 bench/compare/run.py {{ args }}; else python3 bench/compare/run.py --skip-tlc {{ args }}; fi
 
 # Compare klaw's verdicts against TLC's on small random graphs, with `TLC_JAR` or `tlc` if installed, else from nixpkgs.
-tlc-oracle:
+tlc-oracle: (_tlc "verdicts_match_tlc")
+
+# Check the snapshot against live TLC independently of klaw.
+tlc-oracle-fixtures: (_tlc "fixtures_match_tlc")
+
+_tlc test:
     #!/usr/bin/env bash
     set -euo pipefail
-    oracle=(cargo test --locked --test tlc_oracle -- --ignored --nocapture)
+    export CARGO_TARGET_DIR=.tmp/target-tlc
+    oracle=(cargo test --locked --test tlc_oracle -- --ignored --exact {{ quote(test) }} --nocapture)
     if [[ -z "${TLC_JAR:-}" ]] && ! command -v tlc >/dev/null; then
         # The pinned package wraps a JRE. Fetch its jar directly and use a JDK for the batch driver.
         TLC_JAR=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#tlaplus.src)
         export TLC_JAR
         oracle=(nix shell --inputs-from . nixpkgs#jdk_headless -c "${oracle[@]}")
     fi
-    "${oracle[@]}"
+    "${oracle[@]}" | awk -v filter={{ quote(test) }} -f tests/require-pass.awk
 
 # Run the deterministic graph and history smoke fuzzer. Set KLAW_FUZZ_SEEDS to replay a smaller
 # batch locally or to increase the nightly batch without changing the generated cases.

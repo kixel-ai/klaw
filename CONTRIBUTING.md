@@ -23,17 +23,24 @@ Passes are shared through Kixel Quest's remote task cache, which only `main` and
 
 | Command | Tier | What it runs |
 | :--- | :--- | :--- |
-| `just ci` | Gate | Every gate test in `quest.toml` (including `wasm-check`, `bench-check`, `eval-check`, and `tlc-oracle`), skipping cached passes for unchanged inputs (`--no-cache` reruns all) |
+| `just ci` | Gate | Every gate test in `quest.toml` (including `wasm-check`, `bench-check`, and `tlc-oracle-fixtures`), skipping cached passes for unchanged inputs (`--no-cache` reruns all) |
 | `just check` / `just test` | Gate | Subset: lint/manifest/Clippy/doc/quest checks, or unit/integration/doctest/example suites (run `just --list` for all recipes) |
-| `just eval-check` | Gate | Grades `eval/cold-start/`'s reference models against this checkout |
-| `just tlc-oracle` | Gate | Compares klaw's verdicts with TLC's on random graphs (fetches a JVM) |
+| `just tlc-oracle-fixtures` | Gate | Runs live TLC against the generated inputs and checks the snapshot byte for byte, independently of klaw |
+| `just eval-check` | Nightly and release | Grades `eval/cold-start/`'s reference models against this checkout |
+| `just tlc-oracle` | Nightly and release | Compares live TLC with both klaw and the snapshot (fetches a JVM) |
 | `just fix` | Local | Formatters (`quest fmt`), `cargo shear --fix`, and `cargo sort --no-format` |
-| `just verify` | Nightly | The checks this branch's diff calls for: affected gate tests, `fuzz-smoke`, `site-check` and `site-browser-check`, and, for concurrent or `unsafe` code, `miri` and `tsan` (`just verify <ref>` diffs against another base) |
+| `just verify` | Nightly | The checks this branch's diff calls for: affected gate tests, `eval-check` for changes under `eval/cold-start/` or to the root `Cargo.toml`, `fuzz-smoke`, `site-check` and `site-browser-check`, and, for concurrent or `unsafe` code, `miri` and `tsan` (`just verify <ref>` diffs against another base) |
 | `just fuzz-smoke` | Nightly | Replays configurable graph, property, `Refinement`, History, Tasks, progress, and panic cases |
 | `just site-check` | Nightly | Tests and lints `site/wasm/` and builds the staged `klaw.kixel.me` assets |
 | `just site-browser-check` | Nightly | Serves the staged assets in headless Chromium, checks every playground model and the JavaScript-disabled fallback, and verifies same-origin requests |
 | `just miri` | Nightly | Runs every unit test of klaw and `site/wasm/` not ignored with a reason, and a few refinement integration tests, under Miri. Sweeps preemption seeds for worker wakeups. Run after changing unsafe or lock-free code. Size a slow test with `cfg!(miri)`, and exclude one only with `#[cfg_attr(miri, ignore = "reason")]`. |
 | `just tsan` | Nightly | Runs every unit test, and the progress integration tests, under ThreadSanitizer on Linux x86-64. |
+
+The gate's `test` task runs all integration targets except the nightly `fuzz` target. On every source change,
+`tests/tlc_oracle.rs` checks all 1,292 generated TLA+ module/config digests and compares klaw's answers with the
+saved TLC verdicts without a JVM. The live fixture check is cached across source-only changes. After intentionally
+changing the cases, run `KLAW_UPDATE_TLC_SNAPSHOT=1 just tlc-oracle` and review the diff in
+`tests/fixtures/tlc-verdicts.txt`. Regeneration requires agreement with live TLC.
 
 Dependabot runs nothing locally, so run `just ci` on its PR's head before landing it. If it touches `site/wasm/`, also run `just site-check`.
 It opens no Rust toolchain bumps: update `rust-toolchain.toml` and `rust-overlay` (`nix flake update quest/rust-overlay`) in one PR.
@@ -42,7 +49,7 @@ The admin bypass of `main`'s rulesets is for emergencies.
 # Releases
 
 `release.yml` publishes `klaw` to crates.io on each push to `main` that changes `Cargo.toml` (or manual dispatch on `main`), whenever it holds a version crates.io lacks.
-The unprivileged `package` job runs `cargo-semver-checks` against crates.io. Before 1.0, a breaking change requires a minor version bump.
+The unprivileged `package` job runs `just eval-check tlc-oracle` on the release commit and `cargo-semver-checks` against crates.io. Both must pass before publishing. Before 1.0, a breaking change requires a minor version bump.
 The `publish` job uses the Cargo version `rust-toolchain.toml` pins, without Nix so that job trusts less, then stages and hashes the `.crate`. Cargo packages again to upload, and `attest` fails if the bytes differ. Both Cargo commands use `--no-verify` so build scripts never run beside the OIDC token.
 crates.io trusts only `.github/workflows/release.yml` in the `crates-io` environment, which only `main` may deploy to.
 

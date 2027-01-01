@@ -106,6 +106,7 @@ run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" CARGO_TARGET_DIR=.tmp/target-wasm cargo
 # The queue runs on arm64, whose build leaves out the x86_64 AES instructions in src/hash/aes.rs.
 [tests.x86-check]
 tier = "gate"
+platforms = ["linux/aarch64", "macos/aarch64"]
 paths = ["src/", "Cargo.toml", "Cargo.lock", ".cargo/"]
 caches = ["mbx"]
 run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" CARGO_TARGET_DIR=.tmp/target-x86 cargo check --locked --target x86_64-unknown-linux-gnu'
@@ -117,16 +118,17 @@ cpu_features = true
 paths = ["src/", "tests/", "examples/", "Cargo.toml", "Cargo.lock", ".cargo/", ".config/nextest.toml"]
 caches = ["mbx"]
 run = """
+set -o pipefail
 export CARGO_BUILD_JOBS="$QUEST_WORKERS" NEXTEST_TEST_THREADS="$QUEST_WORKERS"
-cargo nextest run --locked --lib --tests
-cargo build --locked --examples
-cargo run --locked --example history
-cargo run --locked --example async_tasks
-cargo run --locked --example job_cancel
-cargo run --locked --example liveness_fairness
-cargo run --locked --example graph_properties
-cargo run --locked --example parallel_symmetry
-cargo run --locked --example refinement
+# --tests also builds the all-ignored nightly fuzz target. Include every other integration test.
+tests=$(cargo metadata --locked --no-deps --format-version 1 |
+    jq -er '.packages[].targets[] | select(.kind == ["test"] and .name != "fuzz") | .name')
+args=(--lib)
+while IFS= read -r test; do args+=(--test "$test"); done <<<"$tests"
+cargo nextest run --locked "${args[@]}"
+examples=$(cargo build --locked --examples --message-format=json-render-diagnostics |
+    jq -ser '.[] | select(.reason == "compiler-artifact" and .target.kind == ["example"] and .executable) | .executable')
+while IFS= read -r example; do "$example"; done <<<"$examples"
 """
 
 # Broken intra-doc links and other rustdoc warnings, which docs.rs would publish silently.
@@ -223,15 +225,35 @@ tier = "nightly"
 cache = false
 run = "cargo deny --locked check advisories"
 
-# klaw's verdicts against TLC's, which `just tlc-oracle` fetches from the locked nixpkgs, so the dev shell needs no JVM.
-[tests.tlc-oracle]
+# Only the generated TLA+, live TLC and snapshot determine this pass. The test task compares klaw
+# with every saved verdict on src/ changes. Both live tasks use .tmp/target-tlc in the justfile.
+[tests.tlc-oracle-fixtures]
 tier = "gate"
+paths = [
+    "tests/tlc_oracle.rs",
+    "tests/common/tlc.rs",
+    "tests/common/TlcBatch.java",
+    "tests/fixtures/tlc-verdicts.txt",
+    "tests/require-pass.awk",
+    "justfile",
+    "flake.nix",
+    "flake.lock",
+]
+caches = ["mbx"]
+run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" just tlc-oracle-fixtures'
+
+# Compare both klaw and the saved verdicts with live TLC.
+[tests.tlc-oracle]
+tier = "nightly"
+cache = true
 cpu_features = true
 paths = [
     "src/",
     "tests/tlc_oracle.rs",
     "tests/common/tlc.rs",
     "tests/common/TlcBatch.java",
+    "tests/fixtures/tlc-verdicts.txt",
+    "tests/require-pass.awk",
     "justfile",
     "flake.nix",
     "flake.lock",
@@ -266,7 +288,9 @@ run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS" just
 
 # The cold-start agent eval's reference solutions and grader against this checkout. No agent runs.
 [tests.eval-check]
-tier = "gate"
+tier = "nightly"
+cache = true
+cpu_features = true
 paths = ["src/", "Cargo.toml", "Cargo.lock", ".cargo/", "justfile", "eval/cold-start/"]
 caches = ["mbx"]
 run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS" CARGO_PROFILE_DEV_DEBUG=0 just eval-check'

@@ -17,7 +17,6 @@ import sys
 import tempfile
 import time
 import tomllib
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -139,26 +138,46 @@ def read_lock(starter):
 class Grader:
 	"""Grades submissions against published klaw, or against this checkout's."""
 
-	def __init__(self, scratch, *, local, cargo_home=None):
+	def __init__(self, scratch, *, local, cargo_home=None, shared_target=None):
 		self.scratch = scratch
 		self.local = local
 		self.cargo_home = cargo_home
+		self.shared_target = shared_target
 
-	def cargo(self, crate, *args, **options):
-		offline = ("--offline",) if self.local else ()
-		command = ("cargo", "test", *offline, "--lib", *args)
-		# Reference tasks run concurrently. Only the two trees of one task should share a Cargo build lock.
-		target = (crate.parent if self.local else self.scratch) / "target"
+	def run(self, crate, command, **options):
+		# Only the trusted references share build output across tasks.
+		target = self.shared_target or crate.parent / "target"
 		env = build_env(CARGO_TARGET_DIR=str(target), CARGO_TERM_COLOR="never")
 		if self.cargo_home is not None:
 			env["CARGO_HOME"] = str(self.cargo_home)
 		return execute(command, cwd=crate, env=env, stdin=subprocess.DEVNULL, timeout=GRADE_SECONDS, **options)
 
-	def tests(self, crate, prefix, log):
-		"""Run the tests under `prefix`, returning whether each passed. One that never finished is absent."""
-		# Apart from stdout, or a late compiler warning could split the line that reports a result.
+	def build(self, crate, log):
+		"""Compile once and use Cargo's exact libtest executable for listing and running."""
+		offline = ("--offline",) if self.local else ()
+		command = ("cargo", "test", *offline, "--lib", "--no-run", "--message-format=json")
 		with tempfile.TemporaryFile() as errors:
-			code, output = self.cargo(crate, "--", prefix, memory=GRADE_BYTES, stderr=errors)
+			code, output = self.run(crate, command, stderr=errors)
+			errors.seek(0)
+			log.append(errors.read().decode(errors="replace"))
+		if code != 0:
+			log.append(f"build exited {code}:\n{output}")
+			return None
+		binaries = []
+		for line in output.splitlines():
+			message = json.loads(line)
+			if message["reason"] == "compiler-message":
+				log.append(message["message"]["rendered"])
+			if message["reason"] == "compiler-artifact" and message["profile"]["test"] and message["executable"]:
+				binaries.append(message["executable"])
+		(binary,) = binaries
+		return binary
+
+	def tests(self, crate, binary, prefix, log):
+		"""Run the tests under `prefix`, returning whether each passed. One that never finished is absent."""
+		# Keep stderr apart from stdout, so a warning cannot split a result line.
+		with tempfile.TemporaryFile() as errors:
+			code, output = self.run(crate, (binary, prefix), memory=GRADE_BYTES, stderr=errors)
 			errors.seek(0)
 			log.append(errors.read().decode(errors="replace") + output)
 		if code is None:
@@ -166,9 +185,9 @@ class Grader:
 		found = re.findall(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)$", output, re.MULTILINE)
 		return code == 0, {name: result == "ok" for name, result in found if name.startswith(prefix)}
 
-	def listed(self, crate, prefix, log):
+	def listed(self, crate, binary, prefix, log):
 		"""Name every test compiled under `prefix`, whether or not it would finish."""
-		code, output = self.cargo(crate, "--", "--list", prefix, stderr=subprocess.DEVNULL)
+		code, output = self.run(crate, (binary, "--list", prefix), memory=GRADE_BYTES, stderr=subprocess.DEVNULL)
 		if code != 0:
 			log.append(f"listing {prefix} tests exited {code}:\n{output}")
 			return set()
@@ -201,18 +220,16 @@ class Grader:
 		own, grades, expected = {}, {}, {}
 		for tree in ("buggy", "fixed"):
 			crate = self.crate(task, manifest, submission, fixed=tree == "fixed")
-			built, output = self.cargo(crate, "--no-run")
-			log.append(output)
-			if built != 0:
+			binary = self.build(crate, log)
+			if binary is None:
 				break
-			own[tree] = self.tests(crate, "model::", log)
+			own[tree] = self.tests(crate, binary, "model::", log)
 			shutil.copy(task / "grade.rs", crate / "src")
 			with (crate / "src" / "lib.rs").open("a", encoding="utf-8") as lib:
 				lib.write("\n#[cfg(test)]\nmod grade;\n")
-			built, output = self.cargo(crate, "--no-run")
-			log.append(output)
-			expected[tree] = self.listed(crate, "grade::", log) if built == 0 else set()
-			grades[tree] = self.tests(crate, "grade::", log)[1] if built == 0 else {}
+			binary = self.build(crate, log)
+			expected[tree] = self.listed(crate, binary, "grade::", log) if binary else set()
+			grades[tree] = self.tests(crate, binary, "grade::", log)[1] if binary else {}
 		if len(own) == 2:
 			scores["first_try_compile"] = True
 			passes, tests = own["fixed"]
@@ -263,14 +280,13 @@ def verify(tasks):
 	"""Check that each reference scores full marks, each wrong solution does not, and no grade passes on the wrong tree."""
 	scratch = SCRATCH / "verify"
 	scratch.mkdir(parents=True, exist_ok=True)
-	# Runs share these directories to reuse their builds, and `just ci` and `just verify` may each start one at once.
+	# Reuse one build of klaw and its dependencies. Finish running each binary before another
+	# Cargo invocation can replace it, including from another verification in this checkout.
 	with (scratch / "lock").open("w") as lock:
 		fcntl.flock(lock, fcntl.LOCK_EX)
 		fetch()
-		grader = Grader(scratch, local=True)
-		workers = int(os.environ.get("QUEST_WORKERS", len(tasks)))
-		with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
-			graded = list(pool.map(lambda task: verify_task(grader, task), tasks))
+		grader = Grader(scratch, local=True, shared_target=scratch / "target")
+		graded = [verify_task(grader, task) for task in tasks]
 	for task, found in zip(tasks, graded):
 		print(f"{task.name}: {'; '.join(problem for problem, _ in found) or 'ok'}")
 		for log in dict.fromkeys(log for _, log in found):

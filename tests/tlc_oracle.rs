@@ -3,7 +3,7 @@
 //! Each case is a small random graph, given to klaw as a [`Machine`] and to TLC as a TLA+ module.
 //! Both must agree on every rule and temporal property, on the distinct states of a pass, and on the
 //! length of a shortest trace to a broken rule, and each klaw counterexample must hold on the graph.
-//! `just tlc-oracle` runs the comparison; the klaw half alone runs with the other tests, with no JVM.
+//! `just tlc-oracle` runs the comparison; the other tests use the same TLC verdicts from a snapshot.
 //!
 //! Three more kinds of case follow: every rule and property of a graph in one search, graphs whose
 //! states pair a key with an inner state for klaw to match by key, and refinements.
@@ -288,8 +288,8 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 }
 
 /// klaw's verdict on the rules and every property in one search: a rule first, then the first
-/// of `properties` that breaks alone, which is also returned.
-fn together(graph: &Graph, rules: &Verdict, properties: &[(&'static str, Verdict)]) -> (Verdict, Option<&'static str>) {
+/// of `properties` that breaks alone.
+fn together(graph: &Graph, rules: &Verdict, properties: &[(&'static str, Verdict)]) -> Verdict {
 	let all = || properties.iter().map(|(name, _)| tlc::property(name).allow_vacuous());
 	let quotient = || expanded(graph).quotient(|s| s.node).audit_merges();
 	let verdict = agreed(
@@ -311,7 +311,7 @@ fn together(graph: &Graph, rules: &Verdict, properties: &[(&'static str, Verdict
 		Verdict::Broken { .. } => assert_eq!(steps(&verdict), steps(rules)),
 		pass => assert_eq!(&verdict, first.map_or(pass, |(_, alone)| alone)),
 	}
-	(verdict, first.map(|&(name, _)| name))
+	verdict
 }
 
 /// klaw's verdict on a [`Lift`]'s rules, or on `property` alone, by state and by key.
@@ -562,7 +562,7 @@ fn run_tlc(dir: &Path, count: usize) {
 }
 
 /// What TLC said of the case in `dir`. It does not name a temporal property it finds broken, so that
-/// is the first of them that klaw's own answers leave, `temporal`.
+/// is the first of them that TLC broke on its own, in registration order.
 fn verdict(dir: &Path, temporal: Option<&str>) -> Verdict {
 	let text = fs::read_to_string(dir.join("log")).unwrap();
 	let status = fs::read_to_string(dir.join("status"))
@@ -611,19 +611,28 @@ fn verdict(dir: &Path, temporal: Option<&str>) -> Verdict {
 	}
 }
 
-/// One question for both checkers.
+/// One question for both checkers, generated without running klaw.
 struct Case {
 	name: String,
 	module: String,
 	config: String,
-	/// The temporal property that breaks if any does.
-	temporal: Option<&'static str>,
+	model: Model,
+}
+
+enum Model {
+	Graph(Graph, Option<&'static str>, Option<bool>),
+	Everything(Graph, usize),
+	Lift(Lift, Option<&'static str>),
+	Refinement(Simulation),
+}
+
+struct Answer {
 	/// Whether at most one safety rule can break, so both checkers name it, at the same depth.
 	alone: bool,
 	klaw: Verdict,
 }
 
-impl Case {
+impl Answer {
 	/// Whether TLC's answer bears out klaw's.
 	fn agrees(&self, tlc: &Verdict) -> bool {
 		match (&self.klaw, tlc) {
@@ -674,167 +683,131 @@ fn outcomes() -> impl Iterator<Item = (&'static str, &'static str)> {
 	rules.into_iter().chain([("rules", "holds")]).chain(properties)
 }
 
-/// Every case with klaw's verdict, which must include enough passes and failures of each kind.
+/// The questions in snapshot order. Each combined search follows its individual searches.
 fn cases() -> Vec<Case> {
 	let mut cases = Vec::new();
-	let single = |name: String, graph: &Graph, property: Option<&'static str>, klaw| Case {
-		name,
-		module: graph.module(),
-		config: match property {
-			Some(name) => config(None, &[name]),
-			None => config(Some(graph), &[]),
-		},
-		temporal: property,
-		alone: graph.rules() < 2,
-		klaw,
+	let single = |graph: &Graph, property| match property {
+		Some(name) => config(None, &[name]),
+		None => config(Some(graph), &[]),
 	};
 	for (name, graph, property, holds) in controls() {
-		let klaw = check(&graph, property);
-		assert_eq!(matches!(klaw, Verdict::Pass { .. }), holds, "{name}: {klaw:?}");
-		cases.push(single(name.into(), &graph, property, klaw));
+		cases.push(Case {
+			name: name.into(),
+			module: graph.module(),
+			config: single(&graph, property),
+			model: Model::Graph(graph, property, Some(holds)),
+		});
 	}
-	let mut tally = Tally::new();
-	let mut at_once = Tally::new();
-	let mut mixed = 0;
 	for seed in 0..CASES {
 		let graph = Graph::random(seed);
-		canonical(&graph);
-		mixed += usize::from(graph.mixes());
-		let mut answers = Vec::new();
 		for property in [None].into_iter().chain(PROPERTIES.map(Some)) {
-			let klaw = check(&graph, property);
-			let asked = property.unwrap_or("rules");
-			count(&mut tally, asked, &klaw);
-			answers.push((asked, klaw.clone()));
-			cases.push(single(format!("seed {seed}, {asked}"), &graph, property, klaw));
+			cases.push(Case {
+				name: format!("seed {seed}, {}", property.unwrap_or("rules")),
+				module: graph.module(),
+				config: single(&graph, property),
+				model: Model::Graph(graph.clone(), property, None),
+			});
 		}
-		let (_, rules) = answers.remove(0);
 		// Leave the rules out of every other graph, or most would break one before any property.
-		let (graph, rules) = if seed / 4 % 2 == 0 {
-			let distinct = graph.closure(1).count_ones() as usize;
-			(graph.lawful(), Verdict::Pass { distinct })
-		} else {
-			(graph, rules)
-		};
-		// The first registered is reported, so each goes first at times.
-		answers.rotate_left(seed as usize % PROPERTIES.len());
-		let (klaw, temporal) = together(&graph, &rules, &answers);
-		count(&mut at_once, "everything", &klaw);
+		let graph = if seed / 4 % 2 == 0 { graph.lawful() } else { graph };
 		cases.push(Case {
 			name: format!("seed {seed}, everything"),
 			module: graph.module(),
 			config: config(Some(&graph), &PROPERTIES),
-			temporal,
-			alone: graph.rules() < 2,
-			klaw,
+			model: Model::Everything(graph, seed as usize),
 		});
 	}
-	println!("{mixed} graphs mix weak and strong classes on a step");
-	assert!(mixed >= 10, "too few graphs mix weak and strong classes on a step");
-	represented("graphs", &tally, 10, outcomes());
-	let kinds = [INVARIANT, ACTION, DEADLOCK].into_iter().chain(PROPERTIES);
-	let kinds = kinds.map(|name| (name, "broken"));
-	represented("graphs at once", &at_once, 5, kinds.chain([("everything", "holds")]));
-	lifts(&mut cases);
-	refinements(&mut cases);
-	cases
-}
-
-/// Graphs to search by key, most of which step within one.
-fn lifts(cases: &mut Vec<Case>) {
-	let mut tally = Tally::new();
-	let mut within = 0;
 	for seed in 0..CASES {
 		let lift = Lift::random(seed);
-		within += usize::from(lift.turns.iter().any(|turn| turn.from == turn.to && !turn.stutters()));
-		// Each case costs TLC far more than klaw, so ask klaw's modes everything, but TLC the rules of
-		// every other four, as `seed % 4` says which a lift has, and one property in turn of the rest.
-		let seed = seed as usize;
-		let turn = if seed / 4 % 2 == 0 {
-			0
-		} else {
-			1 + seed % PROPERTIES.len()
-		};
-		for (i, property) in [None].into_iter().chain(PROPERTIES.map(Some)).enumerate() {
-			let klaw = lifted(&lift, property);
-			if i != turn {
-				continue;
-			}
-			let asked = property.unwrap_or("rules");
-			count(&mut tally, asked, &klaw);
-			cases.push(Case {
-				name: format!("lift {seed}, {asked}"),
-				module: lift.module(),
-				config: match property {
-					Some(name) => config(None, &[name]),
-					None => config(Some(&lift.flat), &[]),
-				},
-				temporal: property,
-				alone: lift.flat.rules() < 2,
-				klaw,
-			});
-		}
+		// Ask TLC the rules of every other four, as seed % 4 says which a lift has, and one property in turn of the rest.
+		let property = (seed / 4 % 2 != 0).then(|| PROPERTIES[seed as usize % PROPERTIES.len()]);
+		cases.push(Case {
+			name: format!("lift {seed}, {}", property.unwrap_or("rules")),
+			module: lift.module(),
+			config: single(&lift.flat, property),
+			model: Model::Lift(lift, property),
+		});
 	}
-	println!("{within} lifts step within a key");
-	assert!(within >= 50, "too few lifts step within a key");
-	represented("lifts", &tally, 3, outcomes());
-}
-
-fn refinements(cases: &mut Vec<Case>) {
-	let mut tally = Tally::new();
 	for seed in 0..CASES {
 		let simulation = Simulation::random(seed);
-		let (klaw, alone) = refined(&simulation);
-		count(&mut tally, "refines", &klaw);
 		cases.push(Case {
 			name: format!("refinement {seed}"),
 			module: simulation.module(),
 			config: Simulation::CONFIG.into(),
-			temporal: None,
-			alone,
-			klaw,
+			model: Model::Refinement(simulation),
 		});
 	}
-	let rules = [INVARIANT, ACTION, DEADLOCK].into_iter().chain(REFINEMENT);
-	represented(
-		"refinements",
-		&tally,
-		5,
-		rules.map(|name| (name, "broken")).chain([("refines", "holds")]),
-	);
+	cases
 }
 
-/// klaw's own half: every mode agrees, and every counterexample holds on its graph.
-#[test]
-fn counterexamples_hold_on_random_graphs() {
-	cases();
+/// The previous individual verdicts in registration order. Each property goes first at times.
+fn ordered(seed: usize, previous: &[Verdict]) -> [(&'static str, Verdict); PROPERTIES.len()] {
+	let start = previous.len() - PROPERTIES.len();
+	let mut properties = std::array::from_fn(|i| (PROPERTIES[i], previous[start + i].clone()));
+	properties.rotate_left(seed % PROPERTIES.len());
+	properties
 }
 
-#[test]
-#[ignore = "needs TLC, which `just tlc-oracle` provides"]
-fn verdicts_match_tlc() {
-	let cases = cases();
-	let dir = env::temp_dir().join(format!("klaw-tlc-oracle-{}", std::process::id()));
-	// A prematurely terminated JVM must never leave us reading a previous run's verdicts.
-	fs::create_dir(&dir).unwrap();
-	for (i, case) in cases.iter().enumerate() {
-		let dir = dir.join(i.to_string());
-		fs::create_dir(&dir).unwrap();
-		fs::write(dir.join("Case.tla"), &case.module).unwrap();
-		fs::write(dir.join("Case.cfg"), &case.config).unwrap();
-	}
-	run_tlc(&dir, cases.len());
-
+/// Run klaw on every model, including the extra modes and properties TLC doesn't check.
+fn compare(cases: &[Case], verdicts: &[Verdict]) {
+	assert_eq!(cases.len(), verdicts.len());
+	let (mut tally, mut at_once, mut lifts, mut refinements) = (Tally::new(), Tally::new(), Tally::new(), Tally::new());
+	let (mut mixed, mut within, mut longer) = (0, 0, 0);
+	let mut previous = Vec::new();
 	let mut mismatches = Vec::new();
-	let mut longer = 0;
-	for (i, case) in cases.iter().enumerate() {
-		let dir = dir.join(i.to_string());
-		let tlc = verdict(&dir, case.temporal);
-		longer += usize::from(steps(&tlc) > steps(&case.klaw));
-		if !case.agrees(&tlc) {
-			let (name, klaw) = (&case.name, &case.klaw);
-			mismatches.push(format!("{name}: klaw {klaw:?}, TLC {tlc:?}, in {}", dir.display()));
+	for (case, tlc) in cases.iter().zip(verdicts) {
+		let (klaw, alone) = match &case.model {
+			Model::Graph(graph, property, control) => {
+				let klaw = check(graph, *property);
+				if let Some(holds) = control {
+					assert_eq!(matches!(klaw, Verdict::Pass { .. }), *holds, "{}: {klaw:?}", case.name);
+				} else {
+					if property.is_none() {
+						canonical(graph);
+						mixed += usize::from(graph.mixes());
+					}
+					count(&mut tally, property.unwrap_or("rules"), &klaw);
+				}
+				(klaw, graph.rules() < 2)
+			}
+			Model::Everything(graph, seed) => {
+				let properties = ordered(*seed, &previous);
+				let rules = if graph.rules() == 0 {
+					Verdict::Pass {
+						distinct: graph.closure(1).count_ones() as usize,
+					}
+				} else {
+					previous[previous.len() - properties.len() - 1].clone()
+				};
+				let klaw = together(graph, &rules, &properties);
+				count(&mut at_once, "everything", &klaw);
+				(klaw, graph.rules() < 2)
+			}
+			Model::Lift(lift, property) => {
+				within += usize::from(lift.turns.iter().any(|turn| turn.from == turn.to && !turn.stutters()));
+				let mut selected = None;
+				for asked in [None].into_iter().chain(PROPERTIES.map(Some)) {
+					let klaw = lifted(lift, asked);
+					if asked == *property {
+						selected = Some(klaw);
+					}
+				}
+				let klaw = selected.unwrap();
+				count(&mut lifts, property.unwrap_or("rules"), &klaw);
+				(klaw, lift.flat.rules() < 2)
+			}
+			Model::Refinement(simulation) => {
+				let (klaw, alone) = refined(simulation);
+				count(&mut refinements, "refines", &klaw);
+				(klaw, alone)
+			}
+		};
+		let answer = Answer { klaw, alone };
+		longer += usize::from(steps(tlc) > steps(&answer.klaw));
+		if !answer.agrees(tlc) {
+			mismatches.push(format!("{}: klaw {:?}, TLC {tlc:?}", case.name, answer.klaw));
 		}
+		previous.push(answer.klaw);
 	}
 	assert!(
 		mismatches.is_empty(),
@@ -847,9 +820,144 @@ fn verdicts_match_tlc() {
 		longer > 0,
 		"TLC never went past a shortest trace, so nothing told `<=` from `==`"
 	);
-	fs::remove_dir_all(&dir).unwrap();
 	println!(
 		"klaw and TLC agree on {} cases, TLC's trace longer in {longer}",
 		cases.len()
 	);
+	println!("{mixed} graphs mix weak and strong classes on a step");
+	assert!(mixed >= 10, "too few graphs mix weak and strong classes on a step");
+	represented("graphs", &tally, 10, outcomes());
+	let kinds = [INVARIANT, ACTION, DEADLOCK].into_iter().chain(PROPERTIES);
+	let kinds = kinds.map(|name| (name, "broken"));
+	represented("graphs at once", &at_once, 5, kinds.chain([("everything", "holds")]));
+	println!("{within} lifts step within a key");
+	assert!(within >= 50, "too few lifts step within a key");
+	represented("lifts", &lifts, 3, outcomes());
+	let rules = [INVARIANT, ACTION, DEADLOCK].into_iter().chain(REFINEMENT);
+	represented(
+		"refinements",
+		&refinements,
+		5,
+		rules.map(|name| (name, "broken")).chain([("refines", "holds")]),
+	);
+}
+
+fn live(cases: &[Case]) -> Vec<Verdict> {
+	// Both ignored tests can run in the same libtest process.
+	let dir = env::temp_dir().join(format!(
+		"klaw-tlc-oracle-{}-{:?}",
+		std::process::id(),
+		thread::current().id()
+	));
+	// A prematurely terminated JVM must never leave us reading a previous run's verdicts.
+	fs::create_dir(&dir).unwrap();
+	for (i, case) in cases.iter().enumerate() {
+		let dir = dir.join(i.to_string());
+		fs::create_dir(&dir).unwrap();
+		fs::write(dir.join("Case.tla"), &case.module).unwrap();
+		fs::write(dir.join("Case.cfg"), &case.config).unwrap();
+	}
+	run_tlc(&dir, cases.len());
+	let mut results = Vec::new();
+	for (i, case) in cases.iter().enumerate() {
+		let temporal = match &case.model {
+			Model::Graph(_, property, _) | Model::Lift(_, property) => *property,
+			Model::Everything(_, seed) => ordered(*seed, &results)
+				.into_iter()
+				.find_map(|(name, result)| matches!(result, Verdict::Broken { steps: None, .. }).then_some(name)),
+			Model::Refinement(_) => None,
+		};
+		results.push(verdict(&dir.join(i.to_string()), temporal));
+	}
+	fs::remove_dir_all(&dir).unwrap();
+	results
+}
+
+const SNAPSHOT: &str = "tests/fixtures/tlc-verdicts.txt";
+
+impl Case {
+	fn record(&self, verdict: &Verdict) -> String {
+		// FNV-1a over a length-framed byte pair, independent of the host and of klaw's hasher.
+		// Detect stale generators here. The fixture gate reruns TLC even for a matching digest.
+		let digest = (self.module.len() as u64)
+			.to_le_bytes()
+			.into_iter()
+			.chain(self.module.bytes())
+			.chain(self.config.bytes())
+			.fold(0xcbf29ce484222325_u64, |hash, byte| {
+				(hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+			});
+		let result = match verdict {
+			Verdict::Pass { distinct } => format!("pass:{distinct}"),
+			Verdict::Broken {
+				rule,
+				steps: Some(steps),
+			} => format!("broken:{rule}:{steps}"),
+			Verdict::Broken { rule, steps: None } => format!("broken:{rule}:lasso"),
+		};
+		format!("{}\t{digest:016x}\t{result}\n", self.name)
+	}
+}
+
+fn snapshot(cases: &[Case], verdicts: &[Verdict]) -> String {
+	assert_eq!(cases.len(), verdicts.len());
+	let mut out = format!("{} cases\n", cases.len());
+	for (case, verdict) in cases.iter().zip(verdicts) {
+		out.push_str(&case.record(verdict));
+	}
+	out
+}
+
+fn verify_snapshot(saved: &str, actual: &str) {
+	// Keep the terminators for byte equality, but report just the first differing case.
+	let mut saved = saved.split_inclusive('\n');
+	for (i, line) in actual.split_inclusive('\n').enumerate() {
+		assert_eq!(saved.next(), Some(line), "{SNAPSHOT} line {}", i + 1);
+	}
+	assert_eq!(saved.next(), None, "extra record in {SNAPSHOT}");
+}
+
+#[test]
+fn counterexamples_hold_on_random_graphs() {
+	let cases = cases();
+	let saved = fs::read_to_string(SNAPSHOT).unwrap();
+	let verdicts: Vec<_> = saved
+		.lines()
+		.skip(1)
+		.map(|line| {
+			let result = line.rsplit_once('\t').unwrap().1;
+			match result.split(':').collect::<Vec<_>>().as_slice() {
+				["pass", distinct] => Verdict::Pass {
+					distinct: distinct.parse().unwrap(),
+				},
+				["broken", rule, steps] => Verdict::Broken {
+					rule: (*rule).into(),
+					steps: (*steps != "lasso").then(|| steps.parse().unwrap()),
+				},
+				_ => panic!("malformed verdict: {line}"),
+			}
+		})
+		.collect();
+	verify_snapshot(&saved, &snapshot(&cases, &verdicts));
+	compare(&cases, &verdicts);
+}
+
+#[test]
+#[ignore = "needs TLC, which `just tlc-oracle-fixtures` provides"]
+fn fixtures_match_tlc() {
+	let cases = cases();
+	verify_snapshot(&fs::read_to_string(SNAPSHOT).unwrap(), &snapshot(&cases, &live(&cases)));
+}
+
+#[test]
+#[ignore = "needs TLC, which `just tlc-oracle` provides"]
+fn verdicts_match_tlc() {
+	let cases = cases();
+	let verdicts = live(&cases);
+	compare(&cases, &verdicts);
+	let actual = snapshot(&cases, &verdicts);
+	if env::var("KLAW_UPDATE_TLC_SNAPSHOT").as_deref() == Ok("1") {
+		fs::write(SNAPSHOT, &actual).unwrap();
+	}
+	verify_snapshot(&fs::read_to_string(SNAPSHOT).unwrap(), &actual);
 }

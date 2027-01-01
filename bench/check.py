@@ -38,12 +38,11 @@ def main():
 	(CRATE / "Cargo.toml").write_text(MANIFEST, encoding="utf-8")
 	shutil.copyfile(ROOT / "Cargo.lock", CRATE / "Cargo.lock")
 	# The models' tests check them against TLC's state counts.
-	for step in (("check", "--lib"), ("test", "--lib")):
-		done = subprocess.run(
-			("cargo", *step, "--offline"), cwd=CRATE, env=dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
-		)
-		if done.returncode:
-			sys.exit(f"bench/compare/models/ no longer passes `cargo {step[0]}` against klaw")
+	done = subprocess.run(
+		("cargo", "test", "--lib", "--offline"), cwd=CRATE, env=dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
+	)
+	if done.returncode:
+		sys.exit("bench/compare/models/ no longer passes `cargo test` against klaw")
 	if strays := external(CRATE / "Cargo.lock") - external(ROOT / "Cargo.lock"):
 		sys.exit(f"checked against packages the root Cargo.lock does not pin: {sorted(strays)}")
 

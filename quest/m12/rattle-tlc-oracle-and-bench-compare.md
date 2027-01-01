@@ -15,7 +15,7 @@ Non-goals: deleting the Rust Stateright comparison or crates.io Rust `klaw` regr
 
 - **1. Native-Rattle TLC differential oracle (`rattle/klaw_tlc/`):**
   - Port `tests/tlc_oracle.rs` and `tests/common/tlc.rs` into native Rattle using Rattle's modeled `std::process::Command` to drive `tests/common/TlcBatch.java` across randomized graphs (serial/parallel, plain/quotient/canonical, single/multi-property, refinement), verifying exact verdict agreement with TLC 1.7.4.
-  - Wire into `quest.toml`'s `[tests.tlc-oracle]` (respecting any snapshot/tiering from [snapshot-tlc-oracle-and-slim-gate-tier.md](/quest/m0/snapshot-tlc-oracle-and-slim-gate-tier.md)).
+  - Wire into `quest.toml`'s `[tests.tlc-oracle]`, preserving the gate's snapshot check and live fixture guard.
 - **2. Native-Rattle `bench/compare/` runner & models (`rattle/klaw_bench/`, `bench/compare/run.py`):**
   - Port `bench/compare/models/{send_credit,abp,async_sem}` and `runner.rs` (reading Linux `/proc/self/status` `VmHWM` and `RssFile`) to native Rattle (`rattle/klaw_bench/`), compiling both native Rattle `-O3` and `mir2llvm` executables.
   - Teach `bench/compare/run.py` to run native-Rattle `klaw` cases in paired `--pair` / `--regress` modes alongside crates.io `klaw`, Stateright, and TLC, gating native-Rattle throughput and `VmHWM` regressions directly in nightly CI.
@@ -33,5 +33,4 @@ Non-goals: deleting the Rust Stateright comparison or crates.io Rust `klaw` regr
 
 ## Related
 
-- [snapshot-tlc-oracle-and-slim-gate-tier.md](/quest/m0/snapshot-tlc-oracle-and-slim-gate-tier.md) - TLC oracle tiering/snapshotting conventions
 - [make-bench-compare-targeted-and-cached.md](/quest/m8/make-bench-compare-targeted-and-cached.md) - targeted `--pair` and baseline caching in `bench/compare/run.py`
