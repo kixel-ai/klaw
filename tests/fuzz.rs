@@ -398,8 +398,11 @@ fn history_fuzz_smoke_matches_brute_force_and_parallel() {
 			.entry(expected.broken.as_ref().map_or("pass", |(rule, _)| *rule))
 			.or_insert(0usize) += 1;
 		let context = || format!("seed {raw_seed}, model {model:?}, depth {depth}, expected {expected:?}");
-		for threads in [1, 2] {
-			let search = native_history(model).up_to(depth).audit();
+		for (threads, audit) in [(1, true), (2, true), (1, false), (2, false)] {
+			let mut search = native_history(model).up_to(depth);
+			if audit {
+				search = search.audit();
+			}
 			let result = if threads == 1 {
 				search.check()
 			} else {
@@ -448,15 +451,18 @@ fn history_fuzz_smoke_exercises_generated_bounds_and_stops() {
 		let depth = 1 + (raw_seed % 5) as usize;
 		let expected = history_max_expectation(model, depth);
 		let context = || format!("seed {raw_seed}, model {model:?}, depth {depth}, expected {expected:?}");
-		let run = |threads| {
-			let search = native_history(model).max_depth(depth).audit();
+		let run = |threads, audit| {
+			let mut search = native_history(model).max_depth(depth);
+			if audit {
+				search = search.audit();
+			}
 			if threads == 1 {
 				search.check()
 			} else {
 				search.threads(threads).check()
 			}
 		};
-		for result in [run(1), run(2)] {
+		for result in [run(1, true), run(2, true), run(1, false), run(2, false)] {
 			match (expected.broken.as_ref(), expected.extendable, result) {
 				(Some((rule, events)), _, Err(error)) => {
 					let violation = error.violation().expect("generated bound oracle rule");

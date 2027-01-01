@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use super::{
-	DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, QuietTag, Scratch, Verdict,
-	Visit, any, broken, distinct, offered, quiet, search, write_path,
+	Ahead, Child, DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, Scratch, Tag,
+	Verdict, Visit, any, broken, distinct, offered, quiet, search, write_path,
 };
 use crate::Error;
 use crate::builder::Parallel;
@@ -109,7 +109,8 @@ where
 	/// A pass returns exactly what one thread does. Workers may advance histories ahead of the
 	/// committed parent, and a deferred goal panic may cause one child to advance again when an
 	/// earlier history already reached that goal. A failing check may also advance histories past
-	/// the broken rule, up to the rest of its level.
+	/// the broken rule, up to the rest of its level and, on any number of threads, the first offer
+	/// of each history in it. Whatever those longer histories break or panic with is ignored.
 	///
 	/// # Panics
 	///
@@ -124,7 +125,8 @@ where
 			Check,
 			true,
 			&self.goals.0,
-		);
+		)
+		.watched_by(&self.progress);
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
 		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
 		match outcome {
@@ -160,7 +162,8 @@ where
 			Find,
 			settles,
 			&goals,
-		);
+		)
+		.watched_by(&self.progress);
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
 		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
 		match outcome {
@@ -187,13 +190,13 @@ where
 	// Reserve one step evaluation for every offer and one per parent in case it is terminal.
 	// A single parent over budget stays with the caller, which can poll between children.
 	let start = level.slot;
-	let before = if start == 0 { 0 } else { level.ends[start - 1] };
+	let before = if start == 0 { 0 } else { level.ends[start - 1] as usize };
 	let budget = level.budget.max(POLL.saturating_mul(threads));
 	let parents = if budget >= level.offers.len() + level.parents.len() {
 		level.parents.len() - start
 	} else {
 		let mut end = start;
-		while end < level.parents.len() && level.ends[end] - before + end - start < budget {
+		while end < level.parents.len() && level.ends[end] as usize - before + end - start < budget {
 			end += 1;
 		}
 		end - start
@@ -202,7 +205,7 @@ where
 	// speculate across that change: a panic in a skipped callback cannot be
 	// distinguished from a real failure by replaying a potentially faulty model.
 	let parents = if evaluator.key.is_some() && level.room > 0 && level.room < level.offers.len() - before {
-		level.ends[start..start + parents].partition_point(|end| end - before <= level.room)
+		level.ends[start..start + parents].partition_point(|&end| end as usize - before <= level.room)
 	} else {
 		parents
 	};
@@ -232,7 +235,9 @@ where
 					let extended = extend(evaluator, level, start + slot, &mut path, &mut scratch);
 					let count = extended.accepted();
 					let children = accepted.fetch_add(count, Ordering::Relaxed) + count;
-					if extended.stops(evaluator.found().is_some())
+					let stop_on_goal = evaluator.found().is_some();
+					if level.tag(start + slot).ends(stop_on_goal)
+						|| extended.stops(stop_on_goal)
 						|| level.visit != Visit::Probe && children > level.room
 					{
 						stop.store(true, Ordering::Relaxed);
@@ -267,35 +272,53 @@ fn extend<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	scratch: &mut Scratch<H::Event>,
 ) -> Extended<'a, H::Event, D::Hit> {
 	let mut extended = Extended::default();
-	if level
-		.quiet_tags
-		.get(slot)
-		.is_some_and(|&tag| tag != QuietTag::Unsettled)
-	{
+	let tag = level.tag(slot);
+	// The search already holds all it needs of a settled parent, or one it likely ends at.
+	if matches!(tag, Tag::Passed | Tag::Settled) || tag.ends(evaluator.found().is_some()) {
+		return extended;
+	}
+	// It holds the first offer's verdict too, which may be enough.
+	let accepted = matches!(tag, Tag::Accepted | Tag::Goals);
+	if accepted && level.visit == Visit::Probe {
 		return extended;
 	}
 	// Only `extended` is read after a panic, and a verdict enters it whole.
 	let caught = catch_unwind(AssertUnwindSafe(|| {
 		write_path(level.nodes, level.parents.start + slot, path);
-		let mut enabled = false;
+		let mut enabled = accepted;
 		let visit = level.visit;
-		for event in distinct(offered(level.offers, level.ends, slot)) {
+		for event in distinct(offered(level.offers, level.ends, slot)).skip(usize::from(tag != Tag::Unknown)) {
 			path.push(event.clone());
-			let (verdict, _, key, quiet) = match evaluator.evaluate(path, None, visit, level.hits, scratch) {
+			let (verdict, state, key, quiet) = match evaluator.evaluate(path, None, visit, level.hits, scratch) {
 				Ok(result) => result,
 				Err(panic) => {
 					extended.goal_panic = Some(panic);
 					return;
 				}
 			};
-			let offers = std::mem::take(&mut scratch.offered);
 			let enough = visit == Visit::Probe
 				|| matches!(verdict, Verdict::Broken(_))
 				|| (evaluator.found().is_some()
 					&& matches!(&verdict, Verdict::Accepted(holding) if !holding.is_empty()));
 			let refused = verdict == Verdict::Disabled;
 			enabled |= !refused;
-			extended.children.push((verdict, offers, key, quiet));
+			let ahead = match state {
+				Some(state) if evaluator.lookahead && !enough && !scratch.offered.is_empty() => {
+					let peeked = evaluator.peek(path, state, level.peek, level.hits, scratch);
+					Some(Ahead::Peeked(peeked, std::mem::take(&mut scratch.peeked)))
+				}
+				// Its drop may panic, which must be found before its verdict is published.
+				state => {
+					drop(state);
+					quiet.map(Ahead::Quiet)
+				}
+			};
+			extended.children.push(Child {
+				verdict,
+				offers: std::mem::take(&mut scratch.offered),
+				key,
+				ahead,
+			});
 			if enough && !refused {
 				return;
 			}
@@ -312,23 +335,29 @@ fn extend<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	extended
 }
 
+impl<E> Level<'_, E> {
+	fn tag(&self, slot: usize) -> Tag {
+		self.tags.get(slot).copied().unwrap_or(Tag::Unknown)
+	}
+}
+
 impl<E, H> Extended<'_, E, H> {
 	fn accepted(&self) -> usize {
 		(self.children.iter())
-			.filter(|(verdict, _, _, _)| matches!(verdict, Verdict::Accepted(_)))
+			.filter(|child| matches!(child.verdict, Verdict::Accepted(_)))
 			.count()
 	}
 
 	fn found(&self) -> bool {
 		self.children
 			.iter()
-			.any(|(verdict, _, _, _)| matches!(verdict, Verdict::Accepted(holding) if !holding.is_empty()))
+			.any(|child| matches!(&child.verdict, Verdict::Accepted(holding) if !holding.is_empty()))
 			|| self.quiet.as_ref().is_some_and(|(_, holding)| !holding.is_empty())
 	}
 
 	/// Whether the search ends by this level, if it reaches this parent.
 	fn stops(&self, stop_on_goal: bool) -> bool {
-		let broken = matches!(self.children.last(), Some((Verdict::Broken(_), _, _, _)));
+		let broken = matches!(self.children.last(), Some(child) if matches!(child.verdict, Verdict::Broken(_)));
 		broken
 			|| self.panic.is_some()
 			|| self.goal_panic.is_some()

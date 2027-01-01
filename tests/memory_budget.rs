@@ -205,8 +205,8 @@ fn memory_budget() {
 	};
 	let small = || checker(lanes());
 	// Five runs on Linux arm64, Rust 1.101. Serial counts were identical,
-	// with peak bytes rounded up to whole bytes per state. History already
-	// allocates offer lists as it branches, so pin that cost too.
+	// with peak bytes rounded up to whole bytes per state. History only
+	// allocates as its level buffers grow, never for each history.
 	let states = 3 * WIDTH - 1;
 	budget("safety", states, 65, 45, || small().check().unwrap().stats.distinct);
 	budget("fingerprint", states, 30, 43, || {
@@ -217,7 +217,7 @@ fn memory_budget() {
 	budget("quotient", WIDTH + 1, 41, 48, || {
 		small().quotient(ring).assume_sound().check().unwrap().stats.distinct
 	});
-	budget("history", (1 << 13) - 1, 4152, 9, || {
+	budget("history", (1 << 13) - 1, 109, 9, || {
 		klaw::history(Binary).up_to(12).check().unwrap().stats.distinct
 	});
 	budget("history dead ends", usize::from(DEAD_ENDS) + 1, 48, 31, || {

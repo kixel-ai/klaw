@@ -45,7 +45,8 @@ fn deferred_find_finishes_the_worker_batch_and_releases_keys() {
 		visit: Visit::Check,
 		room: usize::MAX,
 		hits: &[None],
-		quiet_tags: &[],
+		tags: &[],
+		peek: Visit::Check,
 	};
 	let batch = spread(&evaluator, &level, Parallel { threads: 2, spread: 1 });
 	assert_eq!(batch.len(), 2);
@@ -97,4 +98,40 @@ fn speculative_key_panic_after_the_first_excess_is_ignored() {
 		panic!("must exceed the cap")
 	};
 	assert_eq!(err.trace, [1, 1]);
+}
+
+#[test]
+fn threads_report_a_panicking_drop_of_the_state_a_find_ends_at() {
+	struct State(Vec<u8>);
+	impl Drop for State {
+		fn drop(&mut self) {
+			if self.0 == [0, 1] && !std::thread::panicking() {
+				panic!("dropped the witness");
+			}
+		}
+	}
+	// Level two's parents fill two workers, and the goal is no first offer, so a worker finds it.
+	struct Wide;
+	impl History for Wide {
+		type State = State;
+		type Event = u8;
+		fn init(&self, _: &mut Rules) -> State {
+			State(Vec::new())
+		}
+		fn events(&self, path: &[u8], _: &State, out: &mut Vec<u8>) {
+			out.extend(0..if path.is_empty() { 8 } else { 2 });
+		}
+		fn step(&self, mut state: State, event: &u8, cx: HistoryStep<'_, State>) -> Transition {
+			state.0.push(*event);
+			cx.accept(state)
+		}
+	}
+	let goal = |_: &Wide, state: &State| state.0 == [0, 1];
+	let message = |panic: Box<dyn std::any::Any + Send>| *panic.downcast::<&'static str>().unwrap();
+	for depth in [2, 3] {
+		let one = catch_unwind(|| crate::history(Wide).up_to(depth).find(goal));
+		assert_eq!(message(one.unwrap_err()), "dropped the witness");
+		let two = catch_unwind(|| crate::history(Wide).up_to(depth).threads(2).find(goal));
+		assert_eq!(message(two.unwrap_err()), "dropped the witness", "up to {depth}");
+	}
 }

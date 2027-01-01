@@ -7,6 +7,10 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- Unaudited, unkeyed `History` searches without `on_progress` or `max_histories` evaluate each
+  accepted history's first offer while its state is live, sparing that offer's prefix rebuild.
+  Verdicts, counts and witnesses are unchanged. A state may now be moved into its first step where
+  it used to be dropped.
 - `Refinement` reports a broken abstract invariant as `ViolationKind::Invariant` at every depth. Past
   the initial state it was `ViolationKind::StepRule`.
 - `Refinement` reports `RefinementStep` before the concrete invariant when one step breaks both, with

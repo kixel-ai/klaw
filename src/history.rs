@@ -119,7 +119,8 @@ impl HistoryCommit<'_> {
 
 /// A model advanced one event at a time without requiring its state to implement `Clone`, `Eq`,
 /// or `Hash`. An unaudited search can keep a state when a level has just one history
-/// with one distinct offer. Other branches rebuild accepted prefixes by calling
+/// with one distinct offer, and can otherwise move an accepted state into its first offer before
+/// the search reaches that longer history. Other branches rebuild accepted prefixes by calling
 /// [`init`](History::init) and [`step`](History::step) again. The same history must
 /// always give the same results.
 pub trait History {
@@ -629,13 +630,59 @@ enum BufferedQuiet<H> {
 	Panic(Payload),
 }
 
-/// Whether a history to extend was already settled. Most are quiet and reach no goal, so only the
-/// others keep a [`BufferedQuiet`].
+/// What evaluating a kept history's first offer found while its state was live, used once the
+/// search reaches that offer.
+enum Peeked<H> {
+	Evaluated(Verdict<H>),
+	GoalPanic(GoalPanic),
+	Panic(Payload),
+}
+
+impl<H> Peeked<H> {
+	fn tag(&self) -> Tag {
+		match self {
+			Self::Evaluated(Verdict::Disabled) => Tag::Disabled,
+			Self::Evaluated(Verdict::Accepted(holding)) if holding.is_empty() => Tag::Accepted,
+			Self::Evaluated(Verdict::Accepted(_)) => Tag::Goals,
+			Self::Evaluated(Verdict::Broken(_)) | Self::GoalPanic(_) | Self::Panic(_) => Tag::Stop,
+		}
+	}
+}
+
+/// What was found ahead for a history, which offers nothing or has a first offer, never both. Each
+/// one a worker extends holds this, so it takes the room of one.
+enum Ahead<E, H> {
+	Quiet(BufferedQuiet<H>),
+	/// What its first offer's evaluation found, and what that offers in turn.
+	Peeked(Peeked<H>, Vec<E>),
+}
+
+/// What was found ahead for a history to extend. A history offering nothing is settled, and any
+/// other has its first offer evaluated. Most results fit in the tag, so only the others are kept
+/// beside it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum QuietTag {
-	Unsettled,
+enum Tag {
+	/// Nothing.
+	Unknown,
+	/// It is quiet and reaches no goal.
 	Passed,
-	Buffered,
+	/// It has a [`BufferedQuiet`].
+	Settled,
+	/// Its first offer is refused.
+	Disabled,
+	/// Its first offer is accepted, reaching no goal.
+	Accepted,
+	/// Its first offer is accepted and reaches goals, in a [`Peeked`].
+	Goals,
+	/// Its first offer breaks a rule or panics, in a [`Peeked`].
+	Stop,
+}
+
+impl Tag {
+	/// Whether the search likely ends at this history, leaving later ones in its level unneeded.
+	fn ends(self, stop_on_goal: bool) -> bool {
+		self == Self::Stop || self == Self::Goals && stop_on_goal
+	}
 }
 
 /// A goal on any accepted history.
@@ -699,9 +746,9 @@ impl<'a, H: History + 'a, D, S, G, A> Histories<'a, H, D, S, G, A> {
 		}
 	}
 
-	/// Require an accepted history `pred` holds of, given the model and its live state. It is asked at most once of each history, except a worker may replay a
-	/// child after ignoring a goal panic that an earlier history made irrelevant. It must be
-	/// `Sync`, though the model need not be.
+	/// Require an accepted history `pred` holds of, given the model and its live state. It is asked at most once of each history, except a search may replay a
+	/// child, on any number of threads, after ignoring a goal panic that an earlier history made
+	/// irrelevant. It must be `Sync`, though the model need not be.
 	///
 	/// # Panics
 	///
@@ -893,7 +940,7 @@ impl<'a, H: History + 'a, G, A: AuditReady> Histories<'a, H, DepthPolicy, Full, 
 	/// # Panics
 	///
 	/// If an accepted prefix changes acceptance or breaks a step rule while being rebuilt,
-	/// if an audit detects a difference, or past 2^32 histories kept to extend.
+	/// if an audit detects a difference, or past 2^32 histories kept to extend or offers in one level.
 	///
 	/// If the model panics, such as by a production `debug_assert!`, again with a `String` naming
 	/// the history it was evaluating before the original message. A payload that is not a string
@@ -909,7 +956,8 @@ impl<'a, H: History + 'a, G, A: AuditReady> Histories<'a, H, DepthPolicy, Full, 
 			Check,
 			true,
 			&self.goals.0,
-		);
+		)
+		.watched_by(&self.progress);
 		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
 			Vec::new()
 		}) {
@@ -942,7 +990,8 @@ impl<H: History, A: AuditReady> Histories<'_, H, DepthPolicy, Full, crate::build
 			Find,
 			settles,
 			&goals,
-		);
+		)
+		.watched_by(&self.progress);
 		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
 			Vec::new()
 		}) {
@@ -1008,10 +1057,13 @@ enum Verdict<H> {
 	Accepted(Vec<usize>),
 }
 
-/// Reuse both offer buffers across evaluations, the second only for audits.
+/// Reuse the offer buffers across evaluations.
 struct Scratch<E> {
 	offered: Vec<E>,
+	/// What an audit's second evaluation offers.
 	repeated: Vec<E>,
+	/// What the history [`Evaluator::peek`] evaluated offers.
+	peeked: Vec<E>,
 }
 
 impl<E> Default for Scratch<E> {
@@ -1019,6 +1071,7 @@ impl<E> Default for Scratch<E> {
 		Self {
 			offered: Vec::new(),
 			repeated: Vec::new(),
+			peeked: Vec::new(),
 		}
 	}
 }
@@ -1038,9 +1091,10 @@ struct Evaluator<'a, H: History, D, G> {
 	settles: bool,
 	/// Keep searching after a full-audit find hit, returning its shortest witness at completion.
 	defer_find: bool,
-	/// Compute quiet results for accepted children with no offers while their state is live. This
-	/// stays off under `max_histories` because admission can switch to probing at the cap.
+	/// Compute quiet results for accepted children with no offers while their state is live.
 	eager_quiet: bool,
+	/// Evaluate the first offer of other accepted children while their state is live.
+	lookahead: bool,
 	goals: &'a [(Cow<'static, str>, G)],
 }
 
@@ -1079,6 +1133,15 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		settles: bool,
 		goals: &'a [(Cow<'static, str>, G)],
 	) -> Self {
+		// Whether live states may be used before the search reaches what they show. An audit replays
+		// every history, a key may merge it away, and `max_histories` can switch to probing at the
+		// cap. Where a panic aborts, one met early could end the search before an earlier failure is
+		// reported.
+		let speculates = cfg!(panic = "unwind") && key.is_none() && audit == HistoryAudit::Off && histories.is_none();
+		#[cfg(test)]
+		let lookahead = speculates && !test::LOOKAHEAD_OFF.get();
+		#[cfg(not(test))]
+		let lookahead = speculates;
 		Self {
 			model,
 			key,
@@ -1087,9 +1150,17 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 			mode,
 			settles,
 			defer_find: mode.found().is_some() && key.is_some() && audit == HistoryAudit::Full,
-			eager_quiet: settles && key.is_none() && audit == HistoryAudit::Off && histories.is_none(),
+			eager_quiet: settles && speculates,
+			lookahead,
 			goals,
 		}
+	}
+
+	/// Look no further ahead than the history at hand if a caller watches `progress`, as it may stop
+	/// the search between that and what was found ahead.
+	fn watched_by(mut self, progress: &Hook<'_>) -> Self {
+		self.lookahead &= !progress.is_set();
+		self
 	}
 
 	fn found(&self) -> Option<D::Hit> {
@@ -1199,7 +1270,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 			};
 			steps.push(((*event).clone(), observation));
 		}
-		let offers = distinct(&offers).into_iter().cloned().collect::<Vec<_>>();
+		let offers = distinct(&offers).cloned().collect::<Vec<_>>();
 		let (quiet, terminal_goals) = if self.settles && !enabled {
 			let mut quiet_rule = None;
 			let _ = self.mode.rule(ViolationKind::Quiet, || {
@@ -1329,7 +1400,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		parent: Option<H::State>,
 		visit: Visit,
 		hits: &[Option<Vec<H::Event>>],
-		Scratch { offered, repeated }: &mut Scratch<H::Event>,
+		Scratch { offered, repeated, .. }: &mut Scratch<H::Event>,
 	) -> Evaluated<'a, D::Hit, H::State> {
 		let (verdict, state, key, _) = self.evaluate_once(path, parent, visit, hits, offered)?;
 		if self.audit {
@@ -1367,13 +1438,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		if visit == Visit::Probe && matches!(verdict, Verdict::Broken(_)) {
 			return Ok((Verdict::Accepted(Vec::new()), None, None, None));
 		}
-		// Where a panic aborts, settling early could end the search before an earlier failure is reported.
-		if cfg!(panic = "unwind")
-			&& self.eager_quiet
-			&& visit == Visit::Extend
-			&& offered.is_empty()
-			&& matches!(verdict, Verdict::Accepted(_))
-		{
+		if self.eager_quiet && visit == Visit::Extend && offered.is_empty() && matches!(verdict, Verdict::Accepted(_)) {
 			let state = state.expect("an eager quiet child keeps its live state");
 			let quiet = match catch_unwind(AssertUnwindSafe(|| self.settle(path, Some(state), hits))) {
 				Ok(Ok(settled)) => BufferedQuiet::Settled(settled),
@@ -1383,6 +1448,35 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 			return Ok((verdict, None, key, Some(quiet)));
 		}
 		Ok((verdict, state, key, None))
+	}
+
+	/// Move the live `state` of the history `path` into its first offer, in `offered`, leaving what
+	/// that offers in turn in `peeked`. This goes exactly one step: the child is neither settled nor
+	/// extended.
+	fn peek(
+		&self,
+		path: &mut Vec<H::Event>,
+		state: H::State,
+		visit: Visit,
+		hits: &[Option<Vec<H::Event>>],
+		Scratch { offered, peeked, .. }: &mut Scratch<H::Event>,
+	) -> Peeked<D::Hit> {
+		let length = path.len();
+		// After a panic, `path` is cut back to what it was and `peeked` is unread. The child's state
+		// is dropped inside too, as its panic would belong to the child.
+		let result = catch_unwind(AssertUnwindSafe(|| {
+			path.push(offered[0].clone());
+			self.evaluate_once(path, Some(state), visit, hits, peeked)
+				.map(|(verdict, ..)| verdict)
+		}));
+		path.truncate(length);
+		match result {
+			// As in `evaluate`, a step rule past a bound decides nothing.
+			Ok(Ok(Verdict::Broken(_))) if visit == Visit::Probe => Peeked::Evaluated(Verdict::Accepted(Vec::new())),
+			Ok(Ok(verdict)) => Peeked::Evaluated(verdict),
+			Ok(Err(panic)) => Peeked::GoalPanic(panic),
+			Err(payload) => Peeked::Panic(payload),
+		}
 	}
 
 	fn settle(
@@ -1456,13 +1550,12 @@ fn witness<E: Clone>(hits: &mut [Option<Vec<E>>], holding: &[usize], path: &[E])
 
 /// Keep first occurrences in order. `Event` only requires `Eq`, so each offer scans its
 /// prefix linearly and a parent with all distinct offers takes quadratic time.
-fn distinct<E: Eq>(offers: &[E]) -> Vec<&E> {
+fn distinct<E: Eq>(offers: &[E]) -> impl Iterator<Item = &E> {
 	offers
 		.iter()
 		.enumerate()
 		.filter(|&(position, event)| !offers[..position].contains(event))
 		.map(|(_, event)| event)
-		.collect()
 }
 
 /// Write the events of `history`, an index as in [`Node`], over `path`.
@@ -1478,9 +1571,14 @@ fn write_path<E: Clone>(nodes: &[Node<E>], history: usize, path: &mut Vec<E>) {
 }
 
 /// What a level's `slot`th parent offers, of every parent's `offers` ending at `ends`.
-fn offered<'a, E>(offers: &'a [E], ends: &[usize], slot: usize) -> &'a [E] {
-	let start = if slot == 0 { 0 } else { ends[slot - 1] };
-	&offers[start..ends[slot]]
+fn offered<'a, E>(offers: &'a [E], ends: &[u32], slot: usize) -> &'a [E] {
+	let start = if slot == 0 { 0 } else { ends[slot - 1] as usize };
+	&offers[start..ends[slot] as usize]
+}
+
+/// Where a parent's offers end, once `offers` of its level are listed.
+fn offers_end(offers: usize) -> u32 {
+	u32::try_from(offers).unwrap_or_else(|_| panic!("more than 2^32 offers in one level"))
 }
 
 /// The outcome of a search its caller stopped, about to extend `events`.
@@ -1527,20 +1625,23 @@ struct Level<'a, E> {
 	budget: usize,
 	offers: &'a [E],
 	/// Where each parent's offers end.
-	ends: &'a [usize],
+	ends: &'a [u32],
 	/// What to evaluate for the children at the start of this batch.
 	visit: Visit,
 	/// How many children the search may still admit.
 	room: usize,
 	/// Goals that were unreached before this level started.
 	hits: &'a [Option<Vec<E>>],
-	/// Which parents are already settled, or empty if none are.
-	quiet_tags: &'a [QuietTag],
+	/// What was found ahead for each parent, up to the last for which anything was.
+	tags: &'a [Tag],
+	/// How much of their grandchildren matters, where the children are extended.
+	peek: Visit,
 }
 
 /// What extending one parent ahead of the search found, as far as one thread would extend it.
 struct Extended<'a, E, H> {
 	/// Each distinct offer's verdict in order, with the events an accepted one offers in turn.
+	/// Leaves out a first offer already evaluated, as the parent's [`Tag`] says.
 	children: Vec<Child<'a, E, H>>,
 	/// The parent's quiet rule, where every offer was refused.
 	quiet: Option<Settled<H>>,
@@ -1550,7 +1651,13 @@ struct Extended<'a, E, H> {
 	goal_panic: Option<GoalPanic>,
 }
 
-type Child<'a, E, H> = (Verdict<H>, Vec<E>, Option<key::Token<'a>>, Option<BufferedQuiet<H>>);
+/// One child evaluated ahead of the search.
+struct Child<'a, E, H> {
+	verdict: Verdict<H>,
+	offers: Vec<E>,
+	key: Option<key::Token<'a>>,
+	ahead: Option<Ahead<E, H>>,
+}
 
 impl<E, H> Default for Extended<'_, E, H> {
 	fn default() -> Self {
@@ -1568,7 +1675,8 @@ impl<E, H> Default for Extended<'_, E, H> {
 /// `histories` are accepted, or when `progress` says.
 ///
 /// Levels retain parent links and flat offer buffers. A single-parent, single-offer chain
-/// can move one live state forward. Otherwise only the current evaluation needs a state.
+/// can move one live state forward. Elsewhere, an accepted child's state is moved into its first
+/// offer at once, and the result waits for its turn, so only the current evaluation needs a state.
 ///
 /// `ahead` may extend a level's first parents before the search reaches them, such as on several
 /// threads. The search takes what it found in the order one thread would find it, and evaluates
@@ -1637,16 +1745,23 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 		}
 	}
 	let mut current_offers = std::mem::take(&mut scratch.offered);
-	let mut current_ends = vec![current_offers.len()];
+	let mut current_ends = vec![offers_end(current_offers.len())];
 	let mut nodes: Vec<Node<H::Event>> = Vec::new();
 	// The indices of the histories one event shorter than those being built.
 	let mut level = 0..1;
 	let mut next_offers: Vec<H::Event> = Vec::new();
-	let mut next_ends: Vec<usize> = Vec::new();
-	// Each kept history's tag, or none until one is settled, and the results of the buffered ones.
-	let mut current_quiet_tags: Vec<QuietTag> = Vec::new();
-	let mut next_quiet_tags: Vec<QuietTag> = Vec::new();
+	let mut next_ends: Vec<u32> = Vec::new();
+	// Each kept history's tag, or none until one is known, and the results the tags leave out.
+	let mut current_tags: Vec<Tag> = Vec::new();
+	let mut next_tags: Vec<Tag> = Vec::new();
 	let mut next_quiet_values = Vec::new();
+	let mut next_peeked_values = Vec::new();
+	// How many events each accepted first offer offers in turn, and those events, if it is to be
+	// extended.
+	let mut current_peeked_counts: Vec<u32> = Vec::new();
+	let mut next_peeked_counts: Vec<u32> = Vec::new();
+	let mut current_peeked_offers: Vec<H::Event> = Vec::new();
+	let mut next_peeked_offers: Vec<H::Event> = Vec::new();
 	// The histories accepted of each length.
 	let mut levels = vec![1];
 	// The first bound passed, and the first history past it, reported once every admitted history is
@@ -1657,13 +1772,18 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 		let keep = length < last;
 		// Past a bound, a history only shows that the one it extends is not terminal.
 		let past = length > depth || exceeded.is_some();
+		// How much of the histories one event longer matters, where these are extended.
+		let peek = Visit::new(length >= depth, keep && length + 1 < last);
 		let before = stats.distinct;
 		// A child's broken rule, reported once the level's shorter histories are settled.
 		let mut pending = None;
 		next_offers.clear();
 		next_ends.clear();
-		next_quiet_tags.clear();
+		next_tags.clear();
 		let mut quiet_values = std::mem::take(&mut next_quiet_values).into_iter();
+		let mut peeked_values = std::mem::take(&mut next_peeked_values).into_iter();
+		let mut peeked_counts = current_peeked_counts.drain(..);
+		let mut peeked_offers = current_peeked_offers.drain(..);
 		let mut extended = Vec::new().into_iter();
 		// Extending a parent replays each child, and settling a terminal one replays it, which may be
 		// all a level does.
@@ -1682,15 +1802,23 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 			let slot = parent - level.start;
 			let parent_events = offered(&current_offers, &current_ends, slot);
 			let mut parent_state = carried.take();
-			let buffered_quiet = if length == 1 {
-				root_quiet.take()
-			} else {
-				match current_quiet_tags.get(slot) {
-					None | Some(QuietTag::Unsettled) => None,
-					Some(QuietTag::Passed) => Some(BufferedQuiet::Settled((Ok(()), Vec::new()))),
-					Some(QuietTag::Buffered) => Some(quiet_values.next().expect("buffered quiet value")),
-				}
-			};
+			let mut buffered_quiet = root_quiet.take();
+			let mut peeked = None;
+			let tag = current_tags.get(slot).copied().unwrap_or(Tag::Unknown);
+			match tag {
+				Tag::Unknown => {}
+				Tag::Passed => buffered_quiet = Some(BufferedQuiet::Settled((Ok(()), Vec::new()))),
+				Tag::Settled => buffered_quiet = Some(quiet_values.next().expect("buffered quiet value")),
+				Tag::Disabled => peeked = Some(Peeked::Evaluated(Verdict::Disabled)),
+				Tag::Accepted => peeked = Some(Peeked::Evaluated(Verdict::Accepted(Vec::new()))),
+				Tag::Goals | Tag::Stop => peeked = Some(peeked_values.next().expect("buffered first offer")),
+			}
+			if matches!(tag, Tag::Accepted | Tag::Goals) && keep {
+				// The first offer is the next evaluated, so its offers wait where any other's would.
+				let count = peeked_counts.next().expect("buffered offer count") as usize;
+				scratch.offered.clear();
+				scratch.offered.extend(peeked_offers.by_ref().take(count));
+			}
 			// Poll before dispatch, then drain the whole batch in order. The budget covers
 			// all its offers and possible quiet replays, so no poll skips a completed rule.
 			if extended.len() == 0 && (slot == 0 || progress.is_set() && pending.is_none()) {
@@ -1723,7 +1851,8 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 					},
 					room,
 					hits: &hits,
-					quiet_tags: &current_quiet_tags,
+					tags: &current_tags,
+					peek,
 				})
 				.into_iter();
 				// Completed worker batches are drained in parent order before polling again.
@@ -1740,8 +1869,8 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 			} = extended.next().unwrap_or_default();
 			let mut children = children.into_iter();
 			let mut enabled = false;
-			let mut events = distinct(parent_events).into_iter();
-			let chain = level.len() == 1 && events.len() == 1;
+			let mut events = distinct(parent_events).peekable();
+			let mut first = true;
 			loop {
 				// Before each child, and before a parent with none.
 				let replayed = count(&stats);
@@ -1769,9 +1898,22 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 				// each parent is terminal, which one accepted child does.
 				let probe = beyond || pending.is_some();
 				let want_events = keep && !probe;
-				let verdict = match children.next() {
-					Some((verdict, offers, child_key, child_quiet)) => (verdict, child_key, child_quiet, Some(offers)),
-					None => {
+				let evaluated = match peeked.take() {
+					Some(Peeked::Evaluated(verdict)) => Some(verdict),
+					Some(Peeked::GoalPanic((goal, payload))) if !probe && hits[goal].is_none() => {
+						resume_unwind(payload)
+					}
+					Some(Peeked::Panic(payload)) if past || !probe => resume_unwind(payload),
+					// An earlier history reached the goal or broke a rule, so one thread without the
+					// result would ask less of this child. Evaluate it again.
+					_ => None,
+				};
+				let child = if evaluated.is_some() { None } else { children.next() };
+				let mut live = None;
+				let (verdict, child_key, mut worker_offers, mut ahead) = match (evaluated, child) {
+					(Some(verdict), _) => (verdict, None, None, None),
+					(None, Some(child)) => (child.verdict, child.key, Some(child.offers), child.ahead),
+					(None, None) => {
 						if let Some((goal, payload)) = goal_panic.take()
 							&& (past || !probe)
 							&& (evaluator.audit || hits[goal].is_none())
@@ -1794,17 +1936,21 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 						} else {
 							Visit::new(probe, keep)
 						};
-						let state = if events.len() == 0 { parent_state.take() } else { None };
+						let last_offer = events.peek().is_none();
+						let chain = level.len() == 1 && first && last_offer;
+						let state = if last_offer { parent_state.take() } else { None };
 						let (verdict, child, child_key, child_quiet) = evaluator
 							.evaluate(&path, state, visit, &hits, &mut scratch)
 							.unwrap_or_else(|(_, payload)| resume_unwind(payload));
 						if chain {
 							carried = child;
+						} else if evaluator.lookahead {
+							live = child;
 						}
-						(verdict, child_key, child_quiet, None)
+						(verdict, child_key, None, child_quiet.map(Ahead::Quiet))
 					}
 				};
-				let (verdict, child_key, child_quiet, mut worker_offers) = verdict;
+				first = false;
 				let mut admitted = true;
 				let mut child_key_path = None;
 				if !probe {
@@ -1905,15 +2051,17 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 							return Outcome::Hit(hit, stats, path);
 						}
 						if want_events && admitted && !beyond {
-							if let Some(offers) = &mut worker_offers {
-								next_offers.append(offers);
-							} else {
-								next_offers.append(&mut scratch.offered);
+							if let Some(state) = live.take()
+								&& !scratch.offered.is_empty()
+							{
+								let peeked = evaluator.peek(&mut path, state, peek, &hits, &mut scratch);
+								ahead = Some(Ahead::Peeked(peeked, std::mem::take(&mut scratch.peeked)));
 							}
+							next_offers.append(worker_offers.as_mut().unwrap_or(&mut scratch.offered));
 							let Ok(parent) = u32::try_from(parent) else {
 								panic!("more than 2^32 histories kept to extend");
 							};
-							next_ends.push(next_offers.len());
+							next_ends.push(offers_end(next_offers.len()));
 							nodes.push(Node {
 								parent,
 								event: event.clone(),
@@ -1924,18 +2072,32 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 									.expect("key nodes")
 									.push(child_key_path.expect("admitted keyed history path"));
 							}
-							if child_quiet.is_some() || !next_quiet_tags.is_empty() {
-								next_quiet_tags.resize(next_ends.len() - 1, QuietTag::Unsettled);
-								next_quiet_tags.push(match child_quiet {
-									None => QuietTag::Unsettled,
-									Some(BufferedQuiet::Settled((Ok(()), holding))) if holding.is_empty() => {
-										QuietTag::Passed
+							let tag = match ahead {
+								None => Tag::Unknown,
+								Some(Ahead::Quiet(BufferedQuiet::Settled((Ok(()), holding)))) if holding.is_empty() => {
+									Tag::Passed
+								}
+								Some(Ahead::Quiet(quiet)) => {
+									next_quiet_values.push(quiet);
+									Tag::Settled
+								}
+								Some(Ahead::Peeked(peeked, mut offers)) => {
+									let tag = peeked.tag();
+									if matches!(tag, Tag::Accepted | Tag::Goals) && peek == Visit::Extend {
+										next_peeked_counts.push(offers_end(offers.len()));
+										next_peeked_offers.append(&mut offers);
 									}
-									Some(quiet) => {
-										next_quiet_values.push(quiet);
-										QuietTag::Buffered
+									if matches!(tag, Tag::Goals | Tag::Stop) {
+										next_peeked_values.push(peeked);
 									}
-								});
+									// Keep the buffer for the next one evaluated here.
+									scratch.peeked = offers;
+									tag
+								}
+							};
+							if tag != Tag::Unknown || !next_tags.is_empty() {
+								next_tags.resize(next_ends.len() - 1, Tag::Unknown);
+								next_tags.push(tag);
 							}
 						}
 					}
@@ -1991,7 +2153,10 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 		level = level.end..nodes.len() + 1;
 		std::mem::swap(&mut current_offers, &mut next_offers);
 		std::mem::swap(&mut current_ends, &mut next_ends);
-		std::mem::swap(&mut current_quiet_tags, &mut next_quiet_tags);
+		std::mem::swap(&mut current_tags, &mut next_tags);
+		drop((peeked_counts, peeked_offers));
+		std::mem::swap(&mut current_peeked_counts, &mut next_peeked_counts);
+		std::mem::swap(&mut current_peeked_offers, &mut next_peeked_offers);
 		if level.is_empty() {
 			break;
 		}
