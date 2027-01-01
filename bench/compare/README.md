@@ -23,6 +23,13 @@ Matching counts alone cannot establish that two graphs have the same states and 
   semaphore, one of which may be cancelled at any await ([`async_sem.rs`](models/async_sem.rs)).
   `klaw::history` replays every schedule of polls and cancellations through `klaw::Tasks`. Neither
   other tool polls futures, so it has nothing to compare against.
+- **Keyed async semaphore** ([`async_sem/keyed.rs`](models/async_sem/keyed.rs)): the same semaphore
+  through `History`'s `.key()`, for the nightly check below rather than the tables. `async-sem-keyed`
+  keys those `985` histories by their own steps, so none merge. It is slower than `async-sem` by more
+  than its keys, as it also records each step and a keyed search evaluates no offer ahead.
+  `async-sem-merged` runs five tasks and keys them by where each future stopped, so
+  the empty history and `35,420` steps reach `13,096` keys. Both skip the audit, which the models' tests in
+  `just ci` run instead: in full at three and four tasks, and at each merge at five.
 
 The models are vendored in [`models/`](models), so a run downloads nothing but crates and TLC:
 
@@ -181,7 +188,7 @@ python3 bench/charts.py
 
 The first command regenerates [results.csv](results.csv) for the comparison tables (`just bench` runs `bench/compare/run.py` directly, skipping TLC if `tlc` is not on `PATH`). The second regenerates [scaling.csv](scaling.csv) for the scaling chart. Its one-thread rows use the parallel search, matching the 8-thread scaling comparison rather than the serial search in the comparison tables. `python3 bench/charts.py` draws all six charts from both files, and `site/benchmarks.py` draws the figures on `klaw.kixel.me` from them.
 Update `COMMIT`, `KLAW` and `NEWER_THAN` in `bench/charts.py` to name the revision measured.
-Pass `--skip-tlc` to run only `klaw` and `stateright`, or `--case <name>` (repeatable: `credit-live`, `credit-streams`, `credit-four`, `abp`, `async-sem`) to run specific workloads.
+Pass `--skip-tlc` to run only `klaw` and `stateright`, or `--case <name>` (repeatable: `credit-live`, `credit-streams`, `credit-four`, `abp`, `async-sem`, `async-sem-keyed`, `async-sem-merged`) to run specific workloads.
 
 ### Fingerprint matching ROI
 

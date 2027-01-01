@@ -16,6 +16,11 @@ class Regression(unittest.TestCase):
 		pins = [version for name, version, _ in run.external(run.HERE / "Cargo.lock") if name == "stateright"]
 		self.assertEqual(pins, [run.STATERIGHT])
 
+	def test_every_case_is_gated(self):
+		self.assertEqual(set(run.CASES_TO_RUN), set(run.CASES))
+		for case in run.HISTORY_CASES:
+			self.assertEqual(run.CASES_TO_RUN[case], run.HISTORY_TOOLS)
+
 	def test_crash_preserves_finished_samples(self):
 		calls = iter(range(4))
 		with TemporaryDirectory() as directory:

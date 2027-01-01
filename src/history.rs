@@ -544,6 +544,13 @@ enum Limit {
 	UpTo(usize),
 }
 
+impl Limit {
+	/// Whether histories of different lengths never merge, as how many events remain tells them apart.
+	fn per_depth_keys(self) -> bool {
+		matches!(self, Self::MaxDepth(_))
+	}
+}
+
 /// A bounded history search, configured by [`history`], where `D` says whether its depth is set,
 /// `S` on how many threads it runs, and `G` whether coverage goals are registered. `'a` is what the
 /// goals registered by [`cover`](Histories::cover) borrow.
@@ -617,7 +624,15 @@ type CheckResult<E> = Result<Report<Vec<E>>, Error<Vec<E>>>;
 /// A goal predicate panicked while a worker was evaluating a history.
 type GoalPanic = (usize, Payload);
 
-type Evaluated<'a, H, S> = Result<(Verdict<H>, Option<S>, Option<key::Token<'a>>, Option<BufferedQuiet<H>>), GoalPanic>;
+type Evaluated<'a, H, S> = Result<
+	(
+		Verdict<H>,
+		Option<S>,
+		Option<key::Projected<'a>>,
+		Option<BufferedQuiet<H>>,
+	),
+	GoalPanic,
+>;
 
 /// A terminal history's quiet verdict and goals reached there.
 type Settled<H> = (Result<(), H>, Vec<usize>);
@@ -957,7 +972,8 @@ impl<'a, H: History + 'a, G, A: AuditReady> Histories<'a, H, DepthPolicy, Full, 
 			true,
 			&self.goals.0,
 		)
-		.watched_by(&self.progress);
+		.watched_by(&self.progress)
+		.alone(self.depth.0);
 		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
 			Vec::new()
 		}) {
@@ -991,7 +1007,8 @@ impl<H: History, A: AuditReady> Histories<'_, H, DepthPolicy, Full, crate::build
 			settles,
 			&goals,
 		)
-		.watched_by(&self.progress);
+		.watched_by(&self.progress)
+		.alone(self.depth.0);
 		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
 			Vec::new()
 		}) {
@@ -1095,6 +1112,8 @@ struct Evaluator<'a, H: History, D, G> {
 	eager_quiet: bool,
 	/// Evaluate the first offer of other accepted children while their state is live.
 	lookahead: bool,
+	/// Admit a key as it is projected, for each depth apart if told so.
+	admits: Option<bool>,
 	goals: &'a [(Cow<'static, str>, G)],
 }
 
@@ -1152,6 +1171,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 			defer_find: mode.found().is_some() && key.is_some() && audit == HistoryAudit::Full,
 			eager_quiet: settles && speculates,
 			lookahead,
+			admits: None,
 			goals,
 		}
 	}
@@ -1160,6 +1180,13 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 	/// the search between that and what was found ahead.
 	fn watched_by(mut self, progress: &Hook<'_>) -> Self {
 		self.lookahead &= !progress.is_set();
+		self
+	}
+
+	/// Admit each key as it is projected where only the search evaluates histories, each as it
+	/// reaches it. An audit first compares two projections.
+	fn alone(mut self, limit: Limit) -> Self {
+		self.admits = (self.key.is_some() && !self.audit).then_some(limit.per_depth_keys());
 		self
 	}
 
@@ -1367,7 +1394,8 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 			let (token, seen) = self.capped_key(&state, path, per_depth);
 			if !seen {
 				// Keep the projection for the determinism check even when the state is out of bounds.
-				return Ok((Verdict::Accepted(Vec::new()), None, Some(token), None));
+				let key = Some(key::Projected::Waiting(token));
+				return Ok((Verdict::Accepted(Vec::new()), None, key, None));
 			}
 			Some(token)
 		} else {
@@ -1384,7 +1412,15 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 			);
 		}
 		let holding = self.holding(path, &state, false, hits)?;
-		let key = projected.or_else(|| self.state_key(&state, path));
+		let key = match (projected, self.key, self.admits) {
+			(None, Some(key), Some(per_depth)) => {
+				let first = key.project_and_admit(&state, path.len(), per_depth, &path);
+				Some(key::Projected::Admitted(first))
+			}
+			(projected, ..) => projected
+				.or_else(|| self.state_key(&state, path))
+				.map(key::Projected::Waiting),
+		};
 		Ok((
 			Verdict::Accepted(holding),
 			(!self.audit && visit == Visit::Extend).then_some(state),
@@ -1402,7 +1438,12 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		hits: &[Option<Vec<H::Event>>],
 		Scratch { offered, repeated, .. }: &mut Scratch<H::Event>,
 	) -> Evaluated<'a, D::Hit, H::State> {
-		let (verdict, state, key, _) = self.evaluate_once(path, parent, visit, hits, offered)?;
+		let once = self.evaluate_once(path, parent, visit, hits, offered);
+		if !self.audit && !self.eager_quiet && visit != Visit::Probe {
+			// Nothing below applies, and repacking the result would copy the state.
+			return once;
+		}
+		let (verdict, state, key, _) = once?;
 		if self.audit {
 			let (second, _, second_key, _) = self.evaluate_once(path, None, visit, hits, repeated)?;
 			match (&verdict, &second) {
@@ -1419,7 +1460,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 					assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
 					assert_eq!(offered, repeated, "events after {path:?}");
 					match (&key, &second_key) {
-						(Some(first), Some(second)) => {
+						(Some(key::Projected::Waiting(first)), Some(key::Projected::Waiting(second))) => {
 							assert!(
 								blame(
 									|| self.key.expect("key token").same(first, second),
@@ -1655,7 +1696,7 @@ struct Extended<'a, E, H> {
 struct Child<'a, E, H> {
 	verdict: Verdict<H>,
 	offers: Vec<E>,
-	key: Option<key::Token<'a>>,
+	key: Option<key::Projected<'a>>,
 	ahead: Option<Ahead<E, H>>,
 }
 
@@ -1709,7 +1750,7 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	let mut scratch = Scratch::default();
 	let mut hits = vec![None; evaluator.goals.len()];
 	let mut path = Vec::new();
-	let per_depth_keys = matches!(limit, Limit::MaxDepth(_));
+	let per_depth_keys = limit.per_depth_keys();
 	let mut stats = Stats {
 		queue: usize::from(last > 0),
 		..Stats::START
@@ -1733,7 +1774,7 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	{
 		return Outcome::Hit(hit, stats, path);
 	}
-	if let (Some(key), Some(token)) = (evaluator.key, root_key)
+	if let (Some(key), Some(key::Projected::Waiting(token))) = (evaluator.key, root_key)
 		&& matches!(root, Verdict::Accepted(_))
 	{
 		let admission = blame(
@@ -1954,7 +1995,9 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 				let mut admitted = true;
 				let mut child_key_path = None;
 				if !probe {
-					if let (Some(key), Some(token)) = (evaluator.key, child_key) {
+					if let Some(key::Projected::Admitted(first)) = child_key {
+						admitted = first;
+					} else if let (Some(key), Some(key::Projected::Waiting(token))) = (evaluator.key, child_key) {
 						let admission = blame(
 							|| {
 								if reduced_cap {

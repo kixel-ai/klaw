@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use klaw::{Fair, Machine, Property};
 
+use crate::async_sem::keyed::{Keyed, Path, Progress, Record};
 use crate::send_credit::world::{self, Action, World, configs};
 use crate::{abp, async_sem};
 
@@ -124,15 +125,22 @@ fn measure_scaling(matching: &str, threads: usize) {
 	);
 }
 
-fn run_async_sem(tool: &str) {
+/// Time a one-thread history search run `checks` times over, as one is too short to time.
+fn measure_history(tool: &str, checks: usize, check: impl Fn() -> usize) {
 	assert_eq!(tool, "klaw-history-1", "only klaw's histories poll futures");
 	let start = Instant::now();
-	// One check is too short to time.
-	let checks = (0..1_000).map(|_| {
-		let histories = klaw::history(async_sem::Model).max_depth(async_sem::DEPTH);
-		histories.check().unwrap().stats.distinct
-	});
-	finish(start, checks.sum());
+	finish(start, (0..checks).map(|_| check()).sum());
+}
+
+fn async_sem() -> usize {
+	let histories = klaw::history(async_sem::Model).max_depth(async_sem::DEPTH);
+	histories.check().unwrap().stats.distinct
+}
+
+/// Takes the key as sound, as the models' tests audit it.
+fn async_sem_keyed<R: Record>() -> usize {
+	let histories = klaw::history(Keyed::<R>::new()).max_depth(R::DEPTH).key(R::key);
+	histories.assume_sound().check().unwrap().stats.distinct
 }
 
 /// Peak RSS, and that less the resident pages of the executable and its libraries.
@@ -174,7 +182,9 @@ pub fn main(rival: &impl Rival) {
 		"credit-streams" => run(rival, tool, configs::streams(None), world::quiets()),
 		"credit-four" => run(rival, tool, configs::four_groups(), world::quiets()),
 		"abp" => run(rival, tool, abp::Abp::<2, 4>::new(), abp::progress()),
-		"async-sem" => run_async_sem(tool),
+		"async-sem" => measure_history(tool, 1_000, async_sem),
+		"async-sem-keyed" => measure_history(tool, 1_000, async_sem_keyed::<Path>),
+		"async-sem-merged" => measure_history(tool, 30, async_sem_keyed::<Progress<5>>),
 		_ => panic!("unknown case {case}"),
 	}
 }

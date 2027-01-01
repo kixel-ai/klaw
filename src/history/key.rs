@@ -1,5 +1,6 @@
 //! Typed state-key storage for [`super::Histories`].
 
+use std::cell::Cell;
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -29,6 +30,14 @@ impl Drop for Token<'_> {
 			owner.discard(self.slot);
 		}
 	}
+}
+
+/// An accepted history's key.
+pub(super) enum Projected<'a> {
+	/// Still to be admitted, in the order of the search.
+	Waiting(Token<'a>),
+	/// Admitted by [`Store::project_and_admit`], which returned this.
+	Admitted(bool),
 }
 
 /// The result of admitting one projected key.
@@ -78,6 +87,10 @@ pub(super) fn step_same<E: fmt::Debug, S>(
 
 pub(super) trait Store<S>: Sync {
 	fn project(&self, state: &S) -> Token<'_>;
+	/// [`project`](Store::project) then [`admit`](Store::admit) without an audit, locking once, for
+	/// a search that reaches each history as it evaluates it. Returns whether the key is new, and
+	/// blames a panic on `path`.
+	fn project_and_admit(&self, state: &S, depth: usize, per_depth: bool, path: &dyn fmt::Debug) -> bool;
 	fn same(&self, first: &Token<'_>, second: &Token<'_>) -> bool;
 	fn seen(&self, token: &Token<'_>, depth: usize, per_depth: bool, audit: bool) -> Option<usize>;
 	fn admit(&self, token: Token<'_>, depth: usize, per_depth: bool, audit: bool, audit_merges: bool) -> Admission;
@@ -156,6 +169,22 @@ impl<K, F, S> TypedStore<K, F, S> {
 	}
 }
 
+/// What the table holds of one key.
+struct Found {
+	/// The latest entry with the key's hash.
+	head: Option<usize>,
+	/// The latest entry with the key, at any depth and at the depth asked for.
+	matching: Option<usize>,
+	same_depth: Option<usize>,
+}
+
+impl Found {
+	/// The entry that keeps the key from being new.
+	fn earlier(&self, per_depth: bool) -> Option<usize> {
+		if per_depth { self.same_depth } else { self.matching }
+	}
+}
+
 impl<K> Inner<K> {
 	fn take(&mut self, slot: usize) -> (K, u64) {
 		let candidate = &mut self.candidates[slot];
@@ -163,21 +192,40 @@ impl<K> Inner<K> {
 		self.free_candidates.push(slot);
 		(key, candidate.hash)
 	}
+
+	/// Add a key [`lookup`](Inner::lookup) did not find, whose hash has the latest entry `head`.
+	/// Runs no user code.
+	fn insert(&mut self, key: K, hash: u64, depth: usize, head: Option<usize>) -> usize {
+		let index = self.entries.len();
+		self.entries.push(Entry {
+			key,
+			hash,
+			depth,
+			path: 0,
+			next: head,
+		});
+		if head.is_none() {
+			self.buckets
+				.insert_unique(hash, Bucket { hash, head: index }, |bucket| bucket.hash);
+		} else {
+			let bucket = self.buckets.find_mut(hash, |bucket| bucket.hash == hash);
+			bucket.expect("the bucket of a history key's hash").head = index;
+		}
+		index
+	}
 }
 
 impl<K: Eq> Inner<K> {
 	// Equality can unwind on a worker. Leave the table and candidate intact so
 	// other workers and the token's destructor can still use the poisoned mutex.
-	fn lookup(&self, slot: usize, depth: usize, audit: bool) -> (Option<usize>, Option<usize>) {
-		let candidate = &self.candidates[slot];
-		let key = candidate.key.as_ref().expect("history key token was consumed");
-		let hash = candidate.hash;
-		let mut matching = None;
-		let mut same_depth = None;
-		let mut at = self
+	fn lookup(&self, key: &K, hash: u64, depth: usize, audit: bool) -> Found {
+		let head = self
 			.buckets
 			.find(hash, |bucket| bucket.hash == hash)
 			.map(|bucket| bucket.head);
+		let mut matching = None;
+		let mut same_depth = None;
+		let mut at = head;
 		while let Some(index) = at {
 			let entry = &self.entries[index];
 			if equal_keys(&entry.key, key) {
@@ -197,7 +245,17 @@ impl<K: Eq> Inner<K> {
 				}
 			}
 		}
-		(matching, same_depth)
+		Found {
+			head,
+			matching,
+			same_depth,
+		}
+	}
+
+	fn lookup_candidate(&self, slot: usize, depth: usize, audit: bool) -> Found {
+		let candidate = &self.candidates[slot];
+		let key = candidate.key.as_ref().expect("history key token was consumed");
+		self.lookup(key, candidate.hash, depth, audit)
 	}
 }
 
@@ -228,6 +286,27 @@ where
 		}
 	}
 
+	fn project_and_admit(&self, state: &S, depth: usize, per_depth: bool, path: &dyn fmt::Debug) -> bool {
+		let calling = Cell::new("`key`");
+		blame(
+			|| {
+				let key = (self.project)(state);
+				let hash = self.engine.digest(&key)[0];
+				calling.set("history key equality");
+				let mut inner = self.lock();
+				let found = inner.lookup(&key, hash, depth, false);
+				// No user Eq or Hash runs after this point. Drop a duplicate key outside the lock.
+				if found.earlier(per_depth).is_some() {
+					drop(inner);
+					return false;
+				}
+				inner.insert(key, hash, depth, found.head);
+				true
+			},
+			|| context(calling.get(), path, None),
+		)
+	}
+
 	fn same(&self, first: &Token<'_>, second: &Token<'_>) -> bool {
 		let inner = self.lock();
 		let first_value = inner.candidates[first.slot]
@@ -249,21 +328,21 @@ where
 	}
 
 	fn seen(&self, token: &Token<'_>, depth: usize, per_depth: bool, audit: bool) -> Option<usize> {
-		let inner = self.lock();
-		let (matching, same_depth) = inner.lookup(token.slot, depth, audit);
-		if per_depth { same_depth } else { matching }
+		self.lock()
+			.lookup_candidate(token.slot, depth, audit)
+			.earlier(per_depth)
 	}
 
 	fn admit(&self, mut token: Token<'_>, depth: usize, per_depth: bool, audit: bool, audit_merges: bool) -> Admission {
 		let mut inner = self.lock();
-		let (matching, same_depth) = inner.lookup(token.slot, depth, audit);
-		let admission = if per_depth { same_depth } else { matching };
+		let found = inner.lookup_candidate(token.slot, depth, audit);
+		let admission = found.earlier(per_depth);
 		let audit_representative = if !audit {
 			None
 		} else if audit_merges {
 			admission
 		} else {
-			matching
+			found.matching
 		};
 		// No user Eq or Hash runs after this point. Transfer ownership from the guard
 		// while holding the lock, and drop duplicate keys outside it.
@@ -277,27 +356,7 @@ where
 				entry: None,
 			};
 		}
-		let index = inner.entries.len();
-		let next = inner
-			.buckets
-			.find(hash, |bucket| bucket.hash == hash)
-			.map(|bucket| bucket.head);
-		inner.entries.push(Entry {
-			key,
-			hash,
-			depth,
-			path: 0,
-			next,
-		});
-		match inner
-			.buckets
-			.entry(hash, |bucket| bucket.hash == hash, |bucket| bucket.hash)
-		{
-			hashbrown::hash_table::Entry::Occupied(mut bucket) => bucket.get_mut().head = index,
-			hashbrown::hash_table::Entry::Vacant(bucket) => {
-				bucket.insert(Bucket { hash, head: index });
-			}
-		}
+		let index = inner.insert(key, hash, depth, found.head);
 		if audit {
 			inner.sample.keep(&index, [0; 2], index);
 		}
@@ -349,3 +408,6 @@ impl<E> Paths<E> {
 		path.reverse();
 	}
 }
+
+#[cfg(test)]
+mod test;

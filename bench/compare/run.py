@@ -27,7 +27,13 @@ CASES = {
 	"abp": 810_000,
 	# Histories, not states: 985, checked 1,000 times over, as one check takes half a millisecond.
 	"async-sem": 985_000,
+	# The same histories, each under a key of its own.
+	"async-sem-keyed": 985_000,
+	# Five tasks' histories, merged by a key into 13,096, checked 30 times over.
+	"async-sem-merged": 392_880,
 }
+# Only klaw polls real futures.
+HISTORY_CASES = ("async-sem", "async-sem-keyed", "async-sem-merged")
 
 RUST_TOOLS = (
 	"klaw-exact-1",
@@ -41,7 +47,6 @@ RUST_TOOLS = (
 	"stateright-1",
 	"stateright-8",
 )
-# Only klaw polls real futures.
 HISTORY_TOOLS = ("klaw-history-1",)
 
 TLC_CASES = {
@@ -220,7 +225,7 @@ CASES_TO_RUN = {
 	"credit-streams": ("klaw-exact-8", "klaw-check-8", "klaw-exact-live-8", "klaw-live-8"),
 	"credit-four": ("klaw-exact-live-8",),
 	"abp": ("klaw-exact-live-8", "klaw-live-8"),
-	"async-sem": HISTORY_TOOLS,
+	**dict.fromkeys(HISTORY_CASES, HISTORY_TOOLS),
 }
 
 
@@ -326,7 +331,7 @@ def main():
 
 	writer.writerow(("case", "tool", "run", "states", "wall_seconds", "search_seconds", "states_per_second", "peak_rss_bytes", "peak_bytes_per_state"))
 	for case in args.case or CASES:
-		tools = list(HISTORY_TOOLS if case == "async-sem" else RUST_TOOLS)
+		tools = list(HISTORY_TOOLS if case in HISTORY_CASES else RUST_TOOLS)
 		if have_tlc and case in TLC_CASES:
 			tools.extend(TLC_TOOLS)
 		for run in range(args.runs):

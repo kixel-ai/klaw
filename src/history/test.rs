@@ -1672,6 +1672,75 @@ fn history_key_collapses_task_poll_cancel_orders() {
 	assert!(reduced.stats.distinct < exact.stats.distinct);
 }
 
+/// `threads(1)` admits each key after the history's evaluation, and one thread alone admits it within.
+#[test]
+fn history_key_admission_matches_one_worker() {
+	/// A random graph of 32 states, where `salt` decides each step.
+	struct Random {
+		salt: u64,
+	}
+	impl Random {
+		fn roll(&self, state: u8, event: u8) -> u64 {
+			let mixed =
+				(self.salt << 16 | u64::from(state) << 8 | u64::from(event)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+			(mixed ^ mixed >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 40
+		}
+	}
+	impl History for Random {
+		type Event = u8;
+		type State = u8;
+		fn init(&self, _: &mut Rules) -> u8 {
+			0
+		}
+		fn events(&self, _: &[u8], _: &u8, out: &mut Vec<u8>) {
+			out.extend([0, 1, 2]);
+		}
+		fn step(&self, state: u8, event: &u8, cx: HistoryStep<'_, u8>) -> crate::Transition {
+			let roll = self.roll(state, *event);
+			if roll.is_multiple_of(4) {
+				cx.refuse()
+			} else {
+				cx.accept((roll >> 8) as u8 % 32)
+			}
+		}
+		fn invariant(&self, state: &u8) -> Result<(), &'static str> {
+			(self.roll(*state, 3) % 64 != 0).then_some(()).ok_or("Rule")
+		}
+		fn quiet(&self, state: &u8) -> Result<(), &'static str> {
+			(self.roll(*state, 4) % 4 != 0).then_some(()).ok_or("Quiet")
+		}
+	}
+	let (mut passed, mut broken, mut exceeded) = (0, 0, 0);
+	for salt in 0..200 {
+		for histories in [None, Some(3), Some(12)] {
+			for complete in [false, true] {
+				let search = || {
+					let search = history(Random { salt }).key(|state| *state / 2).assume_sound();
+					let search = if complete { search.max_depth(5) } else { search.up_to(5) };
+					match histories {
+						Some(n) => search.max_histories(n),
+						None => search,
+					}
+				};
+				let alone = search().check();
+				assert_eq!(alone, search().threads(1).check(), "{salt} {histories:?} {complete}");
+				match alone {
+					Ok(_) => passed += 1,
+					Err(Error::Exceeded(_)) => exceeded += 1,
+					Err(_) => broken += 1,
+				}
+				let goal = |model: &Random, state: &u8| model.roll(*state, 5) % 16 == 0;
+				assert_eq!(search().find(goal), search().threads(1).find(goal));
+				assert_eq!(search().find_quiet(goal), search().threads(1).find_quiet(goal));
+			}
+		}
+	}
+	assert!(
+		passed > 50 && broken > 50 && exceeded > 50,
+		"{passed} {broken} {exceeded}"
+	);
+}
+
 #[test]
 fn history_key_parallel_workers_match_serial() {
 	use std::sync::Arc;

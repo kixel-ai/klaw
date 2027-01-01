@@ -9,7 +9,9 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use klaw::{History, HistoryStep, Rules, TaskStep, Tasks, Transition};
+pub mod keyed;
+
+use klaw::{Disabled, History, HistoryStep, Rules, TaskStep, Tasks, Transition};
 
 struct Waiter {
 	id: usize,
@@ -151,6 +153,28 @@ pub struct Observed {
 	permits: usize,
 }
 
+impl Observed {
+	/// `count` tasks, each to take the permit, yield once, and give it back.
+	fn new(count: usize) -> Self {
+		let sem = Semaphore::new(1);
+		let mut tasks = Tasks::new();
+		for _ in 0..count {
+			let sem = sem.clone();
+			tasks.spawn(async move {
+				let _permit = sem.acquire().await;
+				yield_once().await;
+			});
+		}
+		Self { sem, tasks, permits: 1 }
+	}
+
+	fn apply(&mut self, event: TaskStep) -> Result<(), Disabled> {
+		self.tasks.apply(event)?;
+		self.permits = self.sem.0.borrow().permits;
+		Ok(())
+	}
+}
+
 /// Three tasks each take the permit, yield once, and give it back.
 pub struct Model;
 
@@ -159,16 +183,7 @@ impl History for Model {
 	type State = Observed;
 
 	fn init(&self, _: &mut Rules) -> Observed {
-		let sem = Semaphore::new(1);
-		let mut tasks = Tasks::new();
-		for _ in 0..3 {
-			let sem = sem.clone();
-			tasks.spawn(async move {
-				let _permit = sem.acquire().await;
-				yield_once().await;
-			});
-		}
-		Observed { sem, tasks, permits: 1 }
+		Observed::new(3)
 	}
 
 	fn events(&self, _: &[TaskStep], obs: &Observed, out: &mut Vec<TaskStep>) {
@@ -178,10 +193,9 @@ impl History for Model {
 	}
 
 	fn step(&self, mut state: Observed, event: &TaskStep, cx: HistoryStep<'_, Observed>) -> Transition {
-		if state.tasks.apply(*event).is_err() {
+		if state.apply(*event).is_err() {
 			return cx.refuse();
 		}
-		state.permits = state.sem.0.borrow().permits;
 		cx.accept(state)
 	}
 

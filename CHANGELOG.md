@@ -7,6 +7,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- A one-thread `History` search under `.key().assume_sound()` projects and admits each key in one step, and copies each
+  state less. An exhaustive and a merging async model ran about 4% faster, recovering what 0.10.1 cost them.
 - A parallel search that observes steps, such as `.live()`, no longer explores again in serial order when `max_depth`
   cuts it off. Only a panic still needs that second pass.
 
