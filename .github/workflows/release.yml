@@ -97,6 +97,8 @@ jobs:
           echo "sha256=${sha256%% *}" >> "$GITHUB_OUTPUT"
       - id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      # Cargo cannot upload an archive it already made, so this packages again. attest fails unless
+      # crates.io received the same bytes as the archive above.
       - name: Publish klaw
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
@@ -219,7 +221,7 @@ jobs:
 
   # A maintainer can redeploy a release tag without running the crates.io publish path.
   deploy-site-manual:
-    if: github.repository_owner == 'kixel-ai' && github.event_name == 'workflow_dispatch' && inputs.tag != ''
+    if: github.repository_owner == 'kixel-ai' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: site

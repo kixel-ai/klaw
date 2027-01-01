@@ -43,6 +43,10 @@ liveness property the harness used to declare, and lost its Kani attributes and 
 nothing here uses. The tests in `just ci` check all four TLA+ configs' state counts and three
 injected regressions that must each break a rule.
 
+[`run.py`](run.py) builds with `--locked`. [`Cargo.lock`](Cargo.lock) pins Stateright's dependencies, and klaw's
+come from the root `Cargo.lock` of the revision it measures. To change Stateright's version, update `STATERIGHT`
+in `run.py` and regenerate this lockfile from a crate named `klaw-compare` that depends on nothing else.
+
 ## Methodology
 
 - Host: Linux x86-64, Intel Core Ultra 7 270K Plus (24 cores), Rust 1.101.0, OpenJDK 8u514 (via

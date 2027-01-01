@@ -13,6 +13,7 @@ import subprocess
 import sys
 from statistics import median
 import time
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -60,6 +61,29 @@ def command(*args, cwd, **kwargs):
 	return subprocess.run(args, cwd=cwd, check=True, **kwargs)
 
 
+def external(lock):
+	"""Return each package `lock` takes from outside this repository, pinned to its version and source."""
+	packages = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
+	return {(package["name"], package["version"], package["source"]) for package in packages if "source" in package}
+
+
+def pin(runner, root):
+	"""Lock `runner`'s Stateright to Cargo.lock here, and its klaw's dependencies to `root`'s Cargo.lock."""
+	stateright, klaw = HERE / "Cargo.lock", root / "Cargo.lock"
+	lock = runner / "Cargo.lock"
+	shared = {package[:2] for package in external(stateright)}
+	# Each entry whole, since a checksum left out fails a locked build.
+	entries = [
+		entry for entry in klaw.read_text(encoding="utf-8").split("[[package]]")[1:]
+		if (package := tomllib.loads(entry)).get("source") and (package["name"], package["version"]) not in shared
+	]
+	lock.write_text("\n[[package]]".join((stateright.read_text(encoding="utf-8"), *entries)), encoding="utf-8")
+	# Adds klaw itself. Any other addition is a dependency neither file pins.
+	command("cargo", "update", "--workspace", cwd=runner)
+	if strays := external(lock) - external(stateright) - external(klaw):
+		raise ValueError(f"neither {stateright} nor {klaw} pins {sorted(strays)}")
+
+
 def prepare_rust(work, root=ROOT):
 	runner = work / "runner"
 	# Afresh, so no source an earlier checkout left here is built.
@@ -74,12 +98,13 @@ def prepare_rust(work, root=ROOT):
 		"\n[workspace]\n",
 		encoding="utf-8",
 	)
+	pin(runner, root)
 	return runner
 
 
 def build(work, root=ROOT):
 	runner = prepare_rust(work, root)
-	command("cargo", "build", "--release", "--target-dir", work / "target", cwd=runner)
+	command("cargo", "build", "--locked", "--release", "--target-dir", work / "target", cwd=runner)
 	return work / "target" / "release" / "klaw-compare"
 
 
@@ -227,14 +252,15 @@ def regress():
 	if source.exists():
 		shutil.rmtree(source)
 	source.mkdir(parents=True)
-	archive = subprocess.check_output(["git", "archive", BASE, "Cargo.toml", "src"], cwd=ROOT)
+	archive = subprocess.check_output(["git", "archive", BASE, "Cargo.toml", "Cargo.lock", "src"], cwd=ROOT)
 	# A new pin may be older than a cached build. Give its sources fresh mtimes for Cargo.
 	subprocess.run(["tar", "-xm", "-C", source], input=archive, check=True)
 	binaries = {"base": build(work / "baseline", source), "head": build(work / "candidate")}
 	measure_pairs(binaries, out)
 
 
-def trials(case, tool, binaries, writer):
+def trials(case, tool, binaries, samples):
+	writer = csv.writer(samples)
 	for trial in range(1, RUNS + 1):
 		pair = {}
 		for rev in (("base", "head") if trial % 2 else ("head", "base")):
@@ -243,20 +269,20 @@ def trials(case, tool, binaries, writer):
 				raise ValueError(f"{rev} {case}/{tool}: expected {CASES[case]} states, got {count}")
 			pair[rev] = count / seconds, peak
 			writer.writerow((case, tool, trial, rev, count, *pair[rev]))
+			samples.flush()
 		yield pair["base"], pair["head"]
 
 
 def measure_pairs(binaries, out):
 	results = {}
 	with (out / "samples.csv").open("w", newline="") as samples:
-		writer = csv.writer(samples)
-		writer.writerow(("case", "tool", "run", "revision", "states", "states_per_second", "peak_own_rss_bytes"))
+		csv.writer(samples).writerow(("case", "tool", "run", "revision", "states", "states_per_second", "peak_own_rss_bytes"))
+		samples.flush()
 		for case, tools in CASES_TO_RUN.items():
 			for tool in tools:
 				key = f"{case}/{tool}"
 				max_rss = MAX_RSS_CREDIT_FOUR if case == "credit-four" else MAX_RSS
-				results[key] = compare(list(trials(case, tool, binaries, writer)), max_rss)
-				samples.flush()
+				results[key] = compare(list(trials(case, tool, binaries, samples)), max_rss)
 				print(key, results[key], flush=True)
 	summary = dict(
 		baseline=BASE,

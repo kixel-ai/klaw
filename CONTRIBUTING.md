@@ -43,7 +43,7 @@ The admin bypass of `main`'s rulesets is for emergencies.
 
 `release.yml` publishes `klaw` to crates.io on each push to `main` that changes `Cargo.toml` (or manual dispatch on `main`), whenever it holds a version crates.io lacks.
 The unprivileged `package` job runs `cargo-semver-checks` against crates.io. Before 1.0, a breaking change requires a minor version bump.
-The `publish` job stages and hashes the `.crate` before uploading it. Both Cargo commands use `--no-verify` so build scripts never run beside the OIDC token.
+The `publish` job uses the Cargo version `rust-toolchain.toml` pins, without Nix so that job trusts less, then stages and hashes the `.crate`. Cargo packages again to upload, and `attest` fails if the bytes differ. Both Cargo commands use `--no-verify` so build scripts never run beside the OIDC token.
 crates.io trusts only `.github/workflows/release.yml` in the `crates-io` environment, which only `main` may deploy to.
 
 Record notable changes in `CHANGELOG.md`. A release's PR bumps `Cargo.toml` and dates that version's `## [X.Y.Z]` section. Packaging fails if the section is missing or empty.

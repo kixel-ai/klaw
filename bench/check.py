@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Type-check and test the comparison models offline after `cargo fetch --locked`."""
+"""Type-check the comparison runner, less its Stateright adapter, and test its models offline after `cargo fetch --locked`."""
 
 import os
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bench" / "compare"))
+
+from run import external
+
 CRATE = ROOT / ".tmp" / "bench-check"
 MODELS = ROOT / "bench" / "compare" / "models"
 TARGET = ROOT / ".tmp" / "target-bench-check"
@@ -23,13 +26,7 @@ klaw = { path = "../.." }
 
 [workspace]
 """
-LIB = "pub mod abp;\npub mod async_sem;\npub mod send_credit;\n"
-
-
-def external(lock):
-	"""Return each package `lock` takes from outside this repository, pinned to its version and source."""
-	packages = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
-	return {(package["name"], package["version"], package["source"]) for package in packages if "source" in package}
+LIB = "pub mod abp;\npub mod async_sem;\npub mod runner;\npub mod send_credit;\n"
 
 
 def main():

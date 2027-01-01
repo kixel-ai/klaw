@@ -12,6 +12,27 @@ import run
 
 
 class Regression(unittest.TestCase):
+	def test_lock_pins_stateright(self):
+		pins = [version for name, version, _ in run.external(run.HERE / "Cargo.lock") if name == "stateright"]
+		self.assertEqual(pins, [run.STATERIGHT])
+
+	def test_crash_preserves_finished_samples(self):
+		calls = iter(range(4))
+		with TemporaryDirectory() as directory:
+			path = Path(directory) / "samples.csv"
+
+			def sample(rev, case, tool):
+				done = next(calls)
+				# On disk before the next sample starts, as a job killed at its time limit flushes nothing.
+				self.assertEqual(len(path.read_text().splitlines()), done + 1)
+				if done == 3:
+					raise RuntimeError("crashed")
+				return run.CASES[case], 1, 1, 100, 100
+
+			with patch.object(run, "measure_rust", sample), self.assertRaisesRegex(RuntimeError, "crashed"):
+				run.measure_pairs({"head": "head", "base": "base"}, path.parent)
+			self.assertFalse((path.parent / "summary.json").exists())
+
 	def test_sustained(self):
 		base = (100, 100)
 		boundary = (base, (100, 115))
