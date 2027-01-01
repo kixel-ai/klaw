@@ -137,6 +137,7 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 		&self,
 		rules: bool,
 		goals: &[(Cow<'static, str>, Box<Q>)],
+		has_step_goals: bool,
 		mut live: Option<&mut dyn Temporal<M>>,
 	) {
 		let (limit, merges) = match self.audit {
@@ -148,7 +149,11 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 		if self.bounds.states == Some(0) {
 			return;
 		}
-		let checks = Checks { rules, goals };
+		let checks = Checks {
+			rules,
+			goals,
+			has_step_goals,
+		};
 		let _running = Running::new();
 		let engine = Engine::detect();
 		let (mut agreement, initial) = Agreement::new(&self.canonical, engine, &self.init, self.fingerprint);
@@ -184,10 +189,25 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 				if !kept && !C::REDUCED {
 					continue;
 				}
-				let answers = checks.step_goals(state, &edge, &next, verdict);
-				let target = agreement.target(&source, &edge, &next, hash);
 				// Full and limited audits bound concrete depth even within a single key.
 				let past = self.bounds.deepest(visit.depth).is_some() || limit == Some(agreement.len());
+				// A rule-breaking target is never keyed by search. Keep its successor in a
+				// reduced behavior comparison under the source key without invoking user key code.
+				if !kept && C::REDUCED {
+					let answers = checks.step_goals(state, &edge, &next, verdict, false);
+					if let Some(reduction) = &reduction {
+						agreement.broken(&source, &edge, &next, hash);
+						let step = Successor {
+							key: visit.group,
+							verdict,
+							goals: answers,
+							observed: None,
+						};
+						reduction.record(&mut behavior, &event, false, step);
+					}
+					continue;
+				}
+				let target = agreement.target(&source, &edge, &next, hash);
 				let (group, within, expand) = if let Some(reduction) = &mut reduction {
 					let group = reduction.number(&target, &edge);
 					let (within, expand) = reduction.admit(group, visit.expand && kept, past, self.bounds);
@@ -196,6 +216,7 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 					let within = target.known.is_some() || (!past && self.bounds.full(agreement.len()).is_none());
 					(links.len() + 1, within, true)
 				};
+				let answers = checks.step_goals(state, &edge, &next, verdict, !rules || C::REDUCED || within);
 				// A reduced key's states are compared by every step they take, even
 				// past the frontier, which another of them may be nearer.
 				let observed = match &mut live {

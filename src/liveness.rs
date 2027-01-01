@@ -916,7 +916,12 @@ where
 		F: Scope<M> + Sync,
 		F::Class: Send,
 	{
-		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
+		self.validate(
+			true,
+			&self.goals.0,
+			self.goals.has_step_goals(),
+			Some(&mut Promises::new(properties)),
+		);
 		let progress = std::mem::take(&mut self.progress);
 		let mut seen = Seen::new(&self.goals);
 		let run = self.run(Check);
@@ -1056,7 +1061,12 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady, G>
 	}
 
 	fn temporal<F: Scope<M>>(mut self, properties: &[Property<'_, M, F>]) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
-		self.validate(true, &self.goals.0, Some(&mut Promises::new(properties)));
+		self.validate(
+			true,
+			&self.goals.0,
+			self.goals.has_step_goals(),
+			Some(&mut Promises::new(properties)),
+		);
 		let progress = std::mem::take(&mut self.progress);
 		let goals = &self.goals.0;
 		let names = Names {

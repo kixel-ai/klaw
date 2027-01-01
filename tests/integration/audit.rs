@@ -29,6 +29,7 @@ enum Fault {
 	None,
 	Hash,
 	Events,
+	DuplicateEvents,
 	Enabled,
 	Next,
 	MergedNext,
@@ -91,6 +92,10 @@ impl Machine for Model {
 			"expanded invalid state"
 		);
 		out.push(0);
+		if self.1 == Fault::DuplicateEvents && flip() {
+			out.extend([1, 1]);
+			return;
+		}
 		if self.1 == Fault::Events && flip() {
 			return;
 		}
@@ -137,6 +142,139 @@ fn group(s: &Model) -> u8 {
 	s.0.div_ceil(2)
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CorruptingKey(u8);
+
+impl Clone for CorruptingKey {
+	fn clone(&self) -> Self {
+		Self(self.0.wrapping_add(1))
+	}
+}
+
+#[test]
+fn reduced_keys_must_clone_without_corruption() {
+	rejects("canonical key", || {
+		drop(
+			checker(Model(0, Fault::None))
+				.canonical(|model| CorruptingKey(model.0))
+				.audit()
+				.check(),
+		);
+	});
+}
+
+thread_local!(static STATE_GOAL_RAN: Cell<bool> = const { Cell::new(false) });
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StateOnlyGoal(u8);
+
+impl Machine for StateOnlyGoal {
+	type Event = ();
+
+	fn step(&self, (): &(), cx: Step<'_, Self>) -> klaw::Transition {
+		if self.0 == 0 {
+			cx.update(|next| next.0 = 1)
+		} else {
+			cx.refuse()
+		}
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		assert!(
+			self.0 == 0 || STATE_GOAL_RAN.with(Cell::get),
+			"state-only audit goal probed a successor invariant before the state goal ran"
+		);
+		Ok(())
+	}
+
+	fn events(&self, out: &mut Vec<()>) {
+		if self.0 == 0 {
+			out.push(());
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+#[test]
+fn state_only_goals_do_not_probe_successor_invariant() {
+	STATE_GOAL_RAN.with(|ran| ran.set(false));
+	checker(StateOnlyGoal(0))
+		.audit()
+		.cover("state", |state| {
+			if state.0 == 0 {
+				STATE_GOAL_RAN.with(|ran| ran.set(true));
+			}
+			true
+		})
+		.check()
+		.unwrap();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BrokenKey(u8);
+
+impl Machine for BrokenKey {
+	type Event = ();
+
+	fn step(&self, (): &(), cx: Step<'_, Self>) -> klaw::Transition {
+		let (next, mut commit) = cx.mutate();
+		next.0 = 1;
+		commit.require(false, "broken");
+		commit.done()
+	}
+
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+}
+
+#[test]
+fn reduced_keys_skip_rule_breaking_targets() {
+	let result = checker(BrokenKey(0))
+		.canonical(|state| {
+			assert_eq!(state.0, 0, "canonical key inspected a rule-breaking target");
+			state.0
+		})
+		.audit()
+		.check();
+	assert!(result.is_err());
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CycleGoal(u8);
+
+impl Machine for CycleGoal {
+	type Event = ();
+
+	fn step(&self, (): &(), cx: Step<'_, Self>) -> klaw::Transition {
+		cx.update(|next| next.0 = 1 - self.0)
+	}
+
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+#[test]
+fn bounded_audit_checks_step_goals_on_known_targets() {
+	rejects("goal \"back\"", || {
+		drop(
+			checker(CycleGoal(0))
+				.max_depth(1)
+				.audit()
+				.cover_step("back", |before, (), _| before.0 == 1 && flip())
+				.check(),
+		);
+	});
+}
+
 #[test]
 fn machine_contracts() {
 	for (fault, operation) in [
@@ -165,6 +303,19 @@ fn machine_contracts() {
 	rejects("events", || {
 		let _ = checker(Model(0, Fault::Events)).audit().property(never()).live();
 	});
+	FLIP.with(|flip| flip.set(true));
+	let duplicate = || checker(Model(0, Fault::DuplicateEvents)).audit().check();
+	let error =
+		catch_unwind(AssertUnwindSafe(duplicate)).expect_err("audit accepted nondeterministic duplicate events");
+	let message = error
+		.downcast_ref::<String>()
+		.map(String::as_str)
+		.or_else(|| error.downcast_ref::<&str>().copied())
+		.unwrap();
+	assert!(
+		message.contains("not deterministic"),
+		"expected nondeterminism before duplicate detection in {message}"
+	);
 	rejects("find", || {
 		let _ = checker(Model(0, Fault::None)).audit().find(|_| flip());
 	});
@@ -1528,11 +1679,12 @@ fn a_disagreement_names_what_differs() {
 	);
 	let forks = "canonical key 1 disagrees after [1] and [2]";
 	let into = "into key 2 (first reached after [1, 3])";
+	let broken_into = "into key 1 (first reached after [1])";
 	assert_eq!(
 		canonical(Fault::AsymmetricEdge),
 		format!(
 			"{forks}: steps like 3 {into}, breaking no rule: 1 after [1] vs none after [2]; \
-			 steps like 4 {into}, breaking \"edge\": none after [1] vs 1 after [2]"
+				 steps like 4 {broken_into}, breaking \"edge\": none after [1] vs 1 after [2]"
 		)
 	);
 	let goals = || {

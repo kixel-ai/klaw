@@ -214,6 +214,7 @@ impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
 pub(super) struct Checks<'a, P: ?Sized> {
 	pub(super) rules: bool,
 	pub(super) goals: &'a [(Cow<'static, str>, Box<P>)],
+	pub(super) has_step_goals: bool,
 }
 
 impl<P: ?Sized> Checks<'_, P> {
@@ -231,12 +232,12 @@ impl<P: ?Sized> Checks<'_, P> {
 			let mut again = Vec::new();
 			guard("`events`", here, None, || state.events(&mut events));
 			guard("`events`", here, None, || state.events(&mut again));
+			same(&events, &again, || format!("`events` after {}", here()));
 			assert!(
 				events.iter().enumerate().all(|(i, event)| !events[..i].contains(event)),
 				"`events` after {} offered duplicate equal events: {events:?}",
 				here()
 			);
-			same(&events, &again, || format!("`events` after {}", here()));
 		}
 		let behavior = Behavior {
 			invariant,
@@ -256,12 +257,30 @@ impl<P: ?Sized> Checks<'_, P> {
 		edge: &Edge<'_, M::Event>,
 		next: &M,
 		verdict: Verdict,
+		needed: bool,
 	) -> Answers
 	where
 		P: Fn(&Offer<'_, M>) -> bool,
 	{
 		let sound = || verdict.is_ok() && guard("`invariant`", || edge.reached(), None, || next.invariant()).is_ok();
-		if self.goals.is_empty() || (self.rules && !sound()) {
+		if self.goals.is_empty() {
+			return Vec::new();
+		}
+		if !self.has_step_goals {
+			return if verdict.is_ok() {
+				vec![false; self.goals.len()]
+			} else {
+				Vec::new()
+			};
+		}
+		if !needed {
+			return if verdict.is_ok() {
+				vec![false; self.goals.len()]
+			} else {
+				Vec::new()
+			};
+		}
+		if self.rules && !sound() {
 			return Vec::new();
 		}
 		self.ask(&Offer::step(state, edge.event, next), &|| edge.here(), Some(edge.event))

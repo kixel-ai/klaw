@@ -87,6 +87,15 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 			let first = self.canonical.key(state).into_owned();
 			let hash = Wide::probe(self.engine, &first);
 			if C::REDUCED {
+				let cloned = first.clone();
+				assert!(
+					cloned == first,
+					"{kind} key is unequal to its clone: `Clone` must keep all that `Eq` compares"
+				);
+				assert!(
+					hash == Wide::probe(self.engine, &cloned),
+					"{kind} key and its clone are equal but of unequal `Hash`"
+				);
 				let second = self.canonical.key(state);
 				assert!(
 					first == *second,
@@ -168,6 +177,46 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 			);
 		}
 		Target { key, stutter, known }
+	}
+
+	/// Check a rule-breaking target without asking a reduced key closure to inspect it.
+	pub(super) fn broken(&self, source: &Source<'_, M, C::Key>, edge: &Edge<'_, M::Event>, next: &M, hash: Digest) {
+		let event = edge.event;
+		let (equal, clone_hash) = guard(
+			MATCHING,
+			|| edge.reached(),
+			Some(event),
+			|| {
+				let clone = next.clone();
+				(next == &clone, Wide::probe(self.engine, &clone))
+			},
+		);
+		assert!(
+			equal,
+			"a state is unequal to its clone: it must equal itself, and `Clone` must keep all that `Eq` compares"
+		);
+		assert!(
+			hash == clone_hash,
+			"a state and its clone are equal but of unequal `Hash`"
+		);
+		let stutter = guard(MATCHING, || edge.here(), Some(event), || next == source.state);
+		assert!(
+			!stutter || hash == source.hash,
+			"step for {event:?} after {} led back to an equal state of unequal `Hash`: {next:?}",
+			edge.here()
+		);
+		let prior = self
+			.seen
+			.get(next)
+			.and_then(|seen| (seen.hash != hash).then_some(seen.index))
+			.or_else(|| self.sampled.conflict(next, hash));
+		if let Some(at) = prior {
+			panic!(
+				"equal states of unequal `Hash` after {} and {}: {next:?}",
+				path(edge.links, at, None),
+				edge.reached()
+			);
+		}
 	}
 
 	fn check_fingerprint(&self, key: &Key<C::Key>, edge: &Edge<'_, M::Event>) {

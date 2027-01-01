@@ -1260,13 +1260,13 @@ impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A, NoGo
 	/// If replay ends somewhere else because [`events`](Machine::events) or `step` is not deterministic.
 	/// If the model or `goal` panics, as for [`check`](Checker::check).
 	pub fn find(self, goal: impl Fn(&M) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
-		self.seek(state(goal))
+		self.seek(state(goal), false)
 	}
 
 	/// As [`find`](Checker::find), for a state where no event is enabled, whether or not
 	/// [`quiet`](Machine::quiet) accepts it.
 	pub fn find_quiet(self, goal: impl Fn(&M) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
-		self.seek(quiet(goal))
+		self.seek(quiet(goal), false)
 	}
 
 	/// As [`find`](Checker::find), for an enabled step, given the state it leaves, its event,
@@ -1277,11 +1277,15 @@ impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A, NoGo
 		self,
 		goal: impl Fn(&M, &M::Event, &M) -> bool,
 	) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
-		self.seek(step(goal))
+		self.seek(step(goal), true)
 	}
 
-	fn seek(mut self, goal: impl Fn(&Offer<'_, M>) -> bool) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
-		self.validate(false, &[(Cow::Borrowed("find"), Box::new(&goal))], None);
+	fn seek(
+		mut self,
+		goal: impl Fn(&Offer<'_, M>) -> bool,
+		has_step_goals: bool,
+	) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
+		self.validate(false, &[(Cow::Borrowed("find"), Box::new(&goal))], has_step_goals, None);
 		let mut nodes = Vec::new();
 		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Find);
@@ -1305,12 +1309,12 @@ where
 	///
 	/// As on one thread.
 	pub fn find(self, goal: impl Fn(&M) -> bool + Sync) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
-		self.seek(state(goal))
+		self.seek(state(goal), false)
 	}
 
 	/// As [`find`](Checker::find) on several threads, for a state where no event is enabled.
 	pub fn find_quiet(self, goal: impl Fn(&M) -> bool + Sync) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
-		self.seek(quiet(goal))
+		self.seek(quiet(goal), false)
 	}
 
 	/// As [`find`](Checker::find) on several threads, for an enabled step, as on one thread.
@@ -1318,14 +1322,15 @@ where
 		self,
 		goal: impl Fn(&M, &M::Event, &M) -> bool + Sync,
 	) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
-		self.seek(step(goal))
+		self.seek(step(goal), true)
 	}
 
 	fn seek(
 		mut self,
 		goal: impl Fn(&Offer<'_, M>) -> bool + Sync,
+		has_step_goals: bool,
 	) -> Result<Option<Trace<M>>, Box<Exceeded<Trace<M>>>> {
-		self.validate(false, &[(Cow::Borrowed("find"), Box::new(&goal))], None);
+		self.validate(false, &[(Cow::Borrowed("find"), Box::new(&goal))], has_step_goals, None);
 		let mut nodes = Vec::new();
 		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Find);

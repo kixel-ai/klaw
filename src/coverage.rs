@@ -211,6 +211,10 @@ impl<P: ?Sized> Goals<P> {
 		self.0.is_empty()
 	}
 
+	pub(crate) fn has_step_goals(&self) -> bool {
+		!self.1.is_empty()
+	}
+
 	/// A completed history search already has its paths, in registration order.
 	pub(crate) fn histories<E>(self, stats: Stats, hits: Vec<Option<Vec<E>>>) -> Result<Report<Vec<E>>, Error<Vec<E>>> {
 		self.require(stats, hits.iter().map(|hit| hit.as_ref().map(Vec::len)))?;
@@ -405,7 +409,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady, G>
 	/// is not a string is resumed after printing them. The model must be deterministic for the
 	/// events to be named.
 	pub fn check(mut self) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
-		self.validate(true, &self.goals.0, None);
+		self.validate(true, &self.goals.0, self.goals.has_step_goals(), None);
 		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Check);
 		if self.goals.is_empty() {
@@ -580,7 +584,7 @@ where
 	/// can panic while witnesses are built before the report returns.
 	pub fn check(mut self) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
 		let goals = &self.goals;
-		self.validate(true, &goals.0, None);
+		self.validate(true, &goals.0, goals.has_step_goals(), None);
 		let mut progress = std::mem::take(&mut self.progress);
 		let mut seen = Seen::new(goals);
 		let names = Names {
