@@ -7,9 +7,12 @@ mod sharding;
 #[path = "../tests/common/support.rs"]
 pub(crate) mod support;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 use relay::{Bug, Relay, cancels};
 pub(crate) use sharding::{SHARDS, shards};
@@ -454,6 +457,59 @@ pub(crate) fn spread<M: Machine + Send + Sync, C, A, G, P>(
 	many
 }
 
+/// The threads that answered a search's callbacks. A small level is over before a second thread
+/// wakes to share it, so [`spread`] alone leaves most tiny graphs to the calling thread. A callback
+/// that calls [`note`](Workers::note) holds its thread up until another joins it.
+#[derive(Default)]
+pub(crate) struct Workers {
+	seen: Mutex<HashSet<ThreadId>>,
+	/// How many calls come before two threads can be at work.
+	early: AtomicUsize,
+	/// Whether to go on without another thread, as none came in time.
+	alone: AtomicBool,
+}
+
+impl Workers {
+	/// Long enough to wake a thread many times over. A level of one state only costs this once.
+	const PATIENCE: Duration = Duration::from_micros(200);
+
+	/// A search on several threads begins, `early` of whose calls the calling thread makes by itself.
+	pub(crate) fn begin(&self, early: usize) {
+		self.seen.lock().unwrap().clear();
+		self.early.store(early, Ordering::Relaxed);
+		self.alone.store(false, Ordering::Relaxed);
+	}
+
+	/// A search on one thread begins.
+	pub(crate) fn begin_alone(&self) {
+		self.begin(0);
+		self.alone.store(true, Ordering::Relaxed);
+	}
+
+	pub(crate) fn note(&self) {
+		self.seen.lock().unwrap().insert(std::thread::current().id());
+		let early = self
+			.early
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+		if early.is_ok() || self.alone.load(Ordering::Relaxed) {
+			return;
+		}
+		let start = Instant::now();
+		while !self.met() {
+			if start.elapsed() > Self::PATIENCE {
+				self.alone.store(true, Ordering::Relaxed);
+				return;
+			}
+			std::thread::yield_now();
+		}
+	}
+
+	/// Whether several threads answered.
+	pub(crate) fn met(&self) -> bool {
+		self.seen.lock().unwrap().len() > 1
+	}
+}
+
 fn bound(e: &Exceeded<Trace<Net>>) -> String {
 	e.trace.replay().finish();
 	format!(
@@ -708,7 +764,6 @@ fn errors_debug_as_they_display() {
 
 #[test]
 fn panic_reconstruction_stops_at_the_panicking_level() {
-	use std::sync::atomic::{AtomicUsize, Ordering};
 	static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
 	#[derive(Clone, Debug, Eq, PartialEq, Hash)]

@@ -1,4 +1,5 @@
-//! Deterministic, dependency-free smoke fuzzing for graph, history, and task semantics.
+//! Deterministic, dependency-free smoke fuzzing for graph, property, refinement, history, and task
+//! semantics.
 //!
 //! The seed count and base are configurable with `KLAW_FUZZ_SEEDS` and `KLAW_FUZZ_SEED`. Every
 //! failure prints the seed and generated model, so a nightly failure is directly replayable.
@@ -10,10 +11,26 @@
 
 #[path = "common/history.rs"]
 mod history_common;
+#[path = "fuzz/keyed.rs"]
+mod keyed;
 #[path = "common/liveness/mod.rs"]
 mod liveness;
+#[path = "common/order.rs"]
+mod order;
+#[path = "fuzz/programs.rs"]
+mod programs;
+#[path = "fuzz/properties.rs"]
+mod properties;
+#[path = "fuzz/refinement.rs"]
+mod refinement;
+#[path = "fuzz/rules.rs"]
+mod rules;
+#[path = "common/safety.rs"]
+mod safety;
 #[path = "common/support.rs"]
 mod support;
+#[path = "fuzz/traps.rs"]
+mod traps;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -21,9 +38,10 @@ use std::future::poll_fn;
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
+use std::sync::Once;
 use std::task::{Poll, Waker};
 
-use history_common::{NativeModel, ReplayHistory, ReplayRules, native_history};
+use history_common::{NativeModel, ReplayHistory, ReplayRules, native_history, splitmix};
 use klaw::{
 	Bound, Disabled, Error, Fair, Fairness, Machine, Step, TaskId, TaskState, TaskStep, Tasks, checker, walk_history,
 };
@@ -39,14 +57,90 @@ fn env_u64(name: &str, default: u64) -> u64 {
 	}
 }
 
+/// How many seeds a full batch draws from.
+const SEEDS: u64 = 10_000;
+
 fn seed_count() -> usize {
-	let count = env_u64("KLAW_FUZZ_SEEDS", 10_000);
+	let count = env_u64("KLAW_FUZZ_SEEDS", SEEDS);
 	assert!(count > 0, "KLAW_FUZZ_SEEDS must be greater than zero");
 	usize::try_from(count).expect("KLAW_FUZZ_SEEDS does not fit in usize")
 }
 
 fn seed_base() -> u64 {
 	env_u64("KLAW_FUZZ_SEED", 0x9e37_79b9_7f4a_7c15)
+}
+
+thread_local! {
+	static EXPECTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `f` panics with, if it does, without printing it.
+fn panics(f: impl FnOnce()) -> Option<String> {
+	static HOOK: Once = Once::new();
+	HOOK.call_once(|| {
+		let print = std::panic::take_hook();
+		std::panic::set_hook(Box::new(move |info| {
+			if !EXPECTED.get() {
+				print(info);
+			}
+		}));
+	});
+	EXPECTED.set(true);
+	let result = std::panic::catch_unwind(AssertUnwindSafe(f));
+	EXPECTED.set(false);
+	result.err().map(panic_text)
+}
+
+/// Draws a number below its argument.
+type Draw = Box<dyn FnMut(u64) -> u64>;
+
+/// How often each kind of case came up.
+#[derive(Debug, Default)]
+struct Tally(BTreeMap<String, usize>);
+
+impl Tally {
+	fn count(&mut self, kind: impl Into<String>) {
+		*self.0.entry(kind.into()).or_default() += 1;
+	}
+
+	/// Assert that each of `kinds` came up `least` times, which only a full batch is sure to draw.
+	fn covers(&self, least: usize, kinds: &[&str]) {
+		if seed_count() as u64 >= SEEDS {
+			for kind in kinds {
+				assert!(self.0.get(*kind).is_some_and(|&n| n >= least), "{kind}: {:?}", self.0);
+			}
+		}
+	}
+}
+
+/// Run `case` on numbers drawn from each of `count` seeds, naming the seed of any that fails.
+fn fuzz(count: usize, case: impl Fn(&mut Draw, &mut Tally) + Sync) -> Tally {
+	const THREADS: usize = 4;
+	let run = |shard: usize| {
+		let mut tally = Tally::default();
+		for index in (shard..count).step_by(THREADS) {
+			let seed = seed_base().wrapping_add(index as u64);
+			// Zero, which alone draws only zeros, is as good as any other number.
+			let mut next: Draw = Box::new(liveness::random(splitmix(seed).max(1)));
+			if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(|| case(&mut next, &mut tally))) {
+				eprintln!("replay with KLAW_FUZZ_SEED={seed} KLAW_FUZZ_SEEDS=1");
+				std::panic::resume_unwind(panic);
+			}
+		}
+		tally
+	};
+	let run = &run;
+	std::thread::scope(|scope| {
+		let shards: Vec<_> = (0..THREADS).map(|i| scope.spawn(move || run(i))).collect();
+		let mut whole = Tally::default();
+		for done in shards {
+			let tally = done.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+			for (kind, count) in tally.0 {
+				*whole.0.entry(kind).or_default() += count;
+			}
+		}
+		whole
+	})
 }
 
 struct GraphCase {

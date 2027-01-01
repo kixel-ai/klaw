@@ -1,4 +1,6 @@
-//! The graph model, seeded cases and counterexample checks used by the TLC suite.
+//! The graph models, seeded cases and counterexample checks used by the TLC suite.
+#![allow(dead_code, reason = "each suite that shares this uses its own part of it")]
+
 use klaw::{Fair, Fairness, Machine, Property, Step, Trace, Violation};
 use std::hash::{Hash, Hasher};
 
@@ -254,19 +256,49 @@ impl Graph {
 		path
 	}
 
+	/// The fewest steps that break a safety rule, by the nodes at each distance. A step rule breaks
+	/// one step past the node it leaves, so what breaks at a node itself comes first.
+	pub fn shortest(&self) -> Option<usize> {
+		let mut reached = 1;
+		let mut level = 1;
+		for depth in 0.. {
+			let at = |node| has(level, node);
+			let stuck = (0..self.nodes).any(|node| at(node) && self.edges.iter().all(|edge| edge.from != node));
+			if level & self.broken != 0 || self.deadlock && stuck {
+				return Some(depth);
+			}
+			if self.banned.iter().any(|&(from, to)| from != to && at(from)) {
+				return Some(depth + 1);
+			}
+			let out = self.edges.iter().filter(|edge| at(edge.from));
+			level = out.fold(0, |set, edge| set | 1 << edge.to) & !reached;
+			reached |= level;
+			if level == 0 {
+				return None;
+			}
+		}
+		unreachable!("a level is empty once every node is reached")
+	}
+
 	/// Panic unless `violation` breaks its rule on this graph, reading only the edges.
 	pub fn validate(&self, violation: &Violation<Trace<At<'_>>>) {
 		let events = &violation.trace().events;
-		let stem = self.walk(0, events);
-		let last = *stem.last().unwrap();
+		let last = *self.walk(0, events).last().unwrap();
 		assert_eq!(
 			violation.replay().finish().node,
 			violation
 				.cycle()
 				.map_or(last, |cycle| *self.walk(last, cycle).last().unwrap())
 		);
-		let Some(taken) = violation.cycle() else {
-			assert!(match violation.rule.as_ref() {
+		self.confirm(&violation.rule, events, violation.cycle());
+	}
+
+	/// Panic unless `events`, then `cycle` forever if any, break `rule`, reading only the edges.
+	pub fn confirm(&self, rule: &str, events: &[usize], cycle: Option<&[usize]>) {
+		let stem = self.walk(0, events);
+		let last = *stem.last().unwrap();
+		let Some(taken) = cycle else {
+			assert!(match rule {
 				INVARIANT => has(self.broken, last),
 				ACTION => stem[stem.len() - 2] != last && self.banned.contains(&(stem[stem.len() - 2], last)),
 				DEADLOCK => self.deadlock && self.edges.iter().all(|edge| edge.from != last),
@@ -290,7 +322,7 @@ impl Graph {
 			assert!(taken || !owed, "class {class} is starved");
 		}
 		let path = [&stem[..], &cycle[1..]].concat();
-		assert!(match violation.rule.as_ref() {
+		assert!(match rule {
 			"Eventually" => path.iter().all(|&node| !has(self.p, node)),
 			"Settles" => cycle.iter().any(|&node| !has(self.p, node)),
 			"LeadsTo" => {
@@ -325,6 +357,14 @@ pub fn controls() -> Vec<(&'static str, Graph, Option<&'static str>, bool)> {
 	};
 	let mut deadlock = safe.clone();
 	deadlock.edges.push(edge(2, 3, 0));
+	// TLC stops at the banned step out of 1 before it expands 2, whose deadlock is a step shorter.
+	let sooner = Graph {
+		nodes: 4,
+		edges: vec![edge(0, 1, 0), edge(0, 2, 0), edge(1, 3, 0), edge(3, 3, 0)],
+		banned: vec![(1, 3)],
+		deadlock: true,
+		..Graph::default()
+	};
 	// Class 1 leaves the loop between 0 and 1 for 2, but is enabled only in 1.
 	let weak = Graph {
 		nodes: 4,
@@ -379,6 +419,7 @@ pub fn controls() -> Vec<(&'static str, Graph, Option<&'static str>, bool)> {
 		("broken invariant", invariant, None, false),
 		("broken action", action, None, false),
 		("deadlock", deadlock, None, false),
+		("deadlock a step before a broken action", sooner, None, false),
 		("weakly fair exit", weak, Some("Eventually"), false),
 		("strongly fair exit", strong, Some("Eventually"), true),
 		("strong loop within weak next", overlap, Some("Eventually"), false),
@@ -408,5 +449,284 @@ pub fn property<'g>(name: &'static str) -> Property<'static, At<'g>> {
 			!at.graph.busy.contains(&(at.node, next.node))
 		}),
 		_ => unreachable!("{name}"),
+	}
+}
+
+/// A step of a [`Lift`] from every copy of one key to the copy `shift` on of another.
+#[derive(Clone, Copy, Debug)]
+pub struct Turn {
+	pub from: u8,
+	pub to: u8,
+	pub shift: u8,
+	pub classes: u8,
+	/// Whether it breaks the action rule, and whether it must stop for `StepsSettle` to hold.
+	/// Turns alike in all but their classes are one step to TLC, so they share both.
+	pub banned: bool,
+	pub busy: bool,
+}
+
+impl Turn {
+	/// Whether it leads back to the state it leaves. One that only keeps its key does not.
+	pub fn stutters(&self) -> bool {
+		self.from == self.to && self.shift == 0
+	}
+}
+
+/// States that pair a key with an inner state, which no rule or property reads alone, so matching
+/// them by key is sound though a step may keep the key and still move.
+#[derive(Clone, Debug)]
+pub struct Lift {
+	pub keys: u8,
+	/// How many inner states each key has.
+	pub copies: u8,
+	pub turns: Vec<Turn>,
+	/// The keys that break the invariant, and those `p` and `q` hold at.
+	pub broken: u8,
+	pub p: u8,
+	pub q: u8,
+	/// The same states as plain nodes, `key * copies + inner`, each turn an edge from each inner
+	/// state in order.
+	pub flat: Graph,
+}
+
+impl Lift {
+	pub fn random(seed: u64) -> Self {
+		let mut random = Random(seed ^ 0x6c69_6674);
+		let (keys, copies) = [(1, 2), (1, 3), (2, 2), (2, 3), (2, 4), (3, 2), (4, 2)][random.below(7) as usize];
+		let mut turns: Vec<Turn> = Vec::new();
+		for _ in 0..1 + random.below(u64::from(keys) * 2 + 2) {
+			let from = random.below(keys.into()) as u8;
+			// A quarter keep the key, moving only the inner state if at all.
+			let to = match random.below(4) {
+				0 => from,
+				_ => random.below(keys.into()) as u8,
+			};
+			let mut turn = Turn {
+				from,
+				to,
+				shift: random.below(copies.into()) as u8,
+				classes: random.below(1 << CLASSES) as u8,
+				banned: random.below(6) == 0,
+				busy: random.below(3) == 0,
+			};
+			let alike = |other: &&Turn| (other.from, other.to, other.shift) == (from, to, turn.shift);
+			if let Some(&Turn { banned, busy, .. }) = turns.iter().find(alike) {
+				(turn.banned, turn.busy) = (banned, busy);
+			}
+			turns.push(turn);
+		}
+		let rules = seed % 4;
+		if !matches!(rules, 1 | 3) {
+			turns.iter_mut().for_each(|turn| turn.banned = false);
+		}
+		let broken = if matches!(rules, 0 | 3) {
+			random.mask(keys, 4)
+		} else {
+			0
+		};
+		let (p, q) = (random.mask(keys, 2), random.mask(keys, 3));
+		// Every node whose key is in `mask`, and the edges of a turn.
+		let spread = |mask| {
+			let nodes = (0..keys * copies).filter(|node| has(mask, node / copies));
+			nodes.fold(0, |set, node| set | 1 << node)
+		};
+		let edges = |turn: &Turn| {
+			let Turn {
+				from,
+				to,
+				shift,
+				classes,
+				..
+			} = *turn;
+			(0..copies).map(move |inner| Edge {
+				from: from * copies + inner,
+				to: to * copies + (inner + shift) % copies,
+				classes,
+			})
+		};
+		let steps = |picked: fn(&&Turn) -> bool| {
+			let picked = turns.iter().filter(picked).flat_map(edges);
+			picked.map(|edge| (edge.from, edge.to)).collect()
+		};
+		let flat = Graph {
+			nodes: keys * copies,
+			edges: turns.iter().flat_map(edges).collect(),
+			strong: std::array::from_fn(|_| random.below(2) == 0),
+			broken: spread(broken),
+			banned: steps(|turn| turn.banned),
+			deadlock: matches!(rules, 2 | 3),
+			p: spread(p),
+			q: spread(q),
+			busy: steps(|turn| turn.busy),
+			..Graph::default()
+		};
+		Self {
+			keys,
+			copies,
+			turns,
+			broken,
+			p,
+			q,
+			flat,
+		}
+	}
+
+	/// As [`Graph::validate`], for a search by key: its cycle returns to the key it left, so repeat
+	/// it by the same turns until the inner state returns too.
+	pub fn validate(&self, violation: &Violation<Trace<At<'_>>>) {
+		let events = &violation.trace().events;
+		let stem = self.flat.walk(0, events);
+		let last = *stem.last().unwrap();
+		let Some(lap) = violation.cycle() else {
+			return self.flat.validate(violation);
+		};
+		assert_eq!(
+			violation.replay().finish().node,
+			*self.flat.walk(last, lap).last().unwrap()
+		);
+		let mut node = last;
+		let mut cycle = Vec::new();
+		for _ in 0..self.copies {
+			for &event in lap {
+				let copies = usize::from(self.copies);
+				let event = event / copies * copies + usize::from(node % self.copies);
+				cycle.push(event);
+				node = self.flat.edges[event].to;
+			}
+			assert_eq!(node / self.copies, last / self.copies, "the cycle leaves its key");
+		}
+		assert_eq!(cycle[..lap.len()], *lap);
+		self.flat.confirm(&violation.rule, events, Some(&cycle));
+	}
+}
+
+pub const REFINEMENT: [&str; 3] = ["RefinementInit", "RefinementStep", "RefinementQuiet"];
+
+/// A concrete graph held to an abstract one, `map` taking each of its nodes to the node it stands for.
+#[derive(Clone, Debug)]
+pub struct Simulation {
+	/// Without rules of its own.
+	pub concrete: Graph,
+	/// Whose invariant, action and deadlock rules apply to the projection.
+	pub specification: Graph,
+	pub map: Vec<u8>,
+	/// The node the specification starts at.
+	pub start: u8,
+}
+
+impl Simulation {
+	pub fn random(seed: u64) -> Self {
+		let mut random = Random(seed ^ 0x7265_6669);
+		let mut concrete = Graph::random(random.next()).lawful();
+		let nodes = 2 + random.below(3) as u8;
+		let map: Vec<_> = (0..concrete.nodes).map(|_| random.below(nodes.into()) as u8).collect();
+		let edge = |from, to| Edge { from, to, classes: 0 };
+		let mut edges: Vec<_> = (0..random.below(2))
+			.map(|_| edge(random.below(nodes.into()) as u8, random.below(nodes.into()) as u8))
+			.collect();
+		// Most steps are ones the specification takes, or few graphs would pass.
+		for step in &concrete.edges {
+			let (from, to) = (map[step.from as usize], map[step.to as usize]);
+			if from != to && random.below(6) != 0 {
+				edges.push(edge(from, to));
+			}
+		}
+		// Most nodes lead on, or nearly every graph would stop early.
+		for node in 0..concrete.nodes {
+			if random.below(3) != 0 {
+				concrete.edges.push(edge(node, node));
+			}
+		}
+		let start = if random.below(6) == 0 {
+			random.below(nodes.into()) as u8
+		} else {
+			map[0]
+		};
+		let banned = if random.below(2) == 0 {
+			random.steps(&edges, 6)
+		} else {
+			Vec::new()
+		};
+		let broken = if random.below(4) == 0 { random.mask(nodes, 4) } else { 0 };
+		let specification = Graph {
+			nodes,
+			broken,
+			banned,
+			deadlock: random.below(4) != 0,
+			edges,
+			..Graph::default()
+		};
+		Self {
+			concrete,
+			specification,
+			map,
+			start,
+		}
+	}
+
+	/// The node `node` stands for.
+	pub fn project(&self, node: u8) -> u8 {
+		self.map[node as usize]
+	}
+
+	/// Whether `rule` breaks at `node`, `depth` steps in.
+	fn breaks_at(&self, rule: &str, node: u8, depth: usize) -> bool {
+		let at = self.project(node);
+		let stuck = |graph: &Graph, node| graph.edges.iter().all(|edge| edge.from != node);
+		let stops = stuck(&self.concrete, node);
+		match rule {
+			"RefinementInit" => depth == 0 && at != self.start,
+			"RefinementQuiet" => stops && !stuck(&self.specification, at),
+			INVARIANT => has(self.specification.broken, at),
+			DEADLOCK => stops && stuck(&self.specification, at) && self.specification.deadlock,
+			_ => false,
+		}
+	}
+
+	/// Whether `rule` breaks by a step between two nodes.
+	fn breaks_by(&self, rule: &str, from: u8, to: u8) -> bool {
+		let step = (self.project(from), self.project(to));
+		let edges = &self.specification.edges;
+		step.0 != step.1
+			&& match rule {
+				"RefinementStep" => edges.iter().all(|edge| (edge.from, edge.to) != step),
+				ACTION => self.specification.banned.contains(&step),
+				_ => false,
+			}
+	}
+
+	/// The fewest steps that break a rule, and every rule some reachable node or step breaks.
+	pub fn broken(&self) -> (Option<usize>, Vec<&'static str>) {
+		let rules = [REFINEMENT.as_slice(), &[INVARIANT, ACTION, DEADLOCK]].concat();
+		let mut depths = [None; 8];
+		depths[0] = Some(0);
+		for depth in 0..8 {
+			for edge in &self.concrete.edges {
+				if depths[edge.from as usize] == Some(depth) {
+					depths[edge.to as usize].get_or_insert(depth + 1);
+				}
+			}
+		}
+		let depth = |node: u8| depths[node as usize];
+		let found = rules.into_iter().filter_map(|rule| {
+			let at = (0..self.concrete.nodes).filter_map(|node| Some((node, depth(node)?)));
+			let at = at.filter(|&(node, depth)| self.breaks_at(rule, node, depth));
+			let by = self.concrete.edges.iter();
+			let by = by.filter_map(|edge| Some((edge, depth(edge.from)? + 1)));
+			let by = by.filter(|(edge, _)| self.breaks_by(rule, edge.from, edge.to));
+			let shortest = at.map(|(_, depth)| depth).chain(by.map(|(_, depth)| depth)).min()?;
+			Some((shortest, rule))
+		});
+		let found: Vec<_> = found.collect();
+		let shortest = found.iter().map(|&(depth, _)| depth).min();
+		(shortest, found.into_iter().map(|(_, rule)| rule).collect())
+	}
+
+	/// Panic unless the end of `events` breaks `rule`.
+	pub fn confirm(&self, rule: &str, events: &[usize]) {
+		let path = self.concrete.walk(0, events);
+		let last = path[path.len() - 1];
+		let by = path.len() > 1 && self.breaks_by(rule, path[path.len() - 2], last);
+		assert!(by || self.breaks_at(rule, last, events.len()), "{path:?} keeps {rule}");
 	}
 }

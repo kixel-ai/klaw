@@ -10,6 +10,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - A threaded `History` search leaves first offers to the next level's threads where enough of them share it, instead of
   trying each on the calling thread. With 200 histories of one event, one offer each and 2 ms steps, eight threads took
   0.65× the time. Searches whose steps are nearly free can take slightly longer.
+- A parallel search that observes steps, such as `.live()`, no longer explores again in serial order when `max_depth`
+  cuts it off. Only a panic still needs that second pass.
 
 ### Fixed
 

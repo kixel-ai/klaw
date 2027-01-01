@@ -122,7 +122,7 @@ impl<M: Machine> Target<M> {
 }
 
 /// A broken quiet rule is a step shorter than any failure on an outgoing edge. A bound
-/// yields to either, even if the bound cut off observations from another state.
+/// yields to either.
 enum Stop<M, H> {
 	Hit(H, Target<M>),
 	// Without links, only the bound is known until the replay.
@@ -306,7 +306,6 @@ where
 			crew: Crew::new(threads),
 			stop: Mutex::new(None),
 			invalid: Padded::default(),
-			missed: AtomicBool::new(false),
 			panic: Mutex::new(None),
 		};
 		*lock(&shared.stations[0].visited) = std::mem::take(visited);
@@ -426,10 +425,8 @@ where
 						None => Ok(Search::Done(stats)),
 						Some(Stop::Hit(hit, target)) => Ok(Search::Hit(hit, stats, target.end(nodes))),
 						Some(Stop::Past(bound, None)) => Err(Restart::Trace(stats.depth, Some(bound))),
-						// A different state may precede the cut in serial order.
-						// Don't lose a panic on its suppressed edge. Wait for the
-						// whole level so a known violation still wins over the cut.
-						Some(Stop::Past(_, Some(_))) if shared.missed.load(Ordering::Relaxed) => Err(Restart::Boundary),
+						// The whole level is done, so a violation in it won over the cut,
+						// and no edge that precedes the cut in serial order panicked.
 						Some(Stop::Past(bound, Some(target))) => {
 							Ok(Search::Exceeded(bound, stats, levels, target.end(nodes)))
 						}
@@ -625,10 +622,10 @@ struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G> {
 	counts: Option<Mutex<Stats>>,
 	crew: Crew,
 	stop: Mutex<Option<Stop<M, D::Hit>>>,
-	/// Stop offering steps once a bound is passed or an entry may be unchecked.
+	/// Stop offering steps once an entry may be unchecked. A level at a bound adds no entry,
+	/// so its steps into visited states are offered even past the cut: one may precede the cut
+	/// in serial order, and only its panic can change the verdict.
 	invalid: Padded<AtomicBool>,
-	/// A cut prevented a different source from offering a visited edge.
-	missed: AtomicBool,
 	panic: Mutex<Option<(Panic, bool)>>,
 }
 
@@ -748,7 +745,6 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G: Observe<M>> S
 			});
 			Stop::Past(bound, target)
 		});
-		self.invalid.store(true, Ordering::Relaxed);
 	}
 
 	fn hit(&self, hit: D::Hit, index: u32, event: Option<u32>, state: &M) {
@@ -1035,15 +1031,7 @@ where
 		state.events(&mut events);
 		let mut quiet = true;
 		let mut past = false;
-		let observe = || {
-			if !shared.invalid.load(Ordering::Relaxed) {
-				return true;
-			}
-			if turn.last.is_some() {
-				shared.missed.store(true, Ordering::Relaxed);
-			}
-			false
-		};
+		let observe = || !shared.invalid.load(Ordering::Relaxed);
 		for (position, event) in events.drain(..).enumerate() {
 			if self.spare.is_none() {
 				self.spare = self.spares.pop();

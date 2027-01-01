@@ -41,5 +41,7 @@ mod safety;
 mod step;
 #[path = "tasks.rs"]
 mod tasks;
+#[path = "threads.rs"]
+mod threads;
 #[path = "walk.rs"]
 mod walk;

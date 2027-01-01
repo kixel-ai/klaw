@@ -22,13 +22,17 @@ impl Deadline {
 	}
 
 	pub fn named(self, name: &'static str) -> Property<'static, Walk, klaw::Graph> {
+		self.strict(name).allow_vacuous()
+	}
+
+	/// As [`named`](Self::named), but one that never applies is an error.
+	pub fn strict(self, name: &'static str) -> Property<'static, Walk, klaw::Graph> {
 		let Self { from, target, steps } = self;
 		let target = move |w: &Walk| has(target, w.at);
-		let property = match from {
+		match from {
 			None => Property::eventually_within(name, steps, target),
 			Some(from) => Property::leads_to_within(name, steps, move |w: &Walk| has(from, w.at), target),
-		};
-		property.allow_vacuous()
+		}
 	}
 
 	pub fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {

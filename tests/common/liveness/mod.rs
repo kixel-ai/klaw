@@ -2,6 +2,7 @@
 #![allow(dead_code, reason = "each suite that shares this uses its own part of it")]
 
 pub mod deadline;
+pub mod nine;
 pub mod past;
 pub mod quotient;
 pub mod recover;
@@ -201,15 +202,27 @@ impl Prop {
 	}
 
 	pub fn named(self, name: &'static str) -> Property<'static, Walk, klaw::Liveness> {
-		let property = match self {
+		self.strict(name).allow_vacuous()
+	}
+
+	/// As [`named`](Self::named), but one that never applies is an error.
+	pub fn strict(self, name: &'static str) -> Property<'static, Walk, klaw::Liveness> {
+		match self {
 			Prop::Eventually(p) => Property::eventually(name, move |w: &Walk| has(p, w.at)),
 			Prop::Settles(p) => Property::settles(name, move |w: &Walk| has(p, w.at)),
 			Prop::LeadsTo(p, q) => Property::leads_to(name, move |w: &Walk| has(p, w.at), move |w: &Walk| has(q, w.at)),
 			Prop::StepsSettle(bad) => {
 				Property::steps_settle(name, move |a: &Walk, b: &Walk| !has(bad, a.at * 8 + b.at))
 			}
-		};
-		property.allow_vacuous()
+		}
+	}
+
+	/// The nodes it applies at, unless it always does.
+	pub fn trigger(self) -> Option<u64> {
+		match self {
+			Prop::LeadsTo(from, _) => Some(from),
+			_ => None,
+		}
 	}
 
 	pub fn random(next: &mut impl FnMut(u64) -> u64, nodes: u8) -> Self {
@@ -358,6 +371,58 @@ pub fn validate(init: &Walk, prop: Prop, violation: &Violation<Trace<Walk>>) {
 		}
 		Prop::StepsSettle(bad) => assert!(taken.iter().any(|(a, b, _)| has(bad, a * 8 + b))),
 	}
+}
+
+/// Check that `violation` says of each class a reachable step promises why its cycle owes it none:
+/// the cycle takes it, never enables it, or disables it now and then, by the graph alone.
+pub fn explains(init: &Walk, violation: &Violation<Trace<Walk>>) {
+	let steps = &init.spec.steps;
+	let stem = &violation.trace().events;
+	let cycle = violation.cycle().expect("a lasso");
+	// The node before each of the cycle's steps, or the one it stutters at.
+	let mut nodes = vec![stem.last().map_or(init.at, |&event| steps[event].1)];
+	nodes.extend(cycle.iter().map(|&event| steps[event].1));
+	nodes.truncate(cycle.len().max(1));
+	let reached = distances(&init.spec, init.at, u64::MAX);
+	let mut classes: Vec<_> = moves(&init.spec)
+		.filter(|step| reached[step.0 as usize].is_some())
+		.flat_map(|step| step.2.classes())
+		.collect();
+	classes.sort_unstable();
+	classes.dedup();
+
+	let (mut taken, mut disabled, mut never) = (Vec::new(), Vec::new(), Vec::new());
+	for (class, strong) in classes {
+		let promise = if strong {
+			Promise::Strong(class)
+		} else {
+			Promise::Weak(class)
+		};
+		let name = format!("{class:?}");
+		let enabled = |&node: &u8| moves(&init.spec).any(|step| step.0 == node && step.2.has(promise));
+		if let Some(at) = cycle.iter().position(|&event| steps[event].2.has(promise)) {
+			taken.push((stem.len() + at + 1, name, strong));
+		} else if !nodes.iter().any(enabled) {
+			never.push((name, strong));
+		} else {
+			assert!(!strong, "starves strong class {class}");
+			let at = nodes
+				.iter()
+				.position(|node| !enabled(node))
+				.expect("a weak class starves");
+			disabled.push((stem.len() + at, name));
+		}
+	}
+	taken.sort_unstable();
+	disabled.sort_unstable();
+	never.sort_unstable();
+	let said = violation.lasso_fairness().expect("a lasso explains its cycle");
+	let said_taken = said.taken.iter().map(|one| (one.step, one.class.clone(), one.strong));
+	let said_disabled = said.disabled_weak.iter().map(|one| (one.step, one.class.clone()));
+	let said_never = said.never_enabled.iter().map(|one| (one.class.clone(), one.strong));
+	assert_eq!(said_taken.collect::<Vec<_>>(), taken, "taken");
+	assert_eq!(said_disabled.collect::<Vec<_>>(), disabled, "disabled");
+	assert_eq!(said_never.collect::<Vec<_>>(), never, "never enabled");
 }
 
 pub const N: Promise = Promise::Unfair;

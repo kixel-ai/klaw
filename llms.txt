@@ -193,7 +193,7 @@ assert!(report.witness("woken").is_some());
 
 A builder starts with `checker(init)` or `history(model)` and ends with one terminal: `check`, `find*`, `live`, or `properties`. Bounds, goals, reductions, audits, and parallelism may be placed in between, subject to this matrix.
 
-Parallel runs preserve complete-search verdicts, distinct counts, shortest witnesses, and fair-lasso stems. Ties can vary. Replay events and use serial search when offer order matters. `.max_states(n)` uses the serial admission prefix at a cut. A depth cut can also restart exploration in serial order if it suppresses a step observation from another state.
+Parallel runs preserve complete-search verdicts, distinct counts, shortest witnesses, and fair-lasso stems. Ties can vary. Replay events and use serial search when offer order matters. `.max_states(n)` uses the serial admission prefix when it cuts a level partway. A `.max_depth(n)` cut, or a `.max_states(n)` cut between levels, does not search again in serial order unless a callback panics, and can ask fairness, step predicates, and goals about more steps between admitted states than a serial search.
 
 | Call or combination | Result |
 | :--- | :--- |

@@ -1,10 +1,10 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use crate::tests::{Net, Rule, SHARDS, Spec, shards, spread};
+use crate::tests::{Net, Rule, SHARDS, Spec, Workers, shards, spread};
 use crate::{
 	Bound, Checker, Error, Exceeded, Fair, Fairness, Full, Property, SearchPhase, Stats, Trace, ViolationKind, checker,
 };
@@ -113,7 +113,8 @@ fn order(spec: &Spec) -> (Vec<(u8, usize)>, Option<usize>) {
 	(order, broken.map(|(at, _)| at))
 }
 
-fn nets(seed: u64, rounds: usize) -> impl Iterator<Item = Net> {
+/// Graphs of up to `most` nodes and fewer than `dense` edges for each of those.
+fn nets(seed: u64, rounds: usize, most: u64, dense: u64) -> impl Iterator<Item = Net> {
 	let mut seed = seed;
 	let mut next = move |bound: u64| {
 		seed ^= seed << 13;
@@ -122,8 +123,10 @@ fn nets(seed: u64, rounds: usize) -> impl Iterator<Item = Net> {
 		seed % bound
 	};
 	(0..rounds).map(move |_| {
-		let nodes = 1 + next(10);
-		let edges = (0..next(20)).map(|_| (next(nodes) as u8, next(nodes) as u8)).collect();
+		let nodes = 1 + next(most);
+		let edges = (0..next(dense * most))
+			.map(|_| (next(nodes) as u8, next(nodes) as u8))
+			.collect();
 		let rules = [Rule::Invariant, Rule::Step, Rule::Transition, Rule::Quiet];
 		let broken = (0..next(4))
 			.map(|_| (rules[next(4) as usize], next(nodes) as u8))
@@ -157,7 +160,7 @@ fn properties() -> [Property<'static, Net>; 5] {
 /// several threads counts what one does.
 fn stops_exactly_where_told(shard: usize) {
 	let mut seen = BTreeMap::<&str, usize>::new();
-	for (round, net) in nets(0x9e37_79b9_7f4a_7c15, 1200).enumerate() {
+	for (round, net) in nets(0x9e37_79b9_7f4a_7c15, 1200, 10, 2).enumerate() {
 		if round % SHARDS != shard {
 			continue;
 		}
@@ -384,6 +387,193 @@ fn stops_exactly_where_told(shard: usize) {
 }
 
 shards!(stops_exactly_where_told);
+
+/// How many nodes are at each distance, and the fewest steps that break a rule, by walking the
+/// edges alone. A step rule breaks one step past the node it leaves.
+fn levels(spec: &Spec) -> (Vec<usize>, Option<usize>) {
+	let breaks = |rule, node| spec.broken.contains(&(rule, node));
+	let mut depths = BTreeMap::from([(0, 0)]);
+	let mut level = vec![0];
+	let (mut widths, mut shortest) = (Vec::new(), None::<usize>);
+	let mut broke = |length: usize| shortest = Some(shortest.map_or(length, |best| best.min(length)));
+	for depth in 0.. {
+		if level.is_empty() {
+			break;
+		}
+		widths.push(level.len());
+		let mut next = Vec::new();
+		for &node in &level {
+			let out = spec.edges.iter().filter(|(from, _)| *from == node).map(|(_, to)| *to);
+			let out: Vec<_> = out.collect();
+			if breaks(Rule::Invariant, node) || out.is_empty() && breaks(Rule::Quiet, node) {
+				broke(depth);
+			}
+			for to in out {
+				if breaks(Rule::Step, to) || breaks(Rule::Transition, to) {
+					broke(depth + 1);
+				}
+				depths.entry(to).or_insert_with(|| {
+					next.push(to);
+					depth + 1
+				});
+			}
+		}
+		level = next;
+	}
+	(widths, shortest)
+}
+
+/// Random wide graphs on 2 to 4 threads, each level spread over all of them: a callback that breaks,
+/// most often partway through a level, ends the search there with every level before it whole, unless
+/// a rule broke by then or the search was over.
+fn spread_searches_stop_partway(shard: usize) {
+	let workers = Workers::default();
+	let mut seen = BTreeMap::<String, usize>::new();
+	let mut crowded = 0;
+	for (round, net) in nets(0x3c6e_f372_fe94_f82b, if cfg!(miri) { 4 } else { 1200 }, 24, 5).enumerate() {
+		if round % SHARDS != shard {
+			continue;
+		}
+		let (widths, shortest) = levels(&net.spec);
+		let goal = |net: &Net| net.at == 7;
+		let properties = properties();
+		let graph = || {
+			[
+				Property::recoverable("recovers", |net: &Net| net.at < 20),
+				Property::once("once", |net: &Net| net.at == 7, |net| net.at == 1).allow_vacuous(),
+			]
+		};
+		let one = || {
+			let mut one = checker(net.clone());
+			one.fingerprint = round % 8 < 4;
+			one
+		};
+		let key = |net: &Net| {
+			workers.note();
+			net.at
+		};
+		macro_rules! search {
+			($name:expr, $checker:expr) => {{
+				let checker = $checker;
+				let checked = |result: Result<crate::Report<_>, _>| Verdict::check(result.map(|report| report.stats));
+				match $name {
+					"check" => checked(checker.check()),
+					"covered" => checked(checker.cover("init", |net| net.at == 0).check()),
+					"live" => checked(checker.with_properties(properties.iter()).live()),
+					"properties" => checked(checker.with_properties(graph()).properties()),
+					_ => Verdict::find(checker.find(goal)),
+				}
+			}};
+		}
+		for name in ["check", "covered", "live", "properties", "find"] {
+			let expected = search!(name, one());
+			let threads = 2 + round / SHARDS % 3;
+			let many = || spread(one().quotient(key).assume_sound(), threads);
+			let early = 1 + net.spec.edges.iter().filter(|(from, _)| *from == 0).count();
+			workers.begin_alone();
+			let calls = Cell::new(0);
+			let whole = search!(
+				name,
+				many().on_progress(|_| {
+					calls.set(calls.get() + 1);
+					ControlFlow::Continue(())
+				})
+			);
+			assert_eq!(length(&whole), length(&expected), "{name} {:?}", net.spec.edges);
+			// The threads may split a level into more or fewer turns from run to run, so a later
+			// stop may never come.
+			for stop in [0, calls.get() / 3, calls.get() / 2, calls.get() * 2 / 3, calls.get()] {
+				let asked = Cell::new(0);
+				let phase = Cell::new(SearchPhase::Explore);
+				workers.begin(early);
+				let got = search!(
+					name,
+					many().on_progress(|progress| {
+						assert!(asked.get() <= stop, "asked again after it broke");
+						asked.set(asked.get() + 1);
+						phase.set(progress.phase);
+						if asked.get() > stop {
+							ControlFlow::Break(())
+						} else {
+							ControlFlow::Continue(())
+						}
+					})
+				);
+				crowded += usize::from(workers.met());
+				let context = || {
+					format!(
+						"{name} on {threads} at {stop}: {got:?} {:?} {:?}",
+						net.spec.edges, net.spec.broken
+					)
+				};
+				let Verdict::Exceeded {
+					bound,
+					stats,
+					levels,
+					trace,
+				} = &got
+				else {
+					// The stop came too late, or after a verdict.
+					assert_eq!(length(&got), length(&expected), "{}", context());
+					*seen.entry(format!("{name} ends")).or_default() += 1;
+					continue;
+				};
+				assert!(asked.get() > stop, "{}", context());
+				assert_eq!((*bound, trace.len()), (Bound::Stopped, stats.depth), "{}", context());
+				assert_eq!(levels[..], widths[..=stats.depth], "{}", context());
+				let (whole, next) = (levels.iter().sum::<usize>(), widths.get(stats.depth + 1));
+				let reached = whole..=whole + next.copied().unwrap_or(0);
+				assert!(reached.contains(&stats.distinct), "{}", context());
+				// What breaks within the levels before must already have ended the search.
+				if name == "find" {
+					assert!(
+						matches!(&expected, Verdict::Found(path) if path.len() >= stats.depth)
+							|| expected == Verdict::Unreachable
+					);
+				} else {
+					assert!(shortest.is_none_or(|length| length >= stats.depth), "{}", context());
+				}
+				let kind = match phase.get() {
+					SearchPhase::Analyze => "analyzes",
+					_ if stats.distinct > whole => "stops partway",
+					_ => "stops",
+				};
+				*seen.entry(format!("{name} {kind}")).or_default() += 1;
+			}
+		}
+	}
+	if cfg!(miri) {
+		return;
+	}
+	for name in ["check", "covered", "live", "properties", "find"] {
+		// How the threads share a level decides how many stop partway.
+		for (kind, least) in [("ends", 100), ("stops", 100), ("stops partway", 40)] {
+			let kind = format!("{name} {kind}");
+			assert!(
+				seen.get(&kind).is_some_and(|&n| n >= least / SHARDS),
+				"{kind}: {seen:?}"
+			);
+		}
+	}
+	for kind in ["live analyzes", "properties analyzes"] {
+		assert!(seen.get(kind).is_some_and(|&n| n >= 100 / SHARDS), "{kind}: {seen:?}");
+	}
+	assert!(crowded >= 20 / SHARDS, "{crowded} on several threads");
+}
+
+shards!(spread_searches_stop_partway);
+
+/// What a search that is not stopped ends in, up to ties: how long its path is, if it has one.
+fn length(verdict: &Verdict) -> (&'static str, Option<usize>) {
+	match verdict {
+		Verdict::Pass(_) => ("pass", None),
+		Verdict::Violation { stem, cycle: None, .. } => ("trace", Some(stem.len())),
+		Verdict::Violation { stem, .. } => ("lasso", Some(stem.len())),
+		Verdict::Exceeded { trace, .. } => ("exceeded", Some(trace.len())),
+		Verdict::Found(events) => ("found", Some(events.len())),
+		Verdict::Unreachable => ("unreachable", None),
+	}
+}
 
 #[test]
 fn no_poll_wraps_at_the_end_of_the_counter() {

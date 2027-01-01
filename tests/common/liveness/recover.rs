@@ -15,17 +15,26 @@ pub struct Reach {
 
 impl Reach {
 	pub fn property(self, name: &'static str, nodes: u8) -> Property<'static, Walk, klaw::Graph> {
+		self.strict(name, nodes).allow_vacuous()
+	}
+
+	/// Whether it applies at every node, so takes no trigger.
+	pub fn everywhere(self, nodes: u8) -> bool {
+		self.from == (1 << nodes) - 1
+	}
+
+	/// As [`property`](Self::property), but one that never applies is an error.
+	pub fn strict(self, name: &'static str, nodes: u8) -> Property<'static, Walk, klaw::Graph> {
+		let everywhere = self.everywhere(nodes);
 		let Self { from, target, steps } = self;
-		let every = (1 << nodes) - 1;
 		let from = move |w: &Walk| has(from, w.at);
 		let target = move |w: &Walk| has(target, w.at);
-		let property = match steps {
-			None if self.from == every => Property::recoverable(name, target),
+		match steps {
+			None if everywhere => Property::recoverable(name, target),
 			None => Property::can_reach(name, from, target),
-			Some(steps) if self.from == every => Property::recoverable_within(name, steps, target),
+			Some(steps) if everywhere => Property::recoverable_within(name, steps, target),
 			Some(steps) => Property::can_reach_within(name, steps, from, target),
-		};
-		property.allow_vacuous()
+		}
 	}
 
 	/// The nodes with no short enough way to the target, by the graph's `paths`.

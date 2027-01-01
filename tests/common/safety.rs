@@ -1,3 +1,6 @@
+//! Small graphs whose rules, goals, and copies a search must tell apart.
+#![allow(dead_code, reason = "each suite that shares this uses its own part of it")]
+
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -28,7 +31,7 @@ pub struct Graph {
 	pub goal: u8,
 	/// The edges, a bit each, that lead a walk to its node's other copy. Both copies of a node
 	/// are alike but for what they name each event, so matching them by node alone is sound.
-	pub flips: u8,
+	pub flips: u32,
 	/// Whether a walk is offered one more event, which only a second copy of a node some edge
 	/// leaves accepts, as a stutter: the copies are then no symmetry, but still bisimilar.
 	pub idle: bool,
@@ -72,7 +75,7 @@ impl Graph {
 
 	/// The copy `edge` leads to from `copy`.
 	pub fn turn(&self, copy: u8, edge: usize) -> u8 {
-		copy ^ (self.flips >> edge & 1)
+		copy ^ (self.flips >> edge & 1) as u8
 	}
 
 	/// Whether `copy` of `node` accepts the idle event.
@@ -292,7 +295,7 @@ pub fn graphs(shape: Shape) -> impl Iterator<Item = (usize, Arc<Graph>, usize, L
 			// Quiet breaks most often, as only a node with no edge out shows it.
 			let (invariant, quiet, goal) = (mask(8), !mask(4), mask(3));
 			let (step, transition) = (next(4) == 0, next(4) == 0);
-			let flips = next(1 << EDGES) as u8;
+			let flips = next(1 << EDGES) as u32;
 			let graph = Arc::new(Graph {
 				edges,
 				invariant,
@@ -332,7 +335,7 @@ pub fn coverage_graphs() -> impl Iterator<Item = (u64, Arc<Graph>, Arc<Graph>)> 
 				idle: false,
 			})
 		};
-		let (graph, mirrored) = (graph(0), graph((turn >> 8) as u8 % (1 << EDGES)));
+		let (graph, mirrored) = (graph(0), graph((turn >> 8) as u32 % (1 << EDGES)));
 		(turn, graph, mirrored)
 	})
 }
