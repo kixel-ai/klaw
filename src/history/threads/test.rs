@@ -1,0 +1,100 @@
+use std::sync::Arc;
+
+use super::*;
+use crate::{HistoryStep, Rules, Transition};
+
+struct Model;
+impl History for Model {
+	type State = u8;
+	type Event = u8;
+	fn init(&self, _: &mut Rules) -> u8 {
+		0
+	}
+	fn events(&self, _: &[u8], _: &u8, out: &mut Vec<u8>) {
+		out.extend([1, 2]);
+	}
+	fn step(&self, state: u8, event: &u8, cx: HistoryStep<'_, u8>) -> Transition {
+		cx.accept(state * 3 + event)
+	}
+}
+
+#[test]
+fn deferred_find_finishes_the_worker_batch_and_releases_keys() {
+	let live = Arc::new(());
+	let search = crate::history(Model).up_to(2).key(|s| (*s, live.clone())).audit();
+	let goals = [("find".into(), |_: &Model, s: &u8, _: bool| *s >= 2)];
+	let evaluator = Evaluator::new(
+		&search.model,
+		search.key.as_deref(),
+		search.audit,
+		search.histories,
+		Find,
+		false,
+		&goals,
+	);
+	let level = Level {
+		nodes: &[
+			super::super::Node { parent: 0, event: 1 },
+			super::super::Node { parent: 0, event: 2 },
+		],
+		parents: 1..3,
+		slot: 0,
+		budget: usize::MAX,
+		offers: &[1, 2, 1, 2],
+		ends: &[2, 4],
+		visit: Visit::Check,
+		room: usize::MAX,
+		hits: &[None],
+		quiet_tags: &[],
+	};
+	let batch = spread(&evaluator, &level, Parallel { threads: 2, spread: 1 });
+	assert_eq!(batch.len(), 2);
+	assert!(batch.iter().all(|parent| parent.accepted() == 2));
+	drop(batch);
+	assert_eq!(Arc::strong_count(&live), 1);
+}
+
+#[test]
+fn speculative_key_panic_after_the_first_excess_is_ignored() {
+	let builder = crate::history(Model)
+		.max_depth(3)
+		.max_histories(3)
+		.key(|state| {
+			assert_ne!(*state, 7, "speculative projection");
+			*state
+		})
+		.assume_sound();
+	let evaluator = Evaluator::new(
+		&builder.model,
+		builder.key.as_deref(),
+		builder.audit,
+		builder.histories,
+		Check,
+		true,
+		&builder.goals.0,
+	);
+	// Force the interleaving where both workers claim a parent before either
+	// can stop the batch. The first parent exceeds the cap, so the second only
+	// needs to probe acceptance, even though the level started within bounds.
+	let ahead = |level: &Level<'_, u8>| {
+		if level.parents.len() != 2 {
+			return Vec::new();
+		}
+		let batch: Vec<_> = (0..2)
+			.map(|slot| extend(&evaluator, level, slot, &mut Vec::new(), &mut Scratch::default()))
+			.collect();
+		assert!(batch[1].panic.is_some());
+		batch
+	};
+	let result = search(
+		&evaluator,
+		builder.depth.0,
+		builder.histories,
+		&mut Default::default(),
+		ahead,
+	);
+	let Outcome::Exceeded(err) = result else {
+		panic!("must exceed the cap")
+	};
+	assert_eq!(err.trace, [1, 1]);
+}

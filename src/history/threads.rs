@@ -116,17 +116,15 @@ where
 	/// As [`Histories::check`], for the history one thread would panic at. A panic from a history
 	/// one thread would not evaluate changes nothing, though its message is still printed.
 	pub fn check(mut self) -> super::CheckResult<H::Event> {
-		let evaluator = Evaluator {
-			model: &self.model,
-			audit: self.audit != super::HistoryAudit::Off,
-			audit_merges: self.audit == super::HistoryAudit::Merges,
-			key: self.key.as_deref(),
-			mode: Check,
-			settles: true,
-			defer_find: false,
-			eager_quiet: self.key.is_none() && self.audit == super::HistoryAudit::Off && self.histories.is_none(),
-			goals: &self.goals.0,
-		};
+		let evaluator = Evaluator::new(
+			&self.model,
+			self.key.as_deref(),
+			self.audit,
+			self.histories,
+			Check,
+			true,
+			&self.goals.0,
+		);
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
 		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
 		match outcome {
@@ -154,20 +152,15 @@ where
 
 	fn seek(mut self, settles: bool, goal: impl Fn(&H, &H::State, bool) -> bool + Sync) -> Found<H::Event> {
 		let goals = [(std::borrow::Cow::Borrowed("find"), goal)];
-		let evaluator = Evaluator {
-			model: &self.model,
-			audit: self.audit != super::HistoryAudit::Off,
-			audit_merges: self.audit == super::HistoryAudit::Merges,
-			key: self.key.as_deref(),
-			mode: Find,
+		let evaluator = Evaluator::new(
+			&self.model,
+			self.key.as_deref(),
+			self.audit,
+			self.histories,
+			Find,
 			settles,
-			defer_find: self.key.is_some() && self.audit == super::HistoryAudit::Full,
-			eager_quiet: settles
-				&& self.key.is_none()
-				&& self.audit == super::HistoryAudit::Off
-				&& self.histories.is_none(),
-			goals: &goals,
-		};
+			&goals,
+		);
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
 		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
 		match outcome {
@@ -180,11 +173,11 @@ where
 
 /// Extend `level`'s first parents, in order, on up to `threads` threads, one for each `spread` of
 /// them: all of them unless one breaks a rule or panics or they fill the bound, and none where one thread is enough.
-fn spread<H, D, G>(
-	evaluator: &Evaluator<'_, H, D, G>,
+fn spread<'a, H, D, G>(
+	evaluator: &Evaluator<'a, H, D, G>,
 	level: &Level<'_, H::Event>,
 	Parallel { threads, spread }: Parallel,
-) -> Vec<Extended<H::Event, D::Hit>>
+) -> Vec<Extended<'a, H::Event, D::Hit>>
 where
 	H: History + Sync,
 	H::Event: Send + Sync,
@@ -204,6 +197,14 @@ where
 			end += 1;
 		}
 		end - start
+	};
+	// A reduced search switches to lookups when it fills the table. Don't
+	// speculate across that change: a panic in a skipped callback cannot be
+	// distinguished from a real failure by replaying a potentially faulty model.
+	let parents = if evaluator.key.is_some() && level.room > 0 && level.room < level.offers.len() - before {
+		level.ends[start..start + parents].partition_point(|end| end - before <= level.room)
+	} else {
+		parents
 	};
 	let workers = (parents / spread).clamp(1, threads);
 	if workers == 1 {
@@ -231,7 +232,9 @@ where
 					let extended = extend(evaluator, level, start + slot, &mut path, &mut scratch);
 					let count = extended.accepted();
 					let children = accepted.fetch_add(count, Ordering::Relaxed) + count;
-					if extended.stops(evaluator.mode) || !level.past && children > level.room {
+					if extended.stops(evaluator.found().is_some())
+						|| level.visit != Visit::Probe && children > level.room
+					{
 						stop.store(true, Ordering::Relaxed);
 					}
 					extended
@@ -256,13 +259,13 @@ where
 }
 
 /// Extend `level`'s `slot`th parent, stopping where one thread would.
-fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
-	evaluator: &Evaluator<'_, H, D, G>,
+fn extend<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
+	evaluator: &Evaluator<'a, H, D, G>,
 	level: &Level<'_, H::Event>,
 	slot: usize,
 	path: &mut Vec<H::Event>,
 	scratch: &mut Scratch<H::Event>,
-) -> Extended<H::Event, D::Hit> {
+) -> Extended<'a, H::Event, D::Hit> {
 	let mut extended = Extended::default();
 	if level
 		.quiet_tags
@@ -275,7 +278,7 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	let caught = catch_unwind(AssertUnwindSafe(|| {
 		write_path(level.nodes, level.parents.start + slot, path);
 		let mut enabled = false;
-		let visit = Visit::new(level.past, level.keep);
+		let visit = level.visit;
 		for event in distinct(offered(level.offers, level.ends, slot)) {
 			path.push(event.clone());
 			let (verdict, _, key, quiet) = match evaluator.evaluate(path, None, visit, level.hits, scratch) {
@@ -286,9 +289,9 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 				}
 			};
 			let offers = std::mem::take(&mut scratch.offered);
-			let enough = level.past
+			let enough = visit == Visit::Probe
 				|| matches!(verdict, Verdict::Broken(_))
-				|| (evaluator.mode.found().is_some()
+				|| (evaluator.found().is_some()
 					&& matches!(&verdict, Verdict::Accepted(holding) if !holding.is_empty()));
 			let refused = verdict == Verdict::Disabled;
 			enabled |= !refused;
@@ -309,17 +312,14 @@ fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	extended
 }
 
-impl<E, H> Extended<E, H> {
+impl<E, H> Extended<'_, E, H> {
 	fn accepted(&self) -> usize {
 		(self.children.iter())
 			.filter(|(verdict, _, _, _)| matches!(verdict, Verdict::Accepted(_)))
 			.count()
 	}
 
-	fn found<D: Mode>(&self, mode: D) -> bool {
-		if mode.found().is_none() {
-			return false;
-		}
+	fn found(&self) -> bool {
 		self.children
 			.iter()
 			.any(|(verdict, _, _, _)| matches!(verdict, Verdict::Accepted(holding) if !holding.is_empty()))
@@ -327,12 +327,15 @@ impl<E, H> Extended<E, H> {
 	}
 
 	/// Whether the search ends by this level, if it reaches this parent.
-	fn stops<D: Mode>(&self, mode: D) -> bool {
+	fn stops(&self, stop_on_goal: bool) -> bool {
 		let broken = matches!(self.children.last(), Some((Verdict::Broken(_), _, _, _)));
 		broken
 			|| self.panic.is_some()
 			|| self.goal_panic.is_some()
 			|| matches!(self.quiet, Some((Err(_), _)))
-			|| self.found(mode)
+			|| stop_on_goal && self.found()
 	}
 }
+
+#[cfg(test)]
+mod test;

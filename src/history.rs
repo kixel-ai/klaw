@@ -351,13 +351,13 @@ impl<H: History> HistoryWalk<H> {
 	/// Check that no offered event is accepted and that [`History::quiet`] permits stopping.
 	pub fn check_quiet(&mut self) -> Result<(), HistoryWalkError<H::Event>> {
 		self.check_init()?;
-		for event in self.offers() {
+		for event in distinct(&self.offers()) {
 			let state = rebuild(&self.model, &self.events, Check);
 			// Acceptance prevents quiet even when a post-step rule would fail.
-			if advance(&self.model, state, &self.events, &event).is_some() {
+			if advance(&self.model, state, &self.events, event).is_some() {
 				return Err(HistoryWalkError::NotQuiet(Box::new(crate::NotQuiet {
 					taken: self.taken(),
-					event,
+					event: event.clone(),
 				})));
 			}
 		}
@@ -616,7 +616,7 @@ type CheckResult<E> = Result<Report<Vec<E>>, Error<Vec<E>>>;
 /// A goal predicate panicked while a worker was evaluating a history.
 type GoalPanic = (usize, Payload);
 
-type Evaluated<H, S> = Result<(Verdict<H>, Option<S>, Option<key::Token>, Option<BufferedQuiet<H>>), GoalPanic>;
+type Evaluated<'a, H, S> = Result<(Verdict<H>, Option<S>, Option<key::Token<'a>>, Option<BufferedQuiet<H>>), GoalPanic>;
 
 /// A terminal history's quiet verdict and goals reached there.
 type Settled<H> = (Result<(), H>, Vec<usize>);
@@ -806,7 +806,15 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Unaudited> {
 	}
 
 	/// Skip the key audit after checking the same projection on a smaller instance.
+	///
+	/// # Panics
+	///
+	/// Panics if an earlier `audit()` requested full checking before `key()`.
 	pub fn assume_sound(self) -> Histories<'a, H, D, S, G, crate::builder::Assumed> {
+		assert!(
+			self.audit == HistoryAudit::Off,
+			".audit() before .key() would be discarded by .assume_sound(): remove .audit(), or call .audit() after .key() instead"
+		);
 		let Histories {
 			goals,
 			model,
@@ -837,8 +845,12 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Unaudited> {
 	/// # Panics
 	///
 	/// Panics when immediate behavior, rule results, goals, quietness, or projected child keys
-	/// disagree at a merge.
+	/// disagree at a merge, or if an earlier `audit()` requested full checking before `key()`.
 	pub fn audit_merges(self) -> Histories<'a, H, D, S, G, Audited> {
+		assert!(
+			self.audit == HistoryAudit::Off,
+			".audit() before .key() would be discarded by .audit_merges(): remove .audit(), or call .audit() after .key() instead"
+		);
 		let Histories {
 			goals,
 			model,
@@ -889,17 +901,15 @@ impl<'a, H: History + 'a, G, A: AuditReady> Histories<'a, H, DepthPolicy, Full, 
 	/// one panicking in [`init`](History::init), [`step`](History::step), [`events`](History::events), or the
 	/// [invariant](History::invariant).
 	pub fn check(mut self) -> CheckResult<H::Event> {
-		let evaluator = Evaluator {
-			model: &self.model,
-			audit: self.audit != HistoryAudit::Off,
-			audit_merges: self.audit == HistoryAudit::Merges,
-			key: self.key.as_deref(),
-			mode: Check,
-			settles: true,
-			defer_find: false,
-			eager_quiet: self.key.is_none() && self.audit == HistoryAudit::Off && self.histories.is_none(),
-			goals: &self.goals.0,
-		};
+		let evaluator = Evaluator::new(
+			&self.model,
+			self.key.as_deref(),
+			self.audit,
+			self.histories,
+			Check,
+			true,
+			&self.goals.0,
+		);
 		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
 			Vec::new()
 		}) {
@@ -923,17 +933,16 @@ impl<H: History, A: AuditReady> Histories<'_, H, DepthPolicy, Full, crate::build
 	}
 
 	fn seek(mut self, settles: bool, goal: impl Fn(&H, &H::State, bool) -> bool) -> Found<H::Event> {
-		let evaluator = Evaluator {
-			model: &self.model,
-			audit: self.audit != HistoryAudit::Off,
-			audit_merges: self.audit == HistoryAudit::Merges,
-			key: self.key.as_deref(),
-			defer_find: self.key.is_some() && self.audit == HistoryAudit::Full,
-			eager_quiet: settles && self.key.is_none() && self.audit == HistoryAudit::Off && self.histories.is_none(),
-			mode: Find,
+		let goals = [(Cow::Borrowed("find"), goal)];
+		let evaluator = Evaluator::new(
+			&self.model,
+			self.key.as_deref(),
+			self.audit,
+			self.histories,
+			Find,
 			settles,
-			goals: &[(Cow::Borrowed("find"), goal)],
-		};
+			&goals,
+		);
 		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
 			Vec::new()
 		}) {
@@ -1040,6 +1049,8 @@ struct Evaluator<'a, H: History, D, G> {
 enum Visit {
 	/// Only decide whether a parent is terminal.
 	Probe,
+	/// At the history cap, check only duplicates of admitted keys.
+	Capped { per_depth: bool, keep: bool },
 	/// Check the history without extending it.
 	Check,
 	/// Also ask what the history offers.
@@ -1058,12 +1069,34 @@ impl Visit {
 	}
 }
 
-impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D, G> {
+impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, H, D, G> {
+	fn new(
+		model: &'a H,
+		key: Option<&'a dyn key::Store<H::State>>,
+		audit: HistoryAudit,
+		histories: Option<usize>,
+		mode: D,
+		settles: bool,
+		goals: &'a [(Cow<'static, str>, G)],
+	) -> Self {
+		Self {
+			model,
+			key,
+			audit: audit != HistoryAudit::Off,
+			audit_merges: audit == HistoryAudit::Merges,
+			mode,
+			settles,
+			defer_find: mode.found().is_some() && key.is_some() && audit == HistoryAudit::Full,
+			eager_quiet: settles && key.is_none() && audit == HistoryAudit::Off && histories.is_none(),
+			goals,
+		}
+	}
+
 	fn found(&self) -> Option<D::Hit> {
 		(!self.defer_find).then(|| self.mode.found()).flatten()
 	}
 
-	fn state_key(&self, state: &H::State, path: &[H::Event]) -> Option<key::Token> {
+	fn state_key(&self, state: &H::State, path: &[H::Event]) -> Option<key::Token<'a>> {
 		self.key
 			.map(|key| blame(|| key.project(state), || context("`key`", &path, None)))
 	}
@@ -1090,7 +1123,49 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 			.collect()
 	}
 
-	fn observe_behavior(&self, path: &[H::Event]) -> BehaviorObservation<H::Event> {
+	/// Check membership without admitting a projected key, including during merge lookahead.
+	fn capped_key(&self, state: &H::State, path: &[H::Event], per_depth: bool) -> (key::Token<'a>, bool) {
+		let key = self.key.expect("reduced cap");
+		let token = self.state_key(state, path).expect("reduced cap");
+		let seen = blame(
+			|| key.seen(&token, path.len(), per_depth, self.audit),
+			|| context("history key equality", &path, None),
+		);
+		(token, seen.is_some())
+	}
+
+	fn observe_child(&self, path: &[H::Event], state: &H::State, visit: Visit) -> StepObservation<'a> {
+		let projected = if let Visit::Capped { per_depth, .. } = visit {
+			let (token, seen) = self.capped_key(state, path, per_depth);
+			if !seen {
+				return StepObservation::Accepted {
+					key: Some(token),
+					goals: Vec::new(),
+				};
+			}
+			Some(token)
+		} else {
+			None
+		};
+		let mut invariant_rule = None;
+		let _ = self.mode.rule(ViolationKind::Invariant, || {
+			let result = blame(|| self.model.invariant(state), || context("`invariant`", &path, None));
+			if let Err(rule) = result {
+				invariant_rule = Some(rule);
+			}
+			result
+		});
+		if let Some(rule) = invariant_rule {
+			StepObservation::Broken(ViolationKind::Invariant, rule)
+		} else {
+			StepObservation::Accepted {
+				key: projected.or_else(|| self.state_key(state, path)),
+				goals: self.goal_answers(path, state, false),
+			}
+		}
+	}
+
+	fn observe_behavior(&self, path: &[H::Event], visit: Visit) -> BehaviorObservation<'a, H::Event> {
 		let state = rebuild(self.model, path, self.mode);
 		let mut offers = Vec::new();
 		blame(
@@ -1109,28 +1184,16 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 						broken.is_some_and(|rule| self.mode.rule(ViolationKind::StepRule, || Err(rule)).is_some());
 					if step_broken {
 						StepObservation::Broken(ViolationKind::StepRule, broken.expect("checked step rule"))
-					} else {
-						let mut invariant_rule = None;
-						let _ = self.mode.rule(ViolationKind::Invariant, || {
-							let result = blame(
-								|| self.model.invariant(&next),
-								|| context("`invariant`", &path, Some(event)),
-							);
-							if let Err(rule) = result {
-								invariant_rule = Some(rule);
-							}
-							result
-						});
-						if let Some(rule) = invariant_rule {
-							StepObservation::Broken(ViolationKind::Invariant, rule)
-						} else {
-							let mut child_path = path.to_vec();
-							child_path.push((*event).clone());
-							StepObservation::Accepted {
-								key: self.state_key(&next, &child_path),
-								goals: self.goal_answers(&child_path, &next, false),
-							}
+					} else if visit == Visit::Probe {
+						// The step still decides terminality, but its state is outside the check.
+						StepObservation::Accepted {
+							key: None,
+							goals: Vec::new(),
 						}
+					} else {
+						let mut child_path = path.to_vec();
+						child_path.push(event.clone());
+						self.observe_child(&child_path, &next, visit)
 					}
 				}
 			};
@@ -1162,9 +1225,9 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 		}
 	}
 
-	fn audit_merge(&self, path: &[H::Event], representative: &[H::Event]) {
-		let actual = self.observe_behavior(path);
-		let expected = self.observe_behavior(representative);
+	fn audit_merge(&self, path: &[H::Event], representative: &[H::Event], visit: Visit) {
+		let actual = self.observe_behavior(path, visit);
+		let expected = self.observe_behavior(representative, visit);
 		assert_eq!(
 			actual.offers.len(),
 			expected.offers.len(),
@@ -1199,13 +1262,6 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 			actual.terminal_goals, expected.terminal_goals,
 			"terminal goals differ for histories {representative:?} and {path:?}"
 		);
-		if let Some(key) = self.key {
-			for (_, observation) in actual.steps.iter().chain(&expected.steps) {
-				if let StepObservation::Accepted { key: Some(token), .. } = observation {
-					key.discard(*token);
-				}
-			}
-		}
 	}
 
 	/// Consume an available parent, or rebuild its accepted prefix just in time for this offer.
@@ -1216,7 +1272,7 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 		visit: Visit,
 		hits: &[Option<Vec<H::Event>>],
 		offered: &mut Vec<H::Event>,
-	) -> Evaluated<D::Hit, H::State> {
+	) -> Evaluated<'a, D::Hit, H::State> {
 		offered.clear();
 		let Reached { state, broken } = match path.split_last() {
 			None => init(self.model),
@@ -1236,20 +1292,28 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 		if visit == Visit::Probe {
 			return Ok((Verdict::Accepted(Vec::new()), None, None, None));
 		}
+		let projected = if let Visit::Capped { per_depth, .. } = visit {
+			let (token, seen) = self.capped_key(&state, path, per_depth);
+			if !seen {
+				// Keep the projection for the determinism check even when the state is out of bounds.
+				return Ok((Verdict::Accepted(Vec::new()), None, Some(token), None));
+			}
+			Some(token)
+		} else {
+			None
+		};
 		let invariant = || blame(|| self.model.invariant(&state), || context("`invariant`", &path, None));
 		if let Some(hit) = self.mode.rule(ViolationKind::Invariant, invariant) {
 			return Ok((Verdict::Broken(hit), None, None, None));
 		}
-		if visit == Visit::Extend {
+		if matches!(visit, Visit::Extend | Visit::Capped { keep: true, .. }) {
 			blame(
 				|| self.model.events(path, &state, offered),
 				|| context("`events`", &path, None),
 			);
 		}
 		let holding = self.holding(path, &state, false, hits)?;
-		let key = (self.key.is_some() && visit != Visit::Probe)
-			.then(|| self.state_key(&state, path))
-			.flatten();
+		let key = projected.or_else(|| self.state_key(&state, path));
 		Ok((
 			Verdict::Accepted(holding),
 			(!self.audit && visit == Visit::Extend).then_some(state),
@@ -1266,7 +1330,7 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 		visit: Visit,
 		hits: &[Option<Vec<H::Event>>],
 		Scratch { offered, repeated }: &mut Scratch<H::Event>,
-	) -> Evaluated<D::Hit, H::State> {
+	) -> Evaluated<'a, D::Hit, H::State> {
 		let (verdict, state, key, _) = self.evaluate_once(path, parent, visit, hits, offered)?;
 		if self.audit {
 			let (second, _, second_key, _) = self.evaluate_once(path, None, visit, hits, repeated)?;
@@ -1283,7 +1347,7 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 					let differs = self.differ(a, b);
 					assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
 					assert_eq!(offered, repeated, "events after {path:?}");
-					match (key, second_key) {
+					match (&key, &second_key) {
 						(Some(first), Some(second)) => {
 							assert!(
 								blame(
@@ -1297,9 +1361,6 @@ impl<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'_, H, D
 						_ => panic!("history key presence differs after {path:?}"),
 					}
 				}
-			}
-			if let Some(second) = second_key {
-				self.key.expect("key token").discard(second);
 			}
 		}
 		// A step rule past a bound can disagree under audit, but never decides the check.
@@ -1467,10 +1528,8 @@ struct Level<'a, E> {
 	offers: &'a [E],
 	/// Where each parent's offers end.
 	ends: &'a [usize],
-	/// Whether their children are extended in turn, so what those offer is wanted.
-	keep: bool,
-	/// Whether their children are past a bound, so one accepted is all each parent needs.
-	past: bool,
+	/// What to evaluate for the children at the start of this batch.
+	visit: Visit,
 	/// How many children the search may still admit.
 	room: usize,
 	/// Goals that were unreached before this level started.
@@ -1480,9 +1539,9 @@ struct Level<'a, E> {
 }
 
 /// What extending one parent ahead of the search found, as far as one thread would extend it.
-struct Extended<E, H> {
+struct Extended<'a, E, H> {
 	/// Each distinct offer's verdict in order, with the events an accepted one offers in turn.
-	children: Vec<Child<E, H>>,
+	children: Vec<Child<'a, E, H>>,
 	/// The parent's quiet rule, where every offer was refused.
 	quiet: Option<Settled<H>>,
 	/// What panicked: the child after `children`, or the quiet rule where every offer was refused.
@@ -1491,9 +1550,9 @@ struct Extended<E, H> {
 	goal_panic: Option<GoalPanic>,
 }
 
-type Child<E, H> = (Verdict<H>, Vec<E>, Option<key::Token>, Option<BufferedQuiet<H>>);
+type Child<'a, E, H> = (Verdict<H>, Vec<E>, Option<key::Token<'a>>, Option<BufferedQuiet<H>>);
 
-impl<E, H> Default for Extended<E, H> {
+impl<E, H> Default for Extended<'_, E, H> {
 	fn default() -> Self {
 		Self {
 			children: Vec::new(),
@@ -1514,12 +1573,12 @@ impl<E, H> Default for Extended<E, H> {
 /// `ahead` may extend a level's first parents before the search reaches them, such as on several
 /// threads. The search takes what it found in the order one thread would find it, and evaluates
 /// each history it left out only once reached, so it decides nothing but who replays.
-fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
-	evaluator: &Evaluator<'_, H, D, G>,
+fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
+	evaluator: &Evaluator<'a, H, D, G>,
 	limit: Limit,
 	histories: Option<usize>,
 	progress: &mut Hook<'_>,
-	ahead: impl Fn(&Level<'_, H::Event>) -> Vec<Extended<H::Event, D::Hit>>,
+	ahead: impl Fn(&Level<'_, H::Event>) -> Vec<Extended<'a, H::Event, D::Hit>>,
 ) -> Outcome<H::Event, D::Hit> {
 	// The longest histories checked, and the longest replayed: under `max_depth`, one event more,
 	// each only to settle whether the history it extends is terminal.
@@ -1646,6 +1705,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 					}
 					due = progress.due(replayed, POLL);
 				}
+				let room = histories.map_or(usize::MAX, |n| n - stats.distinct);
 				extended = ahead(&Level {
 					nodes: &nodes,
 					parents: level.clone(),
@@ -1653,9 +1713,15 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 					budget: due - replayed,
 					offers: &current_offers,
 					ends: &current_ends,
-					keep,
-					past,
-					room: histories.map_or(usize::MAX, |n| n - stats.distinct),
+					visit: if reduced && room == 0 && !past && exceeded.is_none() {
+						Visit::Capped {
+							per_depth: per_depth_keys,
+							keep,
+						}
+					} else {
+						Visit::new(past || room == 0, keep)
+					},
+					room,
 					hits: &hits,
 					quiet_tags: &current_quiet_tags,
 				})
@@ -1697,7 +1763,7 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 				path.push(event.clone());
 				// A child past a bound, whose rules are not checked.
 				let cap = histories.is_some_and(|n| stats.distinct >= n);
-				let reduced_cap = cap && reduced && !past && pending.is_none();
+				let reduced_cap = cap && reduced && !past && exceeded.is_none() && pending.is_none();
 				let mut beyond = past || (cap && !reduced_cap);
 				// Such children, or any once one's broken rule is pending, only matter to settle whether
 				// each parent is terminal, which one accepted child does.
@@ -1715,12 +1781,19 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 						// Probing, one thread would only replay this child, not reach a panic in its rules
 						// or offers, so a panic ahead is not its own. In a level wholly past a bound, a
 						// thread only replayed it too.
-						if (past || !probe)
-							&& let Some(payload) = panic.take()
+						if let Some(payload) = panic.take()
+							&& (past || !probe)
 						{
 							resume_unwind(payload);
 						}
-						let visit = Visit::new(probe, keep);
+						let visit = if reduced_cap {
+							Visit::Capped {
+								per_depth: per_depth_keys,
+								keep,
+							}
+						} else {
+							Visit::new(probe, keep)
+						};
 						let state = if events.len() == 0 { parent_state.take() } else { None };
 						let (verdict, child, child_key, child_quiet) = evaluator
 							.evaluate(&path, state, visit, &hits, &mut scratch)
@@ -1737,7 +1810,18 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 				if !probe {
 					if let (Some(key), Some(token)) = (evaluator.key, child_key) {
 						let admission = blame(
-							|| key.admit(token, length, per_depth_keys, evaluator.audit, evaluator.audit_merges),
+							|| {
+								if reduced_cap {
+									let seen = key.seen(&token, length, per_depth_keys, evaluator.audit);
+									key::Admission {
+										first: seen.is_none(),
+										audit_representative: seen,
+										entry: None,
+									}
+								} else {
+									key.admit(token, length, per_depth_keys, evaluator.audit, evaluator.audit_merges)
+								}
+							},
 							|| context("history key equality", &path, None),
 						);
 						if evaluator.audit
@@ -1749,15 +1833,26 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 								.expect("key paths")
 								.write(key.path(representative), &mut representative_path);
 							if keep {
-								evaluator.audit_merge(&path, &representative_path);
+								// A full audit counts this history too. A reduced merge
+								// consumes no slot and can still reach an admitted key.
+								let visit = if length == depth || !reduced && histories == Some(stats.distinct + 1) {
+									Visit::Probe
+								} else if reduced_cap {
+									Visit::Capped {
+										per_depth: per_depth_keys,
+										keep: false,
+									}
+								} else {
+									Visit::Check
+								};
+								evaluator.audit_merge(&path, &representative_path, visit);
 							} else {
 								evaluator.audit_leaf_goals(&path, &representative_path);
 							}
 						}
-						if !admission.first {
-							admitted = !reduced;
-						}
-						if evaluator.audit && (admission.first || admitted) {
+						beyond = reduced_cap && admission.first;
+						admitted = !beyond && (admission.first || !reduced);
+						if evaluator.audit && admitted {
 							let parent_key_path = if parent == 0 {
 								0
 							} else {
@@ -1771,9 +1866,6 @@ fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 								key.set_path(entry, path_id);
 							}
 							child_key_path = Some(path_id);
-						}
-						if reduced_cap && admission.first {
-							beyond = true;
 						}
 					} else if reduced_cap {
 						beyond = true;

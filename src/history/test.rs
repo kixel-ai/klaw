@@ -1483,6 +1483,36 @@ fn history_key_audit_matches_random_non_clone_models() {
 		}
 	}
 
+	// List reachable classes directly from the transition table. Find ignores rules,
+	// and a shortest path through four classes takes at most three events.
+	fn capped(model: &Model, cap: usize) -> Result<Option<Vec<u8>>, Vec<u8>> {
+		let mut queue = std::collections::VecDeque::from([(0u8, Vec::new())]);
+		let mut seen = BTreeSet::new();
+		while let Some((value, path)) = queue.pop_front() {
+			let class = value & 3;
+			if !seen.insert(class) {
+				continue;
+			}
+			if seen.len() > cap {
+				return Err(path);
+			}
+			if class == model.goal {
+				return Ok(Some(path));
+			}
+			for event in 0..2 {
+				if model.offers[class as usize] & (1 << event) != 0 {
+					let mut child = path.clone();
+					child.push(event);
+					queue.push_back((model.next[value as usize][event as usize], child));
+				}
+			}
+		}
+		Ok(None)
+	}
+
+	let key = |state: &State| state.value & 3;
+	let goal = |model: &Model, state: &State| key(state) == model.goal;
+	let mut cap_exceeded = 0;
 	let mut violations = 0;
 	let mut witnesses = 0;
 	let mut depth_exceeded = 0;
@@ -1517,6 +1547,13 @@ fn history_key_audit_matches_random_non_clone_models() {
 			.assume_sound()
 			.check();
 		assert_eq!(signature(&reduced_depth), signature(&exact_depth), "depth seed {seed}");
+		let depth = || history(Model::from_seed(seed)).max_depth(4).key(key);
+		assert_eq!(depth().audit().check(), exact_depth, "full depth seed {seed}");
+		assert_eq!(
+			signature(&depth().audit_merges().check()),
+			signature(&exact_depth),
+			"merge depth seed {seed}"
+		);
 		if matches!(signature(&exact_depth), Signature::Exceeded(crate::Bound::Depth(4), _)) {
 			depth_exceeded += 1;
 		}
@@ -1530,10 +1567,32 @@ fn history_key_audit_matches_random_non_clone_models() {
 			.assume_sound()
 			.find(|model, state| state.value & 3 == model.goal);
 		assert_eq!(reduced_find, exact_find, "find seed {seed}");
+		let parallel = || on(history(Model::from_seed(seed)).up_to(4), 2).key(key);
+		assert_eq!(parallel().audit().find(goal), exact_find, "parallel find seed {seed}");
+		let exact_cover = history(Model::from_seed(seed)).up_to(4).cover("goal", goal).check();
+		assert_eq!(
+			parallel().audit().cover("goal", goal).check(),
+			exact_cover,
+			"parallel cover seed {seed}"
+		);
+		for cap in 1..=4 {
+			let expected = capped(&Model::from_seed(seed), cap);
+			cap_exceeded += usize::from(expected.is_err());
+			let bounded = || parallel().max_histories(cap);
+			for result in [bounded().assume_sound().find(goal), bounded().audit_merges().find(goal)] {
+				let actual = result.map_err(|err| {
+					assert_eq!(err.bound, Bound::Histories(cap));
+					assert_eq!(err.stats.distinct, cap);
+					err.trace
+				});
+				assert_eq!(actual, expected, "cap {cap}, seed {seed}");
+			}
+		}
 		if matches!(&exact_find, Ok(Some(path)) if !path.is_empty()) {
 			witnesses += 1;
 		}
 	}
+	assert!(cap_exceeded > 0, "random differential never exercised max_histories");
 	assert!(violations > 0, "random differential never found a broken rule");
 	assert!(witnesses > 0, "random differential never found a non-empty witness");
 	assert!(depth_exceeded > 0, "random differential never exercised max_depth");
@@ -1833,5 +1892,177 @@ fn keyed_leaf_goal_audits_run_at_up_to_bound() {
 			}
 		}));
 		assert!(result.is_err(), "leaf goal mismatch escaped {audit:?}");
+	}
+}
+
+/// Two different histories reach 3, the first state outside a cap of three.
+struct Diamond;
+
+impl History for Diamond {
+	type State = u8;
+	type Event = u8;
+	fn init(&self, _: &mut Rules) -> u8 {
+		0
+	}
+	fn events(&self, _: &[u8], state: &u8, out: &mut Vec<u8>) {
+		match state {
+			0 => out.extend([1, 2]),
+			1 | 2 => out.push(3),
+			3 => out.push(4),
+			_ => {}
+		}
+	}
+	fn step(&self, _: u8, event: &u8, cx: HistoryStep<'_, u8>) -> crate::Transition {
+		cx.accept(*event)
+	}
+	fn invariant(&self, state: &u8) -> Result<(), &'static str> {
+		assert!(*state < 3, "past bound");
+		Ok(())
+	}
+}
+
+#[test]
+fn history_key_cap_never_witnesses_an_unadmitted_key() {
+	let exceeded = history(Diamond)
+		.up_to(2)
+		.max_histories(3)
+		.key(|s| *s)
+		.assume_sound()
+		.find(|_, s| *s == 3)
+		.unwrap_err();
+	assert_eq!(exceeded.bound, Bound::Histories(3));
+	assert_eq!(exceeded.trace, [1, 3]);
+	assert_eq!(exceeded.stats.distinct, 3);
+}
+
+#[test]
+fn history_key_cap_checks_membership_before_callbacks() {
+	let result = history(Diamond)
+		.max_depth(3)
+		.max_histories(3)
+		.key(|s| *s)
+		.assume_sound()
+		.check();
+	assert_eq!(result.unwrap_err().exceeded().unwrap().trace, [1, 3]);
+	let result = history(Diamond)
+		.up_to(3)
+		.max_histories(3)
+		.key(|s| *s)
+		.audit_merges()
+		.find(|_, s| {
+			assert!(*s < 3);
+			false
+		});
+	assert_eq!(result.unwrap_err().trace, [1, 3]);
+}
+
+#[test]
+fn threads_key_cap_masks_speculative_panics() {
+	let search = || {
+		on(history(Diamond).max_depth(3).max_histories(3), 2)
+			.key(|s| *s)
+			.assume_sound()
+	};
+	let err = search().check().unwrap_err();
+	assert_eq!(err.exceeded().unwrap().trace, [1, 3]);
+	let err = search()
+		.find(|_, s| {
+			assert!(*s < 3);
+			false
+		})
+		.unwrap_err();
+	assert_eq!(err.trace, [1, 3]);
+}
+
+#[test]
+fn history_key_merge_probes_acceptance_only_at_max_depth() {
+	let search = || {
+		history(Diamond).max_depth(1).key(|s| {
+			assert!(*s < 3);
+			*s != 0
+		})
+	};
+	for result in [search().audit_merges().check(), search().audit().check()] {
+		let err = result.unwrap_err();
+		assert_eq!(err.exceeded().unwrap().bound, Bound::Depth(1));
+		assert_eq!(err.exceeded().unwrap().trace, [1, 3]);
+	}
+	let err = history(Diamond)
+		.max_depth(1)
+		.key(|s| *s != 0)
+		.audit_merges()
+		.find(|_, s| {
+			assert!(*s < 3);
+			false
+		})
+		.unwrap_err();
+	assert_eq!(err.trace, [1, 3]);
+}
+
+#[test]
+#[should_panic(expected = "`invariant` panicked after events [2, 3]")]
+fn history_key_merge_invariant_names_child_path() {
+	let _ = history(Diamond).max_depth(2).key(|s| *s != 0).audit_merges().check();
+}
+
+#[test]
+#[should_panic(expected = "would be discarded by .assume_sound()")]
+fn history_key_assumption_rejects_prior_audit() {
+	let _ = history(Diamond).audit().key(|s| *s).assume_sound();
+}
+
+#[test]
+#[should_panic(expected = "would be discarded by .audit_merges()")]
+fn history_key_merge_rejects_prior_audit() {
+	let _ = history(Diamond).audit().key(|s| *s).audit_merges();
+}
+
+#[test]
+fn history_key_repeated_full_audit_is_valid() {
+	history(Diamond).audit().key(|s| *s).audit().up_to(1).check().unwrap();
+}
+
+#[test]
+fn history_walk_quiet_deduplicates_refused_offers() {
+	struct Duplicate<'a>(&'a AtomicUsize);
+	impl History for Duplicate<'_> {
+		type State = ();
+		type Event = ();
+		fn init(&self, _: &mut Rules) {}
+		fn events(&self, _: &[()], _: &(), out: &mut Vec<()>) {
+			out.extend([(), ()]);
+		}
+		fn step(&self, _: (), _: &(), cx: HistoryStep<'_, ()>) -> crate::Transition {
+			self.0.fetch_add(1, Ordering::Relaxed);
+			cx.refuse()
+		}
+		fn quiet(&self, _: &()) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+	let calls = AtomicUsize::new(0);
+	walk_history(Duplicate(&calls)).check_quiet().unwrap();
+	assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn history_key_lookahead_respects_the_history_cap() {
+	// Both paths reach the same class, whose only successor needs another slot.
+	let key = |s: &u8| match s {
+		1 | 2 => 1,
+		_ => *s,
+	};
+	let reduced = || history(Diamond).up_to(2).max_histories(2).key(key).audit_merges();
+	let full = || history(Diamond).up_to(2).max_histories(3).key(key).audit();
+	for result in [reduced().check(), full().check()] {
+		let err = result.unwrap_err();
+		assert_eq!(err.exceeded().unwrap().trace, [1, 3]);
+	}
+	let goal = |_: &Diamond, s: &u8| {
+		assert!(*s < 3);
+		false
+	};
+	for result in [reduced().find(goal), full().find(goal)] {
+		assert_eq!(result.unwrap_err().trace, [1, 3]);
 	}
 }

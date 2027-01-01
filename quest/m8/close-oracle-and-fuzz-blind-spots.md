@@ -21,5 +21,4 @@ Fix the false-pass depth check in `tests/tlc_oracle.rs` and expand TLC cross-che
 
 ## Required
 
-- [/quest/m0/fix-history-key-bounds-and-audit.md](/quest/m0/fix-history-key-bounds-and-audit.md) - fixes `Histories::key` bound and audit bugs before fuzzing them
 - [/quest/m0/fix-refinement-soundness-and-stay.md](/quest/m0/fix-refinement-soundness-and-stay.md) - fixes `Refinement` soundness bugs before fuzzing them

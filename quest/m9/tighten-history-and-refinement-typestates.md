@@ -20,5 +20,4 @@ Eliminate two breaking-API anti-misuse holes at compile time once the `0.10.x` b
 
 ## Related
 
-- [/quest/m0/fix-history-key-bounds-and-audit.md](/quest/m0/fix-history-key-bounds-and-audit.md) - adds the `0.10.x` runtime guards this quest upgrades to compile-time errors
 - [/quest/m0/fix-refinement-soundness-and-stay.md](/quest/m0/fix-refinement-soundness-and-stay.md) - fixes `Refinement` soundness and `ViolationKind::Invariant` in `0.10.x`

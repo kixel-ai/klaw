@@ -11,6 +11,13 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - Parallel checks report replay progress with the confirmed verdict's counts and stop recording edges once a bound is passed.
 - `Walk::outputs` keeps only successful steps' outputs when a step fails or panics.
 - Progress polling no longer overflows near `usize::MAX`. The serial search's 2³² state and event limits no longer blame model callbacks.
+- Keyed history searches respect `max_histories` when two paths reach the same excluded
+  state. Merge audits at `max_depth` still check whether an event is accepted, without
+  evaluating the next state's invariant, key, or goals.
+- Calling `.audit().key(...).assume_sound()` or `.audit().key(...).audit_merges()` now
+  panics. Use `.key(...).audit()` to keep the full audit.
+- Parallel keyed searches finish deferred goal audits and release unused projected keys.
+  `HistoryWalk::check_quiet` checks duplicate offers once.
 
 ## [0.10.0] - 2026-12-30
 

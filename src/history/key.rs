@@ -13,8 +13,22 @@ use crate::hash::Engine;
 use crate::panic::{blame, context};
 
 /// An owned projected key waiting to be admitted to the search's table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Token(usize);
+pub(super) struct Token<'a> {
+	slot: usize,
+	owner: Option<&'a dyn Recycle>,
+}
+
+trait Recycle: Sync {
+	fn discard(&self, slot: usize);
+}
+
+impl Drop for Token<'_> {
+	fn drop(&mut self) {
+		if let Some(owner) = self.owner {
+			owner.discard(self.slot);
+		}
+	}
+}
 
 /// The result of admitting one projected key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,23 +38,23 @@ pub(super) struct Admission {
 	pub(super) entry: Option<usize>,
 }
 
-pub(super) enum StepObservation {
+pub(super) enum StepObservation<'a> {
 	Disabled,
 	Broken(ViolationKind, &'static str),
-	Accepted { key: Option<Token>, goals: Vec<bool> },
+	Accepted { key: Option<Token<'a>>, goals: Vec<bool> },
 }
 
-pub(super) struct BehaviorObservation<E> {
+pub(super) struct BehaviorObservation<'a, E> {
 	pub(super) offers: Vec<E>,
-	pub(super) steps: Vec<(E, StepObservation)>,
+	pub(super) steps: Vec<(E, StepObservation<'a>)>,
 	pub(super) quiet: Option<Result<(), &'static str>>,
 	pub(super) goals: Vec<bool>,
 	pub(super) terminal_goals: Vec<bool>,
 }
 
 pub(super) fn step_same<E: fmt::Debug, S>(
-	a: &StepObservation,
-	b: &StepObservation,
+	a: &StepObservation<'_>,
+	b: &StepObservation<'_>,
 	path: &[E],
 	key: Option<&dyn Store<S>>,
 ) -> bool {
@@ -51,7 +65,7 @@ pub(super) fn step_same<E: fmt::Debug, S>(
 			let same_key = match (ak, bk) {
 				(None, None) => true,
 				(Some(a), Some(b)) => {
-					key.is_some_and(|key| blame(|| key.same(*a, *b), || context("history key equality", &path, None)))
+					key.is_some_and(|key| blame(|| key.same(a, b), || context("history key equality", &path, None)))
 				}
 				_ => false,
 			};
@@ -62,10 +76,10 @@ pub(super) fn step_same<E: fmt::Debug, S>(
 }
 
 pub(super) trait Store<S>: Sync {
-	fn project(&self, state: &S) -> Token;
-	fn same(&self, first: Token, second: Token) -> bool;
-	fn discard(&self, token: Token);
-	fn admit(&self, token: Token, depth: usize, per_depth: bool, audit: bool, audit_merges: bool) -> Admission;
+	fn project(&self, state: &S) -> Token<'_>;
+	fn same(&self, first: &Token<'_>, second: &Token<'_>) -> bool;
+	fn seen(&self, token: &Token<'_>, depth: usize, per_depth: bool, audit: bool) -> Option<usize>;
+	fn admit(&self, token: Token<'_>, depth: usize, per_depth: bool, audit: bool, audit_merges: bool) -> Admission;
 	fn set_path(&self, entry: usize, path: u32);
 	fn path(&self, entry: usize) -> u32;
 }
@@ -141,70 +155,31 @@ impl<K, F, S> TypedStore<K, F, S> {
 	}
 }
 
-impl<K, F, S> Store<S> for TypedStore<K, F, S>
-where
-	K: Clone + Eq + Hash + Send,
-	F: Fn(&S) -> K + Sync,
-{
-	fn project(&self, state: &S) -> Token {
-		let key = (self.project)(state);
-		let hash = self.engine.digest(&key)[0];
-		let mut inner = self.lock();
-		let token = inner.free_candidates.pop().unwrap_or_else(|| {
-			inner.candidates.push(Candidate { key: None, hash: 0 });
-			inner.candidates.len() - 1
-		});
-		inner.candidates[token] = Candidate { key: Some(key), hash };
-		Token(token)
+impl<K> Inner<K> {
+	fn take(&mut self, slot: usize) -> (K, u64) {
+		let candidate = &mut self.candidates[slot];
+		let key = candidate.key.take().expect("history key token was consumed");
+		self.free_candidates.push(slot);
+		(key, candidate.hash)
 	}
+}
 
-	fn same(&self, first: Token, second: Token) -> bool {
-		let inner = self.lock();
-		let first_value = inner.candidates[first.0]
-			.key
-			.as_ref()
-			.unwrap_or_else(|| panic!("history key token was consumed"));
-		let second_value = inner.candidates[second.0]
-			.key
-			.as_ref()
-			.unwrap_or_else(|| panic!("history key token was consumed"));
-		let equal = first_value == second_value;
-		if equal {
-			assert_eq!(
-				inner.candidates[first.0].hash, inner.candidates[second.0].hash,
-				"equal history keys hash differently"
-			);
-		}
-		equal
-	}
-
-	fn discard(&self, token: Token) {
-		let mut inner = self.lock();
-		assert!(
-			inner.candidates[token.0].key.take().is_some(),
-			"history key token was consumed"
-		);
-		inner.free_candidates.push(token.0);
-	}
-
-	fn admit(&self, token: Token, depth: usize, per_depth: bool, audit: bool, audit_merges: bool) -> Admission {
-		let mut inner = self.lock();
-		let candidate = &mut inner.candidates[token.0];
-		let key = candidate
-			.key
-			.take()
-			.unwrap_or_else(|| panic!("history key token admitted twice"));
+impl<K: Eq> Inner<K> {
+	// Equality can unwind on a worker. Leave the table and candidate intact so
+	// other workers and the token's destructor can still use the poisoned mutex.
+	fn lookup(&self, slot: usize, depth: usize, audit: bool) -> (Option<usize>, Option<usize>) {
+		let candidate = &self.candidates[slot];
+		let key = candidate.key.as_ref().expect("history key token was consumed");
 		let hash = candidate.hash;
-		inner.free_candidates.push(token.0);
 		let mut matching = None;
 		let mut same_depth = None;
-		let mut at = inner
+		let mut at = self
 			.buckets
 			.find(hash, |bucket| bucket.hash == hash)
 			.map(|bucket| bucket.head);
 		while let Some(index) = at {
-			let entry = &inner.entries[index];
-			if equal_keys(&entry.key, &key) {
+			let entry = &self.entries[index];
+			if equal_keys(&entry.key, key) {
 				assert_eq!(entry.hash, hash, "equal history keys hash differently");
 				matching.get_or_insert(index);
 				if entry.depth == depth {
@@ -214,24 +189,87 @@ where
 			at = entry.next;
 		}
 		if audit {
-			for &index in inner.sample.values() {
-				let entry = &inner.entries[index];
-				if equal_keys(&entry.key, &key) {
+			for &index in self.sample.values() {
+				let entry = &self.entries[index];
+				if equal_keys(&entry.key, key) {
 					assert_eq!(entry.hash, hash, "equal history keys hash differently");
 				}
 			}
 		}
+		(matching, same_depth)
+	}
+}
+
+impl<K: Send, F: Sync, S> Recycle for TypedStore<K, F, S> {
+	fn discard(&self, slot: usize) {
+		let key = self.lock().take(slot);
+		drop(key);
+	}
+}
+
+impl<K, F, S> Store<S> for TypedStore<K, F, S>
+where
+	K: Clone + Eq + Hash + Send,
+	F: Fn(&S) -> K + Sync,
+{
+	fn project(&self, state: &S) -> Token<'_> {
+		let key = (self.project)(state);
+		let hash = self.engine.digest(&key)[0];
+		let mut inner = self.lock();
+		let token = inner.free_candidates.pop().unwrap_or_else(|| {
+			inner.candidates.push(Candidate { key: None, hash: 0 });
+			inner.candidates.len() - 1
+		});
+		inner.candidates[token] = Candidate { key: Some(key), hash };
+		Token {
+			slot: token,
+			owner: Some(self),
+		}
+	}
+
+	fn same(&self, first: &Token<'_>, second: &Token<'_>) -> bool {
+		let inner = self.lock();
+		let first_value = inner.candidates[first.slot]
+			.key
+			.as_ref()
+			.unwrap_or_else(|| panic!("history key token was consumed"));
+		let second_value = inner.candidates[second.slot]
+			.key
+			.as_ref()
+			.unwrap_or_else(|| panic!("history key token was consumed"));
+		let equal = first_value == second_value;
+		if equal {
+			assert_eq!(
+				inner.candidates[first.slot].hash, inner.candidates[second.slot].hash,
+				"equal history keys hash differently"
+			);
+		}
+		equal
+	}
+
+	fn seen(&self, token: &Token<'_>, depth: usize, per_depth: bool, audit: bool) -> Option<usize> {
+		let inner = self.lock();
+		let (matching, same_depth) = inner.lookup(token.slot, depth, audit);
+		if per_depth { same_depth } else { matching }
+	}
+
+	fn admit(&self, mut token: Token<'_>, depth: usize, per_depth: bool, audit: bool, audit_merges: bool) -> Admission {
+		let mut inner = self.lock();
+		let (matching, same_depth) = inner.lookup(token.slot, depth, audit);
 		let admission = if per_depth { same_depth } else { matching };
-		let audit_representative = if audit {
-			if audit_merges && per_depth {
-				same_depth
-			} else {
-				matching
-			}
-		} else {
+		let audit_representative = if !audit {
 			None
+		} else if audit_merges {
+			admission
+		} else {
+			matching
 		};
+		// No user Eq or Hash runs after this point. Transfer ownership from the guard
+		// while holding the lock, and drop duplicate keys outside it.
+		let (key, hash) = inner.take(token.slot);
+		token.owner = None;
 		if admission.is_some() {
+			drop(inner);
 			return Admission {
 				first: false,
 				audit_representative,
