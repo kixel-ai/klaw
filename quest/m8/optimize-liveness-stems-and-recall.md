@@ -21,7 +21,3 @@ Measure and eliminate unnecessary full-graph `Stems::search` work in `src/livene
 
 - linux - `just tsan` and Linux `VmHWM` peak RSS checks require Linux
 - x86_64 - `just tsan` requires x86_64
-
-## Required
-
-- [/quest/m0/fix-liveness-threads-poison-and-determinism.md](/quest/m0/fix-liveness-threads-poison-and-determinism.md) - settles mutex-poison and class-ordering edits in `lasso.rs` and `threads.rs` first

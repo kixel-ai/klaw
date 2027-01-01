@@ -11,6 +11,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - Parallel checks report replay progress with the confirmed verdict's counts and stop recording edges once a bound is passed.
 - `Walk::outputs` keeps only successful steps' outputs when a step fails or panics.
 - Progress polling no longer overflows near `usize::MAX`. The serial search's 2³² state and event limits no longer blame model callbacks.
+- `LassoFairness` and the violation text list classes by step, then by `Debug` text. Parallel searches used to list them in the order their threads met them.
+- When a fairness class panics in `Clone`, `Eq` or `Hash`, or is promised both strengths, a parallel liveness search no longer reports another thread's `PoisonError` instead.
 - Keyed history searches respect `max_histories` when two paths reach the same excluded
   state. Merge audits at `max_depth` still check whether an event is accepted, without
   evaluating the next state's invariant, key, or goals.

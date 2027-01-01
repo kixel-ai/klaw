@@ -8,7 +8,8 @@ use crate::trace::write_steps;
 use crate::{Checker, Commit, Histories, History, HistoryStep, Property, Rules, Walk};
 use crate::{Machine, Replay, Stats, Trace, Uncovered};
 
-/// Why every fairness promise permits a lasso's cycle.
+/// Why every fairness promise permits a lasso's cycle. Classes are listed by step, then by their
+/// `Debug` text, so the same lasso reads the same on any number of threads.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LassoFairness {

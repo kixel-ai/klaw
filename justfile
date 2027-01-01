@@ -53,6 +53,8 @@ miri:
             liveness::test::threads::a_large_graph_is_one_threads
             liveness::test::threads::asks_nothing_of_a_state_left_out
             liveness::test::threads::a_goal_reached_first_hides_its_later_panic
+            liveness::test::threads::a_panicking_class_leaves_its_siblings_running
+            liveness::test::threads::a_class_that_panics_is_never_half_added
             liveness::test::quotient::threads_end_as_one_does::
             history::test::threads_match_the_serial_search::
             history::test::threads_match_the_serial_search_past_faults::

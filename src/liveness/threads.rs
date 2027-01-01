@@ -13,7 +13,7 @@ use super::{Classes, Fairness, Property, Recorded, Scope, TOLD_APART, broken, ca
 use crate::builder::Parallel;
 use crate::coverage::{Goal, Offer, Seen};
 use crate::matching::{GraphCanonical, Number, SHARDS, Visited};
-use crate::parallel::{Observe, Restart};
+use crate::parallel::{Observe, Restart, lock};
 use crate::progress::Hook;
 use crate::search::{At, Check, Names, Node, Run};
 use crate::{Error, Machine, Stats, Trace};
@@ -170,18 +170,12 @@ impl<C: Clone + fmt::Debug + Eq + Hash> Writer<C> {
 				continue;
 			};
 			let local = self.classes.known(&class, strong, &self.strong).unwrap_or_else(|| {
-				let mut shared = shared.lock().unwrap();
+				let mut shared = lock(shared);
 				let Shared { classes, graph, .. } = &mut *shared;
-				let number = classes.known(&class, strong, &graph.strong).unwrap_or_else(|| {
-					let index = graph.strong.len();
-					graph.strong.push(strong);
-					classes.add(class.clone(), index);
-					index
-				});
+				let number = (classes.known(&class, strong, &graph.strong))
+					.unwrap_or_else(|| classes.add(class.clone(), strong, &mut graph.strong));
 				let label = graph.sets.label(&[number], graph.strong.len());
-				let local = self.strong.len();
-				self.strong.push(strong);
-				self.classes.add(class, local);
+				let local = self.classes.add(class, strong, &mut self.strong);
 				self.numbers.push((number, label));
 				local
 			});
@@ -196,7 +190,7 @@ impl<C: Clone + fmt::Debug + Eq + Hash> Writer<C> {
 		if let Some(&label) = self.sets.get(&self.taken) {
 			return label;
 		}
-		let mut shared = shared.lock().unwrap();
+		let mut shared = lock(shared);
 		let graph = &mut shared.graph;
 		let label = graph.sets.label(&self.taken, graph.strong.len());
 		self.sets.insert(self.taken.clone(), label);
@@ -275,17 +269,14 @@ where
 	}
 
 	fn exchange(&self, local: &mut Self::Local, worker: usize) {
-		std::mem::swap(&mut local.batch, &mut self.batches[worker].lock().unwrap());
+		std::mem::swap(&mut local.batch, &mut lock(&self.batches[worker]));
 	}
 
 	fn level(&self, distinct: usize, offsets: &[u32]) {
 		graph::admit(distinct - 1);
-		let mut shared = self.shared.lock().unwrap();
+		let mut shared = lock(&self.shared);
 		let Shared { graph, rows, .. } = &mut *shared;
-		let mut batches: Vec<_> = self.batches[..offsets.len()]
-			.iter()
-			.map(|batch| batch.lock().unwrap())
-			.collect();
+		let mut batches: Vec<_> = self.batches[..offsets.len()].iter().map(lock).collect();
 		let first = graph.begun();
 		rows.resize(batches.iter().map(|batch| batch.states.len()).sum(), (u32::MAX, 0));
 		for (worker, batch) in batches.iter().enumerate() {

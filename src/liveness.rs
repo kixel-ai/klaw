@@ -1313,9 +1313,14 @@ fn lasso_fairness<C: fmt::Debug + Eq + Hash>(
 	}
 	let mut enabled = vec![false; graph.strong.len()];
 	let mut disabled = vec![None; graph.strong.len()];
+	let mut here = vec![false; graph.strong.len()];
 	for (offset, &state) in states.iter().enumerate() {
-		for class in 0..graph.strong.len() {
-			if graph.enables(state, class) {
+		here.fill(false);
+		for class in graph.out(state).flat_map(|edge| graph.classes(edge)) {
+			here[class] = true;
+		}
+		for (class, &here) in here.iter().enumerate() {
+			if here {
 				enabled[class] = true;
 			} else {
 				disabled[class].get_or_insert(stem_len + offset);
@@ -1350,8 +1355,14 @@ fn lasso_fairness<C: fmt::Debug + Eq + Hash>(
 				class: name,
 				step: disabled[class].expect("an enabled class is disabled in a fair cycle"),
 			});
+		} else {
+			unreachable!("a fair cycle cannot starve a strong class");
 		}
 	}
+	// Threads race to number the classes. Entries alike in every field may tie.
+	(report.taken).sort_unstable_by(|a, b| (a.step, &a.class, a.strong).cmp(&(b.step, &b.class, b.strong)));
+	(report.disabled_weak).sort_unstable_by(|a, b| (a.step, &a.class).cmp(&(b.step, &b.class)));
+	(report.never_enabled).sort_unstable_by(|a, b| (&a.class, a.strong).cmp(&(&b.class, b.strong)));
 	report
 }
 
@@ -1401,15 +1412,22 @@ impl<C: fmt::Debug + Eq + Hash> Classes<C> {
 		}
 	}
 
-	/// Add `class`, not seen before, as the next, `index`.
-	fn add(&mut self, class: C, index: usize)
+	/// Add `class`, not seen before, as the next of `strong`, returning its index. Every call of
+	/// `C` comes before the first change, so one that panics adds nothing: another thread may
+	/// still read both.
+	fn add(&mut self, class: C, promised: bool, strong: &mut Vec<bool>) -> usize
 	where
 		C: Clone,
 	{
+		let index = strong.len();
 		if index < FEW {
-			self.few.push(class.clone());
+			self.index.insert(class.clone(), index);
+			self.few.push(class);
+		} else {
+			self.index.insert(class, index);
 		}
-		self.index.insert(class, index);
+		strong.push(promised);
+		index
 	}
 }
 
@@ -1483,12 +1501,8 @@ impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, 
 		for promise in &self.promised {
 			if let Some((class, strong)) = promise.as_ref().promise() {
 				let strengths = &mut self.graph.strong;
-				let index = self.classes.known(class, strong, strengths).unwrap_or_else(|| {
-					let index = strengths.len();
-					strengths.push(strong);
-					self.classes.add(class.clone(), index);
-					index
-				});
+				let index = (self.classes.known(class, strong, strengths))
+					.unwrap_or_else(|| self.classes.add(class.clone(), strong, strengths));
 				self.taken.push(index);
 			}
 		}

@@ -24,10 +24,6 @@ Replace prose rules in `AGENTS.md` with fail-closed mechanical checks in `clippy
   - Collapse the manual blast-radius bullet list in `AGENTS.md` to `just verify` (plus paired `bench/compare` on hot-path changes) and update `CONTRIBUTING.md`'s command table to match.
 - **Verification:** Add negative self-tests (including a multi-line wrapped `#[allow(\n\tunsafe_code,\n\treason = "..."\n)]` case, an `#[expect(unsafe_code)]` case, and a backticked ``Since `0.9.0` `` case) confirming each guard fails closed before reverting, verify `quest check`, `nix develop --command quest gate just ci`, `just site-check`, and `just verify` on clean and diffed trees.
 
-## Required
-
-- [/quest/m0/fix-liveness-threads-poison-and-determinism.md](/quest/m0/fix-liveness-threads-poison-and-determinism.md) - removes the remaining `.lock().unwrap()` calls in `src/liveness/threads.rs` before enabling `clippy::disallowed_methods`
-
 ## Related
 
 - [/quest/m8/harden-ci-and-release-gates.md](/quest/m8/harden-ci-and-release-gates.md) - also updates `quest.toml` CI gates and `miri`/`tsan` paths

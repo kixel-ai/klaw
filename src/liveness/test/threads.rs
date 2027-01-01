@@ -1321,3 +1321,322 @@ fn a_goal_reached_first_hides_its_later_panic() {
 		);
 	}
 }
+
+/// Two workers label steps with new classes at once. The second panics in a class callback under
+/// the lock on the shared classes, and unwinds past the lock only once the first has labeled a
+/// step since. The first must go on, as its own panic could hide the real one.
+#[test]
+fn a_panicking_class_leaves_its_siblings_running() {
+	use std::thread::{self, ThreadId};
+
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum Call {
+		Clone,
+		Eq,
+		Hash,
+		Strength,
+	}
+
+	#[derive(Debug)]
+	struct Race {
+		/// The first worker, which also searches again after the panic.
+		first: ThreadId,
+		call: Call,
+		/// The call panics once, on the second worker.
+		armed: AtomicBool,
+		/// The second worker has let go of the lock.
+		unwound: AtomicBool,
+		/// The first worker began a step at the wide level, then another.
+		began: AtomicBool,
+		labeled: AtomicBool,
+		first_panicked: AtomicBool,
+	}
+
+	impl Race {
+		fn fires(&self, call: Call) -> bool {
+			self.call == call && thread::current().id() != self.first && self.armed.swap(false, Ordering::SeqCst)
+		}
+
+		fn panics(&self, call: Call) {
+			if self.fires(call) {
+				resume_unwind(Box::new(format!("class {call:?}")));
+			}
+		}
+	}
+
+	fn wait(ready: impl Fn() -> bool) {
+		while !ready() {
+			thread::yield_now();
+		}
+	}
+
+	struct Class(u32, Arc<Race>);
+
+	impl Clone for Class {
+		fn clone(&self) -> Self {
+			self.1.panics(Call::Clone);
+			Self(self.0, self.1.clone())
+		}
+	}
+
+	impl PartialEq for Class {
+		fn eq(&self, other: &Self) -> bool {
+			self.1.panics(Call::Eq);
+			self.0 == other.0
+		}
+	}
+
+	impl Eq for Class {}
+
+	impl Hash for Class {
+		fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+			self.1.panics(Call::Hash);
+			self.0.hash(hasher);
+		}
+	}
+
+	impl std::fmt::Debug for Class {
+		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+			self.0.fmt(f)
+		}
+	}
+
+	impl Drop for Class {
+		fn drop(&mut self) {
+			let race = &self.1;
+			if !thread::panicking() || race.labeled.load(Ordering::SeqCst) {
+				return;
+			}
+			if thread::current().id() == race.first {
+				race.first_panicked.store(true, Ordering::SeqCst);
+			} else {
+				race.unwound.store(true, Ordering::SeqCst);
+				wait(|| race.labeled.load(Ordering::SeqCst) || race.first_panicked.load(Ordering::SeqCst));
+			}
+		}
+	}
+
+	/// 0 steps to each of the others, and each steps back.
+	#[derive(Clone, Debug)]
+	struct Fan(u32, Arc<Race>);
+
+	impl PartialEq for Fan {
+		fn eq(&self, other: &Self) -> bool {
+			self.0 == other.0
+		}
+	}
+
+	impl Eq for Fan {}
+
+	impl Hash for Fan {
+		fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+			self.0.hash(hasher);
+		}
+	}
+
+	impl Machine for Fan {
+		type Event = u32;
+
+		fn events(&self, out: &mut Vec<u32>) {
+			if self.0 == 0 {
+				out.extend(1..=64);
+				return;
+			}
+			if thread::current().id() == self.1.first {
+				wait(|| self.1.unwound.load(Ordering::SeqCst));
+			}
+			out.push(0);
+		}
+
+		fn step(&self, event: &u32, cx: Step<'_, Self>) -> crate::Transition {
+			cx.update(|next| next.0 = *event)
+		}
+	}
+
+	impl Fair for Fan {
+		type Class = Class;
+
+		fn fairness(&self, _: &u32, _: &Self, out: &mut Vec<Fairness<Class>>) {
+			let race = &self.1;
+			if self.0 != 0 && thread::current().id() == race.first && race.began.swap(true, Ordering::SeqCst) {
+				race.labeled.store(true, Ordering::SeqCst);
+			}
+			out.push(if race.fires(Call::Strength) {
+				Fairness::Strong(Class(0, race.clone()))
+			} else {
+				Fairness::Weak(Class(self.0, race.clone()))
+			});
+		}
+	}
+
+	for call in [Call::Clone, Call::Eq, Call::Hash, Call::Strength] {
+		for _ in 0..if cfg!(miri) { 1 } else { 16 } {
+			let race = Arc::new(Race {
+				first: thread::current().id(),
+				call,
+				armed: AtomicBool::new(true),
+				unwound: AtomicBool::new(false),
+				began: AtomicBool::new(false),
+				labeled: AtomicBool::new(false),
+				first_panicked: AtomicBool::new(false),
+			});
+			let settles = [Property::settles("settles", |_| true)];
+			let fan = spread(checker(Fan(0, race.clone())), 2);
+			let end = caught(|| format!("{:?}", fan.with_properties(settles.iter()).live().is_ok()));
+			assert!(
+				!race.first_panicked.load(Ordering::SeqCst),
+				"{call:?} poisoned the other worker"
+			);
+			assert!(race.labeled.load(Ordering::SeqCst), "the first worker went on");
+			assert_eq!(
+				end,
+				match call {
+					Call::Strength => "panic `fairness` promises class 0 both weak and strong fairness".to_string(),
+					_ => format!("panic class {call:?}"),
+				}
+			);
+		}
+	}
+}
+
+/// Stop [`Classes::add`] at each call it makes of a class in turn. It adds nothing until it
+/// returns, so the next to take the lock reads every class at its own strength.
+#[test]
+fn a_class_that_panics_is_never_half_added() {
+	use std::cell::Cell;
+
+	/// A class and how many more calls it answers.
+	#[derive(Debug)]
+	struct Class<'a>(usize, &'a Cell<usize>);
+
+	impl Class<'_> {
+		fn call(&self) {
+			let Some(left) = self.1.get().checked_sub(1) else {
+				resume_unwind(Box::new("class"));
+			};
+			self.1.set(left);
+		}
+	}
+
+	impl Clone for Class<'_> {
+		fn clone(&self) -> Self {
+			self.call();
+			Self(self.0, self.1)
+		}
+	}
+
+	impl PartialEq for Class<'_> {
+		fn eq(&self, other: &Self) -> bool {
+			self.call();
+			self.0 == other.0
+		}
+	}
+
+	impl Eq for Class<'_> {}
+
+	impl Hash for Class<'_> {
+		fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+			self.call();
+			self.0.hash(hasher);
+		}
+	}
+
+	let calls = Cell::new(usize::MAX);
+	let strength = |class: usize| class.is_multiple_of(3);
+	let mut classes = Classes::new();
+	let mut strong = Vec::new();
+	let mut panics = 0;
+	for class in 0..2 * FEW {
+		for allowed in 0.. {
+			calls.set(allowed);
+			let added = catch_unwind(AssertUnwindSafe(|| {
+				classes.add(Class(class, &calls), strength(class), &mut strong)
+			}));
+			calls.set(usize::MAX);
+			let met = class + usize::from(added.is_ok());
+			assert_eq!((strong.len(), classes.index.len()), (met, met));
+			assert_eq!(classes.few.len(), met.min(FEW));
+			for known in 0..=class {
+				let found = classes.known(&Class(known, &calls), strength(known), &strong);
+				assert_eq!(found, (known < met).then_some(known));
+			}
+			if let Ok(index) = added {
+				assert_eq!(index, class);
+				break;
+			}
+			panics += 1;
+		}
+	}
+	// At least the hash of each, and the clone of each of the first few.
+	assert!(panics >= 3 * FEW, "{panics}");
+}
+
+/// Threads race to number the classes, each state of the wide level naming them in another order,
+/// yet the one lasso there is always reads the same: by step, then by name.
+#[test]
+fn lasso_fairness_reads_the_same_on_any_threads() {
+	const WIDE: u32 = 64;
+	const GOAL: u32 = WIDE + 1;
+	const BACK: u32 = WIDE + 2;
+	let weak = |classes: &[u32]| classes.iter().map(|&class| Fairness::Weak(class)).collect::<Vec<_>>();
+	// The cycle goes 0, 1, `BACK`. Every other state only reaches the goal.
+	let mut edges: Vec<Vec<Edge>> = vec![(1..=WIDE).map(|to| (Some(to), Vec::new())).collect()];
+	for at in 1..=WIDE {
+		let mut classes = [19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8];
+		classes.rotate_left(at as usize % 12);
+		let mut promises = weak(&classes);
+		if at == 1 {
+			// Enabled at 1 alone, so disabled elsewhere on the cycle.
+			promises = weak(&[13, 9, 11]);
+		} else {
+			promises.push(Fairness::Strong(20 + at % 3));
+		}
+		let mut out = vec![(Some(GOAL), promises)];
+		if at == 1 {
+			out.push((Some(BACK), weak(&[18, 8])));
+		}
+		edges.push(out);
+	}
+	edges.push(Vec::new());
+	edges.push(vec![(Some(0), weak(&[12, 10]))]);
+	let init = Maze {
+		at: 0,
+		from: 0,
+		spec: Arc::new(Spec {
+			edges,
+			faults: Vec::new(),
+		}),
+	};
+	let eventually = [Property::eventually("goal", |maze: &Maze| maze.at == GOAL)];
+	let one = violation(checker(init.clone()).with_properties(eventually.iter()).live());
+	let fairness = one.lasso_fairness().unwrap();
+	assert_eq!(
+		fairness.to_string(),
+		"taken Weak(18), Weak(8), Weak(10), Weak(12); \
+		 disabled Weak(11) at step 0, Weak(13) at step 0, Weak(9) at step 0; \
+		 never enabled: Weak(14), Weak(15), Weak(16), Weak(17), Weak(19), Strong(20), Strong(21), Strong(22)"
+	);
+	for round in 0..if cfg!(miri) { 4 } else { 200 } {
+		let many = spread(checker(init.clone()), 2 + round % 7);
+		let many = violation(many.with_properties(eventually.iter()).live());
+		assert_eq!(many.lasso_fairness(), Some(fairness));
+		assert_eq!(many.to_string(), one.to_string());
+	}
+}
+
+/// The analysis reports no cycle that starves a strong class, so explaining one is a bug to show.
+#[test]
+#[should_panic = "a fair cycle cannot starve a strong class"]
+fn a_starved_strong_class_is_never_explained_away() {
+	let mut graph = StateGraph::new(0);
+	let mut classes = Classes::new();
+	classes.add(0, true, &mut graph.strong);
+	for edges in [&[(1, &[][..]), (2, &[0])][..], &[(0, &[])], &[]] {
+		graph.state();
+		for &(to, taken) in edges {
+			graph.edge(to, taken);
+		}
+	}
+	graph.end();
+	lasso_fairness(&graph, 0, &[], &[0, 2], 0, &classes);
+}

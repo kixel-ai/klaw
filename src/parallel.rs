@@ -26,7 +26,8 @@ use crate::{Bound, Machine, Stats, ViolationKind};
 
 mod crew;
 
-use crew::{Crew, Halt, Padded, lock, try_lock};
+pub(crate) use crew::lock;
+use crew::{Crew, Halt, Padded, try_lock};
 
 type Panic = crate::panic::Payload;
 
