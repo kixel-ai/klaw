@@ -123,7 +123,7 @@ pub(super) fn farther(dist: Id) -> Id {
 
 /// Shortest stems: the search's shortest path to a start, then hops within a region.
 pub(super) struct Stems {
-	/// The length of a shortest stem to each state, if any.
+	/// The length of a shortest stem to each state, if any that the search went as far as.
 	dist: Vec<Option<Id>>,
 	/// The state its last hop leaves, if it hops.
 	via: Vec<Option<Id>>,
@@ -243,7 +243,17 @@ impl Search<'_> {
 					}),
 				),
 			};
-			return Some(self.shortest(groups, &breaks?, need));
+			let breaks = breaks?;
+			// A behavior may pass every state, so the search's own path to the first state of a
+			// breaking component, which depth order makes the nearest, is a shortest stem.
+			let entry = (self.graph.states())
+				.find(|&s| groups[s as usize].is_some_and(|g| breaks[g.get() as usize]))
+				.expect("a breaking component");
+			return Some(Path {
+				start: entry,
+				stem: Vec::new(),
+				cycle: Some(self.cycle(groups, entry, need)),
+			});
 		}
 
 		// A fair cycle in the region is in a fair component of the whole graph.
@@ -258,8 +268,7 @@ impl Search<'_> {
 			}
 		}
 		fair::split(self.graph, &mut groups, self.threads);
-		let breaks = self.holding(&groups, |_| true)?;
-		Some(self.shortest(&groups, &breaks, Need::Nothing))
+		groups.iter().any(Option::is_some).then(|| self.shortest(&groups))
 	}
 
 	/// The states a counterexample may pass, grouped as [`SEARCHED`].
@@ -316,23 +325,18 @@ impl Search<'_> {
 		(!found.is_empty()).then_some(found)
 	}
 
-	/// The lasso with the shortest stem into a component in `breaks`, whose cycle meets `need`.
-	fn shortest(&self, groups: &Groups, breaks: &[bool], need: Need) -> Path {
+	/// The lasso with the shortest stem into any of `groups`, the fair components of the states a
+	/// counterexample may pass, of which there is one. Not for a form that may pass
+	/// [`everywhere`](Form::everywhere).
+	fn shortest(&self, groups: &Groups) -> Path {
 		let graph = self.graph;
-		let breaking = |s: &u32| groups[*s as usize].is_some_and(|g| breaks[g.get() as usize]);
-		let (stems, _) = Stems::search(graph, self.levels, self.starts(), |s| self.stays(s), |_| false);
-		let mut best = graph
-			.states()
-			.filter(breaking)
-			.map(|s| {
-				(
-					stems.dist[s as usize].expect("a counterexample reaches it").get(),
-					Stem::Triggered,
-					s,
-				)
-			})
+		let fair = |s: u32| groups[s as usize].is_some();
+		let (stems, _) = Stems::search(graph, self.levels, self.starts(), |s| self.stays(s), fair);
+		// The search stopped at a nearest state, having given every other as near its distance.
+		let mut best = (graph.states().filter(|&s| fair(s)))
+			.filter_map(|s| Some((stems.dist[s as usize]?.get(), Stem::Triggered, s)))
 			.min()
-			.expect("a breaking component");
+			.expect("a counterexample reaches one");
 		// A cycle may pass the trigger itself, which every later state leaves unanswered, so a
 		// component holding one is reached by any shortest path. Each such component is here:
 		// its trigger is a start, from which the region reaches all of it.
@@ -351,7 +355,7 @@ impl Search<'_> {
 
 		let (_, how, entry) = best;
 		let ((start, stem), need) = match how {
-			Stem::Triggered => (stems.path(graph, entry), need),
+			Stem::Triggered => (stems.path(graph, entry), Need::Nothing),
 			Stem::Direct => ((entry, Vec::new()), Need::State(|mark| mark & 1 == 1)),
 		};
 		drop(stems);

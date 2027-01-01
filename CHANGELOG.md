@@ -5,6 +5,10 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+### Changed
+
+- A broken `settles` or `steps_settle` reuses the search's own path as its stem, and the stem search for a broken `eventually` or `leads_to` stops at the nearest fair component. On 2.1M-state graphs with cheap steps, these failing checks took 7–16% less time on eight threads.
+
 ### Fixed
 
 - A serial check stops trying a state's events once one breaks a rule. A later panic can no longer hide that violation. If a model panic disappears on replay, the search stops at the original level.

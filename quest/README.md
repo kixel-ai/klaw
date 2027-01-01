@@ -10,5 +10,5 @@ Active constraint: pause breaking public API releases on `0.10.x` until `moq-dev
 
 - **m0** holds urgent fixes, soundness bugs, concurrency/CI bottlenecks, and release blockers.
 - **m7** finishes `0.10.x` `History` performance hardening (one-step live-state lookahead without public API changes).
-- **m8** closes verification, mechanical-guard, CI/release, site WASM/browser, consumer skill/doc, and cold-start eval-grader gaps, trims liveness stem/recall overhead, and cuts `0.10.1` once `m0` lands.
+- **m8** closes verification, mechanical-guard, CI/release, site WASM/browser, consumer skill/doc, and cold-start eval-grader gaps, trims liveness stem overhead, and cuts `0.10.1` once `m0` lands.
 - **m9** holds post-`0.10.x` breaking anti-misuse typestate tightening (`0.11.0`) once the `moq-dev/moq` upgrade merges.

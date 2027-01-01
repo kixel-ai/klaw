@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::super::lasso::{Path, Search};
+use super::super::lasso::{Form, Path, Search};
 use super::super::recall::Share;
 use super::super::threads;
 use super::*;
@@ -842,6 +842,69 @@ impl Shape {
 	}
 }
 
+/// The length of a shortest stem into a fair component that breaks `property`, and the first state
+/// it may enter one at, by relaxing every edge until no distance changes.
+fn nearest(
+	graph: &StateGraph,
+	property: usize,
+	form: Form,
+	levels: &Levels,
+	everywhere: &fair::Groups,
+) -> Option<(u32, u32)> {
+	let mark = |s: u32| graph.marks[property].get(s as usize);
+	let edges = || graph.states().flat_map(|s| graph.out(s).map(move |e| (s, e)));
+	// The states of every group one of `states` is in.
+	let sharing = |groups: &fair::Groups, states: Vec<u32>| -> Vec<u32> {
+		let broken: Vec<_> = states.iter().filter_map(|&s| groups[s as usize]).collect();
+		let shares = |s: &u32| groups[*s as usize].is_some_and(|group| broken.contains(&group));
+		graph.states().filter(shares).collect()
+	};
+	let by_depth = |states: Vec<u32>| states.into_iter().map(|s| (levels.depth(s), s)).min();
+	match form {
+		Form::Settles => {
+			let unsettled = graph.states().filter(|&s| mark(s) & 1 == 0).collect();
+			return by_depth(sharing(everywhere, unsettled));
+		}
+		Form::StepsSettle => {
+			let inside = |s: u32, e| everywhere[s as usize] == everywhere[graph.to(e) as usize];
+			let broken = edges().filter(|&(s, e)| !graph.holds(property, e) && inside(s, e));
+			return by_depth(sharing(everywhere, broken.map(|(s, _)| s).collect()));
+		}
+		Form::Eventually | Form::LeadsTo => {}
+	}
+
+	let leads = form == Form::LeadsTo;
+	let stays = |s: u32| mark(s) & if leads { 2 } else { 1 } == 0;
+	let starts = |s: u32| if leads { mark(s) == 1 } else { s == 0 && stays(s) };
+	let mut dist: Vec<_> = (graph.states()).map(|s| starts(s).then(|| levels.depth(s))).collect();
+	let mut changed = true;
+	while changed {
+		changed = false;
+		for (s, e) in edges() {
+			let to = graph.to(e);
+			if let Some(next) = dist[s as usize].map(|dist| dist + 1)
+				&& stays(to)
+				&& dist[to as usize].is_none_or(|dist| next < dist)
+			{
+				dist[to as usize] = Some(next);
+				changed = true;
+			}
+		}
+	}
+	let mut groups: fair::Groups = (dist.iter())
+		.map(|dist| dist.map(|_| Id::new(fair::SEARCHED)))
+		.collect();
+	fair::split(graph, &mut groups, 1);
+	let triggered = (graph.states())
+		.filter(|&s| groups[s as usize].is_some())
+		.filter_map(|s| Some((dist[s as usize]?, s)))
+		.min();
+	// A cycle through a trigger is reached by any path, which loses a tie.
+	let triggers = graph.states().filter(|&s| leads && mark(s) == 1).collect();
+	let direct = by_depth(sharing(&groups, triggers));
+	(triggered.into_iter().chain(direct)).min_by_key(|&(dist, _)| dist)
+}
+
 /// Going through a graph of any shape on several threads finds the very components, and for each
 /// property the very stem and cycle, that one does, and so the same verdict on several together.
 fn analyzes_as_one_thread_does(shard: usize) {
@@ -910,6 +973,12 @@ fn analyzes_as_one_thread_does(shard: usize) {
 					path.map(|Path { start, stem, cycle }| (start, stem, cycle.expect("a lasso")))
 				};
 				let expected = path(1, Some(&alone));
+				let entry = expected.as_ref().map(|(start, stem, _)| {
+					let entry = stem.last().map_or(*start, |&e| graph.to(e));
+					(levels.depth(*start) + stem.len() as u32, entry)
+				});
+				let nearest = nearest(graph, property, form, &levels, &alone);
+				assert_eq!(entry, nearest, "{shape:?} {property} {:?}", init.spec);
 				assert_eq!(path(4, Some(&spread_out)), expected, "{shape:?} {:?}", init.spec);
 				if !form.everywhere() {
 					assert_eq!(path(4, None), expected, "{shape:?} {:?}", init.spec);
