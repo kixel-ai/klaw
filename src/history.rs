@@ -2081,6 +2081,8 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 							&& witness(&mut hits, &holding, &path)
 							&& let Some(hit) = evaluator.found()
 						{
+							// Once `path` is in the return value, a panic in a state's drop would leak it.
+							drop((live, parent_state, carried));
 							return Outcome::Hit(hit, stats, path);
 						}
 						if want_events && admitted && !beyond {

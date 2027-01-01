@@ -77,7 +77,9 @@ miri:
         cargo miri setup --print-sysroot </dev/null >/dev/null
         base_flags="-Zmiri-strict-provenance"
         preempt_flags="$base_flags -Zmiri-preemption-rate=0.2"
+        # The longest come first, so none is left to run alone at the end.
         tests=(
+            history::test::threads_lookahead_matches_leaving_offers_to_their_turn::
             parallel::test::differential::wide_levels_keep_shortest_paths::
             parallel::test::differential::wide_levels_keep_the_bounded_prefix::
             audit::test::every_difference_is_explained
@@ -124,7 +126,6 @@ miri:
             history::test::a_failure_seen_once_never_passes
             history::test::max_histories_match_a_listing::
             history::test::a_callback_stops_a_history_search_where_told
-            history::test::threads_lookahead_matches_leaving_offers_to_their_turn::
             history::threads::test::
         )
         run_miri() {
