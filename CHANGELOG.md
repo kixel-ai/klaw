@@ -18,6 +18,12 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- A `History` search no longer evaluates an accepted history's first offer early, as 0.10.1 did. A branching async model
+  gives up the 1.2× speedup that brought and uses less memory. Verdicts, counts and witnesses are unchanged. A panic in
+  the `Drop` of a state the search is done with is no longer hidden, and on one thread each goal is again asked at most
+  once of each history.
+- A `History` search with `on_progress` asks `quiet` of a history, and any quiet goal, only on that history's turn, so
+  stopping the search runs neither early.
 - A search that used to match exactly keeps 16 bytes a state instead of a clone. In the recorded benchmarks that cut
   peak memory from 859 to 412 MiB on 10.97M inline states, and from 192 to 30 MiB on 810k heap-backed ones, and both ran
   faster. States or keys under 16 bytes can take more: 4,097 `usize` keys peaked at 252 KiB instead of 188 KiB.

@@ -327,24 +327,13 @@ impl Oracle {
 			.iter()
 			.map(|(h, events)| (h.as_slice(), events.iter().collect::<BTreeSet<_>>().len()))
 			.collect();
-		// Histories evaluated as their parent's first offer while the parent's state was live.
-		let mut peeked = BTreeSet::new();
-		// In this order, each history follows its parent.
 		for (&path, &offers) in &fanout {
-			let ahead = peeked.contains(path);
-			let carried = !ahead
-				&& path.split_last().is_none_or(|(_, parent)| {
-					fanout[parent] == 1 && self.accepted.keys().filter(|h| h.len() == parent.len()).count() == 1
-				});
-			let peeks = !ahead && !carried && offers > 0;
-			if peeks {
-				peeked.insert([path, &self.offers[path][..1]].concat());
-			}
-			// One evaluated ahead is not settled while its own state is live.
-			let uses = offers + usize::from(quiet && self.terminals.contains(path) && (offers > 0 || ahead));
-			// A carried state can serve one offer, or the quiet check if there are none. Any other
-			// serves only the first offer.
-			let rebuilds = uses.saturating_sub(usize::from(carried || peeks));
+			let carried = path.split_last().is_none_or(|(_, parent)| {
+				fanout[parent] == 1 && self.accepted.keys().filter(|h| h.len() == parent.len()).count() == 1
+			});
+			let uses = offers + usize::from(quiet && self.terminals.contains(path) && offers > 0);
+			// A carried state can serve one offer, or the quiet check if there are none.
+			let rebuilds = uses.saturating_sub(usize::from(carried));
 			for end in 0..=path.len() {
 				counts.get_mut(&path[..end]).unwrap().0 += rebuilds;
 			}
@@ -1700,8 +1689,7 @@ impl ReplayHistory for Counted {
 }
 
 /// `find` returns as soon as its goal holds, replaying no terminal history again, and
-/// `find_quiet` as soon as a terminal history is confirmed. Earlier histories of the witness's length
-/// have already taken their own first offer by then, and it takes none itself.
+/// `find_quiet` as soon as a terminal history is confirmed, before any longer one is extended.
 #[test]
 fn find_stops_at_its_witness() {
 	let replays = |depth: usize, quiet: bool, goal: fn(&[u8]) -> bool| {
@@ -1718,12 +1706,10 @@ fn find_stops_at_its_witness() {
 		(found.unwrap(), replays.get())
 	};
 
-	// The final root offer consumes the root. Each child evaluated on its own turn that offers
-	// anything also takes its first step at once, which leaves `[0, 0]` and `[1, 0]` nothing to do
-	// on theirs, nor the first child of each of the four others. The rest rebuild every prefix.
-	let first = 1 + 2 * 2 + 1 + 2;
-	let second = first + 4 * (3 + 1);
-	let third = second + 14 * 4;
+	// The final root offer consumes the root. Later children rebuild every prefix.
+	let first = 1 + 2 * 2 + 1;
+	let second = first + 6 * 3;
+	let third = second + 18 * 4;
 	assert_eq!(replays(3, false, |_| false), (None, third));
 	assert_eq!(
 		replays(3, false, |seen| seen == [0, 0, 0]),
@@ -1732,7 +1718,7 @@ fn find_stops_at_its_witness() {
 	assert_eq!(replays(3, false, |seen| seen == [0]), (Some(vec![0]), 3));
 	assert_eq!(
 		replays(3, false, |seen| seen == [1, 0]),
-		(Some(vec![1, 0]), first + 2 * (3 + 1))
+		(Some(vec![1, 0]), first + 4 * 3)
 	);
 	// Settling the terminal history reuses the state of [2].
 	assert_eq!(replays(3, false, |seen| seen == [2]), (Some(vec![2]), first));

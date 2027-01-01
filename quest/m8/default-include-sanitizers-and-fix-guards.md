@@ -24,7 +24,3 @@ Eliminate recurring sanitizer filter drift by replacing `justfile`'s hardcoded M
   - Fix `manifests.py` bugs: unwrap dict-form `[lints]` tables on the `deny`/`forbid` check, guard `task.is_dir()` on `eval/cold-start/tasks/`, validate `CHANGELOG.md` dates with `date.fromisoformat` and verify the current version is the first section (consistent with `site/build.py`), and tighten the raw-text lint and version-archaeology regexes so legitimate comments/decimals don't false-positive while string-literal `)` bypasses are caught.
   - Make `[tests.manifest-check]` genuinely fast in `phase = "fast"`: refactor `manifests.py` into an importable function `check(root)` so `test_manifests.py` runs in-process against a minimal synthetic fixture tree (zero 40k-LOC `src/` copies and zero 101 subprocess spawns), while still running `manifests.py` once against the real repo.
 - **Verification:** Run `just fix`, `nix develop --command quest gate just ci`, `just miri`, `just tsan`, and `just verify` on a test diff (confirming macOS-safe fallback logic and real `manifest-check` wall-time drop).
-
-## Related
-
-- [revert-history-first-offer-lookahead.md](/quest/m0/revert-history-first-offer-lookahead.md) - supersedes dropped #270's lookahead parts

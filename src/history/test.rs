@@ -22,24 +22,6 @@ use crate::builder::Parallel;
 use crate::tests::{SHARDS, shards};
 use crate::{Bound, Disabled, SearchPhase};
 
-thread_local! {
-	/// Whether searches started on this thread leave first offers to their turn, as the oracle for
-	/// those that look ahead.
-	pub(super) static LOOKAHEAD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// What `search` returns without looking ahead.
-fn without_lookahead<T>(search: impl FnOnce() -> T) -> T {
-	struct Reset(bool);
-	impl Drop for Reset {
-		fn drop(&mut self) {
-			LOOKAHEAD_OFF.set(self.0);
-		}
-	}
-	let _reset = Reset(LOOKAHEAD_OFF.replace(true));
-	search()
-}
-
 #[test]
 fn distinct_uses_equality_when_debug_differs() {
 	#[derive(Eq)]
@@ -211,19 +193,15 @@ fn wide_single_offer_levels_keep_only_working_states() {
 				quiet: 8
 			}
 		);
-		// Eight first steps including one on the initial state, each followed at once by its only
-		// second attempt, then four quiet checks after refusals and four of accepted second steps.
-		assert_eq!(model.inits.load(Ordering::Relaxed), 8 + 4 + 4);
+		// Eight first steps including one on the initial state, eight second
+		// attempts, and four quiet checks, as the four that offer nothing settle while live.
+		assert_eq!(model.inits.load(Ordering::Relaxed), 8 + 8 + 4);
 		assert_eq!(model.live.load(Ordering::Relaxed), 0);
 		// The root can coexist with one sibling. Workers own one state each.
 		assert!(model.peak.load(Ordering::Relaxed) <= threads.max(2));
 		model.inits.store(0, Ordering::Relaxed);
 		assert_eq!(on(search(), threads).find(|_, _| false), Ok(None));
-		assert_eq!(model.inits.load(Ordering::Relaxed), 8);
-		model.inits.store(0, Ordering::Relaxed);
-		assert_eq!(without_lookahead(|| on(search(), threads).check()), Ok(report.clone()));
-		// The eight second attempts rebuild their prefix, and the four they reach settle while live.
-		assert_eq!(model.inits.load(Ordering::Relaxed), 8 + 8 + 4);
+		assert_eq!(model.inits.load(Ordering::Relaxed), 8 + 8);
 		assert_eq!(on(search(), threads).find_quiet(|_, _| true), Ok(Some(vec![1])));
 		assert_eq!(search().check(), Ok(report));
 	}
@@ -671,46 +649,47 @@ shards!(threads_match_the_serial_search_past_faults);
 /// order their work is joined it is out of order: the first history still wins.
 #[test]
 fn threads_finishing_out_of_order_match_the_serial_search() {
-	// Looking ahead, the thread extending the root has already tried `[0, 0]` and its like, so only
-	// the second offers are left to hold.
-	for last in [0, 1] {
-		let (zero, two): (&'static [u8], &'static [u8]) = if last == 0 {
-			(&[0, 0], &[2, 0])
-		} else {
-			(&[0, 1], &[2, 1])
-		};
-		let holds = [
-			Hold {
-				at: zero,
-				until: if last == 0 { &[1, 0] } else { &[1, 1] },
-			},
-			Hold {
-				at: &[1, 1],
-				until: two,
-			},
-		];
-		for (first, second) in [
-			(Fault::Broken, Fault::Broken),
-			(Fault::Broken, Fault::PanicInvariant),
-			(Fault::PanicInvariant, Fault::Broken),
-			(Fault::PanicReplay, Fault::PanicReplay),
+	let holds = [
+		Hold {
+			at: &[0, 0],
+			until: &[1, 0],
+		},
+		Hold {
+			at: &[1, 1],
+			until: &[2, 0],
+		},
+	];
+	for (first, second) in [
+		(Fault::Broken, Fault::Broken),
+		(Fault::Broken, Fault::PanicInvariant),
+		(Fault::PanicInvariant, Fault::Broken),
+		(Fault::PanicReplay, Fault::PanicReplay),
+	] {
+		// A stuck `[2]` is shorter than a broken `[1, 1]`, though not than a panic there.
+		for faults in [
+			[(&[1u8, 1][..], first), (&[2, 0], second)],
+			[(&[1, 1], first), (&[2], Fault::Stuck)],
 		] {
-			// A stuck `[2]` is shorter than a broken `[1, 1]`, though not than a panic there.
-			for faults in [
-				[(&[1u8, 1][..], first), (two, second)],
-				[(&[1, 1], first), (&[2], Fault::Stuck)],
-			] {
-				let run = |holds: &[Hold], threads| {
-					let script = Script {
-						faults: &faults,
-						holds,
-						..Script::default()
-					};
-					let run = || play(script, 3, false, threads).0;
-					if last == 0 { without_lookahead(run) } else { run() }
-				};
-				assert_eq!(run(&holds, Some(2)), run(&[], None), "{faults:?}");
-			}
+			let (one, _) = play(
+				Script {
+					faults: &faults,
+					..Script::default()
+				},
+				3,
+				false,
+				None,
+			);
+			let (many, _) = play(
+				Script {
+					faults: &faults,
+					holds: &holds,
+					..Script::default()
+				},
+				3,
+				false,
+				Some(2),
+			);
+			assert_eq!(many, one, "{faults:?}");
 		}
 	}
 }
@@ -1864,14 +1843,8 @@ fn unaudited_keying_does_not_replay_steps_for_projection() {
 		(report.unwrap().stats, steps.load(Ordering::Relaxed))
 	}
 
-	for threads in [1, 3] {
-		let keyed = run(true, threads);
-		// Two first steps, four second ones after one more each, and eight third ones after two.
-		assert_eq!(keyed.1, 2 + 4 * 2 + 8 * 3);
-		assert_eq!(without_lookahead(|| run(false, threads)), keyed);
-		// Only an unkeyed search looks ahead, sparing two one-step and two two-step rebuilds.
-		assert_eq!(run(false, threads), (keyed.0, keyed.1 - 2 - 2 * 2));
-	}
+	assert_eq!(run(true, 1), run(false, 1));
+	assert_eq!(run(true, 3), run(false, 3));
 }
 
 #[test]
@@ -2101,8 +2074,8 @@ fn said<T: fmt::Debug>(search: impl FnOnce() -> T) -> Result<(String, T), String
 
 /// Random trees whose every callback may refuse, break a rule, reach a goal, or panic: a check, a
 /// find, and a find of a terminal history, on up to four threads, say exactly what one thread does
-/// without looking ahead.
-fn threads_lookahead_matches_leaving_offers_to_their_turn(shard: usize) {
+/// settling each history on its turn, as a watched search does.
+fn threads_settling_early_match_settling_in_turn(shard: usize) {
 	let mut seen = BTreeMap::<String, usize>::new();
 	let seeds = if cfg!(miri) { 8 } else { 1600 };
 	for seed in (0..seeds).skip(shard).step_by(SHARDS) {
@@ -2150,15 +2123,13 @@ fn threads_lookahead_matches_leaving_offers_to_their_turn(shard: usize) {
 						.cover_quiet("end", |model, path| model.goal(path))
 				};
 				let context = || format!("seed {seed} depth {depth} max_depth {exact}");
-				let want = without_lookahead(|| {
-					(
-						said(|| covered().check()),
-						said(|| search().check()),
-						said(|| search().find(|model, path| model.goal(path))),
-						said(|| search().find_quiet(|model, path| model.goal(path))),
-					)
-				});
-				model.take();
+				let watch = |_: &Progress<'_>| ControlFlow::Continue(());
+				let want = (
+					said(|| covered().on_progress(watch).check()),
+					said(|| search().on_progress(watch).check()),
+					said(|| search().on_progress(watch).find(|model, path| model.goal(path))),
+					said(|| search().on_progress(watch).find_quiet(|model, path| model.goal(path))),
+				);
 				let one = (
 					said(|| covered().check()),
 					said(|| search().check()),
@@ -2214,7 +2185,7 @@ fn threads_lookahead_matches_leaving_offers_to_their_turn(shard: usize) {
 	}
 }
 
-shards!(threads_lookahead_matches_leaving_offers_to_their_turn);
+shards!(threads_settling_early_match_settling_in_turn);
 
 /// Every history of up to `depth` events offering `offers`, in which nothing fails.
 fn full(offers: &'static [u8], depth: usize) -> impl Fn(Call, &[u8]) -> Does {
@@ -2228,45 +2199,49 @@ fn full(offers: &'static [u8], depth: usize) -> impl Fn(Call, &[u8]) -> Does {
 }
 
 #[test]
-fn lookahead_spares_a_rebuild_where_a_state_is_not_carried() {
-	let inits = |model: &Asked<_>, run: &dyn Fn()| {
-		model.take();
-		run();
-		model.inits.load(Ordering::Relaxed)
-	};
-	// A chain carries its one state all the way.
+fn a_chain_carries_its_state_past_repeated_offers() {
 	let chain = Asked::new(full(&[7, 7], 9));
-	assert_eq!(
-		inits(&chain, &|| drop(history(&chain).max_depth(9).check().unwrap())),
-		1
-	);
+	assert_eq!(history(&chain).max_depth(9).check().unwrap().stats.distinct, 10);
+	assert_eq!(chain.inits.load(Ordering::Relaxed), 1);
+}
 
-	// Of the two, four, and eight children of a binary tree, two and then two more take their
-	// parent's state ahead of their turn.
-	let tree = Asked::new(full(&[0, 1], 3));
-	let plain = || drop(history(&tree).up_to(3).check().unwrap());
-	assert_eq!(inits(&tree, &plain), 2 + (4 - 2) + (8 - 2));
-	assert_eq!(inits(&tree, &|| without_lookahead(plain)), 2 + 4 + 8);
-	// Anything that may leave the early result unused turns it off.
-	for off in [
-		&(|| {
-			drop(
-				history(&tree)
-					.up_to(3)
-					.on_progress(|_| ControlFlow::Continue(()))
-					.check()
-					.unwrap(),
-			)
-		}) as &dyn Fn(),
-		&|| drop(history(&tree).up_to(3).max_histories(99).check().unwrap()),
-		&|| drop(history(&tree).up_to(3).key(Vec::clone).assume_sound().check().unwrap()),
-	] {
-		assert_eq!(inits(&tree, off), 2 + 4 + 8);
+/// A caller may stop a search between evaluating a history and settling it, so its quiet rule is
+/// asked only on its turn.
+#[test]
+fn a_watched_search_settles_each_history_on_its_turn() {
+	let model = Asked::new(full(&[0, 1, 2, 3, 4, 5, 6, 7], 1));
+	let quiet = |calls: &BTreeMap<(Call, Vec<u8>), usize>| calls.keys().filter(|(c, _)| *c == Call::Quiet).count();
+	for threads in [1, 2] {
+		let search = || on(history(&model).max_depth(2), threads);
+		// The first, second and last children consume or rebuild the root, then each settles live.
+		search().check().unwrap();
+		assert_eq!(model.inits.load(Ordering::Relaxed), 8);
+		assert_eq!(quiet(&model.take()), 8);
+
+		let watched = search().on_progress(|_| ControlFlow::Continue(())).check();
+		watched.unwrap();
+		assert_eq!(model.inits.load(Ordering::Relaxed), 8 + 8);
+		assert_eq!(quiet(&model.take()), 8);
+
+		let stop = |progress: &Progress<'_>| {
+			if progress.stats.depth == 1 {
+				ControlFlow::Break(())
+			} else {
+				ControlFlow::Continue(())
+			}
+		};
+		let stopped = search().on_progress(stop).check();
+		assert!(matches!(stopped, Err(Error::Exceeded(e)) if e.bound == Bound::Stopped));
+		let calls = model.take();
+		assert!(calls.contains_key(&(Call::Events, vec![7])), "the level was evaluated");
+		assert_eq!(quiet(&calls), 0, "{calls:?}");
+		assert!(matches!(search().on_progress(stop).find_quiet(|_, _| true), Err(e) if e.bound == Bound::Stopped));
+		assert_eq!(model.take().keys().filter(|(c, _)| *c == Call::Goal).count(), 0);
 	}
 }
 
 #[test]
-fn lookahead_asks_only_what_the_bound_allows() {
+fn a_search_asks_only_what_the_bound_allows() {
 	let model = Asked::new(full(&[0, 1], 9));
 	let longest = |calls: &BTreeMap<(Call, Vec<u8>), usize>, call| {
 		(calls.keys().filter(|(c, _)| *c == call).map(|(_, path)| path.len())).max()
@@ -2298,9 +2273,9 @@ fn lookahead_asks_only_what_the_bound_allows() {
 	}
 }
 
-/// A failure found a step early waits for its turn, behind every shorter one.
+/// Where a rule breaks or a callback panics on a history, nothing runs on a longer one.
 #[test]
-fn a_shorter_failure_hides_one_found_ahead() {
+fn a_shorter_failure_keeps_longer_histories_from_running() {
 	for deep in [Call::Step, Call::Invariant, Call::Events] {
 		for panics in [false, true] {
 			for shallow in [None, Some(Does::Yes), Some(Does::Panic)] {
@@ -2312,7 +2287,8 @@ fn a_shorter_failure_hides_one_found_ahead() {
 				});
 				for threads in [1, 2, 4] {
 					let got = catch_unwind(AssertUnwindSafe(|| on(history(&model).max_depth(3), threads).check()));
-					assert_eq!(model.take().get(&(deep, vec![0, 0])), Some(&1), "evaluated ahead");
+					let longer = model.take().keys().any(|(_, path)| path.len() > 1);
+					assert_eq!(longer, shallow.is_none(), "{deep:?} {shallow:?} threads {threads}");
 					let failed = match &got {
 						Ok(Ok(_)) => "passed".to_string(),
 						Ok(Err(error)) => format!("broke {:?}", error.violation().unwrap().trace()),
@@ -2337,9 +2313,9 @@ fn a_shorter_failure_hides_one_found_ahead() {
 }
 
 /// Once `[0, 1]` breaks a rule, later parents only show whether they go on, so what `[1, 0]`
-/// panicked with ahead of its turn no longer counts, unless its step did.
+/// panicked with on another thread no longer counts, unless its step did.
 #[test]
-fn a_broken_rule_hides_a_later_panic_found_ahead() {
+fn threads_hide_a_later_panic_behind_a_broken_rule() {
 	for late in [Call::Step, Call::Invariant, Call::Events, Call::Goal] {
 		let model = Asked::new(|call, path: &[u8]| match (call, path) {
 			(Call::Invariant, [0, 1]) => Does::Yes,
@@ -2347,9 +2323,8 @@ fn a_broken_rule_hides_a_later_panic_found_ahead() {
 			_ => full(&[0, 1], 3)(call, path),
 		});
 		let search = || (history(&model).max_depth(3)).cover("goal", |model, path| model.goal(path));
-		let want = said(|| without_lookahead(|| search().check()));
+		let want = said(|| search().check());
 		assert_eq!(want.is_err(), late == Call::Step, "{want:?}");
-		assert_eq!(said(|| search().check()), want);
 		for threads in [1, 2] {
 			let mut search = search().threads(threads);
 			search.searches.spread = 1;
@@ -2358,81 +2333,130 @@ fn a_broken_rule_hides_a_later_panic_found_ahead() {
 	}
 }
 
-/// A goal panics at `[0, 0]`, found while `[0]` is live, but `[1]` reaches the goal before the
-/// search gets there.
-#[test]
-fn threads_lookahead_drops_a_stale_goal_panic() {
-	let model = Asked::new(|call, path: &[u8]| match (call, path) {
-		(Call::Goal, [0, 0]) => Does::Panic,
-		(Call::Goal, [1]) => Does::Yes,
-		_ => full(&[0, 1], 3)(call, path),
-	});
-	for threads in 1..=4 {
-		let mut search = (history(&model).max_depth(3))
-			.cover("goal", |model, path| model.goal(path))
-			.threads(threads);
-		search.searches.spread = 1;
-		let report = search.check().unwrap();
-		assert_eq!(report.witness("goal"), Some(&vec![1]));
-		assert_eq!(report.stats.distinct, 15);
-		let calls = model.take();
-		assert_eq!(
-			calls[&(Call::Goal, vec![0, 0])],
-			1,
-			"the witnessed goal is not asked again"
-		);
-		assert_eq!(calls[&(Call::Invariant, vec![0, 0])], 2, "the rest of the child is");
+/// Two leaves, `[0, 2]` and `[1, 2]`, logging each quiet call. Dropping the state of `[1, 2]` panics
+/// if `drops` says so.
+struct TwoLeaves<'a> {
+	quiet: &'a Mutex<Vec<Vec<u8>>>,
+	drops: bool,
+}
+
+struct Leaf {
+	path: Vec<u8>,
+	drops: bool,
+}
+
+impl Drop for Leaf {
+	fn drop(&mut self) {
+		if self.drops && self.path == [1, 2] && !std::thread::panicking() {
+			panic!("dropped the later leaf");
+		}
 	}
 }
 
-/// A find stops at its witness without moving it into its own first offer.
-#[test]
-fn lookahead_stops_at_a_find_witness() {
-	let model = Asked::new(full(&[0, 1], 3));
-	for threads in [1, 2] {
-		assert_eq!(
-			on(history(&model).max_depth(3), threads).find(|_, path| path == &[0]),
-			Ok(Some(vec![0]))
-		);
-		let calls = model.take();
-		assert!(!calls.contains_key(&(Call::Step, vec![0, 0])), "{calls:?}");
-		let found = on(history(&model).max_depth(3), threads).find_quiet(|_, path| path.len() == 3);
-		assert_eq!(found, Ok(Some(vec![0, 0, 0])));
-		model.take();
-	}
-}
+impl History for TwoLeaves<'_> {
+	type Event = u8;
+	type State = Leaf;
 
-/// Goals reached ahead of their turn leave a check's level to every thread: `[0, 1]` waits for
-/// `[2, 1]`, which only another thread can start.
-#[test]
-fn threads_share_a_level_whose_first_offers_reach_goals() {
-	let started = (Mutex::new(false), Condvar::new());
-	let model = Asked::new(|call, path: &[u8]| {
-		match (call, path) {
-			(Call::Step, [2, 1]) => {
-				*started.0.lock().unwrap() = true;
-				started.1.notify_all();
-			}
-			(Call::Step, [0, 1]) => {
-				let wait = started.1.wait_timeout_while(
-					started.0.lock().unwrap(),
-					std::time::Duration::from_secs(60),
-					|started| !*started,
-				);
-				assert!(!wait.unwrap().1.timed_out(), "one thread extends the whole level");
-			}
+	fn init(&self, _: &mut Rules) -> Leaf {
+		Leaf {
+			path: Vec::new(),
+			drops: self.drops,
+		}
+	}
+
+	fn events(&self, path: &[u8], _: &Leaf, out: &mut Vec<u8>) {
+		match path {
+			[] => out.extend([0, 1]),
+			[_] => out.push(2),
 			_ => {}
 		}
-		full(&[0, 1, 2], 2)(call, path)
-	});
-	let mut search = (history(&model).max_depth(2))
-		.cover("first", |_, path| path == &[0, 0])
-		.cover("later", |_, path| path == &[1, 0])
-		.threads(2);
-	search.searches.spread = 1;
-	let report = search.check().unwrap();
-	assert_eq!(report.witness("first"), Some(&vec![0, 0]));
-	assert_eq!(report.witness("later"), Some(&vec![1, 0]));
+	}
+
+	fn step(&self, mut state: Leaf, event: &u8, cx: HistoryStep<'_, Leaf>) -> crate::Transition {
+		state.path.push(*event);
+		cx.accept(state)
+	}
+
+	fn quiet(&self, state: &Leaf) -> Result<(), &'static str> {
+		self.quiet.lock().unwrap().push(state.path.clone());
+		Ok(())
+	}
+}
+
+/// Settling a leaf early reports a panic in its state's drop where settling it in turn does, even if
+/// the search ends before that leaf's turn.
+#[test]
+fn threads_settling_early_report_a_panicking_drop() {
+	let quiet = Mutex::default();
+	let search = || {
+		let model = TwoLeaves {
+			quiet: &quiet,
+			drops: true,
+		};
+		history(model).max_depth(2)
+	};
+	for threads in [1, 2] {
+		for watched in [false, true] {
+			let mut search = on(search(), threads);
+			if watched {
+				search = search.on_progress(|_| ControlFlow::Continue(()));
+			}
+			let found = catch_unwind(AssertUnwindSafe(|| search.find_quiet(|_, _| true)));
+			let payload = found.expect_err("the drop panics");
+			assert_eq!(
+				payload.downcast_ref::<&str>(),
+				Some(&"dropped the later leaf"),
+				"threads {threads} watched {watched}"
+			);
+		}
+	}
+}
+
+/// The second goal panics on the later leaf, settled before the search records that the earlier one
+/// reached it. The goals around it are still asked once of each leaf, and so is the quiet rule.
+#[test]
+fn threads_settling_early_ask_each_goal_once_past_a_stale_panic() {
+	for threads in [1, 2] {
+		for last in [false, true] {
+			let quiet = Mutex::default();
+			let asked = Mutex::new(BTreeMap::<(&str, Vec<u8>), usize>::new());
+			let ask = |goal, leaf: &Leaf| *asked.lock().unwrap().entry((goal, leaf.path.clone())).or_default() += 1;
+			let model = TwoLeaves {
+				quiet: &quiet,
+				drops: false,
+			};
+			let mut search = history(model)
+				.max_depth(2)
+				.cover_quiet("never", |_, leaf| {
+					ask("never", leaf);
+					false
+				})
+				.cover_quiet("stale", |_, leaf| {
+					ask("stale", leaf);
+					assert_eq!(leaf.path, [0, 2]);
+					true
+				});
+			if last {
+				search = search.cover_quiet("later", |_, leaf| {
+					ask("later", leaf);
+					leaf.path == [1, 2]
+				});
+			}
+			let mut search = search.threads(threads);
+			search.searches.spread = 1;
+			let Err(Error::Uncovered(uncovered)) = search.check() else {
+				panic!("`never` is not reached")
+			};
+			assert_eq!(uncovered.missing, ["never"]);
+			assert_eq!(
+				asked.into_inner().unwrap().into_values().collect::<Vec<_>>(),
+				[1].repeat(if last { 6 } else { 4 })
+			);
+			let mut quiet = quiet.into_inner().unwrap();
+			quiet.sort();
+			assert_eq!(quiet, [[0, 2], [1, 2]]);
+		}
+	}
 }
 
 /// Two different histories reach 3, the first state outside a cap of three.
@@ -2679,9 +2703,12 @@ fn empty_offers_buffer_quiet_faults_in_parent_order() {
 			(Fault::PanicQuiet, Err(message)) => assert!(message.contains("first panic"), "{message}"),
 			_ => panic!("missed quiet fault"),
 		}
-		settled.store(0, Ordering::Relaxed);
+		// Settled on its turn, the later leaf would never be asked.
+		assert_eq!(settled.swap(0, Ordering::Relaxed), 2);
+		assert_eq!(ended(|| on(search(), 2).check().map(|r| r.stats)), one);
+		assert_eq!(settled.swap(0, Ordering::Relaxed), 2);
 		let mut before_leaves = None;
-		let many = ended(|| {
+		let watched = ended(|| {
 			on(search(), 2)
 				.on_progress(|p| {
 					if p.stats.depth == 2 {
@@ -2692,9 +2719,8 @@ fn empty_offers_buffer_quiet_faults_in_parent_order() {
 				.check()
 				.map(|r| r.stats)
 		});
-		assert_eq!(many, one);
-		assert_eq!(before_leaves, Some(2));
-		assert_eq!(settled.load(Ordering::Relaxed), 2);
+		assert_eq!(watched, one);
+		assert_eq!(before_leaves, Some(0));
 	}
 }
 

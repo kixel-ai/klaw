@@ -26,7 +26,7 @@ Matching counts alone cannot establish that two graphs have the same states and 
 - **Keyed async semaphore** ([`async_sem/keyed.rs`](models/async_sem/keyed.rs)): the same semaphore
   through `History`'s `.key()`, for the nightly check below rather than the tables. `async-sem-keyed`
   keys those `985` histories by their own steps, so none merge. It is slower than `async-sem` by more
-  than its keys, as it also records each step and a keyed search evaluates no offer ahead.
+  than its keys, as it also records each step and a keyed search settles no history early.
   `async-sem-merged` runs five tasks and keys them by where each future stopped, so
   the empty history and `35,420` steps reach `13,096` keys. Both skip the audit, which the models' tests in
   `just ci` run instead: in full at three and four tasks, and at each merge at five.

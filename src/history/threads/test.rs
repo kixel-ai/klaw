@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
+use super::super::search::{Node, Outcome, search};
 use super::*;
+use crate::search::{Check, Find};
 use crate::{HistoryStep, Rules, Transition};
 
 struct Model;
@@ -33,10 +35,7 @@ fn deferred_find_finishes_the_worker_batch_and_releases_keys() {
 		&goals,
 	);
 	let level = Level {
-		nodes: &[
-			super::super::Node { parent: 0, event: 1 },
-			super::super::Node { parent: 0, event: 2 },
-		],
+		nodes: &[Node { parent: 0, event: 1 }, Node { parent: 0, event: 2 }],
 		parents: 1..3,
 		slot: 0,
 		budget: usize::MAX,
@@ -45,8 +44,7 @@ fn deferred_find_finishes_the_worker_batch_and_releases_keys() {
 		visit: Visit::Check,
 		room: usize::MAX,
 		hits: &[None],
-		tags: &[],
-		peek: Visit::Check,
+		quiet_tags: &[],
 	};
 	let batch = spread(&evaluator, &level, Parallel { threads: 2, spread: 1 });
 	assert_eq!(batch.len(), 2);
@@ -77,22 +75,31 @@ fn speculative_key_panic_after_the_first_excess_is_ignored() {
 	// Force the interleaving where both workers claim a parent before either
 	// can stop the batch. The first parent exceeds the cap, so the second only
 	// needs to probe acceptance, even though the level started within bounds.
-	let ahead = |level: &Level<'_, u8>| {
-		if level.parents.len() != 2 {
-			return Vec::new();
+	struct BothClaimed;
+	impl<D: Mode, G: Fn(&Model, &u8, bool) -> bool> Ahead<Model, D, G> for BothClaimed {
+		const ALONE: bool = false;
+
+		fn extend<'a>(
+			&self,
+			evaluator: &Evaluator<'a, Model, D, G>,
+			level: &Level<'_, u8>,
+		) -> Vec<Extended<'a, u8, D::Hit>> {
+			if level.parents.len() != 2 {
+				return Vec::new();
+			}
+			let batch: Vec<_> = (0..2)
+				.map(|slot| extend(evaluator, level, slot, &mut Vec::new(), &mut Scratch::default()))
+				.collect();
+			assert!(batch[1].panic.is_some());
+			batch
 		}
-		let batch: Vec<_> = (0..2)
-			.map(|slot| extend(&evaluator, level, slot, &mut Vec::new(), &mut Scratch::default()))
-			.collect();
-		assert!(batch[1].panic.is_some());
-		batch
-	};
+	}
 	let result = search(
 		&evaluator,
 		builder.depth.0,
 		builder.histories,
 		&mut Default::default(),
-		ahead,
+		&BothClaimed,
 	);
 	let Outcome::Exceeded(err) = result else {
 		panic!("must exceed the cap")
@@ -110,7 +117,7 @@ fn threads_report_a_panicking_drop_of_the_state_a_find_ends_at() {
 			}
 		}
 	}
-	// Level two's parents fill two workers, and the goal is no first offer, so a worker finds it.
+	// Level two's parents fill two workers, so a worker finds the goal.
 	struct Wide;
 	impl History for Wide {
 		type State = State;

@@ -1,4 +1,4 @@
-//! Extending a level's histories on several threads ahead of the [search](super::search), which
+//! Extending a level's histories on several threads ahead of the [search](super::search::search), which
 //! alone decides what they mean.
 
 use std::marker::PhantomData;
@@ -6,13 +6,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-use super::{
-	Ahead, Child, DepthPolicy, Evaluator, Extended, Found, Histories, History, Level, Outcome, POLL, Scratch, Tag,
-	Verdict, Visit, any, broken, distinct, offered, quiet, search, write_path,
-};
-use crate::Error;
+use super::search::{Ahead, Child, Extended, Level, POLL, QuietTag, distinct, offered, write_path};
+use super::{DepthPolicy, Evaluator, Found, Histories, History, Scratch, Verdict, Visit, any, quiet};
 use crate::builder::Parallel;
-use crate::search::{Check, Find, Mode};
+use crate::search::Mode;
 
 /// The histories a level needs for each further thread.
 const SPREAD: usize = 4;
@@ -104,36 +101,19 @@ where
 	H::Event: Send + Sync,
 {
 	/// As [`Histories::check`] on one thread: the same [`crate::Report`] where every rule holds, and
-	/// otherwise the same [`Error`], whichever thread finishes first.
+	/// otherwise the same [`Error`](crate::Error), whichever thread finishes first.
 	///
 	/// A pass returns exactly what one thread does. Workers may advance histories ahead of the
 	/// committed parent, and a deferred goal panic may cause one child to advance again when an
 	/// earlier history already reached that goal. A failing check may also advance histories past
-	/// the broken rule, up to the rest of its level and, on any number of threads, the first offer
-	/// of each history in it. Whatever those longer histories break or panic with is ignored.
+	/// the broken rule, up to the rest of its level.
 	///
 	/// # Panics
 	///
 	/// As [`Histories::check`], for the history one thread would panic at. A panic from a history
 	/// one thread would not evaluate changes nothing, though its message is still printed.
-	pub fn check(mut self) -> super::CheckResult<H::Event> {
-		let evaluator = Evaluator::new(
-			&self.model,
-			self.key.as_deref(),
-			self.audit,
-			self.histories,
-			Check,
-			true,
-			&self.goals.0,
-		)
-		.watched_by(&self.progress);
-		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
-		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
-		match outcome {
-			Outcome::Complete(stats, hits) => self.goals.histories(stats, hits),
-			Outcome::Hit(breach, stats, events) => Err(broken(breach, stats, events)),
-			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
-		}
+	pub fn check(self) -> super::CheckResult<H::Event> {
+		self.verify()
 	}
 }
 
@@ -151,26 +131,23 @@ where
 	pub fn find_quiet(self, goal: impl Fn(&H, &H::State) -> bool + Sync) -> Found<H::Event> {
 		self.seek(true, quiet(goal))
 	}
+}
 
-	fn seek(mut self, settles: bool, goal: impl Fn(&H, &H::State, bool) -> bool + Sync) -> Found<H::Event> {
-		let goals = [(std::borrow::Cow::Borrowed("find"), goal)];
-		let evaluator = Evaluator::new(
-			&self.model,
-			self.key.as_deref(),
-			self.audit,
-			self.histories,
-			Find,
-			settles,
-			&goals,
-		)
-		.watched_by(&self.progress);
-		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
-		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
-		match outcome {
-			Outcome::Complete(_, mut hits) => Ok(hits.pop().flatten()),
-			Outcome::Hit((), _, events) => Ok(Some(events)),
-			Outcome::Exceeded(exceeded) => Err(exceeded),
-		}
+impl<H, D, G> Ahead<H, D, G> for Parallel
+where
+	H: History + Sync,
+	H::Event: Send + Sync,
+	D: Mode + Sync,
+	G: Fn(&H, &H::State, bool) -> bool + Sync,
+{
+	const ALONE: bool = false;
+
+	fn extend<'a>(
+		&self,
+		evaluator: &Evaluator<'a, H, D, G>,
+		level: &Level<'_, H::Event>,
+	) -> Vec<Extended<'a, H::Event, D::Hit>> {
+		spread(evaluator, level, *self)
 	}
 }
 
@@ -235,9 +212,7 @@ where
 					let extended = extend(evaluator, level, start + slot, &mut path, &mut scratch);
 					let count = extended.accepted();
 					let children = accepted.fetch_add(count, Ordering::Relaxed) + count;
-					let stop_on_goal = evaluator.found().is_some();
-					if level.tag(start + slot).ends(stop_on_goal)
-						|| extended.stops(stop_on_goal)
+					if extended.stops(evaluator.found().is_some())
 						|| level.visit != Visit::Probe && children > level.room
 					{
 						stop.store(true, Ordering::Relaxed);
@@ -272,22 +247,19 @@ fn extend<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	scratch: &mut Scratch<H::Event>,
 ) -> Extended<'a, H::Event, D::Hit> {
 	let mut extended = Extended::default();
-	let tag = level.tag(slot);
-	// The search already holds all it needs of a settled parent, or one it likely ends at.
-	if matches!(tag, Tag::Passed | Tag::Settled) || tag.ends(evaluator.found().is_some()) {
-		return extended;
-	}
-	// It holds the first offer's verdict too, which may be enough.
-	let accepted = matches!(tag, Tag::Accepted | Tag::Goals);
-	if accepted && level.visit == Visit::Probe {
+	if level
+		.quiet_tags
+		.get(slot)
+		.is_some_and(|&tag| tag != QuietTag::Unsettled)
+	{
 		return extended;
 	}
 	// Only `extended` is read after a panic, and a verdict enters it whole.
 	let caught = catch_unwind(AssertUnwindSafe(|| {
 		write_path(level.nodes, level.parents.start + slot, path);
-		let mut enabled = accepted;
+		let mut enabled = false;
 		let visit = level.visit;
-		for event in distinct(offered(level.offers, level.ends, slot)).skip(usize::from(tag != Tag::Unknown)) {
+		for event in distinct(offered(level.offers, level.ends, slot)) {
 			path.push(event.clone());
 			let (verdict, state, key, quiet) = match evaluator.evaluate(path, None, visit, level.hits, scratch) {
 				Ok(result) => result,
@@ -302,22 +274,13 @@ fn extend<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 					&& matches!(&verdict, Verdict::Accepted(holding) if !holding.is_empty()));
 			let refused = verdict == Verdict::Disabled;
 			enabled |= !refused;
-			let ahead = match state {
-				Some(state) if evaluator.lookahead && !enough && !scratch.offered.is_empty() => {
-					let peeked = evaluator.peek(path, state, level.peek, level.hits, scratch);
-					Some(Ahead::Peeked(peeked, std::mem::take(&mut scratch.peeked)))
-				}
-				// Its drop may panic, which must be found before its verdict is published.
-				state => {
-					drop(state);
-					quiet.map(Ahead::Quiet)
-				}
-			};
+			// Its drop may panic, which must be found before its verdict is published.
+			drop(state);
 			extended.children.push(Child {
 				verdict,
 				offers: std::mem::take(&mut scratch.offered),
 				key,
-				ahead,
+				quiet,
 			});
 			if enough && !refused {
 				return;
@@ -333,12 +296,6 @@ fn extend<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	}));
 	extended.panic = caught.err();
 	extended
-}
-
-impl<E> Level<'_, E> {
-	fn tag(&self, slot: usize) -> Tag {
-		self.tags.get(slot).copied().unwrap_or(Tag::Unknown)
-	}
 }
 
 impl<E, H> Extended<'_, E, H> {

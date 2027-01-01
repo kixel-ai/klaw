@@ -22,7 +22,3 @@ Replace `src/history/key.rs`'s hand-rolled `Bucket` + `Entry.next` linked list w
 - **Verification:**
   - Tighten `tests/memory_budget.rs`'s `keyed history` bytes/state ceiling (currently `191 B/state`) to lock in the memory reduction.
   - Confirm all keyed cap, audit, merge-audit, and unwind/poison tests stay green, and run `just fix`, `nix develop --command quest gate just ci`, `just miri`, `just tsan`, and paired Linux `bench/compare` measurements on keyed `History` workloads.
-
-## Related
-
-- [revert-history-first-offer-lookahead.md](/quest/m0/revert-history-first-offer-lookahead.md) - simplifies `src/history.rs`
