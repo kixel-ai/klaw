@@ -5,6 +5,7 @@ See README.md for the modes and what each score means.
 """
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -38,15 +39,15 @@ AGENT_CREDENTIALS = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_O
 SECRET_SUFFIXES = ("_API_KEY", "_TOKEN")
 # Each would send an attempt's build output outside its workspace, where others could find it.
 TARGET_DIRS = {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}
-# What one attempt's Cargo home takes from the shared one. Cargo reads `config` and `config.toml`.
-CARGO_HOME_SEEDS = {"registry", "git", "config", "config.toml", ".package-cache"}
+# What an attempt's Cargo home needs to build offline. Cargo reads `config` and `config.toml`, and unpacks `registry/src` from
+# `registry/cache` itself.
+CARGO_CONFIGS = ("config", "config.toml")
+REGISTRY_SEEDS = ("cache", "index")
 # Where a Cargo home keeps klaw's source: a registry's cache, index, and src, and a git dependency's clones.
 KLAW_SOURCES = ("**/registry/*/*/klaw-*", "**/git/db/klaw-*", "**/git/checkouts/klaw-*")
-# The Rust tokens that can hold a comment's opening, and the openings themselves.
-RUST_TOKEN = re.compile(
-	r"""//[^\n]*|/\*|r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.[^'\n]*|[^'\\\n])'""", re.DOTALL
-)
-BLOCK_EDGE = re.compile(r"/\*|\*/")
+# What an iterative run changes in preamble.md.
+NO_CARGO = "- Do not run `cargo`. The file is graded exactly as you first write it, starting with whether it compiles."
+MAY_CARGO = "- You may run `cargo test` in this isolated workspace while iterating. Do not change files other than `starter/src/model.rs`."
 
 
 def build_env(base=None, **overrides):
@@ -91,25 +92,43 @@ def replace_once(text, old, new, where):
 	return text.replace(old, new)
 
 
-def strip_comments(code):
-	"""Drop Rust comments, keeping what only looks like one inside a string or character literal."""
-	kept, at = [], 0
-	while token := RUST_TOKEN.search(code, at):
-		kept.append(code[at : token.start()])
-		at = token.end()
-		if token[0] == "/*":
-			# Block comments nest, and separate the tokens around them.
-			depth = 1
-			while depth:
-				edge = BLOCK_EDGE.search(code, at)
-				if edge is None:
-					return "".join(kept)
-				depth += 1 if edge[0] == "/*" else -1
-				at = edge.end()
-			kept.append(" ")
-		elif not token[0].startswith("//"):
-			kept.append(token[0])
-	return "".join(kept) + code[at:]
+def localize(crate, root=ROOT):
+	"""Have the starter in `crate` build with the klaw checkout at `root`, whose dependencies this one locks."""
+	cargo = crate / "Cargo.toml"
+	path = f"klaw = {{ path = {json.dumps(str(root))} }}"
+	cargo.write_text(replace_once(cargo.read_text(encoding="utf-8"), f'klaw = "{requirement()}"', path, cargo), encoding="utf-8")
+	shutil.copy(ROOT / "Cargo.lock", crate)
+
+
+def fetch(cargo_home=None):
+	"""Download this checkout's dependencies, so that every later build is offline. None of them is klaw."""
+	if not os.environ.get("CARGO_NET_OFFLINE"):
+		home = {} if cargo_home is None else {"CARGO_HOME": str(cargo_home)}
+		subprocess.run(("cargo", "fetch", "--locked"), cwd=ROOT, env=build_env(**home), check=True)
+
+
+def seed(shared, home):
+	"""Give one attempt's Cargo `home` the downloads in `shared`, as hard links rather than copies."""
+	for name in CARGO_CONFIGS:
+		if (shared / name).is_file():
+			shutil.copy2(shared / name, home)
+	# An earlier run's links may predate what was since fetched.
+	shutil.rmtree(home / "registry", ignore_errors=True)
+	for name in REGISTRY_SEEDS:
+		if (shared / "registry" / name).is_dir():
+			shutil.copytree(shared / "registry" / name, home / "registry" / name, copy_function=os.link)
+
+
+def agent_prompt(task, mode):
+	"""The preamble, as `mode` changes it, and the task's own prompt."""
+	preamble = EVAL / "preamble.md"
+	prompt = preamble.read_text(encoding="utf-8")
+	if mode == "iterative":
+		prompt = replace_once(prompt, NO_CARGO, MAY_CARGO, preamble)
+		prompt += "\nThis is an iterative run. Use `cargo test` to refine the model until it compiles and only the expected planted-bug regression failures remain, then leave the final model.rs in place.\n"
+	else:
+		prompt += "\nThis is a strict one-shot run. Do not run Cargo before writing the final model.rs.\n"
+	return prompt + (task / "prompt.md").read_text(encoding="utf-8")
 
 
 def read_lock(starter):
@@ -167,18 +186,15 @@ class Grader:
 			file = crate / fix["file"]
 			file.write_text(replace_once(file.read_text(encoding="utf-8"), fix["old"], fix["new"], file), encoding="utf-8")
 		if self.local:
-			cargo = crate / "Cargo.toml"
-			text = cargo.read_text(encoding="utf-8")
-			path = f"klaw = {{ path = {json.dumps(str(ROOT))} }}"
-			cargo.write_text(replace_once(text, f'klaw = "{requirement()}"', path, cargo), encoding="utf-8")
-			shutil.copy(ROOT / "Cargo.lock", crate)
+			localize(crate)
 		return crate
 
 	def grade(self, task, submission):
 		"""Return the scores, the grader's own tests by tree, and the log."""
 		manifest = tomllib.loads((task / "task.toml").read_text(encoding="utf-8"))
 		scores = dict.fromkeys(SCORES, False)
-		code = strip_comments(submission)
+		# A doc comment that only names a call does not make it.
+		code = re.sub(r"(?m)^\s*//.*$", "", submission)
 		missing = [call for call in manifest["uses"] if call not in code]
 		scores["uses_api"] = not missing
 		log = [f"missing calls: {missing}"]
@@ -222,28 +238,44 @@ def requirement():
 	return version.rsplit(".", 1)[0]
 
 
+def verify_task(grader, task):
+	"""Return what is wrong with the grades of a task's reference and of its wrong solutions, each with its log."""
+	scores, grades, log = grader.grade(task, (task / "reference" / "model.rs").read_text(encoding="utf-8"))
+	problems = [f"the reference fails {name}" for name, ok in scores.items() if not ok]
+	buggy, fixed = grades.get("buggy", {}), grades.get("fixed", {})
+	problems += [f"{name} passes on fixed code" for name, ok in fixed.items() if "::buggy::" in name and ok]
+	problems += [f"{name} passes on buggy code" for name in (AUDIT, WITNESSES) if buggy.get(name)]
+	found = [(problem, log) for problem in problems]
+	wrong = tomllib.loads((task / "task.toml").read_text(encoding="utf-8")).get("wrong", {})
+	files = {path.stem for path in (task / "wrong").glob("*.rs")}
+	if files != wrong.keys() or not all(wrong.values()):
+		return [*found, ("[wrong] must list each file in wrong/ with the scores it fails", "")]
+	# One after another, since they share the reference's build.
+	for name, expected in wrong.items():
+		scores, _, log = grader.grade(task, (task / "wrong" / f"{name}.rs").read_text(encoding="utf-8"))
+		failed = [score for score in REQUIRED if not scores[score]]
+		if set(failed) != set(expected):
+			found.append((f"wrong/{name}.rs fails {failed}, not {expected}", log))
+	return found
+
+
 def verify(tasks):
-	"""Check that each reference scores full marks, and that no grade passes on the wrong tree."""
+	"""Check that each reference scores full marks, each wrong solution does not, and no grade passes on the wrong tree."""
 	scratch = SCRATCH / "verify"
 	scratch.mkdir(parents=True, exist_ok=True)
-	if not os.environ.get("CARGO_NET_OFFLINE"):
-		subprocess.run(("cargo", "fetch", "--locked"), cwd=ROOT, env=build_env(), check=True)
-	grader = Grader(scratch, local=True)
-	references = [(task / "reference" / "model.rs").read_text(encoding="utf-8") for task in tasks]
-	workers = int(os.environ.get("QUEST_WORKERS", len(tasks)))
-	with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
-		graded = list(pool.map(grader.grade, tasks, references))
-	failed = False
-	for task, (scores, grades, log) in zip(tasks, graded):
-		problems = [f"the reference fails {name}" for name, ok in scores.items() if not ok]
-		buggy, fixed = grades.get("buggy", {}), grades.get("fixed", {})
-		problems += [f"{name} passes on fixed code" for name, ok in fixed.items() if "::buggy::" in name and ok]
-		problems += [f"{name} passes on buggy code" for name in (AUDIT, WITNESSES) if buggy.get(name)]
-		print(f"{task.name}: {'; '.join(problems) or 'ok'}")
-		if problems:
-			failed = True
+	# Runs share these directories to reuse their builds, and `just ci` and `just verify` may each start one at once.
+	with (scratch / "lock").open("w") as lock:
+		fcntl.flock(lock, fcntl.LOCK_EX)
+		fetch()
+		grader = Grader(scratch, local=True)
+		workers = int(os.environ.get("QUEST_WORKERS", len(tasks)))
+		with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+			graded = list(pool.map(lambda task: verify_task(grader, task), tasks))
+	for task, found in zip(tasks, graded):
+		print(f"{task.name}: {'; '.join(problem for problem, _ in found) or 'ok'}")
+		for log in dict.fromkeys(log for _, log in found):
 			print(log)
-	return failed
+	return any(graded)
 
 
 def agent_env(workspace, cargo_home, *, local):
@@ -279,11 +311,7 @@ def preflight(tasks, *, local, cargo_home=None):
 			shutil.copytree(task / "starter", crate)
 			shutil.copyfile(task / "reference" / "model.rs", crate / SUBMISSION)
 			if local:
-				cargo = crate / "Cargo.toml"
-				text = cargo.read_text(encoding="utf-8")
-				path = f"klaw = {{ path = {json.dumps(str(ROOT))} }}"
-				cargo.write_text(replace_once(text, f'klaw = "{requirement()}"', path, cargo), encoding="utf-8")
-				shutil.copy(ROOT / "Cargo.lock", crate)
+				localize(crate)
 			code, output = execute(
 				("cargo", "test", *(("--offline",) if local else ()), "--no-run"),
 				cwd=crate,
@@ -298,11 +326,15 @@ def preflight(tasks, *, local, cargo_home=None):
 
 def evaluate(tasks, args):
 	"""Have the runner attempt each task, then write its scorecard."""
+	# Before anything is paid for, as each fails where preamble.md no longer suits the mode.
+	prompts = {task: agent_prompt(task, args.mode) for task in tasks}
 	if args.cargo_home is not None:
 		args.cargo_home = args.cargo_home.resolve()
 		args.cargo_home.mkdir(parents=True, exist_ok=True)
 		if leaks := [path for pattern in KLAW_SOURCES for path in args.cargo_home.glob(pattern)]:
 			sys.exit(f"--cargo-home holds klaw's source, which the agent could read: {leaks[0]}")
+	if args.local:
+		fetch(args.cargo_home)
 	preflight(tasks, local=args.local, cargo_home=args.cargo_home)
 	started = datetime.now(timezone.utc)
 	out = args.out or SCRATCH / "results" / started.strftime("%Y%m%dT%H%M%SZ")
@@ -332,38 +364,16 @@ def evaluate(tasks, args):
 			(workspace / "skills" / "klaw").mkdir(parents=True)
 			shutil.copy(ROOT / "llms.txt", workspace)
 			shutil.copy(ROOT / "skills" / "klaw" / "SKILL.md", workspace / "skills" / "klaw")
-			prompt = (EVAL / "preamble.md").read_text(encoding="utf-8")
-			if args.mode == "iterative":
-				prompt = prompt.replace(
-					"- Do not run `cargo`. The file is graded exactly as you first write it, starting with whether it compiles.",
-					"- You may run `cargo test` in this isolated workspace while iterating. Do not change files other than `starter/src/model.rs`.",
-				)
-				prompt += "\nThis is an iterative run. Use `cargo test` to refine the model until it compiles and only the expected planted-bug regression failures remain, then leave the final model.rs in place.\n"
-			else:
-				prompt += "\nThis is a strict one-shot run. Do not run Cargo before writing the final model.rs.\n"
-			prompt += (task / "prompt.md").read_text(encoding="utf-8")
-			(workspace / "prompt.md").write_text(prompt, encoding="utf-8")
+			(workspace / "prompt.md").write_text(prompts[task], encoding="utf-8")
 			shutil.copytree(task / "starter", workspace / "starter")
 			if args.local:
-				cargo = workspace / "starter" / "Cargo.toml"
-				local_path = "/opt/klaw" if args.sandbox else str(ROOT)
-				text = cargo.read_text(encoding="utf-8")
-				path = f"klaw = {{ path = {json.dumps(local_path)} }}"
-				cargo.write_text(replace_once(text, f'klaw = "{requirement()}"', path, cargo), encoding="utf-8")
-				shutil.copy(ROOT / "Cargo.lock", workspace / "starter")
+				localize(workspace / "starter", "/opt/klaw" if args.sandbox else ROOT)
 			# One each, so an agent that runs Cargo leaves klaw's source to no other.
 			cargo_home = args.cargo_home and args.cargo_home / task.name
 			if cargo_home is not None:
 				cargo_home.mkdir(exist_ok=True)
-				if args.local and args.cargo_home is not cargo_home:
-					for entry in args.cargo_home.iterdir():
-						if entry.name not in CARGO_HOME_SEEDS:
-							continue
-						target = cargo_home / entry.name
-						if entry.is_dir():
-							shutil.copytree(entry, target, dirs_exist_ok=True)
-						else:
-							shutil.copy2(entry, target)
+				if args.local:
+					seed(args.cargo_home, cargo_home)
 			seeded_lock = read_lock(workspace / "starter")
 			command = [
 				part.replace("{workspace}", str(workspace))
@@ -394,9 +404,7 @@ def evaluate(tasks, args):
 			file = starter / SUBMISSION
 			submission = file.read_text(encoding="utf-8", errors="replace") if file.is_file() else ""
 			(saved / "model.rs").write_text(submission, encoding="utf-8")
-			telemetry = re.findall(r'"num_turns"\s*:\s*(\d+)', output)
-			markers = re.findall(r"(?im)^\s*(?:turn|iteration)\s+(\d+)", output)
-			turns = max([int(value) for value in telemetry + markers], default=None)
+			turns = max(map(int, re.findall(r'"num_turns"\s*:\s*(\d+)', output)), default=None)
 			attempts.append((task, submission, {"runner_exit": code, "seconds": seconds, "turns": turns, "ran_cargo": ran_cargo}))
 			shutil.rmtree(workspace)
 
@@ -439,7 +447,7 @@ def main():
 	parser.add_argument("--task", action="append", choices=tasks, help="only this task; repeatable")
 	parser.add_argument("--timeout", type=float, default=1800, help="seconds the runner gets for each task (default 1800)")
 	parser.add_argument("--cargo-home", type=Path, help="holds a CARGO_HOME for each attempt; must not hold klaw's source")
-	parser.add_argument("--sandbox", default="", metavar="CMD", help="command that wraps the runner; {workspace} is its directory")
+	parser.add_argument("--sandbox", default="", metavar="CMD", help="command that wraps the runner; README.md lists its placeholders")
 	parser.add_argument("--out", type=Path, help="new directory for the results (default .tmp/klaw-eval/results/<time>)")
 	args = parser.parse_args()
 	if not 0 <= args.min_pass_rate <= 1:

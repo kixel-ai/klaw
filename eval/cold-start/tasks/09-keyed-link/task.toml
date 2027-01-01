@@ -1,0 +1,17 @@
+# What the submission's code must call.
+uses = ["history(", ".up_to(", ".key(", ".audit(", ".audit_merges(", ".cover("]
+
+# The production fix the grader applies. Nothing in this file is shown to the agent.
+[fix]
+file = "src/link.rs"
+old = "if packet.number >= self.expected {"
+new = "if packet.number == self.expected {"
+
+# The required scores each file in wrong/ fails.
+[wrong]
+# Keys numbers by their distance from the one expected, as if wrapping around could not matter.
+relative = ["witnesses", "catches_bug", "contract", "own_tests"]
+# Searches every history without a merge, so it stops before the numbers wrap around.
+shallow = ["witnesses", "catches_bug", "contract", "own_tests"]
+# Keys how many packets are on the network, not which.
+lengths = ["audit", "witnesses", "catches_bug", "contract", "own_tests"]

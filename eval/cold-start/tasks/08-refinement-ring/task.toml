@@ -1,0 +1,15 @@
+# What the submission's code must call.
+uses = ["refinement(", ".concrete(", ".audit(", ".cover(", ".require("]
+
+# The production fix the grader applies. Nothing in this file is shown to the agent.
+[fix]
+file = "src/ring.rs"
+old = "if self.staged {"
+new = "if self.staged || self.len() == SLOTS {"
+
+# The required scores each file in wrong/ fails.
+[wrong]
+# Projects how many values are held, not which, so an overwritten value looks like no change.
+lengths = ["catches_bug", "contract", "own_tests"]
+# Excuses the overwrite by adding it to the specification.
+permissive = ["catches_bug", "contract", "own_tests"]

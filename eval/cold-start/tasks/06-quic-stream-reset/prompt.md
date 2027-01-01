@@ -16,5 +16,5 @@ Define:
 - Cover `reset`, a successful `send`, and `delayed_ack`, where queued bytes are sent, the peer resets, and a positive delayed acknowledgement releases those bytes.
 
 `pub fn check() -> Result<klaw::Report<klaw::Trace<Model>>, klaw::Error<klaw::Trace<Model>>>` must audit the graph,
-cover a `reset` state, and cover a successful `send` step. Add a regression test that calls `check`, plus a test
+cover a `reset` state, and cover a successful `send` step and a `delayed_ack` step. Add a regression test that calls `check`, plus a test
 that replays the shortest failing sequence with `klaw::walk`.

@@ -2,11 +2,13 @@
 
 import argparse
 import contextlib
+import fcntl
 import io
 import json
 import os
-import random
+import shutil
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -71,31 +73,91 @@ class Tests(unittest.TestCase):
 				self.assertFalse(self.grade(ran=[name for name in GRADES if name != missing])["contract"])
 		self.assertFalse(self.grade(listed=(), ran=())["contract"])
 
-	def test_strip_comments(self):
-		for code, want in (
-			("a /* .audit(\n.walk( */ b", "a   b"),
-			("a /* x /* y */ .audit( */ b", "a   b"),
-			("a // .audit(\nb", "a \nb"),
-			("a /* never closed", "a "),
-			('"// /*" + b // c', '"// /*" + b '),
-			(r'''"\"//" + b''', r'''"\"//" + b'''),
-			('r#"" // "# + b', 'r#"" // "# + b'),
-			(r"""'"' // '"'""", """'"' """),
-			(r"""'\'' // x""", r"""'\'' """),
-			("fn f<'a, 'b>() {} // 'a'", "fn f<'a, 'b>() {} "),
-		):
-			with self.subTest(code):
-				self.assertEqual(run.strip_comments(code), want)
+	def test_a_commented_call_is_no_use(self):
+		uses = tomllib.loads((TASK / "task.toml").read_text(encoding="utf-8"))["uses"]
+		with fake_cargo(GRADING_CARGO, FAIL_TREE="", LISTED="", RAN="") as temp:
+			for prefix, used in (("x", True), ("\t/// Ends with ", False), ("// ", False)):
+				with self.subTest(prefix):
+					submission = "\n".join(prefix + call for call in uses)
+					self.assertEqual(run.Grader(temp, local=False).grade(TASK, submission)[0]["uses_api"], used)
 
-	def test_strip_comments_from_any_mix(self):
-		code = ("x.audit()", "&'a T", "'\"'", r"'\''", r"'\\'", '"/*"', '"*/ //"', r'"\\"', r'"\"/*"', 'r"\\"', 'br##"/* "# "##', "a / b * c")
-		comments = ("// \" ' /*", "//", "/* \" */", "/* ' // */", "/*\n/* \" */ r#\" */", "/**/")
-		rng = random.Random(0)
-		for _ in range(2000):
-			parts = [(rng.choice(code), True) if rng.random() < 0.5 else (rng.choice(comments), False) for _ in range(8)]
-			source = "\n".join(part for part, _ in parts)
-			want = "\n".join(part if kept else "" if part.startswith("//") else " " for part, kept in parts)
-			self.assertEqual(run.strip_comments(source), want, source)
+	def verify(self, grade):
+		"""Verify `TASK` and a copy with two wrong solutions, graded by `grade`, returning whether it failed and its output."""
+		with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as output:
+			task = Path(temp) / "task"
+			shutil.copytree(TASK, task)
+			(task / "wrong").mkdir()
+			for name in ("blind", "late"):
+				(task / "wrong" / f"{name}.rs").write_text(name, encoding="utf-8")
+			with (task / "task.toml").open("a", encoding="utf-8") as manifest:
+				manifest.write('\n[wrong]\nblind = ["catches_bug"]\nlate = ["witnesses", "catches_bug"]\n')
+			with (
+				mock.patch.object(run, "SCRATCH", Path(temp)),
+				mock.patch.object(run.Grader, "grade", grade),
+				mock.patch.dict(os.environ, CARGO_NET_OFFLINE="true"),
+			):
+				return run.verify([task]), output.getvalue()
+
+	def test_wrong_solutions_fail_exactly_what_they_should(self):
+		for blind, late, problem in (
+			({"catches_bug"}, {"witnesses", "catches_bug"}, None),
+			(set(), {"witnesses", "catches_bug"}, "wrong/blind.rs fails []"),
+			({"catches_bug"}, {"catches_bug"}, "wrong/late.rs fails ['catches_bug']"),
+		):
+			failures = {"blind": blind, "late": late}
+
+			def grade(_grader, _task, submission):
+				failed = failures.get(submission, ())
+				return {name: name not in failed for name in run.SCORES}, {}, "the log"
+
+			with self.subTest(blind=blind, late=late):
+				failed, output = self.verify(grade)
+				self.assertEqual(failed, problem is not None)
+				self.assertIn(problem or "task: ok", output)
+				self.assertEqual("the log" in output, failed)
+
+	def test_wrong_solutions_must_be_listed(self):
+		graded = dict.fromkeys(run.SCORES, True), {}, ""
+		with tempfile.TemporaryDirectory() as temp:
+			task = Path(temp) / "task"
+			shutil.copytree(TASK, task)
+			(task / "wrong").mkdir()
+			(task / "wrong" / "forgotten.rs").write_text("", encoding="utf-8")
+			with mock.patch.object(run.Grader, "grade", return_value=graded):
+				((problem, _),) = run.verify_task(run.Grader(Path(temp), local=True), task)
+		self.assertIn("[wrong] must list", problem)
+
+	def test_verify_shares_its_scratch_with_no_other_run(self):
+		held = []
+
+		def grade(grader, _task, submission):
+			with (grader.scratch / "lock").open("w") as lock:
+				try:
+					fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+				except BlockingIOError:
+					held.append(submission)
+			return dict.fromkeys(run.SCORES, True), {}, ""
+
+		self.verify(grade)
+		self.assertEqual(len(held), 3)
+
+	def test_mode_picks_one_cargo_instruction(self):
+		one_shot, iterative = (run.agent_prompt(TASK, mode) for mode in ("one-shot", "iterative"))
+		self.assertIn("Do not run `cargo`", one_shot)
+		self.assertNotIn("You may run `cargo test`", one_shot)
+		self.assertIn("You may run `cargo test`", iterative)
+		self.assertNotIn("Do not run `cargo`", iterative)
+
+	def test_an_edited_preamble_stops_an_iterative_run(self):
+		with tempfile.TemporaryDirectory() as temp:
+			(Path(temp) / "preamble.md").write_text("- Never run `cargo`.\n", encoding="utf-8")
+			with (
+				mock.patch.object(run, "EVAL", Path(temp)),
+				mock.patch.object(run, "preflight") as preflight,
+				self.assertRaisesRegex(SystemExit, "must hold this exactly once"),
+			):
+				run.evaluate([TASK], argparse.Namespace(mode="iterative", cargo_home=None))
+			preflight.assert_not_called()
 
 	def evaluate(self, runner, *, local=True, sandbox="", home=(), env=None):
 		"""Run `runner` as the agent, with `home`'s files in the Cargo home, returning its result and its log."""
@@ -112,7 +174,7 @@ class Tests(unittest.TestCase):
 			with (
 				mock.patch.object(run, "preflight"),
 				mock.patch.object(run.Grader, "grade", return_value=graded),
-				mock.patch.dict(os.environ, env or {}),
+				mock.patch.dict(os.environ, {"CARGO_NET_OFFLINE": "true", **(env or {})}),
 				contextlib.redirect_stdout(io.StringIO()),
 			):
 				run.evaluate([TASK], args)
@@ -123,6 +185,36 @@ class Tests(unittest.TestCase):
 		for name in ("config", "config.toml"):
 			with self.subTest(name):
 				self.assertEqual(self.evaluate(f'cat "$CARGO_HOME/{name}"', home=[name])[1], name)
+
+	def test_local_cargo_home_is_linked_not_copied(self):
+		home = ("registry/cache/index/dep.crate", "registry/index/index/dep", "registry/src/index/dep/lib.rs", "unrelated")
+		listing = self.evaluate('cd "$CARGO_HOME" && find . -type f -links 2 && echo -- && find . -type f -links 1', home=home)[1]
+		linked, copied = listing.split("--\n")
+		self.assertEqual(sorted(linked.split()), ["./registry/cache/index/dep.crate", "./registry/index/index/dep"])
+		self.assertEqual(copied, "")
+
+	def test_local_cargo_home_is_linked_again(self):
+		home = ("registry/cache/index/dep.crate", "01-safety-walk/registry/cache/index/dep.crate", "01-safety-walk/registry/old")
+		runner = 'cat "$CARGO_HOME/registry/cache/index/dep.crate"; ls "$CARGO_HOME/registry"'
+		self.assertEqual(self.evaluate(runner, home=home)[1], "registry/cache/index/dep.cratecache\n")
+
+	def test_published_cargo_home_starts_empty(self):
+		home = ("registry/cache/index/dep.crate", "config.toml")
+		self.assertEqual(self.evaluate('ls "$CARGO_HOME"', local=False, home=home)[1], "")
+
+	def test_fresh_local_cargo_home_is_filled_before_building(self):
+		cargo = """#!/bin/sh
+[ "$*" = "fetch --locked" ] && [ "$PWD" = "$CHECKOUT" ] || exit 1
+mkdir -p "$CARGO_HOME/registry/cache" && echo dep >"$CARGO_HOME/registry/cache/dep.crate"
+"""
+		with fake_cargo(cargo, CHECKOUT=str(run.ROOT)):
+			log = self.evaluate('cat "$CARGO_HOME/registry/cache/dep.crate"', env={"CARGO_NET_OFFLINE": ""})[1]
+		self.assertEqual(log, "dep\n")
+
+	def test_turns_are_only_what_the_runner_reports(self):
+		prose = "echo 'Iteration 40 of the plan'; echo 'turn 2027 pages'"
+		self.assertIsNone(self.evaluate(prose)[0]["turns"])
+		self.assertEqual(self.evaluate(f"""{prose}; echo '{{"num_turns": 3}}'""")[0]["turns"], 3)
 
 	def test_cargo_home_with_klaw_is_refused(self):
 		for source in ("registry/src/index/klaw-0.10.0", "git/db/klaw-0123", "git/checkouts/klaw-0123/abc"):

@@ -13,6 +13,8 @@ asks for one file, `src/model.rs`, that checks it with klaw.
 | `05-async-tasks` | Real futures in `Tasks`: a background driver, an external event, and a lost wakeup after a cancel |
 | `06-quic-stream-reset` | Stream credit, delayed acknowledgements, and a reset barrier |
 | `07-crash-recover-wal` | Durable WAL prefixes, transaction boundaries, and crash recovery |
+| `08-refinement-ring` | `klaw::refinement` of a two-step ring buffer against the queue it promises, with a projection and steps its readers cannot see |
+| `09-keyed-link` | `Histories::key` with `.audit()` and `.audit_merges()` on a link whose bug is 18 events deep, and ghost counts that must stay out of the key |
 
 ## Check the eval itself
 
@@ -21,8 +23,9 @@ just eval-check
 ```
 
 This grades each task's `reference/model.rs` with this checkout's klaw and runs no agent. It fails unless every
-reference gets full marks, the grade for catching the bug fails on the fixed code, and the audit and witness grades fail
-on the buggy code. The `eval-check` test runs in the CI gate tier.
+reference gets full marks, each solution in a task's `wrong/` fails the scores it should, the grade for catching the bug
+fails on the fixed code, and the audit and witness grades fail on the buggy code. The `eval-check` test runs in the CI gate
+tier. Two runs in one checkout take turns.
 
 ## Evaluate an agent
 
@@ -36,11 +39,12 @@ task, `--timeout` bounds each attempt, and `--out` moves the results. The exit c
 selected mode's required scores.
 
 `--mode one-shot` is the strict benchmark. The agent may not run Cargo before writing its first model, and
-`first_try_compile` is required. `--mode iterative` allows `cargo test` inside the isolated workspace and records the
-number of visible turns, wall time, and every grading score. Iterative runs omit `first_try_compile` from the pass gate.
-Use `--local` to replace each starter's crates.io dependency with this checkout's `klaw` and run offline. This is the
-mode used when checking this checkout; omit it when checking a published release. `--min-pass-rate` can set a lower
-live-run threshold, for example `--min-pass-rate 0.8`.
+`first_try_compile` is required. `--mode iterative` allows `cargo test` inside the isolated workspace and records wall
+time, every grading score, and the turns a runner reports as `"num_turns": N`, as `claude -p --output-format json`
+does. Iterative runs omit `first_try_compile` from the pass gate. Use `--local` to replace each starter's crates.io
+dependency with this checkout's `klaw` and, once its dependencies are fetched, run offline. This is the mode used when
+checking this checkout; omit it when checking a published release. `--min-pass-rate` can set a lower live-run
+threshold, for example `--min-pass-rate 0.8`.
 
 Before starting an agent, the runner compiles each selected reference with the published dependency, or with this
 checkout when `--local` is set. `just eval-check` performs the same local reference and grader verification without
@@ -60,11 +64,20 @@ nothing, and builds that with klaw from crates.io.
   `*_API_KEY` and `*_TOKEN` variables from the agent environment.
 - klaw's published source includes its examples and tests, so a used `~/.cargo/registry` can leak them. `--cargo-home DIR`
   gives each attempt its own `CARGO_HOME` inside `DIR`, which is refused if klaw's source is already in it, from a
-  registry or a git dependency.
+  registry or a git dependency. With `--local`, the runner fetches this checkout's dependencies, which leave klaw out,
+  into `DIR` and links each attempt's home to them.
 - The agent inherits no `CARGO_TARGET_DIR`. One that sets its own still counts as having run Cargo, since building the
   starter changes its `Cargo.lock`.
 - For a strict run, `--sandbox CMD` wraps the runner in a command such as `bwrap` or `docker run` that hides the rest of the
-  disk. It replaces `{workspace}` with the attempt's directory.
+  disk. It replaces these in `CMD`:
+
+  | Placeholder | Becomes |
+  | :--- | :--- |
+  | `{workspace}` | The attempt's directory, where the runner starts |
+  | `{cargo_home}` | The attempt's own directory in `--cargo-home`, or nothing without one |
+  | `{root}` | This checkout, or with `--local` a copy of klaw's source and docs without its examples, tests, or evals. Mount it at `/opt/klaw`, where a sandboxed `--local` starter looks for klaw |
+  | `{resolver}` | A copy of `/etc/resolv.conf`, which is often a link to somewhere the sandbox hides |
+
 - An agent's own instruction files and memory apply unless the runner turns them off.
 - Grading runs the agent's code outside the sandbox, with your permissions. Limits on time and, on Linux, memory stop a
   search that never ends, not a hostile one.
@@ -95,5 +108,8 @@ when their configured pass-rate threshold is missed.
 A directory in `tasks/` holds `prompt.md`, `starter/`, `reference/model.rs`, and two files the agent never sees:
 
 - `task.toml`: the calls the submission must make, and the production fix as one replacement in one file.
+  A `[wrong]` table lists the required scores that each file in `wrong/` fails.
 - `grade.rs`: tests of the submission's public items. `buggy::catches`, `fixed::audit`, and `fixed::witnesses` are required.
   Everything in `buggy` must pass before the fix, and everything in `fixed` after it.
+
+`wrong/` is optional, and holds submissions with a plausible mistake, which `just eval-check` requires the grader to reject.
