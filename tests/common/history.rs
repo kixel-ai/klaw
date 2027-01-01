@@ -453,6 +453,103 @@ pub fn unwrap_log(log: Arc<Mutex<Log>>) -> Log {
 	log.into_inner().unwrap()
 }
 
+/// How often a search without a verdict replays each history on `threads` threads, one for each
+/// `spread` histories of a level, walking the tree without the search. `offers` gives an accepted
+/// history's distinct offers in order. Histories have up to `last` events, those past `depth` only
+/// probed.
+pub fn replays(
+	offers: impl Fn(&[u8]) -> Option<Vec<u8>>,
+	(depth, last): (usize, usize),
+	threads: usize,
+	spread: usize,
+) -> BTreeMap<Vec<u8>, usize> {
+	let workers = |histories: usize| (histories / spread).clamp(1, threads);
+	/// What is left of a history's evaluation when the search comes to extend it.
+	#[derive(Clone, Copy, PartialEq)]
+	enum Left {
+		Nothing,
+		/// Its state, for its last offer.
+		State,
+		/// Its first offer's verdict.
+		First,
+		/// It offers nothing, and its quiet rule is checked.
+		Settled,
+	}
+	let mut counts = BTreeMap::new();
+	let mut replay = |path: &[u8], from: usize| {
+		for end in from..=path.len() {
+			*counts.entry(path[..end].to_vec()).or_default() += 1;
+		}
+	};
+	replay(&[], 0);
+	let root = if offers(&[]).unwrap().is_empty() {
+		Left::Settled
+	} else {
+		Left::State
+	};
+	let mut level = vec![(vec![], root)];
+	for length in 1..=last {
+		let mut next = Vec::new();
+		let alone = workers(level.len()) == 1;
+		for (path, left) in &level {
+			let events = offers(path).unwrap();
+			let mut enabled = false;
+			for (k, &event) in events.iter().enumerate() {
+				let child = [&path[..], &[event]].concat();
+				let ahead = *left == Left::First && k == 0;
+				if !ahead {
+					let carried = *left == Left::State && k + 1 == events.len();
+					replay(&child, if carried { length } else { 0 });
+				}
+				let Some(grandchildren) = offers(&child) else { continue };
+				enabled = true;
+				if length > depth {
+					break;
+				}
+				if length == last {
+					continue;
+				}
+				let left = if ahead {
+					Left::Nothing
+				} else if grandchildren.is_empty() {
+					Left::Settled
+				} else if level.len() == 1 && events.len() == 1 {
+					Left::State
+				} else if alone && workers(next.len() + 1) > length + 1 {
+					// Its first offer is left to the threads sharing the next level.
+					Left::Nothing
+				} else {
+					replay(&[&child[..], &grandchildren[..1]].concat(), length + 1);
+					Left::First
+				};
+				next.push((child, left));
+			}
+			// A state is used up by a refused last offer.
+			if !enabled && *left != Left::Settled {
+				replay(path, 0);
+			}
+		}
+		level = next;
+	}
+	counts
+}
+
+/// A log's replays, without what each found.
+pub fn counted(log: &Log) -> BTreeMap<Vec<u8>, usize> {
+	(log.replays.iter())
+		.map(|(path, &(count, _))| (path.clone(), count))
+		.collect()
+}
+
+/// That `many` asked as much as `one` of the same histories, replaying each `expected` times.
+pub fn assert_asked(mut many: Log, one: &Log, expected: &BTreeMap<Vec<u8>, usize>, context: impl Fn() -> String) {
+	assert_eq!(counted(&many), *expected, "{}", context());
+	for (path, (count, _)) in &mut many.replays {
+		*count = one.replays.get(path).expect("one thread replays it too").0;
+	}
+	assert_eq!(many, *one, "{}", context());
+}
+
 pub fn check<P: Probe>(model: P, depth: usize) -> (Result<Stats, Violation<Vec<u8>>>, Log) {
 	let (model, log) = Recorded::new(model);
 	let result = native_history(model).up_to(depth).check().map(|report| report.stats);

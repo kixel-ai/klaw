@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use common::{
-	Broken, Log, Recorded, ReplayHistory, ReplayRules, SEEDS, Tiny, bare, broken, check, judge, kind, native_history,
-	unwrap_log,
+	Broken, Recorded, ReplayHistory, ReplayRules, SEEDS, Tiny, assert_asked, bare, broken, check, judge, kind,
+	native_history, replays, unwrap_log,
 };
 
 use super::*;
@@ -335,100 +335,6 @@ fn history_threads_reject_zero() {
 	let _ = native_history(Tiny { seed: 0 }).up_to(1).threads(0);
 }
 
-/// How often a search of `depth` events without a verdict replays each history on `threads` threads
-/// that share every level of two histories or more, walking the tree without the search. `offers`
-/// gives an accepted history's distinct offers in order. One event past `max_depth` is only probed.
-fn replays(offers: impl Fn(&[u8]) -> Option<Vec<u8>>, limit: Limit, threads: usize) -> BTreeMap<Vec<u8>, usize> {
-	/// What is left of a history's evaluation when the search comes to extend it.
-	#[derive(Clone, Copy, PartialEq)]
-	enum Left {
-		Nothing,
-		/// Its state, for its last offer.
-		State,
-		/// Its first offer's verdict.
-		First,
-		/// It offers nothing, and its quiet rule is checked.
-		Settled,
-	}
-	let (depth, last) = match limit {
-		Limit::MaxDepth(depth) => (depth, depth + 1),
-		Limit::UpTo(depth) => (depth, depth),
-	};
-	let mut counts = BTreeMap::new();
-	let mut replay = |path: &[u8], from: usize| {
-		for end in from..=path.len() {
-			*counts.entry(path[..end].to_vec()).or_default() += 1;
-		}
-	};
-	replay(&[], 0);
-	let root = if offers(&[]).unwrap().is_empty() {
-		Left::Settled
-	} else {
-		Left::State
-	};
-	let mut level = vec![(vec![], root)];
-	for length in 1..=last {
-		let mut next = Vec::new();
-		let alone = threads == 1 || level.len() == 1;
-		for (path, left) in &level {
-			let events = offers(path).unwrap();
-			let mut enabled = false;
-			for (k, &event) in events.iter().enumerate() {
-				let child = [&path[..], &[event]].concat();
-				let ahead = *left == Left::First && k == 0;
-				if !ahead {
-					let carried = *left == Left::State && k + 1 == events.len();
-					replay(&child, if carried { length } else { 0 });
-				}
-				let Some(grandchildren) = offers(&child) else { continue };
-				enabled = true;
-				if length > depth {
-					break;
-				}
-				if length == last {
-					continue;
-				}
-				let left = if ahead {
-					Left::Nothing
-				} else if grandchildren.is_empty() {
-					Left::Settled
-				} else if level.len() == 1 && events.len() == 1 {
-					Left::State
-				} else if alone && threads.min(next.len() + 1) > length + 1 {
-					// Its first offer is left to the threads sharing the next level.
-					Left::Nothing
-				} else {
-					replay(&[&child[..], &grandchildren[..1]].concat(), length + 1);
-					Left::First
-				};
-				next.push((child, left));
-			}
-			// A state is used up by a refused last offer.
-			if !enabled && *left != Left::Settled {
-				replay(path, 0);
-			}
-		}
-		level = next;
-	}
-	counts
-}
-
-/// A log's replays, without what each found.
-fn counted(log: &Log) -> BTreeMap<Vec<u8>, usize> {
-	(log.replays.iter())
-		.map(|(path, &(count, _))| (path.clone(), count))
-		.collect()
-}
-
-/// That `many` asked as much as `one` of the same histories, replaying each `expected` times.
-fn assert_asked(mut many: Log, one: &Log, expected: &BTreeMap<Vec<u8>, usize>, context: impl Fn() -> String) {
-	assert_eq!(counted(&many), *expected, "{}", context());
-	for (path, (count, _)) in &mut many.replays {
-		*count = one.replays.get(path).expect("one thread replays it too").0;
-	}
-	assert_eq!(many, *one, "{}", context());
-}
-
 /// Every small drawn model at every depth up to four: on any count of threads, `check` returns
 /// exactly what one thread does and, where that is a pass, evaluates exactly the same, replaying
 /// each history as often as [`replays`] says.
@@ -456,7 +362,7 @@ fn threads_match_the_serial_search(shard: usize) {
 					context()
 				);
 				if many.is_ok() {
-					let expected = replays(offers, Limit::UpTo(depth), threads);
+					let expected = replays(offers, (depth, depth), threads, 1);
 					assert_asked(unwrap_log(log), &one_log, &expected, context);
 				} else if threads == 1 {
 					assert_eq!(unwrap_log(log), one_log, "{}", context());
@@ -479,7 +385,7 @@ fn threads_match_the_serial_search(shard: usize) {
 				assert_eq!(many, one, "seed {seed} max depth {depth} threads {threads}");
 				// Past the bound, each thread also stops at a history's first accepted extension.
 				if !matches!(many, Err(Error::Violation(_))) {
-					let expected = replays(offers, Limit::MaxDepth(depth), threads);
+					let expected = replays(offers, (depth, depth + 1), threads, 1);
 					assert_asked(unwrap_log(log), &one_log, &expected, context);
 				}
 			}
@@ -750,7 +656,7 @@ fn threads_match_the_serial_search_past_faults(shard: usize) {
 							let expected = if audit {
 								one_replays.clone()
 							} else {
-								replays(offers, Limit::MaxDepth(max_depth), threads)
+								replays(offers, (max_depth, max_depth + 1), threads, 1)
 							};
 							assert_eq!(
 								again, expected,

@@ -17,7 +17,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::history_common::{ReplayHistory, ReplayRules, ReplayState, native_history};
-use common::{ALPHABET, Broken, Log, Probe, Recorded, SEEDS, Tiny, bare, broken, check, draw, judge, kind, unwrap_log};
+use common::{
+	ALPHABET, Broken, Log, Probe, Recorded, SEEDS, Tiny, assert_asked, bare, broken, check, draw, judge, kind, replays,
+	unwrap_log,
+};
 
 use klaw::builder::{Full, WithGoals};
 use klaw::history::DepthPolicy;
@@ -782,7 +785,13 @@ fn threads_claiming_several_histories_match_the_serial_search() {
 	for seed in 0..40 {
 		let (one, one_log) = check(Wide { seed }, 4);
 		*(if one.is_ok() { &mut passed } else { &mut broke }) += 1;
-		for threads in [2, 5] {
+		let offers = |path: &[u8]| {
+			let (seen, _) = judge(&Wide { seed }, path).ok()?;
+			let mut offers = Vec::new();
+			Wide { seed }.events(path, &seen, &mut offers);
+			Some(offers)
+		};
+		for threads in [1, 2, 5] {
 			let (model, log) = Recorded::new(Wide { seed });
 			let many = native_history(model)
 				.up_to(4)
@@ -795,7 +804,11 @@ fn threads_claiming_several_histories_match_the_serial_search() {
 				"seed {seed}"
 			);
 			if many.is_ok() {
-				assert_eq!(unwrap_log(log), one_log, "seed {seed} threads {threads}");
+				// One thread for each four histories, as the search spreads them.
+				let expected = replays(offers, (4, 4), threads, 4);
+				assert_asked(unwrap_log(log), &one_log, &expected, || {
+					format!("seed {seed} threads {threads}")
+				});
 			}
 		}
 	}
