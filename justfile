@@ -224,6 +224,7 @@ site-check:
 # Exercise every playground model and verify the static fallback in headless Chromium. Run
 # `just site-check` first so `.tmp/klaw-site` is the exact directory that will be uploaded.
 site-browser-check:
+    python3 site/test_verify_browser.py
     python3 site/verify_browser.py
 
 # Publish the static site to its Cloudflare custom domain.

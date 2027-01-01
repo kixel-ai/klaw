@@ -48,6 +48,9 @@ MARKERS = {
 }
 PLAYGROUND = ("site.js", "worker.js", "klaw_playground.wasm")
 ARTIFACTS = (*MARKERS, "index.html", *PLAYGROUND)
+# How often, and how many seconds apart, a live readback looks for the new deployment.
+READBACK_ATTEMPTS = 5
+READBACK_INTERVAL = 5.0
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -110,42 +113,38 @@ def fetch(url: str) -> tuple[int, bytes]:
 		with urllib.request.urlopen(request, timeout=10) as response:
 			return response.status, response.read()
 	except urllib.error.HTTPError as error:
-		return error.code, error.read()
+		with error:
+			return error.code, error.read()
 	except (urllib.error.URLError, TimeoutError) as error:
 		fail(f"{url} could not be fetched: {error}")
 
 
 def fetch_artifacts(base_url: str, expected: dict[str, bytes], query: str) -> None:
-	"""Read every endpoint, refreshing the deployment marker before the other assets.
+	"""Read every endpoint back, waiting for a live deployment to reach the edge.
 
-	Cloudflare can briefly serve an older edge object just after Wrangler returns. A changing
-	query key gives each bounded readback attempt a fresh cache key without adding an unbounded
-	retry or a fixed sleep to local checks.
+	Cloudflare can briefly serve older objects just after Wrangler returns, and each asset turns
+	over on its own: a fresh deploy.json says nothing about the page. So a live readback polls
+	every artifact that is still stale, and passes only once each has matched. A local check
+	reads once, where any difference is a defect.
 	"""
-	attempts = 5 if query else 1
-	for attempt in range(1, attempts + 1):
-		attempt_query = f"{query}&attempt={attempt}" if query else ""
-		url = urljoin(base_url, f"deploy.json{attempt_query}")
-		status, body = fetch(url)
-		if status == 200 and body == expected["deploy.json"]:
-			break
-		if attempt == attempts:
+	attempts = READBACK_ATTEMPTS if query else 1
+	stale = dict.fromkeys(expected, "")
+	for attempt in range(attempts):
+		if attempt:
+			threading.Event().wait(READBACK_INTERVAL)
+		for name in list(stale):
+			url = urljoin(base_url, f"{name}{query}")
+			status, body = fetch(url)
 			if status != 200:
-				fail(f"{url} returned HTTP {status}, expected 200")
-			fail(f"{url} did not return the expected commit after {attempts} bounded readback attempts")
-		# A single bounded wait gives a newly uploaded asset time to reach the edge. This is
-		# intentionally only on the live deployment path, never in local checks.
-		threading.Event().wait(5)
-	for name, expected_bytes in expected.items():
-		if name == "deploy.json":
-			continue
-		url = urljoin(base_url, f"{name}{query}")
-		status, body = fetch(url)
-		if status != 200:
-			fail(f"{url} returned HTTP {status}, expected 200")
-		if body != expected_bytes:
-			fail(f"{url} differs from the artifact used for deployment")
-	print(f"HTTP artifacts: {len(expected)} exact 200 responses")
+				stale[name] = f"{url} returned HTTP {status}, expected 200"
+			elif body != expected[name]:
+				stale[name] = f"{url} differs from the artifact used for deployment"
+			else:
+				del stale[name]
+		if not stale:
+			print(f"HTTP artifacts: {len(expected)} exact 200 responses")
+			return
+	fail(f"after {attempts} readback attempts: {'; '.join(stale.values())}")
 
 
 def wait_for(page: Page, expression: str, description: str, timeout: float = 30_000) -> None:
