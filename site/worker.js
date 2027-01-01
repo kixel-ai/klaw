@@ -6,7 +6,8 @@ const imports = {
 	env: {
 		klaw_now_ms: () => performance.now(),
 		klaw_panic(message, length) {
-			panic = new TextDecoder().decode(new Uint8Array(klaw.memory.buffer, message, length));
+			// WASM passes i32 values to JavaScript as signed numbers.
+			panic = new TextDecoder().decode(new Uint8Array(klaw.memory.buffer, message >>> 0, length >>> 0));
 		},
 	},
 };
@@ -23,7 +24,7 @@ function take(packed) {
 /// Give WASM a text, which it frees.
 function give(text) {
 	const bytes = new TextEncoder().encode(text);
-	const at = klaw.alloc(bytes.length);
+	const at = klaw.alloc(bytes.length) >>> 0;
 	new Uint8Array(klaw.memory.buffer, at, bytes.length).set(bytes);
 	return [at, bytes.length];
 }

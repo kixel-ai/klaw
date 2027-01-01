@@ -135,6 +135,10 @@ function render(trace, unit) {
 	}
 
 	const summary = make("p", "summary", `Checked all ${count} — every order satisfies the rules.`);
+	if (trace.witnesses.length === 0) {
+		proof.replaceChildren(summary);
+		return;
+	}
 	const picker = make("div", "witnesses");
 	picker.setAttribute("role", "group");
 	picker.setAttribute("aria-label", "Verified reachable");
