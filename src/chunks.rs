@@ -3,6 +3,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+#[cfg(test)]
+mod test;
+
 /// Target size for an array with a single partially filled tail.
 pub(crate) const CHUNK_BYTES: usize = 1 << 20;
 

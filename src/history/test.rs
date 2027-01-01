@@ -2066,3 +2066,198 @@ fn history_key_lookahead_respects_the_history_cap() {
 		assert_eq!(result.unwrap_err().trace, [1, 3]);
 	}
 }
+
+#[test]
+fn keyed_parallel_audit_and_find_keep_the_first_witness() {
+	let model = Branches::default();
+	// Odd siblings all refuse 8, even siblings all reach equivalent leaves.
+	let key = |s: &Branch<'_>| (s.path.len(), s.path.first().map(|b| b % 2));
+	let serial = || history(&model).up_to(2).key(key).audit();
+	let workers = || on(history(&model).up_to(2), 3).key(key).audit();
+	let full = history(&model).up_to(2).check().unwrap();
+	assert_eq!(workers().check().unwrap(), full);
+	let goal = |_: &&Branches, state: &Branch<'_>| state.path.len() == 2;
+	assert_eq!(serial().find(goal), Ok(Some(vec![0, 8])));
+	assert_eq!(workers().find(goal), serial().find(goal));
+	assert_eq!(workers().find(|_, _| false), Ok(None));
+}
+
+#[test]
+fn empty_offers_buffer_quiet_faults_in_parent_order() {
+	struct Leaves<'a> {
+		first: Fault,
+		settled: &'a AtomicUsize,
+	}
+
+	impl History for Leaves<'_> {
+		type Event = u8;
+		type State = Vec<u8>;
+
+		fn init(&self, _: &mut Rules) -> Vec<u8> {
+			Vec::new()
+		}
+
+		fn events(&self, path: &[u8], _: &Vec<u8>, out: &mut Vec<u8>) {
+			match path {
+				[] => out.extend([0, 1]),
+				[_] => out.push(2),
+				_ => {}
+			}
+		}
+
+		fn step(&self, mut state: Vec<u8>, event: &u8, cx: HistoryStep<'_, Vec<u8>>) -> crate::Transition {
+			state.push(*event);
+			cx.accept(state)
+		}
+
+		fn quiet(&self, state: &Vec<u8>) -> Result<(), &'static str> {
+			self.settled.fetch_add(1, Ordering::Relaxed);
+			match state.as_slice() {
+				[0, 2] if self.first == Fault::Stuck => Err("First"),
+				[0, 2] => panic!("first panic"),
+				[1, 2] => panic!("later panic"),
+				_ => unreachable!(),
+			}
+		}
+	}
+
+	for first in [Fault::Stuck, Fault::PanicQuiet] {
+		let settled = AtomicUsize::new(0);
+		let search = || {
+			history(Leaves {
+				first,
+				settled: &settled,
+			})
+			.max_depth(2)
+		};
+		let one = ended(|| search().check().map(|r| r.stats));
+		match (first, &one) {
+			(Fault::Stuck, Ok(Err(error))) => {
+				assert_eq!(error.rule(), Some("First"));
+				assert_eq!(error.violation().unwrap().trace(), &[0, 2]);
+			}
+			(Fault::PanicQuiet, Err(message)) => assert!(message.contains("first panic"), "{message}"),
+			_ => panic!("missed quiet fault"),
+		}
+		settled.store(0, Ordering::Relaxed);
+		let mut before_leaves = None;
+		let many = ended(|| {
+			on(search(), 2)
+				.on_progress(|p| {
+					if p.stats.depth == 2 {
+						before_leaves = Some(settled.load(Ordering::Relaxed));
+					}
+					ControlFlow::Continue(())
+				})
+				.check()
+				.map(|r| r.stats)
+		});
+		assert_eq!(many, one);
+		assert_eq!(before_leaves, Some(2));
+		assert_eq!(settled.load(Ordering::Relaxed), 2);
+	}
+}
+
+#[test]
+fn walk_matches_fresh_replay_after_each_attempt() {
+	use common::{ALPHABET, NativeModel};
+
+	for seed in 0..16 {
+		let model = Tiny { seed };
+		if judge(&model, &[]).unwrap().1.is_err() {
+			continue;
+		}
+		for mut script in 0..ALPHABET.pow(3) {
+			let mut walk = walk_history(NativeModel(Tiny { seed }));
+			let mut prefix = Vec::new();
+			for _ in 0..3 {
+				let event = script % ALPHABET;
+				script /= ALPHABET;
+				let (before, _) = judge(&model, &prefix).unwrap();
+				let mut candidate = prefix.clone();
+				candidate.push(event);
+				let expected = before
+					.offers
+					.contains(&event)
+					.then(|| judge(&model, &candidate).ok())
+					.flatten();
+				let result = walk.step(event);
+				match expected {
+					None => assert!(result.err().unwrap().refusal().is_some()),
+					Some((_, Err(rule))) => {
+						let error = result.err().unwrap();
+						assert_eq!(error.rule(), Some(rule));
+						assert_eq!(error.violation().unwrap().trace(), &candidate);
+					}
+					Some((_, Ok(()))) => {
+						result.unwrap();
+						prefix = candidate;
+					}
+				}
+				let (seen, _) = judge(&model, &prefix).unwrap();
+				assert_eq!(walk.events(), prefix);
+				assert_eq!(walk.state().class, seen.class);
+				assert_eq!(walk.state().offers, seen.offers);
+				let enabled = seen.offers.iter().find(|&&event| {
+					let mut next = prefix.clone();
+					next.push(event);
+					judge(&model, &next).is_ok()
+				});
+				let quiet = walk.check_quiet();
+				if let Some(event) = enabled {
+					assert_eq!(quiet.unwrap_err().not_quiet().unwrap().event, *event);
+				} else {
+					assert_eq!(quiet.map_err(|e| e.rule().unwrap()), seen.quiet);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn walk_restores_the_prefix_after_a_panicking_step_or_invariant() {
+	for fault in [Fault::PanicReplay, Fault::PanicInvariant, Fault::PanicAny] {
+		let faults = [(&[0, 1][..], fault)];
+		let mut walk = walk_history(common::NativeModel(Script {
+			faults: &faults,
+			..Script::default()
+		}));
+		walk.step(0).unwrap();
+		let panic = catch_unwind(AssertUnwindSafe(|| {
+			let _ = walk.step(1);
+		}))
+		.unwrap_err();
+		if fault == Fault::PanicAny {
+			assert_eq!(panic.downcast_ref::<Vec<u8>>().unwrap(), &[0, 1]);
+		} else {
+			let message = panic.downcast_ref::<String>().unwrap();
+			assert!(
+				message.ends_with(if fault == Fault::PanicReplay {
+					": replay"
+				} else {
+					": invariant"
+				}),
+				"{message}"
+			);
+		}
+		assert_eq!(walk.events(), [0]);
+		assert_eq!(walk.state().history, [0]);
+		assert_eq!(walk.step(0).unwrap().history, [0, 0]);
+	}
+}
+
+#[test]
+fn walk_restores_the_original_panic_even_if_rebuilding_fails() {
+	let faults = [(&[0][..], Fault::FlickerReplay), (&[0, 1][..], Fault::PanicAny)];
+	let mut walk = walk_history(common::NativeModel(Script {
+		faults: &faults,
+		..Script::default()
+	}));
+	walk.step(0).unwrap();
+	let panic = catch_unwind(AssertUnwindSafe(|| {
+		let _ = walk.step(1);
+	}))
+	.unwrap_err();
+	assert_eq!(panic.downcast_ref::<Vec<u8>>().unwrap(), &[0, 1]);
+	assert!(catch_unwind(AssertUnwindSafe(|| walk.state())).is_err());
+}

@@ -367,10 +367,28 @@ fn components(edges: &[Vec<(u32, Vec<usize>)>], strong: &[bool], within: u64) ->
 /// Splitting parts of random graphs of up to 40 states, sparse to dense, into fair components
 /// against [`components`], on one thread and several.
 fn splits_into_the_fair_components(shard: usize) {
+	let (kept, overlapping) = split_graphs(3_000, Some(shard));
+	assert!(kept.iter().all(|&n| n > 1_000 / SHARDS), "{kept:?}");
+	assert!(
+		(500 / SHARDS..2_500 / SHARDS).contains(&overlapping),
+		"{overlapping} overlapping"
+	);
+}
+
+// The sixth graph is the first to keep a multi-state component. Exercise the
+// same oracle under Miri without interpreting all four 3,000-graph draws.
+#[test]
+fn splits_into_the_fair_components_sample() {
+	let (kept, overlapping) = split_graphs(6, None);
+	assert!(kept.iter().all(|&n| n > 0), "{kept:?}");
+	assert!((1..6).contains(&overlapping), "{overlapping} overlapping");
+}
+
+fn split_graphs(cases: usize, shard: Option<usize>) -> ([usize; 2], usize) {
 	let mut next = random(0x3c6e_f372_fe94_f82b);
 	let mut kept = [0; 2];
 	let mut overlapping = 0;
-	for case in 0..3_000 {
+	for case in 0..cases {
 		let n = 1 + next(40);
 		let degree = 1 + next(3);
 		let strong: Vec<bool> = (0..next(5)).map(|_| next(2) == 0).collect();
@@ -396,7 +414,7 @@ fn splits_into_the_fair_components(shard: usize) {
 			})
 			.collect();
 		let within = if next(2) == 0 { u64::MAX } else { next(u64::MAX) } & ((1 << n) - 1);
-		if case % SHARDS != shard {
+		if shard.is_some_and(|shard| case % SHARDS != shard) {
 			continue;
 		}
 		let mut graph = StateGraph::new(0);
@@ -434,11 +452,7 @@ fn splits_into_the_fair_components(shard: usize) {
 			assert_eq!(got, expected, "{threads} threads on {edges:?} {strong:?} {within:#b}");
 		}
 	}
-	assert!(kept.iter().all(|&n| n > 1_000 / SHARDS), "{kept:?}");
-	assert!(
-		(500 / SHARDS..2_500 / SHARDS).contains(&overlapping),
-		"{overlapping} overlapping"
-	);
+	(kept, overlapping)
 }
 
 shards!(splits_into_the_fair_components);

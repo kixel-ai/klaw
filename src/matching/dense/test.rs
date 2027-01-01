@@ -38,9 +38,19 @@ impl Clone for Fragile<'_> {
 
 #[test]
 fn a_panicking_clone_adds_nothing() {
+	check_panicking_clone((SHARD_BYTES / size_of::<Fragile>()) as u32);
+}
+
+#[test]
+fn a_panicking_clone_adds_nothing_on_collision() {
+	// Through the first repeated hash, including table growth.
+	check_panicking_clone(8);
+}
+
+fn check_panicking_clone(last: u32) {
 	let broken = Cell::new(false);
 	let mut dense = Dense::default();
-	for state in 0..=(SHARD_BYTES / size_of::<Fragile>()) as u32 {
+	for state in 0..=last {
 		let state = Fragile(state, &broken);
 		broken.set(true);
 		let insert = AssertUnwindSafe(|| dense.insert(&state, hash(state.0), ()));
@@ -80,4 +90,27 @@ fn a_failed_key_keeps_insertion_order() {
 		assert_eq!(insert(u64::from(i), true), Err(i));
 	}
 	assert!(index.keys.into_iter().eq(0..=next));
+}
+
+#[test]
+fn splitting_preserves_colliding_keys_and_their_numbers() {
+	// Identical placement hashes both within a shard and across shards.
+	let mut index = Index::<u32, ()>::new();
+	let shard = |key: &u32| u64::from(key % 2) << 63;
+	let hash = |_: &u32| 0;
+	for key in 0..16 {
+		assert_eq!(
+			index.insert(0, shard(&key), |k| *k == key, hash, shard, || key),
+			Ok(key)
+		);
+	}
+	index.split(hash, shard);
+	for key in 0..16 {
+		assert_eq!(index.find(0, shard(&key), |k| *k == key), Some(key));
+		assert_eq!(
+			index.insert(0, shard(&key), |k| *k == key, hash, shard, || panic!("duplicate")),
+			Err(key)
+		);
+	}
+	assert_eq!(index.find(0, shard(&16), |k| *k == 16), None);
 }

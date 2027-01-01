@@ -18,6 +18,9 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use crate::Disabled;
 
+#[cfg(test)]
+mod test;
+
 /// Identifier of a task spawned into [`Tasks`], numbered from `0` in spawn order.
 ///
 /// An ID names a spawn position, not one pool: IDs recorded in one [`History`](crate::History)

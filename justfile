@@ -17,21 +17,37 @@ check *args:
 test *args:
     quest test --all --only test --only doctest {{ args }}
 
-# Run the Miri-selected unit tests under strict provenance and the preemptive scheduler. The
+# Run selected engine, refinement and WASM buffer tests under strict provenance. The
 # selected tests cover each guarded module plus panic/unwind paths, and the fixed seed sweep
 # repeatedly drives Bell/Crew through parked/unparked interleavings.
 miri:
     #!/usr/bin/env bash
     set -euo pipefail
-    nix develop .#miri --command bash -euo pipefail -c '
+    nix develop .#miri --command bash -euo pipefail <<'BASH'
         export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-.tmp/target-miri}"
         export MIRI_SYSROOT="${MIRI_SYSROOT:-$PWD/.tmp/miri-sysroot}"
         mkdir -p "$MIRI_SYSROOT"
-        cargo miri setup --print-sysroot >/dev/null
+        cargo miri setup --print-sysroot </dev/null >/dev/null
         base_flags="-Zmiri-strict-provenance"
         preempt_flags="$base_flags -Zmiri-preemption-rate=0.2"
         tests=(
+            parallel::test::differential::wide_levels_keep_shortest_paths::
+            parallel::test::differential::wide_levels_keep_the_bounded_prefix::
             audit::test::every_difference_is_explained
+            chunks::test::
+            tasks::test::
+            matching::dense::test::a_panicking_clone_adds_nothing_on_collision
+            matching::dense::test::splitting_preserves_colliding_keys_and_their_numbers
+            tests::threads_report_a_thread_s_own_panic
+            tests::threads_report_a_verdict_one_thread_reaches_before_a_panic
+            liveness::test::threads::workers_must_agree_on_the_strength_of_a_class
+            liveness::test::threads::a_stutter_check_panic_survives_a_successful_replay
+            liveness::test::splits_into_the_fair_components_sample
+            history::test::walk_matches_fresh_replay_after_each_attempt
+            history::test::walk_restores_the_prefix_after_a_panicking_step_or_invariant
+            history::test::walk_restores_the_original_panic_even_if_rebuilding_fails
+            history::test::empty_offers_buffer_quiet_faults_in_parent_order
+            history::test::keyed_parallel_audit_and_find_keep_the_first_witness
             coverage::test::converging_steps_ask_nothing_of_a_bad_state
             coverage::test::random_step_goals_see_only_admitted_states
             hash::test::splitting_writes_changes_nothing
@@ -40,8 +56,6 @@ miri:
             hash::test::small_integers_
             parallel::test::a_ring_is_never_lost
             parallel::test::differential::every_end_is_one_threads::
-            parallel::test::differential::wide_levels_keep_shortest_paths::
-            parallel::test::differential::wide_levels_keep_the_bounded_prefix::
             parallel::test::only_coverage_needs_links_on_a_pass
             parallel::test::threads_stay_for_the_whole_pass
             parallel::crew::test::crew_completes_turns_before_halting
@@ -65,20 +79,28 @@ miri:
             history::test::a_callback_stops_a_history_search_where_told
         )
         run_miri() {
-            MIRIFLAGS="$1" cargo miri test --locked --lib -- --test-threads 1 "$2" |
+            MIRIFLAGS="$1" cargo miri test --locked "${@:3}" -- --test-threads 1 "$2" </dev/null |
                 awk -v filter="$2" -f tests/require-pass.awk
         }
-        for test in "${tests[@]}"; do
-            run_miri "$base_flags" "$test"
-        done
+        # The wide-level filters alone take minutes each. Run independent Miri
+        # processes within Quest's worker budget (four CPUs for a direct gate).
+        # Each still checks its own libtest result, with pipefail in the child.
+        export -f run_miri
+        printf '%s\0' "${tests[@]}" | xargs -0 -n 1 -P "${QUEST_WORKERS:-4}" \
+            bash -euo pipefail -c 'run_miri "$1" "$2" --lib' _ "$base_flags"
+        run_miri "$base_flags" refinement::checks_stutter_steps_and_reuses_checker_capabilities --test integration
+        run_miri "$base_flags" refinement::rejects_a_concrete_step_without_an_abstract_match --test integration
+        run_miri "$base_flags" refinement::explicit_ --test integration
+        run_miri "$base_flags" refinement::reports_abstract_transition_and_invariant_rules --test integration
+        run_miri "$base_flags" buffer::test:: --manifest-path site/wasm/Cargo.toml --lib
         for seed in $(seq 0 15); do
             flags="$preempt_flags -Zmiri-seed=$seed"
-            run_miri "$flags" parallel::test::a_ring_is_never_lost
-            run_miri "$flags" parallel::crew::test::crew_completes_turns_before_halting
+            run_miri "$flags" parallel::test::a_ring_is_never_lost --lib
+            run_miri "$flags" parallel::crew::test:: --lib
         done
-    '
+    BASH
 
-# Run the parallel BFS, liveness/property, and history engines under ThreadSanitizer. TSan
+# Run parallel engines, tasks and progress callbacks under ThreadSanitizer. TSan
 # observes instrumented concurrent accesses, but it does not model standalone SeqCst fences in
 # Bell::wait/ring. The Miri seed sweep above covers that fence-paired wakeup ordering boundary.
 tsan:
@@ -92,16 +114,29 @@ tsan:
         export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-.tmp/target-tsan}"
         export RUSTFLAGS="-Zsanitizer=thread"
         export TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}halt_on_error=1:exitcode=1"
-        common=(--locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib)
+        run_tsan() {
+            cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu "${@:2}" -- "$1" |
+                awk -v filter="$1" -f tests/require-pass.awk
+        }
         tests=(
             parallel::test::
+            parallel::crew::test::
+            chunks::test::
+            coverage::test::
+            tasks::test::
+            tests::threads_report_
+            oracle::canonical_properties_replay_shortest_violations
+            history::test::a_failure_seen_once_never_passes
+            history::test::empty_offers_buffer_quiet_faults_in_parent_order
+            history::test::keyed_parallel_audit_and_find_keep_the_first_witness
             liveness::test::
             history::test::threads
             history::test::history_key_parallel_workers_match_serial
         )
         for test in "${tests[@]}"; do
-            cargo test "${common[@]}" -- "$test" | awk -v filter="$test" -f tests/require-pass.awk
+            run_tsan "$test" --lib
         done
+        run_tsan progress:: --test integration
     '
 
 # Run the comparison benchmarks documented in bench/compare/README.md. TLC is used when it is installed.

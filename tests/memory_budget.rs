@@ -2,7 +2,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use klaw::{Fair, Fairness, History, HistoryStep, Machine, Property, Step, Transition, checker};
+use klaw::{Fair, Fairness, History, HistoryStep, Machine, Property, Step, Transition, checker, refinement};
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -130,21 +130,23 @@ const DEAD_ENDS: u16 = 1 << 12;
 
 impl History for DeadEnds {
 	type Event = u16;
-	type State = ();
+	type State = u16;
 
-	fn init(&self, _: &mut klaw::Rules) {}
+	fn init(&self, _: &mut klaw::Rules) -> u16 {
+		0
+	}
 
-	fn events(&self, history: &[u16], _: &(), out: &mut Vec<u16>) {
+	fn events(&self, history: &[u16], _: &u16, out: &mut Vec<u16>) {
 		if history.is_empty() {
 			out.extend(0..DEAD_ENDS);
 		}
 	}
 
-	fn step(&self, (): (), _: &u16, cx: HistoryStep<'_, ()>) -> Transition {
-		cx.accept(())
+	fn step(&self, _: u16, event: &u16, cx: HistoryStep<'_, u16>) -> Transition {
+		cx.accept(event + 1)
 	}
 
-	fn quiet(&self, (): &()) -> Result<(), &'static str> {
+	fn quiet(&self, _: &u16) -> Result<(), &'static str> {
 		Ok(())
 	}
 }
@@ -196,13 +198,12 @@ impl Fair for HeapLanes {
 
 #[test]
 fn memory_budget() {
-	let small = || {
-		checker(Lanes {
-			at: 1,
-			end: WIDTH * 2,
-			strong: false,
-		})
+	let lanes = || Lanes {
+		at: 1,
+		end: WIDTH * 2,
+		strong: false,
 	};
+	let small = || checker(lanes());
 	// Five runs on Linux arm64, Rust 1.101. Serial counts were identical,
 	// with peak bytes rounded up to whole bytes per state. History already
 	// allocates offer lists as it branches, so pin that cost too.
@@ -212,20 +213,91 @@ fn memory_budget() {
 		small().fingerprint().assume_sound().check().unwrap().stats.distinct
 	});
 	// All positions on a ring can stay on it or advance to the next ring.
+	let ring = |s: &Lanes| if s.at < WIDTH { s.at } else { WIDTH - 1 + s.at / WIDTH };
 	budget("quotient", WIDTH + 1, 41, 48, || {
-		small()
-			.quotient(|s| if s.at < WIDTH { s.at } else { WIDTH - 1 + s.at / WIDTH })
-			.assume_sound()
-			.check()
-			.unwrap()
-			.stats
-			.distinct
+		small().quotient(ring).assume_sound().check().unwrap().stats.distinct
 	});
 	budget("history", (1 << 13) - 1, 4152, 9, || {
 		klaw::history(Binary).up_to(12).check().unwrap().stats.distinct
 	});
 	budget("history dead ends", usize::from(DEAD_ENDS) + 1, 48, 31, || {
 		klaw::history(DeadEnds).up_to(2).check().unwrap().stats.distinct
+	});
+	// Five Linux x86-64 runs on Rust 1.101. Serial counts were identical.
+	// Four workers peaked at 7,619 / 3,558 / 7,883 allocations and 107 / 74 / 128
+	// bytes per state (rounded up). Peaks varied by up to 10 B/state, so allow
+	// two more pointers for scheduling. Round allocations up to multiples of 1,024.
+	budget("parallel safety", states, 8_192, 123, || {
+		small().threads(4).check().unwrap().stats.distinct
+	});
+	budget("parallel fingerprint", states, 4_096, 90, || {
+		small()
+			.threads(4)
+			.fingerprint()
+			.assume_sound()
+			.check()
+			.unwrap()
+			.stats
+			.distinct
+	});
+	budget("parallel witness", states, 8_192, 144, || {
+		let report = small().threads(4).cover("end", |s| s.at == 2 * WIDTH).check().unwrap();
+		assert_eq!(report.witness("end").unwrap().replay().finish().at, 2 * WIDTH);
+		report.stats.distinct
+	});
+	budget("canonical", WIDTH + 1, 41, 48, || {
+		small().canonical(ring).assume_sound().check().unwrap().stats.distinct
+	});
+	let finished = |s: &Lanes| s.at >= s.end;
+	let done = || Property::eventually("finished", finished);
+	budget("serial liveness", states, 162, 82, || {
+		small().property(done()).live().unwrap().stats.distinct
+	});
+	budget("properties", states, 183, 82, || {
+		small()
+			.property(Property::recoverable("finish possible", finished))
+			.properties()
+			.unwrap()
+			.stats
+			.distinct
+	});
+	budget("quotient liveness", WIDTH + 1, 132, 83, || {
+		small()
+			.quotient(ring)
+			.assume_sound()
+			.property(done())
+			.live()
+			.unwrap()
+			.stats
+			.distinct
+	});
+	budget("refinement", states, 16_447, 55, || {
+		checker(refinement(lanes(), lanes(), Lanes::clone))
+			.check()
+			.unwrap()
+			.stats
+			.distinct
+	});
+	// Merge adjacent pairs of terminal histories, keeping the root separate.
+	budget("keyed history", usize::from(DEAD_ENDS) / 2 + 1, 61, 191, || {
+		klaw::history(DeadEnds)
+			.up_to(2)
+			.key(|id| id.div_ceil(2))
+			.assume_sound()
+			.check()
+			.unwrap()
+			.stats
+			.distinct
+	});
+	// 33,632–33,644 allocations, 200 B/state. Same rounding and slack as above.
+	budget("parallel history", (1 << 14) - 1, 33_792, 216, || {
+		klaw::history(Binary)
+			.up_to(13)
+			.threads(4)
+			.check()
+			.unwrap()
+			.stats
+			.distinct
 	});
 	// Four threads used 28,443–30,281 allocations (up to 0.043/state).
 	// Round the 100.7 and 92.7 B/state peaks up with one pointer of slack

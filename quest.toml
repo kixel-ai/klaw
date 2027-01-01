@@ -228,7 +228,7 @@ run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS" CARG
 # gate. Its fixed scheduler-seed sweep is intentionally sampled, so this is nightly evidence.
 [tests.miri]
 tier = "nightly"
-paths = ["src/", "tests/", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock"]
+paths = ["site/wasm/", "src/", "tests/", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock"]
 run = 'just miri'
 
 # ThreadSanitizer is Linux x86-64-only and instruments std with the same pinned nightly shell.
