@@ -246,20 +246,14 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 		let graph = &graph.lawful();
 		let prop = tlc::property(name).allow_vacuous();
 		let start = || plain(graph).property(&prop);
-		let fingerprint = || start().fingerprint().assume_sound();
 		let quotient = || expanded(graph).quotient(|s| s.node);
 		let reduced = || quotient().assume_sound().property(&prop);
-		let reduced_fingerprint = || quotient().fingerprint().assume_sound().property(&prop);
 		let audited = || quotient().audit_merges().property(&prop);
 		let answers: Vec<_> = [
 			start().live(),
-			fingerprint().live(),
 			start().parallel().live(),
-			fingerprint().parallel().live(),
 			reduced().live(),
-			reduced_fingerprint().live(),
 			reduced().parallel().live(),
-			reduced_fingerprint().parallel().live(),
 			audited().live(),
 			audited().threads(2).live(),
 		]
@@ -281,9 +275,7 @@ fn check(graph: &Graph, property: Option<&'static str>) -> Verdict {
 		let reduced = || expanded(graph).quotient(|s| s.node).audit_merges();
 		vec![
 			klaw(graph, start().check()),
-			klaw(graph, start().fingerprint().assume_sound().check()),
 			klaw(graph, start().parallel().check()),
-			klaw(graph, start().fingerprint().assume_sound().parallel().check()),
 			klaw(graph, reduced().check()),
 			klaw(graph, reduced().threads(2).check()),
 		]
@@ -303,7 +295,6 @@ fn together(graph: &Graph, rules: &Verdict, properties: &[(&'static str, Verdict
 	let verdict = agreed(
 		[
 			plain(graph).with_properties(all()).live(),
-			plain(graph).fingerprint().assume_sound().with_properties(all()).live(),
 			plain(graph).threads(2).with_properties(all()).live(),
 			quotient().with_properties(all()).live(),
 			quotient().threads(2).with_properties(all()).live(),
@@ -354,7 +345,7 @@ fn lifted(lift: &Lift, property: Option<&'static str>) -> Verdict {
 			klaw(graph, whole().property(&prop).live()),
 			klaw(graph, whole().threads(2).property(&prop).live()),
 			keyed(by_key().assume_sound().property(&prop).live()),
-			keyed(by_key().fingerprint().audit().property(&prop).live()),
+			keyed(by_key().audit().property(&prop).live()),
 			keyed(by_key().audit_merges().threads(2).property(&prop).live()),
 		]
 	} else {
@@ -389,7 +380,6 @@ fn refined(simulation: &Simulation) -> (Verdict, bool) {
 	let verdict = agreed(
 		[
 			refined().check(),
-			refined().fingerprint().assume_sound().check(),
 			refined().audit().check(),
 			refined().threads(2).check(),
 		]

@@ -1,14 +1,14 @@
 use super::configs::*;
 use super::*;
 
-/// Audit the benchmark's fingerprint matching on the same session with one group per subscription.
+/// Audit the benchmark's model, `Hash` included, on the same session with one group per subscription.
 #[test]
-fn fingerprints_match_exact_search() {
+fn an_audit_agrees() {
 	let small = World::<2, 1>::new(streams(None).session.shape, [None, None]);
 	let run = || klaw::checker(small);
-	let exact = run().property(quiets()).live().unwrap().stats;
-	let hashed = run().fingerprint().audit().property(quiets()).live().unwrap().stats;
-	assert_eq!(hashed, exact);
+	let plain = run().property(quiets()).live().unwrap().stats;
+	let audited = run().audit().property(quiets()).live().unwrap().stats;
+	assert_eq!(audited, plain);
 }
 
 /// Each config visits exactly the states TLC finds in `SendCredit.tla` (TLC 1.7.4's distinct

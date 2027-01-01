@@ -52,7 +52,7 @@ class Regression(unittest.TestCase):
 			run.compare([boundary] * 4)
 
 	def test_credit_four_liveness_plus_twelve_percent_rss_fails(self):
-		self.assertIn("klaw-exact-live-8", run.CASES_TO_RUN["credit-four"])
+		self.assertIn("klaw-live-8", run.CASES_TO_RUN["credit-four"])
 		base = ((1, 100), (1, 112))
 		self.assertEqual(run.compare([base] * run.RUNS, run.MAX_RSS_CREDIT_FOUR)["failures"], ["peak RSS"])
 

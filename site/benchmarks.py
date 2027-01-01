@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
 from charts import COMMIT, NEWER_THAN, fmt_bytes, medians
 
 compare = medians("compare/results.csv", ("case", "tool"))
-scaling = medians("compare/scaling.csv", ("checker", "matching"))
+scaling = medians("compare/scaling.csv", ("checker",))
 
 CASES = {
 	"credit-streams": "SendCreditStreams",
@@ -65,12 +65,12 @@ def bars(title, note, groups, measure, describe, shared=True):
 
 
 def vs_tlc():
-	def rows(check, digest, tlc):
-		runs = (compare[("credit-streams", f"{tool}-1")] for tool in (check, digest, tlc))
-		return list(zip(("exact", "digest", "other"), ("klaw, exact", "klaw, 128-bit", "TLC, 64-bit"), runs))
+	def rows(klaw, tlc):
+		runs = (compare[("credit-streams", f"{tool}-1")] for tool in (klaw, tlc))
+		return list(zip(("klaw", "other"), ("klaw", "TLC"), runs))
 
-	safety = rows("klaw-exact", "klaw-check", "tlc-safety")
-	live = rows("klaw-exact-live", "klaw-live", "tlc-live")
+	safety = rows("klaw-check", "tlc-safety")
+	live = rows("klaw-live", "tlc-live")
 	card = bars("Search time, 1 thread", "lower is better", [("Safety", safety), ("Liveness", live)], "sec", seconds, shared=False)
 	peak = bars("Peak memory, 1 thread", "lower is better", [("Liveness", live)], "rss", memory)
 	return card + peak
@@ -78,9 +78,9 @@ def vs_tlc():
 
 def vs_stateright():
 	def groups(threads):
-		names = (("exact", "klaw, exact", "klaw-exact"), ("digest", "klaw, 128-bit", "klaw-check"), ("other", "Stateright", "stateright"))
+		names = (("klaw", "klaw", "klaw-check"), ("other", "Stateright", "stateright"))
 		return [
-			(f"{title}, {count(compare[(case, 'klaw-exact-1')]['states'])} states", [
+			(f"{title}, {count(compare[(case, 'klaw-check-1')]['states'])} states", [
 				(series, name, compare[(case, f"{tool}-{threads}")]) for series, name, tool in names
 			])
 			for case, title in CASES.items()
@@ -96,12 +96,9 @@ def vs_stateright():
 def scale():
 	"""Throughput by thread count on a linear axis, so a straight line is perfect scaling."""
 	width, height, left, right, top, bottom = 480, 300, 46, 104, 14, 44
-	series = [
-		("digest", "128-bit", [scaling[(f"threads-{n}", "128")] for n in THREADS]),
-		("exact", "exact", [scaling[(f"threads-{n}", "exact")] for n in THREADS]),
-	]
+	runs = [scaling[(f"threads-{n}",)] for n in THREADS]
 	step = 5e6
-	peak = (max(run["sps"] for _, _, runs in series for run in runs) // step + 1) * step
+	peak = (max(run["sps"] for run in runs) // step + 1) * step
 
 	def x(threads):
 		return left + (width - left - right) * (threads - 1) / (THREADS[-1] - 1)
@@ -118,31 +115,27 @@ def scale():
 		parts.append(f'<text class="tick middle" x="{x(n):.1f}" y="{height - bottom + 20}">{n}</text>')
 	middle = (x(THREADS[0]) + x(THREADS[-1])) / 2
 	parts.append(f'<text class="tick middle" x="{middle:.1f}" y="{height - 4}">threads</text>')
-	for name, label, runs in series:
-		points = [(x(n), y(run["sps"])) for n, run in zip(THREADS, runs)]
-		parts.append(f'<path class="line {name}" d="M{"L".join(f"{a:.1f} {b:.1f}" for a, b in points)}"/>')
-		parts += [f'<circle class="{name}" cx="{a:.1f}" cy="{b:.1f}" r="5"/>' for a, b in points]
-		a, b = points[-1]
-		parts.append(f'<text class="amount" x="{a + 14:.1f}" y="{b:.1f}">{rate(runs[-1])}/s</text>')
-		parts.append(f'<text class="tick" x="{a + 14:.1f}" y="{b + 18:.1f}">{label}</text>')
-	# Hovering a thread count reads out every series there. The table below has the same numbers.
+	points = [(x(n), y(run["sps"])) for n, run in zip(THREADS, runs)]
+	parts.append(f'<path class="line klaw" d="M{"L".join(f"{a:.1f} {b:.1f}" for a, b in points)}"/>')
+	parts += [f'<circle class="klaw" cx="{a:.1f}" cy="{b:.1f}" r="5"/>' for a, b in points]
+	a, b = points[-1]
+	parts.append(f'<text class="amount" x="{a + 14:.1f}" y="{b + 4:.1f}">{rate(runs[-1])}/s</text>')
+	# Hovering a thread count reads out its run. The table below has the same numbers.
 	for i, n in enumerate(THREADS):
 		edges = [x(THREADS[max(i - 1, 0)]), x(n), x(THREADS[min(i + 1, len(THREADS) - 1)])]
 		start, end = (edges[0] + edges[1]) / 2 - (14 if i == 0 else 0), (edges[1] + edges[2]) / 2 + (14 if i == 3 else 0)
 		box = min(max(x(n) - 76, 0), width - 152)
-		readout = "".join(
-			f'<path class="line {name}" d="M{box + 12:.1f} {top + 34 + 18 * row}h12"/>'
-			f'<text class="amount" x="{box + 31:.1f}" y="{top + 38 + 18 * row}">{rate(runs[i])}/s</text>'
-			f'<text class="tick end" x="{box + 142:.1f}" y="{top + 38 + 18 * row}">{seconds(runs[i])}</text>'
-			for row, (name, _, runs) in enumerate(series)
+		readout = (
+			f'<text class="amount" x="{box + 12:.1f}" y="{top + 38}">{rate(runs[i])}/s</text>'
+			f'<text class="tick end" x="{box + 142:.1f}" y="{top + 38}">{seconds(runs[i])}</text>'
 		)
 		parts.append(
 			f'<g class="probe"><rect class="hit" x="{start:.1f}" y="0" width="{end - start:.1f}" height="{height - bottom}"/>'
 			f'<g class="readout"><path class="cross" d="M{x(n):.1f} {top}V{height - bottom}"/>'
-			f'<rect class="box" x="{box:.1f}" y="{top}" width="152" height="64" rx="8"/>'
+			f'<rect class="box" x="{box:.1f}" y="{top}" width="152" height="48" rx="8"/>'
 			f'<text class="tick" x="{box + 12:.1f}" y="{top + 19}">{n} thread{"s" * (n > 1)}</text>{readout}</g></g>'
 		)
-	title = "; ".join(f"{label} from {rate(runs[0])} to {rate(runs[-1])}" for _, label, runs in series)
+	title = f"from {rate(runs[0])} to {rate(runs[-1])}"
 	return (
 		f'<svg class="plot" viewBox="0 0 {width} {height}" fill="none" role="img" '
 		f'aria-label="States per second on 1 to {THREADS[-1]} threads: {title}">{"".join(parts)}</svg>'
@@ -152,11 +145,9 @@ def scale():
 def table():
 	"""Every run the figures draw, and the eight-thread and liveness runs they leave out."""
 	tools = {
-		"klaw-exact": ("klaw, exact", "Safety"),
 		"klaw-check": ("klaw, 128-bit", "Safety"),
 		"stateright": ("Stateright, 64-bit", "Safety"),
 		"tlc-safety": ("TLC, 64-bit", "Safety"),
-		"klaw-exact-live": ("klaw, exact", "Liveness"),
 		"klaw-live": ("klaw, 128-bit", "Liveness"),
 		"tlc-live": ("TLC, 64-bit", "Liveness"),
 	}
@@ -176,10 +167,9 @@ def table():
 			for n in THREADS
 			if (case, f"{tool}-{n}") in compare
 		]
-		body += group(f"{title}, {compare[(case, 'klaw-exact-1')]['states']:,} states", rows)
+		body += group(f"{title}, {compare[(case, 'klaw-check-1')]['states']:,} states", rows)
 	rows = [
-		row(name, "Safety", n, scaling[(f"threads-{n}", matching)])
-		for matching, name in (("exact", "klaw, exact"), ("128", "klaw, 128-bit"))
+		row("klaw, 128-bit", "Safety", n, scaling[(f"threads-{n}",)])
 		for n in THREADS
 	]
 	body += group(f"Scaling runs on {CASES['credit-four']}, parallel search at every thread count", rows)
@@ -189,23 +179,22 @@ def table():
 
 def values():
 	"""The numbers the page's prose quotes."""
-	exact, live, tlc, tlc_live = (
-		compare[("credit-streams", tool)] for tool in ("klaw-exact-1", "klaw-exact-live-1", "tlc-safety-1", "tlc-live-1")
+	safety, live, tlc, tlc_live = (
+		compare[("credit-streams", tool)] for tool in ("klaw-check-1", "klaw-live-1", "tlc-safety-1", "tlc-live-1")
 	)
-	one, eight = scaling[("threads-1", "exact")], scaling[("threads-8", "exact")]
-	digest = scaling[("threads-8", "128")]
-	memory_share = max(exact["rss"] / tlc["rss"], live["rss"] / tlc_live["rss"])
+	one, eight = scaling[("threads-1",)], scaling[("threads-8",)]
+	memory_share = max(safety["rss"] / tlc["rss"], live["rss"] / tlc_live["rss"])
 	return {
-		"bench.states": f"{exact['states']:,}",
-		"bench.seconds": f"{exact['sec']:#.3g}",
-		"bench.safety": f"{exact['sps'] / tlc['sps']:.0f}×",
+		"bench.states": f"{safety['states']:,}",
+		"bench.seconds": f"{safety['sec']:#.3g}",
+		"bench.safety": f"{safety['sps'] / tlc['sps']:.0f}×",
 		"bench.liveness": f"{live['sps'] / tlc_live['sps']:.0f}×",
 		"bench.memory": f"{memory_share:.1%}",
 		"bench.commit": COMMIT,
 		"bench.short": COMMIT[:7],
 		"bench.newer-than": NEWER_THAN,
-		"bench.big-states": f"{digest['states'] / 1e6:.2f} million",
-		"bench.big-seconds": f"{digest['sec']:#.2g}",
+		"bench.big-states": f"{eight['states'] / 1e6:.2f} million",
+		"bench.big-seconds": f"{eight['sec']:#.2g}",
 		"bench.one": f"{one['sps'] / 1e6:.2f}",
 		"bench.eight": f"{eight['sps'] / 1e6:.2f}",
 	}

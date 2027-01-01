@@ -204,17 +204,15 @@ fn memory_budget() {
 		strong: false,
 	};
 	let small = || checker(lanes());
-	// Five runs on Linux arm64, Rust 1.101. Serial counts were identical,
-	// with peak bytes rounded up to whole bytes per state. History only
+	// Three runs each on Linux arm64 and x86-64, Rust 1.101. Serial counts were
+	// identical, with peak bytes rounded up to whole bytes per state. History only
 	// allocates as its level buffers grow, never for each history.
 	let states = 3 * WIDTH - 1;
-	budget("safety", states, 65, 45, || small().check().unwrap().stats.distinct);
-	budget("fingerprint", states, 30, 43, || {
-		small().fingerprint().assume_sound().check().unwrap().stats.distinct
-	});
+	budget("safety", states, 30, 43, || small().check().unwrap().stats.distinct);
 	// All positions on a ring can stay on it or advance to the next ring.
 	let ring = |s: &Lanes| if s.at < WIDTH { s.at } else { WIDTH - 1 + s.at / WIDTH };
-	budget("quotient", WIDTH + 1, 41, 48, || {
+	// A key smaller than its 16-byte fingerprint costs less to store, yet only the latter is kept.
+	budget("quotient", WIDTH + 1, 28, 64, || {
 		small().quotient(ring).assume_sound().check().unwrap().stats.distinct
 	});
 	budget("history", (1 << 13) - 1, 109, 9, || {
@@ -223,37 +221,26 @@ fn memory_budget() {
 	budget("history dead ends", usize::from(DEAD_ENDS) + 1, 48, 31, || {
 		klaw::history(DeadEnds).up_to(2).check().unwrap().stats.distinct
 	});
-	// Five Linux x86-64 runs on Rust 1.101. Serial counts were identical.
-	// Four workers peaked at 7,619 / 3,558 / 7,883 allocations and 107 / 74 / 128
-	// bytes per state (rounded up). Peaks varied by up to 10 B/state, so allow
-	// two more pointers for scheduling. Round allocations up to multiples of 1,024.
-	budget("parallel safety", states, 8_192, 123, || {
+	// Four workers peaked at 3,565 / 3,838 allocations and 73 / 98 bytes per
+	// state (rounded up). Peaks varied by up to 10 B/state, so allow two more
+	// pointers for scheduling. Round allocations up to multiples of 1,024.
+	budget("parallel safety", states, 4_096, 90, || {
 		small().threads(4).check().unwrap().stats.distinct
 	});
-	budget("parallel fingerprint", states, 4_096, 90, || {
-		small()
-			.threads(4)
-			.fingerprint()
-			.assume_sound()
-			.check()
-			.unwrap()
-			.stats
-			.distinct
-	});
-	budget("parallel witness", states, 8_192, 144, || {
+	budget("parallel witness", states, 4_096, 114, || {
 		let report = small().threads(4).cover("end", |s| s.at == 2 * WIDTH).check().unwrap();
 		assert_eq!(report.witness("end").unwrap().replay().finish().at, 2 * WIDTH);
 		report.stats.distinct
 	});
-	budget("canonical", WIDTH + 1, 41, 48, || {
+	budget("canonical", WIDTH + 1, 28, 64, || {
 		small().canonical(ring).assume_sound().check().unwrap().stats.distinct
 	});
 	let finished = |s: &Lanes| s.at >= s.end;
 	let done = || Property::eventually("finished", finished);
-	budget("serial liveness", states, 162, 82, || {
+	budget("serial liveness", states, 162, 61, || {
 		small().property(done()).live().unwrap().stats.distinct
 	});
-	budget("properties", states, 183, 82, || {
+	budget("properties", states, 183, 61, || {
 		small()
 			.property(Property::recoverable("finish possible", finished))
 			.properties()
@@ -261,7 +248,7 @@ fn memory_budget() {
 			.stats
 			.distinct
 	});
-	budget("quotient liveness", WIDTH + 1, 132, 83, || {
+	budget("quotient liveness", WIDTH + 1, 132, 91, || {
 		small()
 			.quotient(ring)
 			.assume_sound()
@@ -271,7 +258,7 @@ fn memory_budget() {
 			.stats
 			.distinct
 	});
-	budget("refinement", states, 16_447, 55, || {
+	budget("refinement", states, 16_412, 45, || {
 		checker(refinement(lanes(), lanes(), Lanes::clone))
 			.check()
 			.unwrap()
@@ -299,9 +286,9 @@ fn memory_budget() {
 			.stats
 			.distinct
 	});
-	// Four threads used 28,443–30,281 allocations (up to 0.043/state).
-	// Round the 100.7 and 92.7 B/state peaks up with one pointer of slack
-	// for scheduling and table layout. A 24 B/state regression must fail.
+	// Four threads used 25,383–27,163 allocations (up to 0.038/state) and
+	// 96.6 B/state. Allow half a pointer of slack for scheduling and table
+	// layout, so storing one more word of each state fails.
 	for strong in [false, true] {
 		let check = || {
 			checker(Lanes {
@@ -313,18 +300,8 @@ fn memory_budget() {
 		};
 		let done = || Property::eventually("finished", |s: &Lanes| s.at >= END);
 		let states = END + WIDTH - 1;
-		budget(if strong { "SF" } else { "WF" }, states, states / 20, 109, || {
+		budget(if strong { "SF" } else { "WF" }, states, states / 20, 101, || {
 			check().property(done()).live().unwrap().stats.distinct
-		});
-		budget(if strong { "SF fp" } else { "WF fp" }, states, states / 20, 101, || {
-			check()
-				.fingerprint()
-				.assume_sound()
-				.property(done())
-				.live()
-				.unwrap()
-				.stats
-				.distinct
 		});
 	}
 	let heap = || {
@@ -337,7 +314,7 @@ fn memory_budget() {
 	};
 	let done = || Property::eventually("finished", |s: &HeapLanes| s.at >= HEAP_END);
 	let states = HEAP_END + HEAP_WIDTH - 1;
-	budget("heap exact liveness", states, states * 4, 180, || {
+	budget("heap liveness", states, states * 3, 101, || {
 		heap().property(done()).live().unwrap().stats.distinct
 	});
 }

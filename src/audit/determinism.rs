@@ -32,7 +32,7 @@ pub(super) fn step<M: Machine>(
 	state: &M,
 	event: &M::Event,
 	here: impl Fn() -> String,
-) -> Option<(M, Digest, Verdict)> {
+) -> Option<(M, Fingerprint, Verdict)> {
 	let step = || {
 		let mut spare = None;
 		let mut outputs = Vec::new();
@@ -54,7 +54,7 @@ pub(super) fn step<M: Machine>(
 		return None;
 	};
 	let (equal, hash, rehash) = guard(MATCHING, &here, Some(event), || {
-		(next == other, Wide::probe(engine, &next), Wide::probe(engine, &other))
+		(next == other, engine.digest(&next), engine.digest(&other))
 	});
 	assert!(
 		equal,

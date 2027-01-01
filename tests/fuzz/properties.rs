@@ -291,19 +291,10 @@ fn graph_properties_fuzz_smoke() {
 				plain(&case).threads(2).with_properties(graph.iter()).properties(),
 				false,
 			),
-			(
-				plain(&case)
-					.fingerprint()
-					.assume_sound()
-					.with_properties(graph.iter())
-					.properties(),
-				false,
-			),
 			(plain(&case).audit().with_properties(graph.iter()).properties(), false),
 			(keyed().audit().with_properties(graph.iter()).properties(), true),
 			(
 				keyed()
-					.fingerprint()
 					.assume_sound()
 					.threads(2)
 					.with_properties(graph.iter())
@@ -370,23 +361,10 @@ fn liveness_fuzz_smoke() {
 		for (result, keyed) in [
 			(plain(&case).with_properties(live.iter()).live(), false),
 			(plain(&case).threads(2).with_properties(live.iter()).live(), false),
-			(
-				plain(&case)
-					.fingerprint()
-					.assume_sound()
-					.with_properties(live.iter())
-					.live(),
-				false,
-			),
 			(plain(&case).audit().with_properties(live.iter()).live(), false),
 			(keyed().audit().with_properties(live.iter()).live(), true),
 			(
-				keyed()
-					.fingerprint()
-					.assume_sound()
-					.threads(2)
-					.with_properties(live.iter())
-					.live(),
+				keyed().assume_sound().threads(2).with_properties(live.iter()).live(),
 				true,
 			),
 		] {

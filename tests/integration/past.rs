@@ -45,13 +45,13 @@ fn matches_a_monitor_on_every_small_graph(shard: usize) {
 
 shards!(matches_a_monitor_on_every_small_graph);
 
-/// Larger graphs, each way to match states, audited or not, with and without fairness.
+/// Larger graphs, audited or not, with and without fairness.
 #[test]
 fn every_mode_matches_a_monitor() {
 	let mut next = random(0x3c6e_f372_fe94_f82b);
 	// Broken deep, and by a path that passes a node twice.
 	let (mut deep, mut twice) = (0, 0);
-	for _ in 0..6_000 {
+	for _ in 0..12_000 {
 		let nodes = 4 + next(5) as u8;
 		let init = walk(nodes, &steps(&mut next, nodes, 20));
 		let rule = Rule::random(&mut next, nodes);
@@ -126,7 +126,7 @@ fn mixes_with_fair_properties() {
 fn a_quotient_matches_the_whole_graph() {
 	let mut next = random(0x510e_527f_ade6_82d1);
 	let (mut broken, mut inner) = (0, 0);
-	for _ in 0..3_000 {
+	for _ in 0..6_000 {
 		let nodes = 2 + next(3) as u8;
 		let mut lifted = Vec::new();
 		for (u, v, class) in steps(&mut next, nodes, 9) {
@@ -140,12 +140,9 @@ fn a_quotient_matches_the_whole_graph() {
 				.fold(0, |all, s| all | 1 << s)
 		});
 		let init = walk(2 * nodes, &lifted);
-		for fingerprint in [false, true] {
-			let checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
-			let checker = if fingerprint { checker.fingerprint() } else { checker };
-			let result = checker.property(rule.property("rule")).properties();
-			broken += usize::from(agrees(&init, rule, result).is_some());
-		}
+		let checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
+		let result = checker.property(rule.property("rule")).properties();
+		broken += usize::from(agrees(&init, rule, result).is_some());
 	}
 	assert!(broken > 500, "{broken} broken");
 	assert!(inner > 500, "{inner} within a key");

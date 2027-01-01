@@ -1,56 +1,34 @@
-//! Visited keys in insertion order, indexed by hash and checked for equality.
+//! Visited fingerprints in insertion order, indexed by hash.
 
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 
-use super::{SPLIT, Shards, Tables};
+use super::{Note, Number, SPLIT, Set, Shards, Tables, shard};
 use crate::chunks::{CHUNK_BYTES, Chunks};
+use crate::hash::Fingerprint;
 
-/// What a table keeps of a key's hash beside its number.
-pub(crate) trait Tag: Copy + PartialEq {
-	fn new(hash: u64) -> Self;
-
-	/// Where a table places the key tagged so, whose whole hash is `hash`.
-	fn place(self, hash: impl FnOnce() -> u64) -> u64;
+/// What a table keeps of a state: its fingerprint, perhaps with a number.
+pub(crate) trait Kept {
+	fn print(&self) -> &Fingerprint;
 }
 
-/// Nothing, for a key whose hash is quick to read again.
-impl Tag for () {
+impl Kept for Fingerprint {
 	#[inline]
-	fn new(_: u64) {}
-
-	#[inline]
-	fn place(self, hash: impl FnOnce() -> u64) -> u64 {
-		hash()
+	fn print(&self) -> &Fingerprint {
+		self
 	}
 }
 
-/// Its low half, so that a growing table hashes no key again, and a lookup compares few.
-impl Tag for u32 {
+impl Kept for (Fingerprint, Number) {
 	#[inline]
-	fn new(hash: u64) -> Self {
-		hash as u32
-	}
-
-	#[inline]
-	fn place(self, _: impl FnOnce() -> u64) -> u64 {
-		placement(self)
+	fn print(&self) -> &Fingerprint {
+		&self.0
 	}
 }
 
-/// A table finds a slot by the low bits and tells slots apart by the high ones.
-fn placement(tag: u32) -> u64 {
-	u64::from(tag) << 32 | u64::from(tag)
-}
-
-/// A key's tag and its position in the dense array.
-pub(crate) struct Slots<H>(HashTable<(H, u32)>);
-
-impl<H> Default for Slots<H> {
-	fn default() -> Self {
-		Self(HashTable::new())
-	}
-}
+/// Each fingerprint's position in the dense array.
+#[derive(Default)]
+pub(crate) struct Slots(HashTable<u32>);
 
 /// The same keys and slots support two ways of sharding. When threads take ownership of
 /// shards each needs its own keys. Serial liveness instead shards just the slots, so a
@@ -61,10 +39,10 @@ pub(crate) struct Table<T, S, const BYTES: usize> {
 }
 
 /// Each shard can have a partial tail. At 16 KiB this bounds their unused space to
-/// 16 MiB combined and fits 256 of the 56-byte keys in bench/compare's four-group model.
+/// 16 MiB combined.
 const SHARD_BYTES: usize = 16 << 10;
-pub(crate) type Dense<M, N = (), H = u32> = Table<(M, N), Slots<H>, SHARD_BYTES>;
-pub(crate) type Index<T, H> = Table<T, Tables<Slots<H>>, CHUNK_BYTES>;
+pub(crate) type Dense = Table<(Fingerprint, Number), Slots, SHARD_BYTES>;
+pub(crate) type Index = Table<Fingerprint, Tables<Slots>, CHUNK_BYTES>;
 
 impl<T, S: Default, const BYTES: usize> Default for Table<T, S, BYTES> {
 	fn default() -> Self {
@@ -75,151 +53,111 @@ impl<T, S: Default, const BYTES: usize> Default for Table<T, S, BYTES> {
 	}
 }
 
-impl<H: Tag> Slots<H> {
+impl Slots {
 	#[inline]
-	fn find<T, const BYTES: usize>(
-		&self,
-		keys: &Chunks<T, BYTES>,
-		hash: u64,
-		matches: impl Fn(&T) -> bool,
-	) -> Option<u32> {
-		let tag = H::new(hash);
+	fn find<T: Kept, const BYTES: usize>(&self, keys: &Chunks<T, BYTES>, print: Fingerprint) -> Option<u32> {
 		self.0
-			.find(tag.place(|| hash), |&(other, i)| {
-				other == tag && matches(keys.get(i as usize))
-			})
-			.map(|&(_, i)| i)
+			.find(print[0], |&i| *keys.get(i as usize).print() == print)
+			.copied()
 	}
 
-	/// Give a new key its position, or return the original position on a repeat.
+	/// Give `print` a position, keeping what `key` makes of it, or return the original position on
+	/// a repeat. Most lookups are repeats, so nothing is made before one misses.
 	#[inline]
-	fn insert<T, const BYTES: usize>(
+	fn insert<T: Kept, const BYTES: usize>(
 		&mut self,
 		keys: &mut Chunks<T, BYTES>,
-		hash: u64,
-		matches: impl Fn(&T) -> bool,
-		rehash: impl Fn(&T) -> u64,
+		print: Fingerprint,
 		key: impl FnOnce() -> T,
 	) -> Result<u32, u32> {
-		let tag = H::new(hash);
 		let entry = self.0.entry(
-			tag.place(|| hash),
-			|&(other, i)| other == tag && matches(keys.get(i as usize)),
-			|&(tag, i)| tag.place(|| rehash(keys.get(i as usize))),
+			print[0],
+			|&i| *keys.get(i as usize).print() == print,
+			|&i| keys.get(i as usize).print()[0],
 		);
 		match entry {
-			Entry::Occupied(entry) => Err(entry.get().1),
+			Entry::Occupied(entry) => Err(*entry.get()),
 			Entry::Vacant(entry) => {
 				let i = u32::try_from(keys.len()).expect("at most 2^32 keys per table");
-				// A panicking clone must leave neither a key nor a dangling slot.
 				keys.push(key());
-				entry.insert((tag, i));
+				entry.insert(i);
 				Ok(i)
 			}
 		}
 	}
 }
 
-impl<M, N, H> Dense<M, N, H> {
-	pub(super) fn len(&self) -> usize {
-		self.keys.len()
-	}
-
-	pub(super) fn into_states(self) -> impl Iterator<Item = (M, N)> {
-		self.keys.into_iter()
-	}
-
-	pub(super) fn into_chunks(self) -> Vec<Vec<(M, N)>> {
+impl Dense {
+	pub(super) fn into_chunks(self) -> Vec<Vec<(Fingerprint, Number)>> {
 		self.keys.into_chunks()
 	}
 }
 
-impl<N: Copy> Dense<[u64; 2], N, ()> {
-	pub(super) fn fingerprint(&mut self, probe: [u64; 2], note: N) -> Result<(), N> {
-		self.slots
-			.insert(
-				&mut self.keys,
-				probe[0],
-				|(key, _)| *key == probe,
-				|(key, _)| key[0],
-				|| (probe, note),
-			)
-			.map(|_| ())
-			.map_err(|i| self.keys.get(i as usize).1)
-	}
-}
+impl Set for Dense {
+	type Note = Number;
 
-impl<M, N> Dense<M, N> {
-	/// Rehome a distinct key without cloning or comparing it.
-	pub(super) fn insert_unique(&mut self, state: M, hash: u64, note: N) {
-		let tag = hash as u32;
-		let i = u32::try_from(self.len()).expect("at most 2^32 keys per table");
-		self.keys.push((state, note));
-		self.slots
-			.0
-			.insert_unique(placement(tag), (tag, i), |&(tag, _)| placement(tag));
+	fn note(&mut self, print: Fingerprint, note: Number) -> Result<(), Number> {
+		match self.slots.insert(&mut self.keys, print, || (print, note)) {
+			Ok(_) => Ok(()),
+			Err(i) => Err(self.keys.get(i as usize).1),
+		}
 	}
-}
 
-impl<M: Clone + Eq, N: Copy> Dense<M, N> {
-	#[inline]
-	pub(super) fn insert(&mut self, state: &M, hash: u64, note: N) -> Result<(), N> {
-		self.slots
-			.insert(
-				&mut self.keys,
-				hash,
-				|(key, _)| key == state,
-				|_| unreachable!("a u32 tag holds the placement hash"),
-				|| (state.clone(), note),
-			)
-			.map(|_| ())
-			.map_err(|i| self.keys.get(i as usize).1)
-	}
-}
-
-impl<M: Eq, N: Copy, H: Tag> Dense<M, N, H> {
-	pub(super) fn find(&self, state: &M, hash: u64) -> Option<N> {
-		let i = self.slots.find(&self.keys, hash, |(key, _)| key == state)?;
+	fn find(&self, print: Fingerprint) -> Option<Number> {
+		let i = self.slots.find(&self.keys, print)?;
 		Some(self.keys.get(i as usize).1)
 	}
+
+	fn len(&self) -> usize {
+		self.keys.len()
+	}
+
+	fn into_prints(self) -> impl Iterator<Item = (Fingerprint, Number)> {
+		self.keys.into_iter()
+	}
+
+	/// Sharding preserves insertion order within each shard. Even when a split
+	/// falls in this level, only its suffix can still have a worker offset.
+	fn resolve(&mut self, before: usize, offsets: &[u32]) {
+		for i in (0..self.keys.len()).rev() {
+			let number = &mut self.keys.get_mut(i).1;
+			if (number.index as usize) < before {
+				break;
+			}
+			*number = Number::new(0, number.resolve(offsets) as usize);
+		}
+	}
 }
 
-impl<T, H: Tag> Index<T, H> {
+// Concrete and never inlined, so compiled as this crate is rather than as the machine's.
+impl Index {
 	pub(crate) fn new() -> Self {
 		Self::default()
 	}
 
-	pub(crate) fn find(&self, hash: u64, shard: u64, matches: impl Fn(&T) -> bool) -> Option<u32> {
-		self.slots.get(shard)?.find(&self.keys, hash, matches)
+	#[inline(never)]
+	pub(crate) fn find(&self, print: Fingerprint) -> Option<u32> {
+		self.slots.get(shard(print))?.find(&self.keys, print)
 	}
 
-	#[inline]
-	pub(crate) fn insert(
-		&mut self,
-		hash: u64,
-		shard: u64,
-		matches: impl Fn(&T) -> bool,
-		rehash: impl Fn(&T) -> u64,
-		reshard: impl Fn(&T) -> u64,
-		key: impl FnOnce() -> T,
-	) -> Result<u32, u32> {
+	/// Number `print` as the next, or else return, as `Err`, its number.
+	#[inline(never)]
+	pub(crate) fn insert(&mut self, print: Fingerprint) -> Result<u32, u32> {
 		if self.keys.len() == SPLIT && matches!(self.slots, Tables::One(_)) {
-			self.split(&rehash, reshard);
+			self.split();
 		}
-		self.slots
-			.get_mut(shard)
-			.insert(&mut self.keys, hash, matches, rehash, key)
+		self.slots.get_mut(shard(print)).insert(&mut self.keys, print, || print)
 	}
 
 	#[cold]
 	#[inline(never)]
-	fn split(&mut self, rehash: impl Fn(&T) -> u64, reshard: impl Fn(&T) -> u64) {
+	fn split(&mut self) {
 		let Tables::One(one) = &self.slots else { unreachable!() };
 		let keys = &self.keys;
-		let place = |&(tag, i): &(H, u32)| tag.place(|| rehash(keys.get(i as usize)));
-		let mut shards = Shards::<Slots<H>>::new();
+		let place = |&i: &u32| keys.get(i as usize)[0];
+		let mut shards = Shards::<Slots>::new();
 		for &slot in &one.0 {
-			let table = shards.get_mut(reshard(keys.get(slot.1 as usize)));
+			let table = shards.get_mut(shard(*keys.get(slot as usize)));
 			table.0.insert_unique(place(&slot), slot, place);
 		}
 		self.slots = Tables::Sharded(shards);

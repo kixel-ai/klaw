@@ -204,10 +204,10 @@ fn one_thread_asks_each_goal_until_it_holds() {
 /// A helper need not know what its caller's goals borrow.
 #[test]
 fn a_static_helper_takes_goals_borrowing_a_local() {
-	fn base() -> Checker<'static, Ring, Full, Identity, Exact, WithGoals> {
+	fn base() -> Checker<'static, Ring, Full, Identity, Unreduced, WithGoals> {
 		checker(ring(4)).cover("start", |r| r.at == 0)
 	}
-	fn threaded() -> Checker<'static, Ring, Parallel, Identity, Exact, WithGoals> {
+	fn threaded() -> Checker<'static, Ring, Parallel, Identity, Unreduced, WithGoals> {
 		checker(ring(4)).parallel().cover("start", |r| r.at == 0)
 	}
 	let target = 2;
@@ -313,7 +313,7 @@ enum Ends {
 	Step,
 }
 
-type Climber<'a, P, S, C, G> = Checker<'a, Climb<P>, S, C, Exact, G>;
+type Climber<'a, P, S, C, G> = Checker<'a, Climb<P>, S, C, Unreduced, G>;
 
 /// Half of a [`Climb`]'s goals, one of each kind, on however many threads. A step into `[1, 1]`
 /// is by either side, so the witnesses say which is first.
@@ -840,7 +840,7 @@ fn random_step_goals_see_only_admitted_states() {
 /// The goals missed and reached, each in the order registered, with only the counts a reader needs.
 #[test]
 fn uncovered_reads_as_a_sentence() {
-	let uncovered = |run: Checker<'_, Ring, Full, Identity, Exact, WithGoals>| run.check().unwrap_err().to_string();
+	let uncovered = |run: Checker<'_, Ring, Full, Identity, Unreduced, WithGoals>| run.check().unwrap_err().to_string();
 	assert_eq!(
 		uncovered(checker(ring(3)).cover("never", |_| false)),
 		"uncovered goals [\"never\"] after 3 distinct (depth 2, 0 quiet)"

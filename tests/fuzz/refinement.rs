@@ -445,15 +445,9 @@ impl Run for Against<'_> {
 			}};
 		}
 		let one = || within!(checker(refined.clone()));
-		for (i, result) in [
-			one().check(),
-			one().audit().check(),
-			one().fingerprint().assume_sound().check(),
-			one().fingerprint().audit().check(),
-			one().threads(2).check(),
-		]
-		.into_iter()
-		.enumerate()
+		for (i, result) in [one().check(), one().audit().check(), one().threads(2).check()]
+			.into_iter()
+			.enumerate()
 		{
 			if let Err(Error::Violation(violation)) = &result {
 				let steps = violation.replay().steps();
@@ -474,16 +468,16 @@ impl Run for Against<'_> {
 						(at, path.last().filter(|_| of_step).copied())
 					};
 					let same = |(want, path): &Broken| match i {
-						4 => (*want, path.len(), end(path)) == (&rule[..], events.len(), end(&events)),
+						2 => (*want, path.len(), end(path)) == (&rule[..], events.len(), end(&events)),
 						_ => (*want, path) == (&rule[..], &events),
 					};
-					let broken = if i == 4 { &broken[..] } else { &broken[..1] };
+					let broken = if i == 2 { &broken[..] } else { &broken[..1] };
 					assert!(broken.iter().any(same), "way {i}: {rule} by {events:?}");
 				}
 				(Expected::Pass(states), Ended::Pass(got)) => assert_eq!(got, *states, "way {i}"),
 				(Expected::Exceeded(bound, states, path), Ended::Exceeded(got, distinct, events)) => {
 					assert_eq!((got, distinct, events.len()), (*bound, *states, path.len()), "way {i}");
-					assert!(i == 4 || events == *path, "way {i}: {events:?}");
+					assert!(i == 2 || events == *path, "way {i}: {events:?}");
 				}
 				(_, got) => panic!("way {i}: {got:?}"),
 			}

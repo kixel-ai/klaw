@@ -1,9 +1,6 @@
 //! A search at the limit of what its record holds, which is the record's own and not the model's.
 
-use std::hash::Hash;
-
 use super::*;
-use crate::matching::Exact;
 use crate::tests::{Boom, Chain, message};
 use crate::{Check, Identity, Quotient};
 
@@ -14,21 +11,26 @@ const UNBOUNDED: Bounds = Bounds {
 };
 
 /// A record of two states, which no search may ask to hold a third.
-struct Two<Q: Clone + Eq + Hash>(Visited<Q, Exact>);
+struct Two(Visited);
 
-impl<M: Machine, Q: Clone + Eq + Hash> Record<M, Q, Exact> for Two<Q> {
+impl<M: Machine> Record<M> for Two {
 	type Id = ();
 
 	const LIMIT: Option<u32> = Some(2);
 	const OVERFLOW: &'static str = "more than two states";
 
-	fn visit(&mut self, key: &Q, probe: u64, index: u32, _: &At) -> Result<(), ()> {
+	fn visit(&mut self, print: Fingerprint, index: u32, _: &At) -> Result<(), ()> {
 		assert!(index < 2, "visited past the limit");
-		if self.0.insert(key, probe) { Ok(()) } else { Err(()) }
+		self.0.note(print, ())
 	}
 
-	fn seen(&self, key: &Q, probe: u64) -> Option<()> {
-		self.0.contains(key, probe).then_some(())
+	fn seen(&self, print: Fingerprint) -> Option<()> {
+		self.0.find(print)
+	}
+
+	/// As a liveness search does, so that `Eq` is called.
+	fn stutters(&self, state: &M, next: &M, (): &()) -> bool {
+		state == next
 	}
 
 	fn expand(&mut self, _: &M, _: &At) {}
@@ -93,7 +95,7 @@ fn a_panic_at_the_limit_still_blames_the_model() {
 			"`Hash` or `Eq` panicked on 2 after events [1]: hash boom",
 		),
 		(Boom::Eq(0), "`Hash` or `Eq` panicked on 0 after events []: eq boom"),
-		(Boom::Eq(1), "`Hash` or `Eq` panicked on 1 after events [1]: eq boom"),
+		(Boom::Eq(1), "`Hash` or `Eq` panicked on 0 after events [1]: eq boom"),
 	] {
 		let text = message(|| two(3, boom, &Identity, UNBOUNDED));
 		assert_eq!(text, format!("klaw: {expected}"), "{boom:?}");

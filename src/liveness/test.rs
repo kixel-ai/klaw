@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use common::{N, Promise, Promises, Prop, Walk, WalkStep, oracle, random, validate, walk};
 
 use super::fair::{self, SEARCHED};
-use super::store::{Chunks, Id, Offsets, Packed, Tag};
+use super::store::{Chunks, Id, Offsets, Packed};
 use super::*;
 use crate::tests::{Colliding, SHARDS, shards, spread, support, violation};
 use crate::{Error, Graph, Property, Step, checker};
@@ -153,30 +153,18 @@ fn vacuity_agrees_across_threads_and_reductions() {
 	}
 }
 
+/// The cycle through 2, which `Hash` tells apart from 1 no more than a search does, goes unseen
+/// unless audited.
 #[test]
-fn exact_matching_finds_a_cycle_through_a_hash_collision() {
-	let init = Colliding { at: 0, exit: false };
-	let at_one = [Property::eventually("AtOne", |c: &Colliding| c.at == 1)];
-	let violation = violation(checker(init.clone()).with_properties(at_one.iter()).live());
-	assert_eq!(violation.rule, "AtOne");
-	assert!(violation.trace().events.is_empty());
-	let states = violation
-		.replay()
-		.steps()
-		.iter()
-		.map(|step| step.state.at)
-		.collect::<Vec<_>>();
-	assert_eq!(states, [2, 0]);
-
-	// A fingerprint merges 2 into 1, so the cycle through 2 goes unseen.
-	let stats = checker(init)
-		.fingerprint()
-		.assume_sound()
-		.with_properties(at_one.iter())
-		.live()
-		.unwrap()
-		.stats;
-	assert_eq!(stats.distinct, 2);
+fn a_hash_that_skips_a_field_hides_a_cycle() {
+	let search =
+		|| checker(Colliding { at: 0, exit: false }).property(Property::eventually("AtOne", |c: &Colliding| c.at == 1));
+	assert_eq!(search().live().unwrap().stats.distinct, 2);
+	let refused = crate::tests::message(|| drop(search().audit().live()));
+	assert!(
+		refused.contains("Hash collision for unequal states after [1] and [2]"),
+		"{refused}"
+	);
 }
 
 /// The index of the first of `props` that [`oracle`] finds broken, and the length of its stem.
@@ -184,14 +172,12 @@ fn first_broken(init: &Walk, props: &[Prop]) -> Option<(usize, usize)> {
 	(props.iter().enumerate()).find_map(|(i, &prop)| oracle(&init.spec, prop).map(|stem| (i, stem)))
 }
 
-/// Check `props` together on `init`, both ways to match states, on one thread and several: the
-/// [`first_broken`] is reported, with a lasso as short as when checked alone.
+/// Check `props` together on `init`, on one thread and several: the [`first_broken`] is reported, with a lasso as short as when checked alone.
 fn matches_oracle_together(init: &Walk, props: &[Prop], expected: Option<(usize, usize)>) {
 	const NAMES: [&str; 5] = ["0", "1", "2", "3", "4"];
-	for (exact, threads) in [(false, None), (true, None), (false, Some(2)), (true, Some(3))] {
+	for threads in [None, Some(2), Some(3)] {
 		let properties: Vec<_> = props.iter().zip(NAMES).map(|(prop, name)| prop.named(name)).collect();
-		let mut checker = checker(init.clone());
-		checker.fingerprint = !exact;
+		let checker = checker(init.clone());
 		let result = match threads {
 			None => checker.with_properties(properties.iter()).live(),
 			Some(threads) => spread(checker, threads).with_properties(properties.iter()).live(),
@@ -510,23 +496,21 @@ impl Fair for Drifting {
 
 #[test]
 fn detects_a_machine_that_drifts_before_the_replay() {
-	// Three steps to record and three to replay. Only serial fingerprint
-	// matching needs another three to rediscover the fingerprints.
-	for (exact, threaded) in [(false, false), (false, true), (true, false), (true, true)] {
-		let searches = !threaded && !exact;
+	// Three steps to record and three to replay. One thread needs another three to rediscover the
+	// fingerprints, which several keep.
+	for threaded in [false, true] {
 		for calls in [3, 6, 9] {
-			let message = match (searches, calls) {
-				(true, 3) => Some("a second search visited different states"),
-				(_, 3) | (true, 6) => Some("a recorded step did not replay"),
+			let message = match (threaded, calls) {
+				(false, 3) => Some("a second search visited different states"),
+				(true, 3) | (false, 6) => Some("a recorded step did not replay"),
 				_ => None,
 			};
 			let result = std::panic::catch_unwind(|| {
-				let mut checker = checker(Drifting {
+				// No audit, whose own steps would count.
+				let checker = checker(Drifting {
 					at: 0,
 					calls: Arc::new(AtomicUsize::new(calls)),
 				});
-				// No audit, whose own steps would count.
-				checker.fingerprint = !exact;
 				let never = [Property::eventually("Never", |_: &Drifting| false)];
 				let result = if threaded {
 					spread(checker, 2).with_properties(never.iter()).live()
@@ -545,7 +529,7 @@ fn detects_a_machine_that_drifts_before_the_replay() {
 					let text = text.expect("a message");
 					assert!(text.contains(message), "{text}");
 				}
-				(result, message) => panic!("exact {exact} after {calls}: got {result:?}, not {message:?}"),
+				(result, message) => panic!("threaded {threaded} after {calls}: got {result:?}, not {message:?}"),
 			}
 		}
 	}
@@ -632,29 +616,28 @@ fn offsets_outgrow_four_bytes() {
 	}
 }
 
-/// Numbers follow insertion order through the split into shards, for keys that collide too.
+/// Numbers follow insertion order through the split into shards, for fingerprints that share a
+/// slot or a shard too.
 #[test]
-fn numbers_keys_as_a_map_does() {
-	fn numbers<H: Tag>() {
-		let mut next = random(0x510e_527f_ade6_82d1);
-		let mut map = HashMap::new();
-		let mut index = Index::<u64, H>::new();
-		// Four keys to each hash.
-		let hash = |key: &u64| (key / 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-		let shard = |key: &u64| hash(key).rotate_left(32);
-		for _ in 0..80_000 {
-			let key = next(60_000);
-			let known = map.get(&key).copied();
-			assert_eq!(index.find(hash(&key), shard(&key), |k| *k == key), known);
-			let number = map.len() as u32;
-			let got = index.insert(hash(&key), shard(&key), |k| *k == key, hash, shard, || key);
-			assert_eq!(got, known.map_or(Ok(number), Err));
-			map.entry(key).or_insert(number);
-		}
-		assert!(map.len() > 2 << 14, "never split");
+fn numbers_fingerprints_as_a_map_does() {
+	let mut next = random(0x510e_527f_ade6_82d1);
+	let mut map = HashMap::new();
+	let mut index = Index::new();
+	for _ in 0..80_000 {
+		let key = next(60_000);
+		// Four to each of either half, though no two alike in both.
+		let half = |key: u64| (key / 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+		let print = [
+			half(key),
+			half(key.rotate_left(2) ^ (key >> 62)).rotate_left(32) ^ (key % 4),
+		];
+		let known = map.get(&key).copied();
+		assert_eq!(index.find(print), known);
+		let number = map.len() as u32;
+		assert_eq!(index.insert(print), known.map_or(Ok(number), Err));
+		map.entry(key).or_insert(number);
 	}
-	numbers::<()>();
-	numbers::<u32>();
+	assert!(map.len() > 2 << 14, "never split");
 }
 
 #[test]

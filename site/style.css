@@ -239,8 +239,8 @@ small { color: var(--dim); font-size: .88em }
 .cards h3 { font-size: 1.32rem; margin: .55rem 0 .4rem }
 .cards p { font-size: 1rem }
 
-/* Benchmarks. Color names the checker in every figure: klaw in hues, whatever it is measured against in gray. */
-#benchmarks { --exact: #ee7330; --digest: #1fa98a; --other: #6c7394 }
+/* Benchmarks. Color names the checker in every figure: klaw in orange, whatever it is measured against in gray. */
+#benchmarks { --klaw: #ee7330; --other: #6c7394 }
 #benchmarks > h3 { margin: 4.5rem 0 .5rem; font-size: 1.75rem }
 .versus { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4.5rem; align-items: center }
 .versus .charts { margin: 0; grid-template-columns: minmax(0, 1fr) }
@@ -258,8 +258,7 @@ small { color: var(--dim); font-size: .88em }
 .bar .value { font: 600 .84rem/1.3 var(--mono); text-align: right }
 .other :is(.name, .value) { color: var(--dim) }
 .fill { display: block; height: .7rem; min-width: 2px; border-radius: 0 4px 4px 0 }
-.exact .fill { background: var(--exact) }
-.digest .fill { background: var(--digest) }
+.klaw .fill { background: var(--klaw) }
 .other .fill { background: var(--other) }
 .tip { display: none; position: absolute; white-space: nowrap; z-index: 2; right: 0; bottom: calc(100% + .2rem); border: 1px solid #3b415e; border-radius: .5rem; padding: .35rem .7rem; background: #1a2038; color: var(--text); font: .76rem/1.5 var(--mono); pointer-events: none }
 .plot { display: block; width: 100%; height: auto; margin-top: .9rem; overflow: visible }
@@ -271,11 +270,9 @@ small { color: var(--dim); font-size: .88em }
 .plot .rule { stroke: var(--line); stroke-width: 1 }
 .plot .cross { stroke: #59607f; stroke-width: 1 }
 .plot .line { stroke-width: 2 }
-.plot .line.exact { stroke: var(--exact) }
-.plot .line.digest { stroke: var(--digest) }
+.plot .line.klaw { stroke: var(--klaw) }
 .plot circle { stroke: #0c1021; stroke-width: 2 }
-.plot circle.exact { fill: var(--exact) }
-.plot circle.digest { fill: var(--digest) }
+.plot circle.klaw { fill: var(--klaw) }
 .plot .box { fill: #1a2038; stroke: #3b415e; stroke-width: 1 }
 .plot .hit { fill: transparent; stroke: none }
 .readout { visibility: hidden; pointer-events: none }

@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::ops::{ControlFlow, Range};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-use crate::audit::policy::{AuditReady, Audited, Exact, Unaudited};
+use crate::audit::policy::{AuditReady, Audited, Unaudited, Unreduced};
 use crate::builder::Full;
 use crate::coverage::Goals;
 use crate::error::Breach;
@@ -568,7 +568,7 @@ impl Limit {
 /// klaw::history(Model).up_to(1).cover("one", |_, _| true).find(|_, _| true);
 /// ```
 #[must_use = "a history search runs only when checked"]
-pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::builder::NoGoals, A = Exact> {
+pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::builder::NoGoals, A = Unreduced> {
 	goals: Goals<Goal<'a, H>>,
 	model: H,
 	audit: HistoryAudit,
@@ -804,7 +804,7 @@ impl<'a, H: History + 'a, D, S, G, A> Histories<'a, H, D, S, G, A> {
 	}
 }
 
-impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Exact> {
+impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Unreduced> {
 	/// Repeat initialization, steps, offers, and rule checks, comparing observable results.
 	///
 	/// # Panics

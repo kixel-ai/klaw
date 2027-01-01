@@ -618,36 +618,35 @@ fn checker_names_a_panicking_hash_or_eq() {
 	let two = 2;
 	let three = || [Property::eventually("three", |b: &Brittle| b.at == 3)];
 	let reached = "klaw: `Hash` or `Eq` panicked on Two after events []";
-	// Matching compares only states of equal hash, so not before 2 is reached again.
-	let again = "klaw: `Hash` or `Eq` panicked on One after events [One]";
-	for (hash, boom, matched) in [(true, "hash boom", reached), (false, "eq boom", again)] {
+	for (hash, boom) in [(true, "hash boom"), (false, "eq boom")] {
 		let init = || Brittle { at: 0, hash };
-		let runs: [(&str, Run<'_>); 6] = [
-			(matched, ("find", Box::new(|| drop(checker(init()).find(|_| false))))),
-			(matched, ("check", Box::new(|| drop(checker(init()).check())))),
-			(
-				matched,
-				("parallel", Box::new(|| drop(checker(init()).threads(two).check()))),
-			),
-			// These compare the states a step leads between.
-			(
-				reached,
-				(
-					"live",
-					Box::new(|| drop(checker(init()).with_properties(three()).live())),
-				),
-			),
-			(
-				reached,
-				(
-					"parallel live",
-					Box::new(|| drop(checker(init()).threads(two).with_properties(three()).live())),
-				),
-			),
-			(reached, ("audit", Box::new(|| drop(checker(init()).audit().check())))),
+		// These match by `Hash` alone.
+		let matches: [Run<'_>; 3] = [
+			("find", Box::new(|| drop(checker(init()).find(|_| false)))),
+			("check", Box::new(|| drop(checker(init()).check()))),
+			("parallel", Box::new(|| drop(checker(init()).threads(two).check()))),
 		];
-		for (expected, (run, check)) in runs {
-			assert_eq!(message(check), format!("{expected}: {boom}"), "{run}");
+		for (run, check) in matches {
+			if hash {
+				assert_eq!(message(check), format!("{reached}: {boom}"), "{run}");
+			} else {
+				check();
+			}
+		}
+		// These also compare the states a step leads between.
+		let compares: [Run<'_>; 3] = [
+			(
+				"live",
+				Box::new(|| drop(checker(init()).with_properties(three()).live())),
+			),
+			(
+				"parallel live",
+				Box::new(|| drop(checker(init()).threads(two).with_properties(three()).live())),
+			),
+			("audit", Box::new(|| drop(checker(init()).audit().check()))),
+		];
+		for (run, check) in compares {
+			assert_eq!(message(check), format!("{reached}: {boom}"), "{run}");
 		}
 	}
 	// The key's own are still the key's.

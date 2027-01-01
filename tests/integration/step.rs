@@ -110,7 +110,6 @@ fn a_passing_search_formats_no_output() {
 	let init = count(Act::None);
 	let run = || checker(init.clone());
 	run().check().unwrap();
-	run().fingerprint().assume_sound().check().unwrap();
 	run().threads(TWO).check().unwrap();
 	run().property(Property::settles("Any", |_| true)).live().unwrap();
 	let report = run().cover("three", |c| c.n == 3).check().unwrap();

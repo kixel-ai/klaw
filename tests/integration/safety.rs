@@ -436,27 +436,19 @@ fn threads_agree_on_a_larger_machine() {
 	};
 	let expected = trace(checker(counters(40)).check());
 	assert_eq!(expected.len(), 40);
-	fn compare<A: klaw::builder::AuditReady>(
-		many: impl Fn(u16) -> Checker<'static, Counters, klaw::builder::Parallel, klaw::builder::Identity, A>,
-		one: Stats,
-		length: usize,
-	) {
+	for threads in [1, 8] {
+		let many = |broken| checker(counters(broken)).threads(threads);
 		let stats = many(u16::MAX).check().unwrap().stats;
 		assert_eq!(
 			(stats.distinct, stats.generated, stats.depth, stats.refused, stats.quiet),
 			(one.distinct, one.generated, one.depth, one.refused, one.quiet)
 		);
 		let broken = violation(many(40).check());
-		assert_eq!(broken.trace().events.len(), length);
+		assert_eq!(broken.trace().events.len(), expected.len());
 		assert_eq!(broken.trace().replay().finish().invariant(), Err("Sum"));
 		let found = many(u16::MAX).find(|c| c.n == [11, 10, 9, 8]).unwrap().unwrap();
 		assert_eq!(found.events.len(), 38);
 		assert_eq!(found.replay().finish().n, [11, 10, 9, 8]);
-	}
-	for threads in [1, 8] {
-		let many = |broken| checker(counters(broken)).threads(threads);
-		compare(many, one, expected.len());
-		compare(|broken| many(broken).fingerprint().assume_sound(), one, expected.len());
 	}
 	// The bound falls inside a level, whose states the threads reach in any order, yet they
 	// admit those one thread does.
@@ -524,31 +516,26 @@ fn a_state_bound_selects_the_serial_prefix_after_parallel_levels() {
 		let expected = one().check().unwrap_err();
 		for n in [1, 2, 8] {
 			let many = || one().threads(n);
-			let hashed = || many().fingerprint().assume_sound();
 			let goal = |s: &Fan| s.depth == 3 && s.lane == broken;
-			for (checked, found) in [
-				(many().check(), many().find(goal)),
-				(hashed().check(), hashed().find(goal)),
-			] {
-				let got = checked.unwrap_err();
-				assert_eq!(got.rule(), expected.rule());
-				if broken == 0 {
-					let trace = got.violation().unwrap().trace();
-					assert_eq!(trace.events.len(), 3);
-					assert_eq!(trace.replay().finish().invariant(), Err("bad lane"));
-				} else {
-					let exceeded = got.exceeded().unwrap();
-					assert_eq!(exceeded.bound, Bound::States(limit));
-					assert_eq!(exceeded.stats.distinct, limit);
-					assert_eq!(exceeded.levels, [1, WIDTH as usize, WIDTH as usize, 1]);
-				}
-				if broken == 0 {
-					let trace = found.unwrap().unwrap();
-					assert_eq!(trace.events.len(), 3);
-					assert_eq!(trace.replay().finish().lane, 0);
-				} else {
-					assert_eq!(found.unwrap_err().bound, Bound::States(limit));
-				}
+			let (checked, found) = (many().check(), many().find(goal));
+			let got = checked.unwrap_err();
+			assert_eq!(got.rule(), expected.rule());
+			if broken == 0 {
+				let trace = got.violation().unwrap().trace();
+				assert_eq!(trace.events.len(), 3);
+				assert_eq!(trace.replay().finish().invariant(), Err("bad lane"));
+			} else {
+				let exceeded = got.exceeded().unwrap();
+				assert_eq!(exceeded.bound, Bound::States(limit));
+				assert_eq!(exceeded.stats.distinct, limit);
+				assert_eq!(exceeded.levels, [1, WIDTH as usize, WIDTH as usize, 1]);
+			}
+			if broken == 0 {
+				let trace = found.unwrap().unwrap();
+				assert_eq!(trace.events.len(), 3);
+				assert_eq!(trace.replay().finish().lane, 0);
+			} else {
+				assert_eq!(found.unwrap_err().bound, Bound::States(limit));
 			}
 		}
 	}
@@ -667,18 +654,15 @@ fn canonical_visits_one_state_per_key() {
 	}
 	let full = checker(init.clone()).check().unwrap().stats;
 	assert_eq!(full.distinct, states.len());
-	for exact in [false, true] {
-		let reduced = checker(init.clone()).canonical(Relay::canonical);
-		let reduced = if exact { reduced } else { reduced.fingerprint() };
-		let stats = reduced.assume_sound().check().unwrap().stats;
-		assert_eq!(stats.distinct, classes.len());
-		assert_eq!(stats.depth, full.depth);
-		// Each class steps out of whichever state the search kept as many times as any other.
-		assert_eq!(
-			stats.generated,
-			classes.values().map(|state| state.enabled()).sum::<usize>()
-		);
-	}
+	let reduced = checker(init.clone()).canonical(Relay::canonical);
+	let stats = reduced.assume_sound().check().unwrap().stats;
+	assert_eq!(stats.distinct, classes.len());
+	assert_eq!(stats.depth, full.depth);
+	// Each class steps out of whichever state the search kept as many times as any other.
+	assert_eq!(
+		stats.generated,
+		classes.values().map(|state| state.enabled()).sum::<usize>()
+	);
 	assert!(
 		classes.len() * 3 < states.len(),
 		"{} of {}",
@@ -697,25 +681,22 @@ fn canonical_reports_what_a_full_search_does() {
 		(Bug::Quiet, "Deadlock"),
 	] {
 		let full = violation(checker(Relay::new(bug)).check());
-		for exact in [false, true] {
-			let reduced = checker(Relay::new(bug)).canonical(Relay::canonical);
-			let reduced = if exact { reduced } else { reduced.fingerprint() };
-			let reduced = violation(reduced.assume_sound().check());
-			assert_eq!((reduced.rule.as_ref(), full.rule.as_ref()), (rule, rule));
-			assert_eq!(reduced.trace().events.len(), full.trace().events.len());
-			let last = replays(reduced.trace());
-			match bug {
-				Bug::Invariant => assert_eq!(last.invariant(), Err(rule)),
-				Bug::Transition => {
-					let steps = reduced.trace().replay().steps();
-					let [.., before, step] = steps.as_slice() else {
-						panic!("expected two steps or more");
-					};
-					assert_eq!(before.state.transition(&step.event, &step.state), Err(rule));
-					assert_eq!(step.outputs, ["Subscribe"]);
-				}
-				_ => assert_eq!(last.enabled(), 0),
+		let reduced = checker(Relay::new(bug)).canonical(Relay::canonical);
+		let reduced = violation(reduced.assume_sound().check());
+		assert_eq!((reduced.rule.as_ref(), full.rule.as_ref()), (rule, rule));
+		assert_eq!(reduced.trace().events.len(), full.trace().events.len());
+		let last = replays(reduced.trace());
+		match bug {
+			Bug::Invariant => assert_eq!(last.invariant(), Err(rule)),
+			Bug::Transition => {
+				let steps = reduced.trace().replay().steps();
+				let [.., before, step] = steps.as_slice() else {
+					panic!("expected two steps or more");
+				};
+				assert_eq!(before.state.transition(&step.event, &step.state), Err(rule));
+				assert_eq!(step.outputs, ["Subscribe"]);
 			}
+			_ => assert_eq!(last.enabled(), 0),
 		}
 	}
 	let all_live = |relay: &Relay| relay.subs.iter().all(|sub| sub.live);

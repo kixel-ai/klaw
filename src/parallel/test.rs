@@ -11,7 +11,7 @@ mod differential;
 use super::crew::Bell;
 use super::{Spread, active};
 use crate::coverage::Offer;
-use crate::matching::{Canonical, Exact, Matching, Wide};
+use crate::matching::Canonical;
 use crate::search::{Names, Search};
 use crate::{
 	Bounds, Check, Checker, Fair, Fairness, Identity, Machine, Parallel, Property, Run, Stats, Step, Symmetry, checker,
@@ -71,13 +71,7 @@ fn workers(threads: usize) -> Parallel {
 	Parallel { threads, spread: 1 }
 }
 
-fn run<C, K>(init: &Web, bounds: Bounds, canonical: &C, threads: usize) -> Result<Stats, usize>
-where
-	C: Canonical<Web> + Sync,
-	C::Key: Send,
-	K: Matching<C::Key>,
-	K::Shard: Send,
-{
+fn run(init: &Web, bounds: Bounds, canonical: &(impl Canonical<Web> + Sync), threads: usize) -> Result<Stats, usize> {
 	let run = Run {
 		init,
 		bounds,
@@ -85,7 +79,7 @@ where
 		mode: Check,
 	};
 	let mut nodes = Vec::new();
-	match run.parallel::<K>(
+	match run.parallel(
 		workers(threads),
 		&mut |_: &Offer<'_, Web>| false,
 		Names::NONE,
@@ -99,8 +93,7 @@ where
 }
 
 /// Levels wide enough to fill bins for every thread, dealt to a changing number of them, by
-/// fingerprint and exactly, by state and by canonical key: the counts are the one-thread
-/// search's, and a bound or a broken rule stops the pass at the level that reaches it.
+/// state and by canonical key: the counts are the one-thread search's, and a bound or a broken rule stops the pass at the level that reaches it.
 #[test]
 fn counts_match_one_thread_with_full_bins() {
 	for (nodes, degree) in [(30, 2), (3_000, 3), (20_000, 12)] {
@@ -109,16 +102,10 @@ fn counts_match_one_thread_with_full_bins() {
 		let key = Symmetry(|web: &Web| web.at.clone());
 		for threads in [1, 2, 7, 8] {
 			let all = |bounds, web: &Web| {
-				let results = [
-					run::<_, Wide>(web, bounds, &Identity, threads),
-					run::<_, Exact>(web, bounds, &Identity, threads),
-					run::<_, Wide>(web, bounds, &key, threads),
-					run::<_, Exact>(web, bounds, &key, threads),
-				];
-				for result in &results {
-					assert_eq!(result, &results[0], "{nodes} nodes on {threads} threads, {bounds:?}");
-				}
-				results[0]
+				let result = run(web, bounds, &Identity, threads);
+				let keyed = run(web, bounds, &key, threads);
+				assert_eq!(keyed, result, "{nodes} nodes on {threads} threads, {bounds:?}");
+				result
 			};
 			let bounds = |states, depth| Bounds {
 				states,
@@ -156,10 +143,9 @@ fn only_coverage_needs_links_on_a_pass() {
 			let mut progress = std::mem::take(&mut search.progress);
 			let mut seen = crate::coverage::Seen::new(&search.goals);
 			let mut nodes = Vec::new();
-			let result =
-				search
-					.run(Check)
-					.parallel::<Exact>(workers(4), &mut seen, Names::NONE, &mut nodes, &mut progress);
+			let result = search
+				.run(Check)
+				.parallel(workers(4), &mut seen, Names::NONE, &mut nodes, &mut progress);
 			let Search::Done(stats) = result else {
 				panic!("the whole graph fits")
 			};
@@ -261,7 +247,7 @@ fn threads_stay_for_the_whole_pass() {
 		canonical: &Identity,
 		mode: Check,
 	};
-	let pass = run.parallel::<Wide>(
+	let pass = run.parallel(
 		workers(4),
 		&mut record,
 		Names::NONE,

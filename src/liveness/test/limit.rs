@@ -1,67 +1,36 @@
 //! The graph's index limit, reached by numbering a state as if it were the first past it.
 
-use std::collections::HashMap;
-
-use super::super::recall::Recall;
-use super::super::store::Index;
 use super::super::*;
 use crate::Bounds;
 use crate::builder::{Identity, Quotient};
-use crate::hash::Engine;
-use crate::matching::{Canonical, Exact, Matching, Shards};
 use crate::tests::{Boom, Chain, message};
 
-/// [`Exact`], but numbering the third state as the first a graph may not hold.
-struct Full;
+/// A [`Recorder`], but numbering the third state as the first a graph may not hold.
+struct Full<'p>(Recorder<'p, Chain, Liveness>);
 
-impl<Q: Clone + Eq + Hash> Matching<Q> for Full {
-	type Probe = u64;
-	type Note = ();
-	type Shard = <Exact as Matching<Q>>::Shard;
+impl Record<Chain> for Full<'_> {
+	type Id = u32;
 
-	fn probe(engine: Engine, key: &Q) -> u64 {
-		Exact::probe(engine, key)
+	fn visit(&mut self, print: Fingerprint, index: u32, at: &At) -> Result<u32, u32> {
+		let new = self.0.visit(print, index, at)?;
+		admit(if new == 2 { graph::MOST as u32 } else { new }, at);
+		Ok(new)
 	}
 
-	fn shard(probe: u64) -> u64 {
-		<Exact as Matching<Q>>::shard(probe)
+	fn seen(&self, print: Fingerprint) -> Option<u32> {
+		self.0.seen(print)
 	}
 
-	fn split(small: Self::Shard, shards: &mut Shards<Self::Shard>) {
-		<Exact as Matching<Q>>::split(small, shards);
-	}
-}
-
-impl<Q: Clone + Eq + Hash> Recall<Q> for Full {
-	type Key = Q;
-	type Tag = u32;
-	type Kept = <Exact as Recall<Q>>::Kept;
-	const SEARCHES: bool = false;
-
-	fn number(index: &mut Index<Q, u32>, key: &Q, probe: u64) -> Result<u32, u32> {
-		Exact::number(index, key, probe).map(|new| if new == 2 { graph::MOST as u32 } else { new })
+	fn expand(&mut self, state: &Chain, at: &At) {
+		self.0.expand(state, at);
 	}
 
-	fn number_of(index: &Index<Q, u32>, key: &Q, probe: u64) -> Option<u32> {
-		Exact::number_of(index, key, probe)
+	fn stutters(&self, state: &Chain, next: &Chain, to: &u32) -> bool {
+		self.0.stutters(state, next, to)
 	}
 
-	fn matches(kept: &Q, key: &Q, probe: u64) -> bool {
-		Exact::matches(kept, key, probe)
-	}
-
-	fn keep(index: Index<Q, u32>) -> Self::Kept {
-		<Exact as Recall<Q>>::keep(index)
-	}
-
-	fn recall<M: Machine, C: Canonical<M, Key = Q>>(
-		kept: Self::Kept,
-		init: &M,
-		bounds: Bounds,
-		canonical: &C,
-		states: impl Iterator<Item = u32>,
-	) -> HashMap<u32, Q> {
-		<Exact as Recall<Q>>::recall(kept, init, bounds, canonical, states)
+	fn step(&mut self, state: &Chain, event: &u8, next: &Chain, to: u32, at: &At) {
+		self.0.step(state, event, next, to, at);
 	}
 }
 
@@ -87,13 +56,8 @@ fn full(boom: Boom, bad: Option<u8>, canonical: &impl GraphCanonical<Chain>) -> 
 	};
 	message(|| {
 		let observe = None::<fn(&Offer<'_, Chain>, usize, u32, Option<&At>) -> bool>;
-		drop(record::<_, _, _, Full>(
-			run,
-			&properties,
-			names,
-			observe,
-			&mut Hook::default(),
-		));
+		let mut full = Full(Recorder::new(&properties));
+		run.search(observe, names, &mut full, &mut Vec::new(), &mut Hook::default());
 	})
 }
 
@@ -109,9 +73,9 @@ fn a_full_graph_blames_no_model_code() {
 /// The search stops at the graph's own limit, before its index takes a key past it.
 #[test]
 fn a_search_stops_where_its_graph_is_full() {
-	type Serial = Recorder<'static, Chain, Liveness, Chain, Exact>;
-	assert_eq!(<Serial as Record<Chain, Chain, Exact>>::LIMIT, Some(u32::MAX - 1));
-	assert_eq!(<Serial as Record<Chain, Chain, Exact>>::OVERFLOW, graph::OVERFLOW);
+	type Serial = Recorder<'static, Chain, Liveness>;
+	assert_eq!(<Serial as Record<Chain>>::LIMIT, Some(u32::MAX - 1));
+	assert_eq!(<Serial as Record<Chain>>::OVERFLOW, graph::OVERFLOW);
 }
 
 #[test]

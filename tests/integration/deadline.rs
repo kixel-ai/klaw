@@ -73,12 +73,12 @@ fn matches_every_path_on_every_small_graph(shard: usize) {
 
 shards!(matches_every_path_on_every_small_graph);
 
-/// Larger graphs, each way to match states, audited or not, with and without fairness.
+/// Larger graphs, audited or not, with and without fairness.
 #[test]
 fn every_mode_matches_a_step_counter() {
 	let mut next = random(0x510e_527f_ade6_82d1);
 	let (mut deep, mut met) = (0, 0);
-	for _ in 0..4_000 {
+	for _ in 0..8_000 {
 		let nodes = 4 + next(5) as u8;
 		let init = walk(nodes, &steps(&mut next, nodes, 20));
 		let deadline = Deadline::random(&mut next, nodes);
@@ -100,7 +100,7 @@ fn every_mode_matches_a_step_counter() {
 fn a_quotient_matches_the_whole_graph() {
 	let mut next = random(0x9b05_688c_2b3e_6c1f);
 	let (mut missed, mut inner) = (0, 0);
-	for _ in 0..3_000 {
+	for _ in 0..6_000 {
 		let nodes = 2 + next(3) as u8;
 		let mut lifted = Vec::new();
 		let mut within = false;
@@ -124,16 +124,13 @@ fn a_quotient_matches_the_whole_graph() {
 		let expected = deadline.counted(&init.spec);
 		missed += usize::from(expected.is_some());
 		inner += usize::from(expected.is_some() && within);
-		for fingerprint in [false, true] {
-			let checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
-			let checker = if fingerprint { checker.fingerprint() } else { checker };
-			agrees(
-				&init,
-				deadline,
-				expected,
-				checker.property(deadline.property()).properties(),
-			);
-		}
+		let checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
+		agrees(
+			&init,
+			deadline,
+			expected,
+			checker.property(deadline.property()).properties(),
+		);
 	}
 	assert!(missed > 500, "{missed} missed");
 	assert!(inner > 100, "{inner} with a step within a key");

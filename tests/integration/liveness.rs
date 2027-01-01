@@ -11,24 +11,14 @@ use common::{N, Promise, Promises, Prop, S, W, Walk, WalkStep, oracle, random, v
 use klaw::{Bound, Checker, Error, Fair, Fairness, Machine, Property, Step, checker};
 use support::violation;
 
-/// Check `prop` on `init` with both fingerprint and exact matching, which must agree,
-/// validating any lasso, and return its stem and cycle as nodes.
+/// Check `prop` on `init`, which every audit must agree on, validating any lasso, and return its
+/// stem and cycle as nodes.
 fn run(init: &Walk, prop: Prop) -> Option<(Vec<u8>, Vec<u8>)> {
-	let fingerprint = lasso(checker(init.clone()).fingerprint().assume_sound(), init, prop);
-	let exact = lasso(checker(init.clone()), init, prop);
-	assert_eq!(exact, fingerprint, "exact matching disagrees on {prop:?}");
-	for audited in [
-		checker(init.clone()).audit(),
-		checker(init.clone()).fingerprint().audit(),
-		checker(init.clone()).audit_limit(2),
-	] {
-		assert_eq!(
-			lasso(audited, init, prop),
-			fingerprint,
-			"an audit disagrees on {prop:?}"
-		);
+	let plain = lasso(checker(init.clone()), init, prop);
+	for audited in [checker(init.clone()).audit(), checker(init.clone()).audit_limit(2)] {
+		assert_eq!(lasso(audited, init, prop), plain, "an audit disagrees on {prop:?}");
 	}
-	fingerprint
+	plain
 }
 
 fn lasso(
@@ -335,11 +325,11 @@ fn fairness_reads_where_a_step_leads() {
 	}
 
 	let delivers = || [Property::eventually("Delivers", |l: &Link| l.at == 2)];
-	for fingerprint in [false, true] {
+	for audited in [false, true] {
 		let run = |outcome| {
 			let search = checker(Link { at: 0, outcome });
-			if fingerprint {
-				search.fingerprint().audit().with_properties(delivers()).live()
+			if audited {
+				search.audit().with_properties(delivers()).live()
 			} else {
 				search.with_properties(delivers()).live()
 			}
@@ -658,19 +648,10 @@ fn finds_a_ring_past_a_long_line() {
 		Property::settles("Last", |l: &Line| l.0 + 1 == Line::LEN),
 	];
 	let run = || checker(Line(0));
-	for result in [
-		run()
-			.fingerprint()
-			.assume_sound()
-			.with_properties(properties.iter())
-			.live(),
-		run().with_properties(properties.iter()).live(),
-	] {
-		let violation = violation(result);
-		assert_eq!(violation.rule, "Last");
-		assert_eq!(violation.trace().events.len(), Line::RING as usize);
-		assert_eq!(violation.cycle().unwrap().len(), 10);
-	}
+	let violation = violation(run().with_properties(properties.iter()).live());
+	assert_eq!(violation.rule, "Last");
+	assert_eq!(violation.trace().events.len(), Line::RING as usize);
+	assert_eq!(violation.cycle().unwrap().len(), 10);
 }
 
 #[test]

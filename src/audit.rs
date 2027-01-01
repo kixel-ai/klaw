@@ -7,8 +7,7 @@ use std::fmt;
 
 use super::*;
 use crate::coverage::Offer;
-use crate::hash::Engine;
-use crate::matching::{Matching, Wide};
+use crate::hash::{Engine, Fingerprint};
 use crate::panic::{MATCHING, blame, context};
 
 mod agreement;
@@ -25,7 +24,6 @@ pub(crate) use determinism::{Promises, Temporal};
 use reduction::Reduction;
 use sample::Sample;
 
-type Digest = [u64; 2];
 type Verdict = Result<(), &'static str>;
 /// One answer per goal, in registration order, or empty when no goal was asked.
 type Answers = Vec<bool>;
@@ -125,7 +123,7 @@ impl<'a, M: Machine, S, C: matching::Reduced, A: CanAudit, G, P> Checker<'a, M, 
 	/// # Panics
 	///
 	/// As [`audit`](Checker::audit) does on the states examined, including its repeated
-	/// calls to check determinism and its `Eq`, `Hash`, key and fingerprint checks.
+	/// calls to check determinism and its `Eq`, `Hash` and key checks.
 	pub fn audit_merges(self) -> Checker<'a, M, S, C, Audited, G, P> {
 		self.audited(Audit::Merges)
 	}
@@ -156,7 +154,7 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 		};
 		let _running = Running::new();
 		let engine = Engine::detect();
-		let (mut agreement, initial) = Agreement::new(&self.canonical, engine, &self.init, self.fingerprint);
+		let (mut agreement, initial) = Agreement::new(&self.canonical, engine, &self.init);
 		let mut reduction = C::REDUCED.then(|| Reduction::new(initial, agreement.kind, C::BISIMILAR, merges));
 		let mut links = Vec::new();
 		// FIFO puts each representative before any merge into its key. Both run the

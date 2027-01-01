@@ -48,15 +48,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use graph::StateGraph;
 use lasso::{Form, Levels};
 use past::Past;
-use recall::Recall;
+use recall::Digest;
 use recover::Reverse;
 use store::Index;
 
 use crate::audit::Promises;
 use crate::builder::{AuditReady, Parallel};
 use crate::coverage::{Hits, Offer, Seen};
-use crate::hash::Engine;
-use crate::matching::{FairCanonical, GraphCanonical, matching};
+use crate::hash::{Engine, Fingerprint};
+use crate::matching::{FairCanonical, GraphCanonical, fingerprint};
 use crate::progress::Hook;
 use crate::search::{At, Check, Names, Node, Record, Run, What, path};
 use crate::step::Taken;
@@ -783,7 +783,7 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady, G, P: crate::builder:
 	/// It keeps the state graph, which a safety check does not: a step costs 4 bytes and the
 	/// few bits naming its classes, and a state about 20 bytes more than in
 	/// [`check`](Checker::check). Like a [`check`](Checker::check) that stops, a broken property
-	/// under [`fingerprint`](Checker::fingerprint) takes a second search to replay.
+	/// takes a second search to replay.
 	///
 	/// # Panics
 	///
@@ -791,7 +791,7 @@ impl<'a, M: Fair + 'a, C: FairCanonical<M>, A: AuditReady, G, P: crate::builder:
 	/// [`step`](Machine::step) leads back to an equal state that
 	/// `Hash` or a key tells apart, or if the second search or the
 	/// replay ends somewhere else because [`events`](Machine::events), `step` or `fairness` is
-	/// not deterministic. Also if the graph would hold more than 2^32 - 2 states, or a shortest
+	/// not deterministic, or `Hash` feeds unequal states the same input. Also if the graph would hold more than 2^32 - 2 states, or a shortest
 	/// stem would take 2^32 - 1 steps or more.
 	///
 	/// ```
@@ -873,14 +873,13 @@ where
 	M: Fair + Send + Sync + 'a,
 	M::Class: Send,
 	C: FairCanonical<M> + Sync,
-	C::Key: Send,
 {
 	/// As [`live`](Checker::live) on one thread, on the [threads](Checker::threads) set, with the
 	/// same verdict, shortest-stem lassos, and shortest witnesses. Ties may differ.
 	///
 	/// The threads visit the states, record the graph, and analyze it, several properties at once,
 	/// though one thread alone splits what lies on cycles. The graph grows one level
-	/// at a time. A broken property replays against the recorded keys or fingerprints.
+	/// at a time. A broken property replays against the recorded fingerprints.
 	/// A model panic can require a serial search to name the events.
 	///
 	/// # Panics
@@ -897,7 +896,6 @@ impl<'a, M, C, A: AuditReady, G> Checker<'a, M, Parallel, C, A, G, crate::builde
 where
 	M: Machine + Send + Sync + 'a,
 	C: GraphCanonical<M> + Sync,
-	C::Key: Send,
 {
 	/// As [`properties`](Checker::properties) on one thread, on the [threads](Checker::threads)
 	/// set, as [`live`](Checker::live) runs on them.
@@ -929,14 +927,7 @@ where
 			goal: &|i| &self.goals.0[i].0,
 			property: &|i| &properties[i].name,
 		};
-		let (stats, nodes) = matching!(self.fingerprint, K => threads::search::<_, _, _, K>(
-			run,
-			self.searches,
-			properties,
-			names,
-			&mut seen,
-			progress
-		))?;
+		let (stats, nodes) = threads::search(run, self.searches, properties, names, &mut seen, progress)?;
 		seen.report(stats, &self.init, &nodes)
 	}
 }
@@ -954,8 +945,7 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady, G>
 	/// The machine need not be [`Fair`]; one that is checks these in [`live`](Checker::live)
 	/// beside its other properties, in one search. As there, counterexamples take precedence over
 	/// [`Error::Vacuous`], which takes precedence over missing [`cover`](Checker::cover) goals.
-	/// A step costs 4 bytes, and a broken property under
-	/// [`fingerprint`](Checker::fingerprint) takes a second search to replay. Searching backward
+	/// A step costs 4 bytes, and a broken property takes a second search to replay. Searching backward
 	/// for a target takes 4 bytes a step and about 13 a state more once the search is done, or
 	/// about 20 a state for a deadline, and searching for a broken past at most about 16 a state.
 	///
@@ -1075,28 +1065,32 @@ impl<'a, M: Machine + 'a, C: GraphCanonical<M>, A: AuditReady, G>
 		};
 		let mut hits = Hits::new(&self.goals);
 		let observe = |offer: &Offer<'_, M>, depth, index, at: Option<&At>| hits.observe(offer, depth, index, at);
-		let (stats, nodes) = matching!(self.fingerprint, K => search::<M, F, C, K>(
-			self.run(Check), properties, names, (!goals.is_empty()).then_some(observe), progress
-		))?;
+		let (stats, nodes) = search(
+			self.run(Check),
+			properties,
+			names,
+			(!goals.is_empty()).then_some(observe),
+			progress,
+		)?;
 		hits.report(stats, &self.init, &nodes)
 	}
 }
 
-fn search<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
+fn search<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
 	names: Names<'_>,
 	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 	mut progress: Hook<'_>,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
-	let recorded = record::<M, F, C, K>(run, properties, names, observe, &mut progress)?;
-	finish::<M, F, C, K>(run, properties, recorded, progress)
+	let recorded = record(run, properties, names, observe, &mut progress)?;
+	finish(run, properties, recorded, progress)
 }
 
-fn finish<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
+fn finish<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
-	recorded: Recorded<F::Class, Index<K::Key, K::Tag>>,
+	recorded: Recorded<F::Class, Index>,
 	mut progress: Hook<'_>,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
 	let Recorded {
@@ -1108,12 +1102,10 @@ fn finish<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 	} = recorded;
 	analyze(run.init, &nodes, stats, &mut progress)?;
 	// The analysis reads the graph alone, so free the tables before it allocates.
-	let kept = K::keep(visited);
-	broken::<M, F, C, K>(run, properties, &nodes, stats, graph, &classes, 1, |states| {
-		if K::SEARCHES {
-			progress.tell(stats, SearchPhase::Replay);
-		}
-		K::recall(kept, run.init, run.bounds, run.canonical, states.into_iter())
+	let kept = Digest::keep(visited);
+	broken(run, properties, &nodes, stats, graph, &classes, 1, |replay| {
+		progress.tell(stats, SearchPhase::Replay);
+		kept.recall(run, replay.states())
 	})?;
 	Ok((stats, nodes))
 }
@@ -1146,15 +1138,14 @@ struct Recorded<C, V> {
 	visited: V,
 }
 
-#[expect(clippy::type_complexity, reason = "what was recorded, or a verdict")]
-fn record<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
+fn record<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
 	names: Names<'_>,
 	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 	progress: &mut Hook<'_>,
-) -> Result<Recorded<F::Class, Index<K::Key, K::Tag>>, Error<Trace<M>>> {
-	let mut recorder = Recorder::<M, F, C::Key, K>::new(properties);
+) -> Result<Recorded<F::Class, Index>, Error<Trace<M>>> {
+	let mut recorder = Recorder::new(properties);
 	let mut nodes = Vec::new();
 	let done = run.search(observe, names, &mut recorder, &mut nodes, progress);
 	let stats = run.verdict(&nodes, done)?;
@@ -1174,11 +1165,11 @@ fn record<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 	})
 }
 
-/// `Err` of the first of `properties` that `graph` breaks. `recall` is what the index kept of the
-/// key of each state given it, once the graph is freed. The analysis runs on up to `threads`
+/// `Err` of the first of `properties` that `graph` breaks. `recall` is the fingerprint of each
+/// state the counterexample passes, asked once the graph is freed. The analysis runs on up to `threads`
 /// threads. `stats` is what the search covered.
 #[expect(clippy::too_many_arguments, reason = "all that the search recorded")]
-fn broken<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
+fn broken<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
 	nodes: &[Node],
@@ -1186,7 +1177,7 @@ fn broken<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 	mut graph: StateGraph,
 	classes: &Classes<F::Class>,
 	threads: usize,
-	recall: impl FnOnce(Vec<u32>) -> HashMap<u32, K::Key>,
+	recall: impl FnOnce(&Replay) -> HashMap<u32, Fingerprint>,
 ) -> Result<(), Error<Trace<M>>> {
 	let levels = LazyLock::new(|| Levels::new(nodes.iter().map(|node| node.parent)));
 	let reverse = LazyLock::new(|| Reverse::new(&graph));
@@ -1273,15 +1264,12 @@ fn broken<M: Machine, F: Scope<M>, C: GraphCanonical<M>, K: Recall<C::Key>>(
 	drop((reverse, shared, levels));
 	let strong = std::mem::take(&mut graph.strong);
 	drop(graph);
-	let states = recall(replay.states().collect());
+	let prints = recall(&replay);
 	let engine = Engine::detect();
 	let mut violation = replay.run(
 		run.init,
 		nodes,
-		|state, index| {
-			let key = run.canonical.key(state);
-			K::matches(&states[&index], &key, K::probe(engine, &key))
-		},
+		|state, index| prints[&index] == fingerprint(run.canonical, engine, state),
 		|class, promised| classes.known(class, promised, &strong),
 		&properties[i],
 		stats,
@@ -1370,12 +1358,12 @@ fn lasso_fairness<C: fmt::Debug + Eq + Hash>(
 const TOLD_APART: &str = "a step led back to an equal state that was told apart: equal states must feed `Hash` the same input and share a key";
 
 /// What a liveness search records of each state visited and step taken.
-struct Recorder<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> {
+struct Recorder<'p, M: Machine, F: Scope<M>> {
 	properties: &'p [Property<'p, M, F>],
 	/// Which properties have a step predicate.
 	judges: Vec<usize>,
-	/// Each visited state's index, by its key.
-	index: Index<K::Key, K::Tag>,
+	/// Each visited state's index, by its fingerprint.
+	index: Index,
 	graph: StateGraph,
 	classes: Classes<F::Class>,
 	/// The last step's promises, then the classes they name, kept to reuse.
@@ -1441,7 +1429,14 @@ fn same_strength(class: &impl fmt::Debug, strong: bool, promised: bool) {
 	);
 }
 
-impl<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> Recorder<'p, M, F, Q, K> {
+/// Report through `at` a state numbered `index` past the last the graph holds.
+fn admit(index: u32, at: &At) {
+	if index as usize >= graph::MOST {
+		at.overflow(graph::OVERFLOW);
+	}
+}
+
+impl<'p, M: Machine, F: Scope<M>> Recorder<'p, M, F> {
 	fn new(properties: &'p [Property<'p, M, F>]) -> Self {
 		Self {
 			properties,
@@ -1455,25 +1450,21 @@ impl<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> Recorder<'p, M, F, Q, K> {
 	}
 }
 
-impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, M, F, Q, K> {
+impl<M: Machine, F: Scope<M>> Record<M> for Recorder<'_, M, F> {
 	type Id = u32;
 
 	const LIMIT: Option<u32> = Some(graph::MOST as u32);
 	const OVERFLOW: &'static str = graph::OVERFLOW;
 
-	fn visit(&mut self, key: &Q, probe: K::Probe, index: u32, at: &At) -> Result<u32, u32> {
-		let visited = K::number(&mut self.index, key, probe);
-		if let Ok(new) = visited {
-			if new as usize >= graph::MOST {
-				at.overflow(graph::OVERFLOW);
-			}
-			debug_assert_eq!(new, index, "states are numbered as visited");
-		}
-		visited
+	fn visit(&mut self, print: Fingerprint, index: u32, at: &At) -> Result<u32, u32> {
+		let new = self.index.insert(print)?;
+		admit(new, at);
+		debug_assert_eq!(new, index, "states are numbered as visited");
+		Ok(new)
 	}
 
-	fn seen(&self, key: &Q, probe: K::Probe) -> Option<u32> {
-		K::number_of(&self.index, key, probe)
+	fn seen(&self, print: Fingerprint) -> Option<u32> {
+		self.index.find(print)
 	}
 
 	fn expand(&mut self, state: &M, at: &At) {
@@ -1611,7 +1602,7 @@ impl Replay {
 				}
 			}
 			panic!(
-				"a recorded step did not replay: `events`, `step`, `fairness`, or a step predicate is not deterministic, or a canonical or quotient key merges states that behave differently"
+				"a recorded step did not replay: `events`, `step`, `fairness`, or a step predicate is not deterministic, `Hash` feeds unequal states the same input, or a canonical or quotient key merges states that behave differently"
 			);
 		};
 		events.extend(self.stem.into_iter().map(|to| hop(&mut state, to)));

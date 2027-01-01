@@ -413,7 +413,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady, G>
 		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Check);
 		if self.goals.is_empty() {
-			let stats = matching!(self.fingerprint, K => run.check::<K>(&mut progress))?;
+			let stats = run.check(&mut progress)?;
 			return Ok(Report {
 				stats,
 				witnesses: Vec::new(),
@@ -425,13 +425,13 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady, G>
 			..Names::NONE
 		};
 		let mut nodes = Vec::new();
-		let result = matching!(self.fingerprint, K => run.search(
+		let result = run.search(
 			Some(|offer: &Offer<'_, M>, depth, index, at: Option<&At>| hits.observe(offer, depth, index, at)),
 			names,
-			&mut Visited::<C::Key, K>::default(),
+			&mut Visited::<()>::default(),
 			&mut nodes,
 			&mut progress,
-		));
+		);
 		let stats = run.checked(&nodes, result, &mut progress)?;
 		hits.report(stats, &self.init, &nodes)
 	}
@@ -570,7 +570,6 @@ impl<'a, M, C, A: AuditReady, G> Checker<'a, M, Parallel, C, A, G, crate::builde
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
-	C::Key: Send,
 {
 	/// As [`check`](Checker::check) on one thread, on the [threads](Checker::threads) set.
 	/// With coverage goals, the caller builds the witnesses from the workers' parent links.
@@ -578,8 +577,7 @@ where
 	/// # Panics
 	///
 	/// As on one thread. A second search can also miss a violation if states
-	/// sharing a key disagree, or if [`fingerprint`](Checker::fingerprint) merges
-	/// states whose `Hash` skips a field that `Eq` compares.
+	/// sharing a key disagree, or if `Hash` skips a field that `Eq` compares.
 	/// A goal that is not deterministic, or that answers differently for states sharing a key,
 	/// can panic while witnesses are built before the report returns.
 	pub fn check(mut self) -> Result<Report<Trace<M>>, Error<Trace<M>>> {
@@ -593,9 +591,7 @@ where
 		};
 		let mut nodes = Vec::new();
 		let run = self.run(Check);
-		let result = matching!(self.fingerprint, K => run.parallel::<K>(
-			self.searches, &mut seen, names, &mut nodes, &mut progress
-		));
+		let result = run.parallel(self.searches, &mut seen, names, &mut nodes, &mut progress);
 		let stats = run.checked(&nodes, result, &mut progress)?;
 		seen.report(stats, &self.init, &nodes)
 	}

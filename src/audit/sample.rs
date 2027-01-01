@@ -1,14 +1,14 @@
 //! Bounded checks for equal states or keys that their hashes tell apart.
 
-use super::Digest;
+use super::Fingerprint;
 
 const SAMPLED: usize = 256;
 
 /// Keep the first 256 permanently, plus a reservoir of the same size over the rest.
 /// Store state or key numbers so sampling a deep path never has to format or copy it.
 pub(crate) struct Sample<T> {
-	first: Vec<(T, Digest, usize)>,
-	later: Vec<(T, Digest, usize)>,
+	first: Vec<(T, Fingerprint, usize)>,
+	later: Vec<(T, Fingerprint, usize)>,
 	random: u64,
 }
 
@@ -23,7 +23,7 @@ impl<T: Clone + Eq> Sample<T> {
 
 	/// The number of one kept that equals `new` but not its `hash`. A hash table
 	/// finds such a conflict only if the two happen to probe the same place.
-	pub(crate) fn conflict(&self, new: &T, hash: Digest) -> Option<usize> {
+	pub(crate) fn conflict(&self, new: &T, hash: Fingerprint) -> Option<usize> {
 		self.first
 			.iter()
 			.chain(&self.later)
@@ -31,7 +31,7 @@ impl<T: Clone + Eq> Sample<T> {
 	}
 
 	/// Called once per new state or key, numbered consecutively from zero.
-	pub(crate) fn keep(&mut self, new: &T, hash: Digest, index: usize) {
+	pub(crate) fn keep(&mut self, new: &T, hash: Fingerprint, index: usize) {
 		let entry = || (new.clone(), hash, index);
 		if self.first.len() < SAMPLED {
 			self.first.push(entry());

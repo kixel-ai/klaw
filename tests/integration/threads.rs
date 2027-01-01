@@ -201,7 +201,7 @@ fn a_level_of_256_states_spreads() {
 	assert_eq!((stats.distinct, stats.quiet), (257, 256));
 }
 
-/// The counts, and the one shortest path to each broken rule, matched every way.
+/// The counts, and the one shortest path to each broken rule, matched by state and by key.
 #[test]
 fn wide_levels_keep_the_rules() {
 	for threads in [2, 4] {
@@ -210,15 +210,10 @@ fn wide_levels_keep_the_rules() {
 			(Fault::Invariant, Some("invariant")),
 			(Fault::Deadlock, Some("quiet")),
 		] {
-			let meetings: [_; 3] = std::array::from_fn(|_| Meeting::default());
+			let meetings: [_; 2] = std::array::from_fn(|_| Meeting::default());
 			let results = [
 				checker(fan(fault, 1, &meetings[0])).threads(threads).check(),
-				checker(fan(fault, 1, &meetings[1]))
-					.fingerprint()
-					.assume_sound()
-					.threads(threads)
-					.check(),
-				checker(fan(fault, 2, &meetings[2]))
+				checker(fan(fault, 2, &meetings[1]))
 					.canonical(|fan| fan.at)
 					.assume_sound()
 					.threads(threads)
@@ -228,7 +223,7 @@ fn wide_levels_keep_the_rules() {
 				let Some(rule) = rule else {
 					let stats = result.unwrap().stats;
 					// Only the initial state leads to each copy.
-					let steps = (3 + usize::from(way == 2)) * WIDE as usize;
+					let steps = (3 + usize::from(way == 1)) * WIDE as usize;
 					assert_eq!((stats.distinct, stats.generated), (END as usize + 1, steps));
 					assert_eq!((stats.depth, stats.queue, stats.quiet), (3, WIDE as usize, 1));
 					continue;
@@ -330,12 +325,7 @@ fn wide_graphs_keep_liveness() {
 		] {
 			for result in [
 				checker(fan(fault, 1, &meeting)).threads(2).property(&property).live(),
-				checker(fan(fault, 1, &meeting))
-					.fingerprint()
-					.assume_sound()
-					.threads(4)
-					.property(&property)
-					.live(),
+				checker(fan(fault, 1, &meeting)).threads(4).property(&property).live(),
 				checker(fan(fault, 2, &meeting))
 					.quotient(|fan| fan.at)
 					.assume_sound()

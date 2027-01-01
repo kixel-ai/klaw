@@ -5,8 +5,28 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+### Migrating from 0.10
+
+- **Breaking** — Every `Checker` search tells states apart by a 128-bit hash of each state, or of its key. Exact
+  matching by `Eq`, the default since 0.7, is gone.
+  - Unequal states that feed `Hash` the same input now count as one, so a search can miss a violation. Run `.audit()`,
+    which reports them, on each model unless it derives `Hash` and every field is made of integers, strings, and the
+    standard library's collections of them. A handwritten `Hash` may skip a field `Eq` compares, a `PathBuf` hashes
+    `x` and `/x` alike, and some collections leave out their length, as those of `im-rc` 15.1 and `bitvec` 1.1 do.
+  - Delete `.fingerprint()`. Without a `.canonical(key)` or `.quotient(key)`, delete its `.assume_sound()` too.
+- **Breaking** — `klaw::builder::Exact`, the default audit policy, is now `klaw::builder::Unreduced`.
+
 ### Changed
 
+- A search that used to match exactly keeps 16 bytes a state instead of a clone. In the recorded benchmarks that cut
+  peak memory from 859 to 412 MiB on 10.97M inline states, and from 192 to 30 MiB on 810k heap-backed ones, and both ran
+  faster. States or keys under 16 bytes can take more: 4,097 `usize` keys peaked at 252 KiB instead of 188 KiB.
+- `.audit()` always reports unequal states that feed `Hash` the same input, and under a `.canonical(key)` or
+  `.quotient(key)` unequal keys too. It used to check only what the search matched by, and only under `.fingerprint()`.
+- A `.live()` or `.properties()` search on one thread that finds a broken property searches again to build the
+  counterexample, as it did under `.fingerprint()`. Exact matching read the states it had kept. A failing search of a
+  model with slow steps can take up to twice as long, and `.on_progress` cannot stop the second pass.
+- A parallel search no longer requires its `canonical` or `quotient` keys to be `Send`.
 - A one-thread `History` search under `.key().assume_sound()` projects and admits each key in one step, and copies each
   state less. An exhaustive and a merging async model ran about 4% faster, recovering what 0.10.1 cost them.
 - A parallel search that observes steps, such as `.live()`, no longer explores again in serial order when `max_depth`

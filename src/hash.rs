@@ -22,6 +22,9 @@
 
 use std::hash::{Hash, Hasher};
 
+/// What visited states are told apart by: 128 bits that stand for all a state feeds its `Hash`.
+pub(crate) type Fingerprint = [u64; 2];
+
 /// The hash the CPU runs fastest. Detect it once per search, as each state is hashed with it.
 #[derive(Clone, Copy)]
 pub(crate) enum Engine {
@@ -36,7 +39,7 @@ impl Engine {
 
 	/// The digest of what `value` feeds a hasher.
 	#[inline]
-	pub(crate) fn digest<T: Hash + ?Sized>(self, value: &T) -> [u64; 2] {
+	pub(crate) fn digest<T: Hash + ?Sized>(self, value: &T) -> Fingerprint {
 		match self {
 			Self::Aes(detected) => detected.digest(value),
 			Self::Portable => {

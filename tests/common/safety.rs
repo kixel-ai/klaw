@@ -102,7 +102,7 @@ impl Graph {
 }
 
 /// A walk along a [`Graph`] from node 0, each event naming an edge; states are told apart by
-/// node and copy alone, which a fingerprint matches without collisions.
+/// node and copy alone.
 #[derive(Clone)]
 pub struct Walk {
 	pub at: u8,

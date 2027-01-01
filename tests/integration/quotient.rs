@@ -193,19 +193,7 @@ fn mixed_properties_match_the_whole_graph() {
 				.assume_sound()
 				.with_properties(properties.iter())
 				.live(),
-			lifted
-				.checker()
-				.fingerprint()
-				.assume_sound()
-				.with_properties(properties.iter())
-				.live(),
 			lifted.checker().audit().with_properties(properties.iter()).live(),
-			lifted
-				.checker()
-				.fingerprint()
-				.audit()
-				.with_properties(properties.iter())
-				.live(),
 		] {
 			let rule = result.as_ref().err().and_then(Error::rule);
 			assert_eq!(rule, expected.map(|i| NAMES[i]), "{mixed:?} on {:?}", init.spec.steps);

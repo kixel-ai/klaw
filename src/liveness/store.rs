@@ -4,7 +4,7 @@
 use std::num::NonZeroU32;
 
 pub(super) use crate::chunks::Chunks;
-pub(super) use crate::matching::{Index, Tag};
+pub(super) use crate::matching::Index;
 
 /// A `u32` below `u32::MAX`, so an `Option` of one takes 4 bytes too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

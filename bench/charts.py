@@ -27,8 +27,6 @@ THEMES = {
 		"klaw": "#f97316",
 		"klaw_soft": "#fb923c",
 		"klaw_fill": "rgba(249, 115, 22, 0.16)",
-		"exact": "#38bdf8",
-		"exact_fill": "rgba(56, 189, 248, 0.14)",
 		"other": "#6e7681",
 		"other_hi": "#8b949e",
 		"badge_bg": "#2b1a10",
@@ -46,8 +44,6 @@ THEMES = {
 		"klaw": "#ea580c",
 		"klaw_soft": "#f97316",
 		"klaw_fill": "rgba(234, 88, 12, 0.13)",
-		"exact": "#0284c7",
-		"exact_fill": "rgba(2, 132, 199, 0.12)",
 		"other": "#8c959f",
 		"other_hi": "#6e7781",
 		"badge_bg": "#fff7ed",
@@ -149,7 +145,7 @@ def heading(t, title, subtitle, legend):
 
 
 # A panel's rows: a label and badge over one bar a checker.
-CARD_W, ROW_H, BAR_H = 432, 90, 13
+CARD_W, ROW_H, BAR_H = 432, 72, 13
 
 
 def panel_height(rows):
@@ -188,22 +184,22 @@ def speed(m):
 
 def make_vs_tlc(compare, t):
 	checks = [
-		("Safety, 1 thread", "klaw-exact-1", "klaw-check-1", "tlc-safety-1"),
-		("Safety, 8 threads", "klaw-exact-8", "klaw-check-8", "tlc-safety-8"),
-		("Liveness (WF), 1 thread", "klaw-exact-live-1", "klaw-live-1", "tlc-live-1"),
-		("Liveness (WF), 8 threads", "klaw-exact-live-8", "klaw-live-8", "tlc-live-8"),
+		("Safety, 1 thread", "klaw-check-1", "tlc-safety-1"),
+		("Safety, 8 threads", "klaw-check-8", "tlc-safety-8"),
+		("Liveness (WF), 1 thread", "klaw-live-1", "tlc-live-1"),
+		("Liveness (WF), 8 threads", "klaw-live-8", "tlc-live-8"),
 	]
 	fast, small = [], []
 	for label, *tools in checks:
-		exact, digest, tlc = (compare[("credit-streams", tool)] for tool in tools)
-		bars = [("exact", exact), ("klaw", digest), ("other", tlc)]
-		fast.append((label, f"exact {exact['sps'] / tlc['sps']:.0f}× TLC", bars))
-		small.append((label, f"exact {exact['rss'] / tlc['rss']:.1%} of TLC", bars))
+		klaw, tlc = (compare[("credit-streams", tool)] for tool in tools)
+		bars = [("klaw", klaw), ("other", tlc)]
+		fast.append((label, f"{klaw['sps'] / tlc['sps']:.0f}× TLC", bars))
+		small.append((label, f"{klaw['rss'] / tlc['rss']:.1%} of TLC", bars))
 	parts = heading(
 		t,
-		f"klaw vs. TLC 1.7.4 on SendCreditStreams ({exact['states']:,} distinct states)",
+		f"klaw vs. TLC 1.7.4 on SendCreditStreams ({klaw['states']:,} distinct states)",
 		f"Commit {COMMIT}. Five-run medians; TLC excludes JVM startup.",
-		[(24, "exact", f"{KLAW} (exact Eq, default)"), (280, "klaw", f"{KLAW} (128-bit)"), (540, "other", "TLC 1.7.4 (64-bit)")],
+		[(24, "klaw", f"{KLAW} (128-bit)"), (280, "other", "TLC 1.7.4 (64-bit)")],
 	)
 	parts += panel(t, 20, 94, "Throughput (states / sec, higher is better)", fast, "sps", speed)
 	parts += panel(t, 468, 94, "Peak memory (lower is better)", small, "rss", lambda m: fmt_bytes(m["rss"]))
@@ -218,21 +214,17 @@ def make_vs_stateright(compare, t):
 	]
 	fast, small, eight = [], [], []
 	for label, case in cases:
-		exact, digest, other = (compare[(case, f"{tool}-1")] for tool in ("klaw-exact", "klaw-check", "stateright"))
-		bars = [("exact", exact), ("klaw", digest), ("other", other)]
-		fast.append((label, f"128-bit {digest['sps'] / other['sps']:.2f}× Stateright", bars))
-		small.append((label, f"128-bit {digest['rss'] / other['rss']:.0%} of Stateright", bars))
-		exact, digest, other = (compare[(case, f"{tool}-8")]["sec"] for tool in ("klaw-exact", "klaw-check", "stateright"))
-		eight.append(f"{label.split(' (')[0]} {exact:.3g} / {digest:.3g} / {other:.3g}")
+		klaw, other = (compare[(case, f"{tool}-1")] for tool in ("klaw-check", "stateright"))
+		bars = [("klaw", klaw), ("other", other)]
+		fast.append((label, f"{klaw['sps'] / other['sps']:.2f}× Stateright", bars))
+		small.append((label, f"{klaw['rss'] / other['rss']:.0%} of Stateright", bars))
+		klaw, other = (compare[(case, f"{tool}-8")]["sec"] for tool in ("klaw-check", "stateright"))
+		eight.append(f"{label.split(' (')[0]} {klaw:.3g} / {other:.3g}")
 	parts = heading(
 		t,
 		"klaw vs. Stateright 0.31.0 on identical Rust models (safety, 1 thread)",
 		f"Commit {COMMIT}. Five-run medians; same model and transitions.",
-		[
-			(24, "exact", f"{KLAW} (exact Eq, default)"),
-			(280, "klaw", f"{KLAW} (128-bit)"),
-			(540, "other", "Stateright (64-bit)"),
-		],
+		[(24, "klaw", f"{KLAW} (128-bit)"), (280, "other", "Stateright (64-bit)")],
 	)
 	parts += panel(t, 20, 94, "Throughput (states / sec, higher is better)", fast, "sps", speed)
 	parts += panel(
@@ -241,7 +233,7 @@ def make_vs_stateright(compare, t):
 	bottom = 94 + panel_height(len(cases))
 	parts.append(
 		f'<text x="24" y="{bottom + 24}" font-family="{FONT}" font-size="11.5" fill="{t["muted"]}">'
-		f"Seconds on 8 threads, exact / 128-bit / Stateright: {esc('; '.join(eight))}.</text>"
+		f"Seconds on 8 threads, klaw / Stateright: {esc('; '.join(eight))}.</text>"
 	)
 	return svg_wrap(920, bottom + 40, t, "\n".join(parts))
 
@@ -249,18 +241,13 @@ def make_vs_stateright(compare, t):
 def make_scaling(scaling, t):
 	w, h = 920, 326
 	threads = [1, 2, 4, 8]
-	s128 = [scaling[(f"threads-{n}", "128")] for n in threads]
-	sexact = [scaling[(f"threads-{n}", "exact")] for n in threads]
+	runs = [scaling[(f"threads-{n}",)] for n in threads]
 
 	parts = [
 		f'<text x="24" y="34" font-family="{FONT}" font-size="17" font-weight="700" fill="{t["text"]}">'
 		f"{KLAW} multi-core scaling on SendCredit, 4 groups (10.97M states)</text>",
 		f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{t["muted"]}">'
-		f"Commit {COMMIT}. Five runs per setting; ratios use threads(1).</text>",
-		f'<circle cx="672" cy="27" r="5" fill="{t["klaw"]}"/>',
-		f'<text x="684" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">128-bit</text>',
-		f'<circle cx="804" cy="27" r="5" fill="{t["exact"]}"/>',
-		f'<text x="816" y="31" font-family="{FONT}" font-size="12" font-weight="600" fill="{t["text"]}">Exact (Eq)</text>',
+		f"Commit {COMMIT}. Five-run medians of the parallel search, on one thread too.</text>",
 	]
 
 	# Left chart area
@@ -269,7 +256,7 @@ def make_scaling(scaling, t):
 		f'<rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="10" fill="{t["card"]}" stroke="{t["border"]}" stroke-width="1"/>'
 	)
 	px0, py0, pw, ph = cx + 62, cy + 28, 530, 162
-	ticks = math.ceil(max(d["sps"] for d in s128 + sexact) / 1e6 * 1.1)
+	ticks = math.ceil(max(d["sps"] for d in runs) / 1e6 * 1.1)
 	max_y = ticks * 1e6
 	xs = [px0 + 28 + (pw - 56) * (i / 3) for i in range(4)]
 
@@ -291,48 +278,45 @@ def make_scaling(scaling, t):
 			f"{label}</text>"
 		)
 
-	def plot_series(data, color, fill, label_dx, label_dy):
-		pts = [(x, py0 + ph - ph * (d["sps"] / max_y)) for x, d in zip(xs, data)]
-		area = (
-			f"M {pts[0][0]:.1f},{py0 + ph:.1f} "
-			+ " ".join(f"L {x:.1f},{y:.1f}" for x, y in pts)
-			+ f" L {pts[-1][0]:.1f},{py0 + ph:.1f} Z"
-		)
-		line = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
-		parts.append(f'<path d="{area}" fill="{fill}"/>')
+	pts = [(x, py0 + ph - ph * (d["sps"] / max_y)) for x, d in zip(xs, runs)]
+	area = (
+		f"M {pts[0][0]:.1f},{py0 + ph:.1f} "
+		+ " ".join(f"L {x:.1f},{y:.1f}" for x, y in pts)
+		+ f" L {pts[-1][0]:.1f},{py0 + ph:.1f} Z"
+	)
+	line = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+	parts.append(f'<path d="{area}" fill="{t["klaw_fill"]}"/>')
+	parts.append(
+		f'<polyline points="{line}" fill="none" stroke="{t["klaw"]}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
+	)
+	for (x, y), d in zip(pts, runs):
+		parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5" fill="{t["klaw"]}" stroke="{t["card"]}" stroke-width="2"/>')
 		parts.append(
-			f'<polyline points="{line}" fill="none" stroke="{color}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
+			f'<text x="{x:.1f}" y="{y - 11:.1f}" text-anchor="middle" font-family="{MONO}" font-size="10.5" font-weight="700" fill="{t["text"]}">'
+			f"{d['sps'] / 1_000_000:.2f}M</text>"
 		)
-		for (x, y), d in zip(pts, data):
-			parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5" fill="{color}" stroke="{t["card"]}" stroke-width="2"/>')
-			parts.append(
-				f'<text x="{x + label_dx:.1f}" y="{y + label_dy:.1f}" text-anchor="middle" font-family="{MONO}" font-size="10.5" font-weight="700" fill="{t["text"]}">'
-				f"{d['sps'] / 1_000_000:.2f}M</text>"
-			)
-
-	plot_series(sexact, t["exact"], t["exact_fill"], 27, 13)
-	plot_series(s128, t["klaw"], t["klaw_fill"], 0, -11)
 
 	# Right KPI cards
 	kx, kw = 656, 244
+	one, eight = runs[0], runs[-1]
 	kpis = [
 		(
-			f"{s128[-1]['sps'] / 1e6:.2f}M states/s",
-			"128-bit throughput on 8 threads",
-			f"10.97M states in {s128[-1]['sec']:.2f}s ({s128[0]['sec'] / s128[-1]['sec']:.1f}x)",
+			f"{eight['sps'] / 1e6:.2f}M states/s",
+			"Throughput on 8 threads",
+			f"10.97M states in {eight['sec']:.2f}s",
 			t["klaw"],
 		),
 		(
-			f"{s128[-1]['bps']:.1f} B / state",
-			"128-bit peak memory on 8 threads",
-			"Includes the frontier and runtime",
+			f"{one['sps'] / 1e6:.2f}M states/s",
+			"Throughput on 1 thread",
+			f"10.97M states in {one['sec']:.2f}s",
 			t["klaw_soft"],
 		),
 		(
-			f"{sexact[0]['sec'] / sexact[-1]['sec']:.1f}× throughput",
-			"Exact Eq (default) on 8 threads",
-			f"{sexact[-1]['sps'] / 1e6:.2f}M states/s in {sexact[-1]['sec']:.2f}s ({sexact[-1]['bps']:.0f} B/st)",
-			t["exact"],
+			f"{eight['bps']:.1f} B / state",
+			"Peak memory on 8 threads",
+			"Includes the frontier and runtime",
+			t["klaw_soft"],
 		),
 	]
 	for idx, (big, title, sub, accent) in enumerate(kpis):
@@ -357,7 +341,7 @@ def make_scaling(scaling, t):
 def main():
 	OUT.mkdir(parents=True, exist_ok=True)
 	compare = medians("compare/results.csv", ("case", "tool"))
-	scaling = medians("compare/scaling.csv", ("checker", "matching"))
+	scaling = medians("compare/scaling.csv", ("checker",))
 	for name, theme in THEMES.items():
 		(OUT / f"vs-tlc-{name}.svg").write_text(make_vs_tlc(compare, theme), encoding="utf-8")
 		(OUT / f"vs-stateright-{name}.svg").write_text(make_vs_stateright(compare, theme), encoding="utf-8")

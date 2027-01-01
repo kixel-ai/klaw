@@ -52,7 +52,7 @@
 //! klaw::checker(Counter { n: 0, cap: 3 }).audit().check()?;
 //!
 //! // Require goals too, so the rules are known to have been put to the test.
-//! fn search(target: &u8) -> klaw::Checker<'_, Counter, klaw::builder::Full, klaw::builder::Identity, klaw::builder::Exact, klaw::builder::WithGoals> {
+//! fn search(target: &u8) -> klaw::Checker<'_, Counter, klaw::builder::Full, klaw::builder::Identity, klaw::builder::Unreduced, klaw::builder::WithGoals> {
 //!     klaw::checker(Counter { n: 0, cap: 3 }).cover("target", move |s| s.n == *target)
 //! }
 //! let target = 3;
@@ -117,8 +117,8 @@
 //!
 //! - [`Checker`]`<'a, M, S, C, A, G, P>`: `S` is [`Full`] on one thread or [`Parallel`] on several, and `C`
 //!   is [`Identity`], [`Symmetry`] after [`canonical`](Checker::canonical), or [`Quotient`] after
-//!   [`quotient`](Checker::quotient). The audit policy `A` starts [`Exact`]. A reduction or
-//!   fingerprint makes it [`Unaudited`] until [`Audited`] or explicitly [`Assumed`]. `G` tracks
+//!   [`quotient`](Checker::quotient). The audit policy `A` starts [`Unreduced`]. A
+//!   reduction makes it [`Unaudited`] until [`Audited`] or explicitly [`Assumed`]. `G` tracks
 //!   whether coverage goals are registered, and `P` tracks whether properties are registered.
 //! - [`Property`]`<'a, M, F>`: `F` is [`Graph`] for one [`properties`](Checker::properties) can
 //!   check without fairness, or [`Liveness`] for any [`live`](Checker::live) checks. Properties
@@ -189,37 +189,33 @@
 //! - **Quotients.** [`quotient`](Checker::quotient) matches by a key that drops what no behavior
 //!   reads, such as how far a clock is past its last deadline, and [`live`](Checker::live) and
 //!   [`properties`](Checker::properties) take it too.
-//! - **Fingerprints.** [`fingerprint`](Checker::fingerprint) stores a 128-bit hash for each
-//!   visited state. On the [four-group SendCreditStreams benchmark](https://github.com/kixel-ai/klaw/tree/main/bench/compare),
-//!   single-threaded safety checking without an audit peaked at 412 MiB with fingerprints
-//!   and 859 MiB with exact matching. A hash collision can hide a state.
 //!
 //! ## Soundness and auditing
 //!
-//! By default the checker keeps a clone of every visited state, or its key, and tells them apart by
-//! `Eq`, so it never mistakes a new state for a visited one, even where `Hash` skips a field `Eq` compares.
-//! It expands states level by level, so the first trace it finds to a broken rule is a shortest
-//! one. To build a trace, klaw records each state's parent and the position of the event
+//! The checker expands states level by level, so the first trace it finds to a broken rule is a
+//! shortest one. To build a trace, klaw records each state's parent and the position of the event
 //! that led there. Searches that omit these links on a pass reconstruct them on failure.
 //! Every trace replays from the initial state.
 //!
-//! Under [`fingerprint`](Checker::fingerprint), as in TLC, "every reachable state" holds up to
-//! collisions, because the checker expands only the first state with a given fingerprint. For `n`
-//! states the chance of any collision
-//! is about `n² / 2¹²⁹`, about 10⁻²³ at 100 M states, where TLC's 64 bits give about 1 in
-//! 3,700. Fingerprints use a fixed-key 128-bit hash, four rounds of AES a block where the CPU
+//! It tells visited states apart by a 128-bit fingerprint of each one's `Hash`, or of its key's,
+//! and keeps no copy of the state. As in TLC, "every reachable state" holds up to collisions,
+//! because only the first state with a given fingerprint is expanded. For `n` states the chance
+//! of any collision is about `n² / 2¹²⁹`, about 10⁻²³ at 100 M states, where TLC's 64 bits give
+//! about 1 in 3,700. Fingerprints use a fixed-key hash, four rounds of AES a block where the CPU
 //! has instructions for it, so a run is reproducible. It is not cryptographic: the estimate
 //! assumes states that nobody chose to collide, and a `Hash` that feeds it all of each.
 //!
-//! **Under `fingerprint`, `Hash` must feed the hasher every field that `Eq` compares**, as the
-//! estimate assumes. States that differ only in a field it skips share a fingerprint however
-//! wide, so all but the first go unchecked. In either mode `Eq` must compare every field that
-//! steps or rules read: neither can tell apart states the machine calls equal.
+//! **Unequal states must feed `Hash` different input.** States that feed it the same share a
+//! fingerprint, so all but the first go unchecked, and a search can pass a broken model. A derived
+//! `Hash` is only as good as its fields'. Integers, strings, and the standard library's collections
+//! of them are safe, as are types that derive it from those. A `PathBuf` is not, as `x` and `/x`
+//! hash alike. Nor is a handwritten `Hash` that skips a field `Eq` compares, or a collection that
+//! leaves out its length, as some crates' do. [`audit`](Checker::audit) panics where it visits two
+//! such states, so run it on any model with a field you are unsure of. `Eq` must in turn compare
+//! every field that steps or rules read.
 //!
-//! A [`canonical`](Checker::canonical), [`quotient`](Checker::quotient), or
-//! [`fingerprint`](Checker::fingerprint) search requires an audit or an explicit
-//! [`assume_sound`](Checker::assume_sound) after the last such choice. An audit can
-//! also be set first and covers all subsequent choices.
+//! A [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) search requires an audit,
+//! set before or after the key, or an explicit [`assume_sound`](Checker::assume_sound).
 //!
 //! [`audit`](Checker::audit) checks the model's side of the bargain before the
 //! search: it repeats `events`, `step`, rules, goals, fairness and properties, and panics where
@@ -244,8 +240,8 @@
 //! - Without the `atomics` target feature there are no threads, so [`Checker::parallel`] and
 //!   [`Histories::parallel`] search on one, and [`Checker::threads`] and [`Histories::threads`]
 //!   panic if asked for more.
-//! - [`fingerprint`](Checker::fingerprint) hashes with SipHash-1-3-128 rather than AES, and a
-//!   `usize` feeds it four bytes rather than eight, so fingerprints differ from another target's.
+//! - States are hashed with SipHash-1-3-128 rather than AES, and a `usize` feeds it four bytes
+//!   rather than eight, so fingerprints differ from another target's.
 //! - A panic aborts by default, so one in the model, or from [`audit`](Checker::audit), traps
 //!   rather than unwinding, before klaw can name the events that led to it. A broken rule, an
 //!   exceeded bound, or an uncovered goal still returns its [`Error`].
@@ -294,7 +290,7 @@ extern crate self as klaw;
 
 #[cfg(test)]
 use builder::WithGoals;
-use builder::{Assumed, AuditReady, Audited, CanAudit, Exact, IntoProperty, Unaudited, WeakenAudit};
+use builder::{Assumed, AuditReady, Audited, CanAudit, IntoProperty, Unaudited, Unreduced, WeakenAudit};
 use builder::{Full, GraphProperties, Identity, NoGoals, NoProperties, Parallel, PropertySet, Quotient, Symmetry};
 pub use coverage::{Reached, Report, Uncovered, Witness};
 pub use error::{
@@ -335,16 +331,18 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 
 use coverage::{Goal, Goals, Offer, quiet, state, step};
-use matching::{Canonical, Visited, matching};
+use matching::{Canonical, Visited};
 use progress::Hook;
 use search::{At, Audit, Bounds, Check, Find, Mode, Names, Run, SPREAD};
 
 /// A pure state machine, a value advanced one event at a time, with the environment offering its
 /// events, so the checker can enumerate every step.
 ///
-/// Its `Eq` must compare every field that steps or rules read. Its `Hash` must feed equal states
-/// alike, but may skip some fields, at the cost of slower lookups, unless the checker matches by [`fingerprint`](Checker::fingerprint),
-/// which takes states that hash the same input to be equal.
+/// Its `Eq` must compare every field that steps or rules read. Its `Hash` must feed the hasher the
+/// same input for equal states and different input for unequal ones: the checker takes states that
+/// hash the same input to be equal, so it would never check the second. Derive both, and run
+/// [`Checker::audit`], which panics where it finds either broken, if either is handwritten or a
+/// field is made of anything but integers, strings, and the standard library's collections of them.
 pub trait Machine: Clone + Eq + Hash + fmt::Debug {
 	/// What the environment tells the machine.
 	type Event: Clone + Eq + fmt::Debug;
@@ -431,15 +429,14 @@ impl Stats {
 	};
 }
 
-/// A search from `init`, matching visited states exactly, by `Eq`, until told
-/// [`fingerprint`](Checker::fingerprint), and unbounded until told [`max_states`](Checker::max_states) or
-/// [`max_depth`](Checker::max_depth).
+/// A search from `init`, unbounded until told [`max_states`](Checker::max_states) or
+/// [`max_depth`](Checker::max_depth). It tells visited states apart by a 128-bit hash, so
+/// unequal states must feed [`Machine`]'s `Hash` different input.
 pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 	Checker {
 		init,
 		audit: Audit::Off,
 		policy: PhantomData,
-		fingerprint: false,
 		bounds: Bounds::default(),
 		searches: Full,
 		goals: Goals::default(),
@@ -452,7 +449,7 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 
 /// Type-state markers and sealed traits used by the checker builders.
 pub mod builder {
-	pub use crate::audit::policy::{Assumed, AuditReady, Audited, CanAudit, Exact, Unaudited, WeakenAudit};
+	pub use crate::audit::policy::{Assumed, AuditReady, Audited, CanAudit, Unaudited, Unreduced, WeakenAudit};
 	use crate::{Graph, Liveness};
 
 	pub(crate) mod sealed {
@@ -645,18 +642,17 @@ pub mod builder {
 /// [`check`](Checker::check), [`find`](Checker::find), [`live`](Checker::live), or
 /// [`properties`](Checker::properties), where `S` says on how many threads, and `C` what it matches visited states by: [`Identity`],
 /// [`Symmetry`], or [`Quotient`]. Only `live` rules out symmetry.
-/// `A` is the [audit policy](AuditReady). A search by key or fingerprint needs an
+/// `A` is the [audit policy](AuditReady). A search by key needs an
 /// [audit](Checker::audit) or an explicit [assumption](Checker::assume_sound).
 /// `'a` is what the goals registered by [`cover`](Checker::cover) borrow.
 #[must_use = "a checker searches only when run"]
-pub struct Checker<'a, M: Machine, S = Full, C = Identity, A = Exact, G = NoGoals, P = NoProperties> {
+pub struct Checker<'a, M: Machine, S = Full, C = Identity, A = Unreduced, G = NoGoals, P = NoProperties> {
 	pub(crate) goals: Goals<Goal<'a, M>>,
 	/// Called on the thread running the search.
 	pub(crate) progress: Hook<'a>,
 	pub(crate) init: M,
 	audit: Audit,
 	policy: PhantomData<A>,
-	pub(crate) fingerprint: bool,
 	pub(crate) bounds: Bounds,
 	searches: S,
 	canonical: C,
@@ -667,7 +663,7 @@ pub struct Checker<'a, M: Machine, S = Full, C = Identity, A = Exact, G = NoGoal
 impl<'a, M: Machine, S, C, A: CanAudit, G, P> Checker<'a, M, S, C, A, G, P> {
 	/// Audit model contracts before the search, retaining every concrete state by equality.
 	/// A witness does not stop this extra traversal. Choose one audit per checker.
-	/// It covers reductions and fingerprints set before or after it.
+	/// It covers a reduction set before or after it.
 	///
 	/// [`max_depth`](Checker::max_depth) bounds every concrete state audited, but
 	/// [`max_states`](Checker::max_states) counts [`canonical`](Checker::canonical) or
@@ -678,8 +674,8 @@ impl<'a, M: Machine, S, C, A: CanAudit, G, P> Checker<'a, M, S, C, A, G, P> {
 	/// # Panics
 	///
 	/// On inconsistent events, steps, rules or goals, differing behavior among states sharing a
-	/// key, equal states with unequal keys, or, under [`fingerprint`](Checker::fingerprint),
-	/// unequal states sharing one. On a concrete state whose clone compares or hashes
+	/// key, equal states with unequal keys, or unequal states or keys that feed `Hash` the same
+	/// input. On a concrete state whose clone compares or hashes
 	/// differently, even under a reduction, or equal states or keys found to feed `Hash` different input.
 	/// For both states and keys, the audit checks pairs a step apart and compares new entries
 	/// with the first 256 and a fixed-seed sample of up to 256 later entries. Conflicts between
@@ -714,27 +710,8 @@ impl<'a, M: Machine, S, C, A: CanAudit, G, P> Checker<'a, M, S, C, A, G, P> {
 
 impl<'a, M: Machine, S, C, G, P> Checker<'a, M, S, C, Unaudited, G, P> {
 	/// Skip auditing for this search, for example after auditing the same reduction and
-	/// `Hash` implementation on a smaller instance. A bad key or a fingerprint collision
-	/// can hide a violation. Each further reduction or fingerprint needs a fresh choice.
+	/// `Hash` implementation on a smaller instance. A bad key can then hide a violation.
 	pub fn assume_sound(self) -> Checker<'a, M, S, C, Assumed, G, P> {
-		self.policy()
-	}
-}
-
-impl<'a, M: Machine, S, C, A: WeakenAudit, G, P> Checker<'a, M, S, C, A, G, P> {
-	/// Tell visited states apart by a 128-bit fingerprint of their `Hash` instead of keeping
-	/// a clone of each for `Eq`. On the [four-group SendCreditStreams benchmark](https://github.com/kixel-ai/klaw/tree/main/bench/compare),
-	/// fingerprints used 48% of exact matching's peak memory for safety and 56% for liveness
-	/// on one thread without an audit. For tiny states with cheap steps, hashing can take longer than `Eq`. A
-	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) search fingerprints
-	/// each state's key.
-	///
-	/// `Hash` must feed the hasher every field that `Eq` compares: a fingerprint of any width
-	/// merges unequal states that hash the same input, leaving all but the first unchecked.
-	/// [`audit`](Checker::audit) panics where two do. Otherwise a collision among `n` states has
-	/// a chance of about `n² / 2¹²⁹`.
-	pub fn fingerprint(mut self) -> Checker<'a, M, S, C, A::Next, G, P> {
-		self.fingerprint = true;
 		self.policy()
 	}
 }
@@ -745,7 +722,6 @@ impl<'a, M: Machine, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> {
 			init: self.init,
 			audit: self.audit,
 			policy: PhantomData,
-			fingerprint: self.fingerprint,
 			bounds: self.bounds,
 			searches: self.searches,
 			goals: self.goals,
@@ -851,9 +827,8 @@ impl<'a, M: Machine, S, A: WeakenAudit, G, P> Checker<'a, M, S, Identity, A, G, 
 	/// symmetry reduction. The search still steps the states themselves, so every trace is one
 	/// the machine takes, and [`Stats::distinct`] counts keys.
 	///
-	/// The key stands in for the state everywhere a search tells states apart: keys are compared
-	/// by `Eq`, or by [`fingerprint`](Checker::fingerprint), for which its `Hash` must feed every
-	/// field its `Eq` compares; [`max_states`](Checker::max_states) counts keys; and
+	/// The key stands in for the state everywhere a search tells states apart: unequal keys
+	/// must feed `Hash` different input; [`max_states`](Checker::max_states) counts keys; and
 	/// [`max_depth`](Checker::max_depth) and [`Stats::depth`] measure the shortest path to any
 	/// state with a key.
 	///
@@ -1057,7 +1032,6 @@ impl<'a, M: Machine, S, A: WeakenAudit, G, P> Checker<'a, M, S, Identity, A, G, 
 			init: self.init,
 			audit: self.audit,
 			policy: PhantomData,
-			fingerprint: self.fingerprint,
 			bounds: self.bounds,
 			searches: self.searches,
 			goals: self.goals,
@@ -1132,8 +1106,8 @@ impl<'a, M: Machine + Send + Sync, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> 
 	/// it goes. A worker panic can require serial replay, which `on_progress` can interrupt only
 	/// if a coverage goal panicked. The machine must be
 	/// `Send + Sync`, a [`find`](Checker::find) goal and a
-	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) closure `Sync`, and its keys
-	/// and a [`Fair::Class`] `Send`. The threads get Rust's default
+	/// [`canonical`](Checker::canonical) or [`quotient`](Checker::quotient) closure `Sync`, and a
+	/// [`Fair::Class`] `Send`. The threads get Rust's default
 	/// stack size, which `RUST_MIN_STACK` raises for a machine that recurses deeply.
 	///
 	/// ```
@@ -1177,7 +1151,6 @@ impl<'a, M: Machine + Send + Sync, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> 
 			init: self.init,
 			audit: self.audit,
 			policy: self.policy,
-			fingerprint: self.fingerprint,
 			bounds: self.bounds,
 			searches: Parallel {
 				threads: n,
@@ -1294,9 +1267,13 @@ impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A, NoGo
 		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Find);
 		let goal = Some(|offer: &Offer<'_, M>, _, _, _: Option<&At>| goal(offer));
-		let found = matching!(self.fingerprint, K => {
-			run.search(goal, Names::NONE, &mut Visited::<C::Key, K>::default(), &mut nodes, &mut progress)
-		});
+		let found = run.search(
+			goal,
+			Names::NONE,
+			&mut Visited::<()>::default(),
+			&mut nodes,
+			&mut progress,
+		);
 		run.witness(&nodes, found)
 	}
 }
@@ -1305,7 +1282,6 @@ impl<M, C, A: AuditReady> Checker<'_, M, Parallel, C, A, NoGoals, NoProperties>
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
-	C::Key: Send,
 {
 	/// As [`find`](Checker::find) on one thread, on the [threads](Checker::threads) set.
 	///
@@ -1339,7 +1315,7 @@ where
 		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Find);
 		let mut goal = goal;
-		let found = matching!(self.fingerprint, K => run.parallel::<K>(self.searches, &mut goal, Names::NONE, &mut nodes, &mut progress));
+		let found = run.parallel(self.searches, &mut goal, Names::NONE, &mut nodes, &mut progress);
 		run.witness(&nodes, found)
 	}
 }

@@ -5,18 +5,18 @@ use super::*;
 
 pub(super) struct Key<K> {
 	pub(super) value: K,
-	pub(super) hash: Digest,
+	pub(super) hash: Fingerprint,
 }
 
 pub(super) struct Source<'a, M, K> {
 	state: &'a M,
-	hash: Digest,
+	hash: Fingerprint,
 	own: Option<Key<K>>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Seen {
-	hash: Digest,
+	hash: Fingerprint,
 	pub(super) index: usize,
 	pub(super) group: usize,
 }
@@ -34,11 +34,14 @@ pub(super) struct Agreement<'a, M, C: Canonical<M>> {
 	keying: String,
 	seen: HashMap<M, Seen>,
 	sampled: Sample<M>,
-	fingerprints: Option<HashMap<Digest, (C::Key, usize)>>,
+	/// The state behind each fingerprint. `seen` tells whether another is equal to it.
+	prints: HashMap<Fingerprint, usize>,
+	/// The key behind each fingerprint, under a reduction, which has no `seen` of its own.
+	keys: HashMap<Fingerprint, (C::Key, usize)>,
 }
 
 impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
-	pub(super) fn new(canonical: &'a C, engine: Engine, init: &M, fingerprint: bool) -> (Self, Key<C::Key>) {
+	pub(super) fn new(canonical: &'a C, engine: Engine, init: &M) -> (Self, Key<C::Key>) {
 		let kind = match (C::REDUCED, C::BISIMILAR) {
 			(true, true) => "quotient",
 			(true, false) => "canonical",
@@ -55,37 +58,31 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 			},
 			seen: HashMap::new(),
 			sampled: Sample::new(),
-			fingerprints: fingerprint.then(HashMap::new),
+			prints: HashMap::new(),
+			keys: HashMap::new(),
 		};
 		let root = || path::<M::Event>(&[], 0, None);
-		let hash = guard(MATCHING, root, None, || Wide::probe(engine, init));
+		let hash = guard(MATCHING, root, None, || engine.digest(init));
 		let initial = audit.key(init, hash, root, None);
-		audit.sampled.keep(init, hash, 0);
-		if let Some(fingerprints) = &mut audit.fingerprints {
-			fingerprints.insert(initial.hash, (initial.value.clone(), 0));
-		}
-		audit.seen.insert(
-			init.clone(),
-			Seen {
-				hash,
-				index: 0,
-				group: 0,
-			},
-		);
+		let key = Key {
+			value: initial.value.clone(),
+			hash: initial.hash,
+		};
+		audit.remember(init, hash, key, 0, 0);
 		(audit, initial)
 	}
 
 	fn key(
 		&self,
 		state: &M,
-		state_hash: Digest,
+		state_hash: Fingerprint,
 		here: impl Fn() -> String,
 		event: Option<&dyn fmt::Debug>,
 	) -> Key<C::Key> {
 		let key = guard(&self.keying, &here, event, || {
 			let kind = self.kind;
 			let first = self.canonical.key(state).into_owned();
-			let hash = Wide::probe(self.engine, &first);
+			let hash = self.engine.digest(&first);
 			if C::REDUCED {
 				let cloned = first.clone();
 				assert!(
@@ -93,7 +90,7 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 					"{kind} key is unequal to its clone: `Clone` must keep all that `Eq` compares"
 				);
 				assert!(
-					hash == Wide::probe(self.engine, &cloned),
+					hash == self.engine.digest(&cloned),
 					"{kind} key and its clone are equal but of unequal `Hash`"
 				);
 				let second = self.canonical.key(state);
@@ -102,7 +99,7 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 					"{kind} is not deterministic: it returned unequal keys for one state"
 				);
 				assert!(
-					hash == Wide::probe(self.engine, &*second),
+					hash == self.engine.digest(&*second),
 					"{kind} returned equal keys of unequal `Hash`"
 				);
 			}
@@ -111,7 +108,7 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 		guard(MATCHING, here, event, || {
 			let (equal, clone_hash) = if C::REDUCED {
 				let clone = state.clone();
-				(clone == *state, Wide::probe(self.engine, &clone))
+				(clone == *state, self.engine.digest(&clone))
 			} else {
 				// The identity key already owns a clone of the concrete state.
 				(key.value == *self.canonical.key(state), key.hash)
@@ -129,7 +126,7 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 	}
 
 	pub(super) fn source<'s>(&self, state: &'s M, here: &dyn Fn() -> String) -> Source<'s, M, C::Key> {
-		let hash = guard(MATCHING, here, None, || Wide::probe(self.engine, state));
+		let hash = guard(MATCHING, here, None, || self.engine.digest(state));
 		let own = C::REDUCED.then(|| self.key(state, hash, here, None));
 		Source { state, hash, own }
 	}
@@ -139,7 +136,7 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 		source: &Source<'_, M, C::Key>,
 		edge: &Edge<'_, M::Event>,
 		next: &M,
-		hash: Digest,
+		hash: Fingerprint,
 	) -> Target<C::Key> {
 		let event = edge.event;
 		let kind = self.kind;
@@ -163,7 +160,13 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 				edge.here()
 			);
 		}
-		self.check_fingerprint(&key, edge);
+		if let Some((prior, at)) = self.keys.get(&key.hash) {
+			assert!(
+				*prior == key.value,
+				"{}",
+				self.collision(&format!("{} keys", self.kind), *at, edge)
+			);
+		}
 		let known = self.seen.get(next).copied();
 		let prior = match known {
 			Some(seen) => (seen.hash != hash).then_some(seen.index),
@@ -176,11 +179,23 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 				edge.reached()
 			);
 		}
+		// Even under a reduction, whose search never hashes a state: one without it would.
+		if known.is_none()
+			&& let Some(&at) = self.prints.get(&hash)
+		{
+			panic!("{}", self.collision("states", at, edge));
+		}
 		Target { key, stutter, known }
 	}
 
 	/// Check a rule-breaking target without asking a reduced key closure to inspect it.
-	pub(super) fn broken(&self, source: &Source<'_, M, C::Key>, edge: &Edge<'_, M::Event>, next: &M, hash: Digest) {
+	pub(super) fn broken(
+		&self,
+		source: &Source<'_, M, C::Key>,
+		edge: &Edge<'_, M::Event>,
+		next: &M,
+		hash: Fingerprint,
+	) {
 		let event = edge.event;
 		let (equal, clone_hash) = guard(
 			MATCHING,
@@ -188,7 +203,7 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 			Some(event),
 			|| {
 				let clone = next.clone();
-				(next == &clone, Wide::probe(self.engine, &clone))
+				(next == &clone, self.engine.digest(&clone))
 			},
 		);
 		assert!(
@@ -219,33 +234,24 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 		}
 	}
 
-	fn check_fingerprint(&self, key: &Key<C::Key>, edge: &Edge<'_, M::Event>) {
-		if let Some(fingerprints) = &self.fingerprints
-			&& let Some((prior, at)) = fingerprints.get(&key.hash)
-		{
-			assert!(
-				*prior == key.value,
-				"Hash collision for unequal {} after {} and {}: `Hash` must feed every field `Eq` compares",
-				if C::REDUCED {
-					format!("{} keys", self.kind)
-				} else {
-					"states".to_owned()
-				},
-				path(edge.links, *at, None),
-				edge.reached()
-			);
-		}
+	fn collision(&self, what: &str, prior: usize, edge: &Edge<'_, M::Event>) -> String {
+		format!(
+			"Hash collision for unequal {what} after {} and {}: `Hash` must feed every field `Eq` compares, and the length of each collection",
+			path(edge.links, prior, None),
+			edge.reached()
+		)
 	}
 
 	pub(super) fn len(&self) -> usize {
 		self.seen.len()
 	}
 
-	pub(super) fn remember(&mut self, state: &M, hash: Digest, key: Key<C::Key>, index: usize, group: usize) {
+	pub(super) fn remember(&mut self, state: &M, hash: Fingerprint, key: Key<C::Key>, index: usize, group: usize) {
 		self.sampled.keep(state, hash, index);
 		self.seen.insert(state.clone(), Seen { hash, index, group });
-		if let Some(fingerprints) = &mut self.fingerprints {
-			fingerprints.entry(key.hash).or_insert((key.value, index));
+		self.prints.insert(hash, index);
+		if C::REDUCED {
+			self.keys.entry(key.hash).or_insert((key.value, index));
 		}
 	}
 }

@@ -170,205 +170,199 @@ fn stops_exactly_where_told(shard: usize) {
 		if net.spec.broken.contains(&(Rule::Invariant, 0)) {
 			initial = true;
 		}
-		for exact in [false, true] {
-			let context = || format!("{:?} {:?} exact {exact}", net.spec.edges, net.spec.broken);
-			let one = || {
-				let run = checker(net.clone()).audit();
-				if exact { run } else { run.fingerprint() }
-			};
-			let goal = |net: &Net| net.at == 4;
-			let into = |_: &Net, _: &usize, net: &Net| net.at == 4;
-			type Search<'a> =
-				&'a dyn Fn(Checker<'_, Net, Full, crate::builder::Identity, crate::builder::Audited>) -> Verdict;
-			let searches: [(&str, Search<'_>); 6] = [
-				("check", &|checker| {
-					Verdict::check(checker.check().map(|report| report.stats))
-				}),
-				("covered", &|checker| {
-					let covered = checker.cover("init", |net| net.at == 0).check();
-					Verdict::check(covered.map(|report| {
-						assert!(report.witness("init").unwrap().events.is_empty());
-						report.stats
-					}))
-				}),
-				("live", &|checker| {
-					Verdict::check(
-						checker
-							.with_properties(properties.iter())
-							.live()
-							.map(|report| report.stats),
-					)
-				}),
-				("find", &|checker| Verdict::find(checker.find(goal))),
-				("find_quiet", &|checker| Verdict::find(checker.find_quiet(goal))),
-				("find_step", &|checker| Verdict::find(checker.find_step(into))),
-			];
-			for (name, search) in searches {
-				let finds = name.starts_with("find");
-				let expected = search(one());
-				// Each call, its phase and the states expanded before it.
-				let calls = RefCell::new(Vec::new());
-				let got = search(one().on_progress(|progress| {
-					assert_eq!(progress.levels.len(), progress.stats.depth + 1);
-					calls.borrow_mut().push(progress.phase);
-					ControlFlow::Continue(())
-				}));
-				assert_eq!(got, expected, "{name} {}", context());
-				let calls = calls.into_inner();
-				let explored = calls.iter().filter(|&&phase| phase == SearchPhase::Explore).count();
-				if !finds {
-					assert_eq!(explored, if initial { 0 } else { order.len() }, "{name} {}", context());
-				}
-				let violated = matches!(expected, Verdict::Violation { .. });
-				let later: Vec<_> = calls[explored..].to_vec();
-				let (analyze, replay) = (SearchPhase::Analyze, SearchPhase::Replay);
-				let temporal =
-					matches!(&expected, Verdict::Violation { rule, .. } if properties.iter().any(|p| p.name == *rule));
-				let want = match (name, violated) {
-					("check" | "covered", true) => vec![replay],
-					("live", _) if temporal && exact => vec![analyze],
-					("live", _) if temporal => vec![analyze, replay],
-					("live", false) => vec![analyze],
-					_ => vec![],
-				};
-				assert_eq!(later, want, "{name} {}", context());
-
-				for stop in 0..calls.len() {
-					let asked = RefCell::new(0);
-					let got = search(one().on_progress(|_| {
-						*asked.borrow_mut() += 1;
-						// Broken off once, and never asked again.
-						assert!(*asked.borrow() <= stop + 1);
-						match *asked.borrow() == stop + 1 {
-							true => ControlFlow::Break(()),
-							false => ControlFlow::Continue(()),
-						}
-					}));
-					let pending =
-						!finds && stop < explored && broken.is_some_and(|at| at < stop && order[at].1 == order[stop].1);
-					if calls[stop] == replay || pending {
-						assert_eq!(got, expected, "{name} at {stop} {}", context());
-						assert!(violated);
-						*seen.entry("pending").or_default() += usize::from(pending);
-						continue;
-					}
-					let Verdict::Exceeded {
-						bound,
-						stats,
-						levels,
-						trace,
-					} = got
-					else {
-						panic!("{name} at {stop} {got:?} {}", context());
-					};
-					assert_eq!((bound, levels.len()), (Bound::Stopped, stats.depth + 1));
-					*seen
-						.entry(if calls[stop] == analyze { "analyze" } else { "explore" })
-						.or_default() += 1;
-					if !finds {
-						let (node, depth) = order[stop.min(order.len() - 1)];
-						assert_eq!(
-							(trace.len(), stats.depth),
-							(depth, depth),
-							"{name} at {stop} {}",
-							context()
-						);
-						let last = trace.last().map_or(0, |&edge| net.spec.edges[edge].1);
-						assert_eq!(last, node, "{name} at {stop} {}", context());
-						if calls[stop] == analyze {
-							assert_eq!(levels.iter().sum::<usize>(), order.len());
-						}
-					}
-				}
-			}
-
-			for threads in [1, 3] {
-				let many = || spread(one(), threads);
-				let unqueued = |verdict| match verdict {
-					// A pass counts the widest level instead.
-					Verdict::Pass(stats) => Verdict::Pass(Stats { queue: 0, ..stats }),
-					verdict => verdict,
-				};
-				let checked = Verdict::check(many().check().map(|report| report.stats));
-				let expected = searches[0].1(one());
-				let counts = match &checked {
-					Verdict::Pass(stats) | Verdict::Violation { stats: Some(stats), .. } => *stats,
-					_ => unreachable!("unbounded search"),
-				};
-				match (checked, expected) {
-					(Verdict::Violation { stem, stats, .. }, Verdict::Violation { stem: expected, .. }) => {
-						assert_eq!(stem.len(), expected.len(), "{threads} {}", context());
-						if initial {
-							assert_eq!(stats, Some(Stats::START));
-						} else {
-							assert!(stats.unwrap().distinct >= order.len(), "{threads} {}", context());
-						}
-					}
-					(checked, expected) => assert_eq!(unqueued(checked), unqueued(expected), "{threads} {}", context()),
-				}
-				// The same parallel exploration counts the same work even on a
-				// partial last level, where serial offer order can stop earlier.
-				let live = Verdict::check(
-					many()
+		let context = || format!("{:?} {:?}", net.spec.edges, net.spec.broken);
+		let one = || checker(net.clone()).audit();
+		let goal = |net: &Net| net.at == 4;
+		let into = |_: &Net, _: &usize, net: &Net| net.at == 4;
+		type Search<'a> =
+			&'a dyn Fn(Checker<'_, Net, Full, crate::builder::Identity, crate::builder::Audited>) -> Verdict;
+		let searches: [(&str, Search<'_>); 6] = [
+			("check", &|checker| {
+				Verdict::check(checker.check().map(|report| report.stats))
+			}),
+			("covered", &|checker| {
+				let covered = checker.cover("init", |net| net.at == 0).check();
+				Verdict::check(covered.map(|report| {
+					assert!(report.witness("init").unwrap().events.is_empty());
+					report.stats
+				}))
+			}),
+			("live", &|checker| {
+				Verdict::check(
+					checker
 						.with_properties(properties.iter())
 						.live()
 						.map(|report| report.stats),
-				);
-				let expected = searches[2].1(one());
-				if let Verdict::Violation { kind, .. } = expected {
-					*seen
-						.entry(match kind {
-							ViolationKind::Liveness => "liveness",
-							ViolationKind::Recoverability => "recoverability",
-							ViolationKind::Deadline => "deadline",
-							ViolationKind::Past => "past",
-							_ => "rule",
-						})
-						.or_default() += 1;
-				}
-				match (live, expected) {
-					(
-						Verdict::Violation {
-							kind,
-							rule,
-							stem,
-							cycle,
-							stats: actual,
-						},
-						Verdict::Violation {
-							kind: wanted,
-							rule: name,
-							stem: shortest,
-							cycle: lasso,
-							stats,
-						},
-					) => {
-						assert_eq!(actual, Some(counts), "{threads} {}", context());
-						assert_eq!(stem.len(), shortest.len(), "{threads} {}", context());
-						assert_eq!(cycle.is_some(), lasso.is_some());
-						if properties.iter().any(|p| p.name == name) {
-							assert_eq!((kind, rule), (wanted, name));
-							assert_eq!(
-								Some(Stats {
-									queue: stats.unwrap().queue,
-									..counts
-								}),
-								stats
-							);
-						} else {
-							let broken = match kind {
-								ViolationKind::Invariant => Rule::Invariant,
-								ViolationKind::StepRule => Rule::Step,
-								ViolationKind::Transition => Rule::Transition,
-								ViolationKind::Quiet => Rule::Quiet,
-								_ => panic!("expected a safety failure"),
-							};
-							let last = stem.last().map_or(0, |&i| net.spec.edges[i].1);
-							assert!(net.spec.broken.contains(&(broken, last)));
-						}
+				)
+			}),
+			("find", &|checker| Verdict::find(checker.find(goal))),
+			("find_quiet", &|checker| Verdict::find(checker.find_quiet(goal))),
+			("find_step", &|checker| Verdict::find(checker.find_step(into))),
+		];
+		for (name, search) in searches {
+			let finds = name.starts_with("find");
+			let expected = search(one());
+			// Each call, its phase and the states expanded before it.
+			let calls = RefCell::new(Vec::new());
+			let got = search(one().on_progress(|progress| {
+				assert_eq!(progress.levels.len(), progress.stats.depth + 1);
+				calls.borrow_mut().push(progress.phase);
+				ControlFlow::Continue(())
+			}));
+			assert_eq!(got, expected, "{name} {}", context());
+			let calls = calls.into_inner();
+			let explored = calls.iter().filter(|&&phase| phase == SearchPhase::Explore).count();
+			if !finds {
+				assert_eq!(explored, if initial { 0 } else { order.len() }, "{name} {}", context());
+			}
+			let violated = matches!(expected, Verdict::Violation { .. });
+			let later: Vec<_> = calls[explored..].to_vec();
+			let (analyze, replay) = (SearchPhase::Analyze, SearchPhase::Replay);
+			let temporal =
+				matches!(&expected, Verdict::Violation { rule, .. } if properties.iter().any(|p| p.name == *rule));
+			let want = match (name, violated) {
+				("check" | "covered", true) => vec![replay],
+				("live", _) if temporal => vec![analyze, replay],
+				("live", false) => vec![analyze],
+				_ => vec![],
+			};
+			assert_eq!(later, want, "{name} {}", context());
+
+			for stop in 0..calls.len() {
+				let asked = RefCell::new(0);
+				let got = search(one().on_progress(|_| {
+					*asked.borrow_mut() += 1;
+					// Broken off once, and never asked again.
+					assert!(*asked.borrow() <= stop + 1);
+					match *asked.borrow() == stop + 1 {
+						true => ControlFlow::Break(()),
+						false => ControlFlow::Continue(()),
 					}
-					(live, expected) => assert_eq!(unqueued(live), unqueued(expected), "{threads} {}", context()),
+				}));
+				let pending =
+					!finds && stop < explored && broken.is_some_and(|at| at < stop && order[at].1 == order[stop].1);
+				if calls[stop] == replay || pending {
+					assert_eq!(got, expected, "{name} at {stop} {}", context());
+					assert!(violated);
+					*seen.entry("pending").or_default() += usize::from(pending);
+					continue;
 				}
+				let Verdict::Exceeded {
+					bound,
+					stats,
+					levels,
+					trace,
+				} = got
+				else {
+					panic!("{name} at {stop} {got:?} {}", context());
+				};
+				assert_eq!((bound, levels.len()), (Bound::Stopped, stats.depth + 1));
+				*seen
+					.entry(if calls[stop] == analyze { "analyze" } else { "explore" })
+					.or_default() += 1;
+				if !finds {
+					let (node, depth) = order[stop.min(order.len() - 1)];
+					assert_eq!(
+						(trace.len(), stats.depth),
+						(depth, depth),
+						"{name} at {stop} {}",
+						context()
+					);
+					let last = trace.last().map_or(0, |&edge| net.spec.edges[edge].1);
+					assert_eq!(last, node, "{name} at {stop} {}", context());
+					if calls[stop] == analyze {
+						assert_eq!(levels.iter().sum::<usize>(), order.len());
+					}
+				}
+			}
+		}
+
+		for threads in [1, 3] {
+			let many = || spread(one(), threads);
+			let unqueued = |verdict| match verdict {
+				// A pass counts the widest level instead.
+				Verdict::Pass(stats) => Verdict::Pass(Stats { queue: 0, ..stats }),
+				verdict => verdict,
+			};
+			let checked = Verdict::check(many().check().map(|report| report.stats));
+			let expected = searches[0].1(one());
+			let counts = match &checked {
+				Verdict::Pass(stats) | Verdict::Violation { stats: Some(stats), .. } => *stats,
+				_ => unreachable!("unbounded search"),
+			};
+			match (checked, expected) {
+				(Verdict::Violation { stem, stats, .. }, Verdict::Violation { stem: expected, .. }) => {
+					assert_eq!(stem.len(), expected.len(), "{threads} {}", context());
+					if initial {
+						assert_eq!(stats, Some(Stats::START));
+					} else {
+						assert!(stats.unwrap().distinct >= order.len(), "{threads} {}", context());
+					}
+				}
+				(checked, expected) => assert_eq!(unqueued(checked), unqueued(expected), "{threads} {}", context()),
+			}
+			// The same parallel exploration counts the same work even on a
+			// partial last level, where serial offer order can stop earlier.
+			let live = Verdict::check(
+				many()
+					.with_properties(properties.iter())
+					.live()
+					.map(|report| report.stats),
+			);
+			let expected = searches[2].1(one());
+			if let Verdict::Violation { kind, .. } = expected {
+				*seen
+					.entry(match kind {
+						ViolationKind::Liveness => "liveness",
+						ViolationKind::Recoverability => "recoverability",
+						ViolationKind::Deadline => "deadline",
+						ViolationKind::Past => "past",
+						_ => "rule",
+					})
+					.or_default() += 1;
+			}
+			match (live, expected) {
+				(
+					Verdict::Violation {
+						kind,
+						rule,
+						stem,
+						cycle,
+						stats: actual,
+					},
+					Verdict::Violation {
+						kind: wanted,
+						rule: name,
+						stem: shortest,
+						cycle: lasso,
+						stats,
+					},
+				) => {
+					assert_eq!(actual, Some(counts), "{threads} {}", context());
+					assert_eq!(stem.len(), shortest.len(), "{threads} {}", context());
+					assert_eq!(cycle.is_some(), lasso.is_some());
+					if properties.iter().any(|p| p.name == name) {
+						assert_eq!((kind, rule), (wanted, name));
+						assert_eq!(
+							Some(Stats {
+								queue: stats.unwrap().queue,
+								..counts
+							}),
+							stats
+						);
+					} else {
+						let broken = match kind {
+							ViolationKind::Invariant => Rule::Invariant,
+							ViolationKind::StepRule => Rule::Step,
+							ViolationKind::Transition => Rule::Transition,
+							ViolationKind::Quiet => Rule::Quiet,
+							_ => panic!("expected a safety failure"),
+						};
+						let last = stem.last().map_or(0, |&i| net.spec.edges[i].1);
+						assert!(net.spec.broken.contains(&(broken, last)));
+					}
+				}
+				(live, expected) => assert_eq!(unqueued(live), unqueued(expected), "{threads} {}", context()),
 			}
 		}
 	}
@@ -443,11 +437,7 @@ fn spread_searches_stop_partway(shard: usize) {
 				Property::once("once", |net: &Net| net.at == 7, |net| net.at == 1).allow_vacuous(),
 			]
 		};
-		let one = || {
-			let mut one = checker(net.clone());
-			one.fingerprint = round % 8 < 4;
-			one
-		};
+		let one = || checker(net.clone());
 		let key = |net: &Net| {
 			workers.note();
 			net.at
@@ -587,15 +577,22 @@ fn no_poll_wraps_at_the_end_of_the_counter() {
 fn no_edge_predicate_after_a_step_past_the_depth_limit() {
 	use std::sync::Mutex;
 
-	// The two back edges would share a bin with the step past the bound.
+	use crate::hash::Engine;
+	use crate::matching::part;
+
+	// Nodes of one part, so the two back edges would share a bin with the step past the bound.
+	let engine = Engine::detect();
+	let mut alike = (0..=u8::MAX).filter(|at| part(engine.digest(at), 2) == 0);
+	let [a, b, c, d] = std::array::from_fn(|_| alike.next().unwrap());
 	let net = Net {
-		at: 0,
+		at: a,
 		spec: Arc::new(Spec {
-			edges: vec![(0, 1), (0, 2), (1, 2), (1, 3), (1, 0)],
+			edges: vec![(a, b), (a, c), (b, c), (b, d), (b, a)],
 			broken: vec![],
-			merged: 0,
+			merged: u8::MAX,
 		}),
 	};
+	assert_eq!(engine.digest(&net), engine.digest(&a));
 	for threads in [1, 2] {
 		let calls = Mutex::new(Vec::new());
 		let result = spread(checker(net.clone()), threads)
@@ -611,7 +608,7 @@ fn no_edge_predicate_after_a_step_past_the_depth_limit() {
 		assert_eq!(end.bound, Bound::Depth(1));
 		assert_eq!(end.trace.events, [0, 3]);
 		// The order is known, so there is no serial reconstruction.
-		assert_eq!(calls.into_inner().unwrap(), [(0, 1), (0, 2), (1, 2)]);
+		assert_eq!(calls.into_inner().unwrap(), [(a, b), (a, c), (b, c)]);
 	}
 }
 

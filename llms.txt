@@ -26,7 +26,9 @@
 ```rust
 use klaw::{Machine, Step};
 
-// The state needs `Clone + Eq + Hash + Debug`.
+// The state needs `Clone + Eq + Hash + Debug`. Unequal states must feed `Hash` different input, or
+// they count as one and a broken model can pass. Run `.audit()` unless `Hash` is derived and every
+// field is made of integers, strings, and std collections of them. `PathBuf` hashes `x` and `/x` alike.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Pool {
     free: u8,
@@ -197,12 +199,12 @@ Parallel runs preserve complete-search verdicts, distinct counts, shortest witne
 
 | Call or combination | Result |
 | :--- | :--- |
-| `.parallel()` or `.threads(n)` then `check`, `find*`, `live`, or `properties` | Works for a `Send + Sync` machine. `find*` goals and key closures are `Sync`; keys and `Fair::Class` are `Send`. |
+| `.parallel()` or `.threads(n)` then `check`, `find*`, `live`, or `properties` | Works for a `Send + Sync` machine. `find*` goals and key closures are `Sync`; `Fair::Class` is `Send`. |
 | `history(..)` with `.parallel()` or `.threads(n)`, then `check` or `find*` | Works for a `Sync` model with `Send + Sync` events and `Sync` find goals, with deterministic results matching serial execution. |
 | `.quotient(key).audit_merges()` then any terminal | Works on any thread count. |
 | `.canonical(key).audit()` then `check`, `find*`, or `properties` | Works. Graph predicates must agree across a key. |
 | `.canonical(key).audit()` then `live` | Does not compile. Canonical symmetry can rename fairness classes. |
-| `checker(..)` with a second audit choice, or `.assume_sound()` without a pending choice | Does not compile. A key or fingerprint requires `.audit()`, positive `.audit_limit(n)`, or `.audit_merges()` after a key. `.assume_sound()` must be last among matching choices. |
+| `checker(..)` with a second audit choice, or `.assume_sound()` without a pending choice | Does not compile. A key requires `.audit()`, positive `.audit_limit(n)`, or `.audit_merges()` after it. `.assume_sound()` must follow the key. |
 | `.audit_limit(0)` | Panics immediately. |
 | `checker(..).audit_merges()` without `.canonical(key)` or `.quotient(key)` | Does not compile. |
 | `.canonical(key)` and `.quotient(key)` together, or either twice | Does not compile. |
@@ -210,7 +212,7 @@ Parallel runs preserve complete-search verdicts, distinct counts, shortest witne
 | `.properties()` after `eventually`, `settles`, `leads_to`, or `steps_settle` | Does not compile. Those properties need `.live()`. |
 | `.threads(0)` | Panics immediately. More than one thread on threadless WASM is rejected. |
 | `history(..)` without `.max_depth(d)` or `.up_to(d)` | Does not compile. |
-| History with `max_states`, `fingerprint`, `canonical`, `quotient`, `audit_limit`, `live`, `properties`, `cover_step`, or `find_step` | Does not compile. Use `.max_histories(n)` for a history cap. |
+| History with `max_states`, `canonical`, `quotient`, `audit_limit`, `live`, `properties`, `cover_step`, or `find_step` | Does not compile. Use `.max_histories(n)` for a history cap. |
 | `history(..).key(snapshot)` before `.audit()` or `.assume_sound()` | Does not compile. |
 | `history(..).key(snapshot).audit_merges()` | Works with `check` and `find*`, retaining one representative per key. |
 | `.cover*()` then `find*` | Does not compile. End with `check`. |

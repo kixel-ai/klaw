@@ -16,33 +16,23 @@ use klaw::{Counterexample, Error, Fair, Fairness, Graph, Machine, Property, Repo
 
 type Outcome = Result<Report<Trace<Walk>>, Error<Trace<Walk>>>;
 
-/// Run the same property with and without fairness, in each matching and audit mode.
+/// Run the same property with and without fairness, audited and not.
 pub fn every_mode(
 	init: &Walk,
 	graph: Property<'static, Walk, Graph>,
 	live: Property<'static, Walk>,
-) -> [(Outcome, Outcome); 4] {
+) -> [(Outcome, Outcome); 2] {
 	let (graph, live) = ([graph], [live]);
 	let plain = || checker(init.clone());
-	let hashed = || plain().fingerprint().assume_sound();
 	let audited = || plain().audit();
-	let both = || audited().fingerprint();
 	[
 		(
 			plain().with_properties(graph.iter()).properties(),
 			plain().with_properties(live.iter()).live(),
 		),
 		(
-			hashed().with_properties(graph.iter()).properties(),
-			hashed().with_properties(live.iter()).live(),
-		),
-		(
 			audited().with_properties(graph.iter()).properties(),
 			audited().with_properties(live.iter()).live(),
-		),
-		(
-			both().with_properties(graph.iter()).properties(),
-			both().with_properties(live.iter()).live(),
 		),
 	]
 }

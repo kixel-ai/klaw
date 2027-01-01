@@ -36,12 +36,8 @@ CASES = {
 HISTORY_CASES = ("async-sem", "async-sem-keyed", "async-sem-merged")
 
 RUST_TOOLS = (
-	"klaw-exact-1",
-	"klaw-exact-8",
 	"klaw-check-1",
 	"klaw-check-8",
-	"klaw-exact-live-1",
-	"klaw-exact-live-8",
 	"klaw-live-1",
 	"klaw-live-8",
 	"stateright-1",
@@ -60,6 +56,10 @@ TLC_TOOLS = (
 	"tlc-live-1",
 	"tlc-live-8",
 )
+
+
+# What `runner.rs` starts each search with.
+CHECKER = "klaw::checker(model)"
 
 
 def command(*args, cwd, **kwargs):
@@ -107,8 +107,13 @@ def prepare_rust(work, root=ROOT):
 	return runner
 
 
-def build(work, root=ROOT):
+def build(work, root=ROOT, checker=CHECKER):
 	runner = prepare_rust(work, root)
+	source = runner / "src" / "runner.rs"
+	text = source.read_text(encoding="utf-8")
+	if text.count(CHECKER) != 2:
+		raise ValueError(f"{source}: expected {CHECKER} twice")
+	source.write_text(text.replace(CHECKER, checker), encoding="utf-8")
 	command("cargo", "build", "--locked", "--release", "--target-dir", work / "target", cwd=runner)
 	return work / "target" / "release" / "klaw-compare"
 
@@ -190,41 +195,39 @@ def measure_tlc(tla_dir, case, tool):
 def scaling(binary, runs, writer):
 	case = "credit-four"
 	writer.writerow((
-		"case", "checker", "matching", "run", "verdict", "states", "steps", "inline_bytes",
+		"case", "checker", "run", "verdict", "states", "steps", "inline_bytes",
 		"seconds", "states_per_second", "peak_rss_bytes", "peak_bytes_per_state",
 	))
 	for run in range(1, runs + 1):
-		# Alternate which matching strategy runs first at each thread count.
-		order = ("128", "exact") if run % 2 else ("exact", "128")
 		for threads in (1, 2, 4, 8):
-			for matching in order:
-				result = command(
-					binary, "--scaling", matching, str(threads), cwd=binary.parent, stdout=subprocess.PIPE, text=True,
-				)
-				verdict, states, steps, size, seconds, peak = result.stdout.strip().split(",")
-				states, steps, size, peak = map(int, (states, steps, size, peak))
-				seconds = float(seconds)
-				if (verdict, states, steps) != ("pass", CASES[case], 35_233_128) or min(size, seconds, peak) <= 0:
-					raise ValueError(f"invalid scaling measurement for {matching}/{threads}: {result.stdout}")
-				writer.writerow((
-					case, f"threads-{threads}", matching, run, verdict, states, steps, size,
-					seconds, states / seconds, peak, peak / states,
-				))
-				sys.stdout.flush()
+			result = command(binary, "--scaling", str(threads), cwd=binary.parent, stdout=subprocess.PIPE, text=True)
+			verdict, states, steps, size, seconds, peak = result.stdout.strip().split(",")
+			states, steps, size, peak = map(int, (states, steps, size, peak))
+			seconds = float(seconds)
+			if (verdict, states, steps) != ("pass", CASES[case], 35_233_128) or min(size, seconds, peak) <= 0:
+				raise ValueError(f"invalid scaling measurement for {threads} threads: {result.stdout}")
+			writer.writerow((
+				case, f"threads-{threads}", run, verdict, states, steps, size,
+				seconds, states / seconds, peak, peak / states,
+			))
+			sys.stdout.flush()
 
 
 BASE = "0496f9457a9b4fa1eb22375ac6869744c4c4a71b"
+# BASE matches states by `Eq` unless told to hash, which takes more time and memory than this checkout could
+# regress by. Use CHECKER again once BASE is a revision that always hashes.
+BASE_CHECKER = f"{CHECKER}.fingerprint().assume_sound()"
 RUNS = 5
 # RSS here excludes mapped files, whose resident pages vary between identical binaries.
-# The four-group case repeats within 1%, so its tighter bound catches a sustained +12%.
+# The four-group case varies by about 1% between pairs, so its tighter bound catches a sustained +12%.
 MAX_RSS = 1.15
 MAX_RSS_CREDIT_FOUR = 1.10
 MIN_RATE = 0.80
 CASES_TO_RUN = {
-	"credit-live": ("klaw-exact-1", "klaw-check-1"),
-	"credit-streams": ("klaw-exact-8", "klaw-check-8", "klaw-exact-live-8", "klaw-live-8"),
-	"credit-four": ("klaw-exact-live-8",),
-	"abp": ("klaw-exact-live-8", "klaw-live-8"),
+	"credit-live": ("klaw-check-1",),
+	"credit-streams": ("klaw-check-8", "klaw-live-8"),
+	"credit-four": ("klaw-live-8",),
+	"abp": ("klaw-live-8",),
 	**dict.fromkeys(HISTORY_CASES, HISTORY_TOOLS),
 }
 
@@ -260,7 +263,7 @@ def regress():
 	archive = subprocess.check_output(["git", "archive", BASE, "Cargo.toml", "Cargo.lock", "src"], cwd=ROOT)
 	# A new pin may be older than a cached build. Give its sources fresh mtimes for Cargo.
 	subprocess.run(["tar", "-xm", "-C", source], input=archive, check=True)
-	binaries = {"base": build(work / "baseline", source), "head": build(work / "candidate")}
+	binaries = {"base": build(work / "baseline", source, BASE_CHECKER), "head": build(work / "candidate")}
 	measure_pairs(binaries, out)
 
 

@@ -83,8 +83,7 @@ miri:
             audit::test::every_difference_is_explained
             chunks::test::
             tasks::test::
-            matching::dense::test::a_panicking_clone_adds_nothing_on_collision
-            matching::dense::test::splitting_preserves_colliding_keys_and_their_numbers
+            matching::dense::test::splitting_preserves_colliding_fingerprints_and_their_numbers
             tests::threads_report_a_thread_s_own_panic
             tests::threads_report_a_verdict_one_thread_reaches_before_a_panic
             liveness::test::threads::workers_must_agree_on_the_strength_of_a_class

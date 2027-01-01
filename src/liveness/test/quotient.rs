@@ -179,41 +179,35 @@ fn threads_end_as_one_does(shard: usize) {
 		let at = move |w: &Walk| key[w.at as usize] == at;
 		macro_rules! same {
 			($way:literal, $one:expr, $run:ident, $properties:expr) => {
-				for fingerprint in [false, true] {
-					let one = || {
-						let mut one = $one;
-						one.fingerprint = fingerprint;
-						one
-					};
-					let expected = [
-						ended(one().with_properties($properties.iter()).$run()),
-						ended(one().cover("at", at).with_properties($properties.iter()).$run()),
+				let one = || $one;
+				let expected = [
+					ended(one().with_properties($properties.iter()).$run()),
+					ended(one().cover("at", at).with_properties($properties.iter()).$run()),
+					ended(
+						one()
+							.cover_step("within", within)
+							.with_properties($properties.iter())
+							.$run(),
+					),
+				];
+				for threads in 1..=4 {
+					let many = || spread(one(), threads);
+					let got = [
+						ended(many().with_properties($properties.iter()).$run()),
+						ended(many().cover("at", at).with_properties($properties.iter()).$run()),
 						ended(
-							one()
+							many()
 								.cover_step("within", within)
 								.with_properties($properties.iter())
 								.$run(),
 						),
 					];
-					for threads in 1..=4 {
-						let many = || spread(one(), threads);
-						let got = [
-							ended(many().with_properties($properties.iter()).$run()),
-							ended(many().cover("at", at).with_properties($properties.iter()).$run()),
-							ended(
-								many()
-									.cover_step("within", within)
-									.with_properties($properties.iter())
-									.$run(),
-							),
-						];
-						let steps = &lifted.init.spec.steps;
-						assert_eq!(got, expected, "{} on {threads}: {mixed:?} on {steps:?}", $way);
-					}
-					for end in expected {
-						let kind = end.split(' ').next().expect("a kind").to_owned();
-						*seen.entry(($way, kind)).or_default() += 1;
-					}
+					let steps = &lifted.init.spec.steps;
+					assert_eq!(got, expected, "{} on {threads}: {mixed:?} on {steps:?}", $way);
+				}
+				for end in expected {
+					let kind = end.split(' ').next().expect("a kind").to_owned();
+					*seen.entry(($way, kind)).or_default() += 1;
 				}
 			};
 		}

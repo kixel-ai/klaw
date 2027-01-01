@@ -44,26 +44,21 @@ fn canonical_properties_replay_shortest_violations() {
 		(Property::since("since", at(3), |s| s.at != 1, at(0)), &[1, 3]),
 	] {
 		let properties = &[property];
-		for fingerprint in [false, true] {
-			let plain = || {
-				let checker = checker(Walk::new(&graph)).audit();
-				if fingerprint { checker.fingerprint() } else { checker }
-			};
-			let reduced = || plain().canonical(|s: &Walk| s.at);
-			for result in [
-				plain().with_properties(properties.iter()).properties(),
-				spread(plain(), 2).with_properties(properties.iter()).properties(),
-				reduced().with_properties(properties.iter()).properties(),
-				spread(reduced(), 2).with_properties(properties.iter()).properties(),
-			] {
-				let violation = crate::tests::violation(result);
-				assert_eq!(violation.rule, properties[0].name);
-				assert!(!violation.is_lasso());
-				let trace = violation.trace();
-				walk(&graph, trace);
-				let nodes: Vec<_> = graph.taken(&trace.events).iter().map(|&e| graph.edges[e].1).collect();
-				assert_eq!(nodes, expected, "{}", violation.rule);
-			}
+		let plain = || checker(Walk::new(&graph)).audit();
+		let reduced = || plain().canonical(|s: &Walk| s.at);
+		for result in [
+			plain().with_properties(properties.iter()).properties(),
+			spread(plain(), 2).with_properties(properties.iter()).properties(),
+			reduced().with_properties(properties.iter()).properties(),
+			spread(reduced(), 2).with_properties(properties.iter()).properties(),
+		] {
+			let violation = crate::tests::violation(result);
+			assert_eq!(violation.rule, properties[0].name);
+			assert!(!violation.is_lasso());
+			let trace = violation.trace();
+			walk(&graph, trace);
+			let nodes: Vec<_> = graph.taken(&trace.events).iter().map(|&e| graph.edges[e].1).collect();
+			assert_eq!(nodes, expected, "{}", violation.rule);
 		}
 	}
 }
@@ -104,8 +99,8 @@ fn quotient_verdicts_match_tiny_graphs(shard: usize) {
 shards!(quotient_verdicts_match_tiny_graphs);
 
 /// Every small graph with drawn rules, goals, and bounds: `check` and `find`, on one thread and
-/// on several each spreading a level over all of them, by fingerprint and exactly, report what
-/// the graph's breadth-first order says they must, however many copies of it a key merges.
+/// on several each spreading a level over all of them, report what the graph's breadth-first
+/// order says they must, however many copies of it a key merges.
 fn safety_verdicts(shape: Shape, shard: usize) {
 	let mut seen = HashMap::<String, usize>::new();
 	// Passes that a key makes shorter, and those that count an idle step.
@@ -157,45 +152,42 @@ fn safety_verdicts(shape: Shape, shard: usize) {
 			let steps = order.nodes.iter().map(|&node| graph.out(node).count()).sum();
 			idled += usize::from(stats.generated > steps);
 		}
-		for exact in [false, true] {
-			let one = || {
-				let mut one = checker(Walk::new(&graph));
-				one.fingerprint = !exact;
-				one.bounds.states = limits.states;
-				one.bounds.depth = limits.depth;
-				one
+		let one = || {
+			let mut one = checker(Walk::new(&graph));
+			one.bounds.states = limits.states;
+			one.bounds.depth = limits.depth;
+			one
+		};
+		let context = || format!("{:?} {limits:?}", graph_context(&graph));
+		let run = |threads: Option<usize>| {
+			let finds = match threads {
+				Some(threads) if threads > 1 => &finds[turn..=turn],
+				_ => &finds[..],
 			};
-			let context = || format!("{:?} {limits:?} exact {exact}", graph_context(&graph));
-			let run = |threads: Option<usize>| {
-				let finds = match threads {
-					Some(threads) if threads > 1 => &finds[turn..=turn],
-					_ => &finds[..],
-				};
-				match (shape, threads) {
-					(Shape::Plain, None) => compare_all!(one(), false, finds),
-					(Shape::Plain, Some(n)) => compare_all!(spread(one(), n), true, finds),
-					(Shape::Mirrored, None) => {
-						compare_all!(one().canonical(node).assume_sound(), false, finds);
-						compare_all!(one().canonical(node).audit(), false, finds);
-					}
-					(Shape::Mirrored, Some(n)) => {
-						compare_all!(spread(one().canonical(node).assume_sound(), n), true, finds)
-					}
-					(Shape::Idling, None) => {
-						compare_all!(one().quotient(node).assume_sound(), false, finds);
-						compare_all!(one().quotient(node).audit(), false, finds);
-					}
-					(Shape::Idling, Some(n)) => {
-						compare_all!(spread(one().quotient(node).assume_sound(), n), true, finds)
-					}
+			match (shape, threads) {
+				(Shape::Plain, None) => compare_all!(one(), false, finds),
+				(Shape::Plain, Some(n)) => compare_all!(spread(one(), n), true, finds),
+				(Shape::Mirrored, None) => {
+					compare_all!(one().canonical(node).assume_sound(), false, finds);
+					compare_all!(one().canonical(node).audit(), false, finds);
 				}
-			};
-			for threads in [None, Some(1), Some(3)] {
-				let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(threads)));
-				if let Err(panic) = result {
-					eprintln!("{threads:?} threads: {}", context());
-					std::panic::resume_unwind(panic);
+				(Shape::Mirrored, Some(n)) => {
+					compare_all!(spread(one().canonical(node).assume_sound(), n), true, finds)
 				}
+				(Shape::Idling, None) => {
+					compare_all!(one().quotient(node).assume_sound(), false, finds);
+					compare_all!(one().quotient(node).audit(), false, finds);
+				}
+				(Shape::Idling, Some(n)) => {
+					compare_all!(spread(one().quotient(node).assume_sound(), n), true, finds)
+				}
+			}
+		};
+		for threads in [None, Some(1), Some(3)] {
+			let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(threads)));
+			if let Err(panic) = result {
+				eprintln!("{threads:?} threads: {}", context());
+				std::panic::resume_unwind(panic);
 			}
 		}
 	}
@@ -236,7 +228,7 @@ fn safety_verdicts(shape: Shape, shard: usize) {
 }
 
 /// Every small graph: a passing check or liveness run with goals of every kind, on one thread
-/// and several, by fingerprint, exactly, and by a key, replays each goal's shortest
+/// and several, by state and by a key, replays each goal's shortest
 /// witness (in offer order on a serial search), or names every goal missed and how far the rest are.
 fn coverage_matches_offer_order(shard: usize) {
 	let (mut covered, mut uncovered, mut revisits) = (0, 0, 0);
@@ -246,13 +238,7 @@ fn coverage_matches_offer_order(shard: usize) {
 		let all = order.goals(&graph);
 		revisits += usize::from(all[5].1.is_some());
 		for (set, names) in SETS.into_iter().enumerate() {
-			let exact = (turn / 8 + set as u64).is_multiple_of(2);
-			let of = |graph| {
-				let mut one = checker(Walk::new(graph));
-				one.fingerprint = !exact;
-				one
-			};
-			let (one, copies) = (|| of(&graph), || of(&mirrored));
+			let (one, copies) = (|| checker(Walk::new(&graph)), || checker(Walk::new(&mirrored)));
 			let passes = || [Property::eventually("root", |s: &Walk| s.at == 0)];
 			let serial = [
 				(&graph, cover!(one(), names).max_depth(2).max_states(3).check()),

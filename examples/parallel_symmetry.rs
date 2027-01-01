@@ -1,9 +1,9 @@
-//! Searching a larger model: symmetry reduction, several threads, and fingerprints.
+//! Searching a larger model: symmetry reduction and several threads.
 //!
 //! Five interchangeable workers share two permits. Which worker holds one never matters, only how
 //! many do, so [`klaw::Checker::canonical`] visits one state of each set that differs only in
-//! which worker is which. That shrinks the search, [`klaw::Checker::threads`] speeds it up, and
-//! [`klaw::Checker::fingerprint`] saves memory; none changes the verdict.
+//! which worker is which. That shrinks the search and [`klaw::Checker::threads`] speeds it up;
+//! neither changes the verdict.
 //!
 //! Run with `cargo run --example parallel_symmetry`.
 
@@ -99,27 +99,22 @@ fn overlaps_last(_: &Pool, event: &Event, after: &Pool) -> bool {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-	let exact = klaw::checker(Pool::new()).check()?.stats;
+	let whole = klaw::checker(Pool::new()).check()?.stats;
 
 	// The audit visits every concrete state to test that the key really is a symmetry, so run it
 	// on a small instance.
 	let one = klaw::checker(Pool::new())
 		.canonical(Pool::sorted)
-		.fingerprint()
 		.audit()
 		.cover("exhausted", |pool| pool.permits == 0)
 		.cover_step("overlaps_last", overlaps_last)
 		.check()?;
-	println!(
-		"{} states exactly, {} up to symmetry",
-		exact.distinct, one.stats.distinct
-	);
-	assert_eq!((exact.distinct, one.stats.distinct), (192, 15));
+	println!("{} states, {} up to symmetry", whole.distinct, one.stats.distinct);
+	assert_eq!((whole.distinct, one.stats.distinct), (192, 15));
 
-	// Reuse the matching choices audited above without repeating the audit.
+	// Reuse the key audited above without repeating the audit.
 	let many = klaw::checker(Pool::new())
 		.canonical(Pool::sorted)
-		.fingerprint()
 		.assume_sound()
 		.threads(4)
 		.cover("exhausted", |pool| pool.permits == 0)

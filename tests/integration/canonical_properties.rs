@@ -22,7 +22,6 @@ fn canonical_properties_match_the_whole_graph() {
 			for result in [
 				checker(init.clone()).with_properties(properties.iter()).properties(),
 				reduced().with_properties(properties.iter()).properties(),
-				reduced().fingerprint().with_properties(properties.iter()).properties(),
 			] {
 				match kind {
 					Mixed::Past(rule) => {

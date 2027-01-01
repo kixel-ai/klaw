@@ -11,7 +11,7 @@ pub(super) struct Reduction<K, E> {
 	kind: &'static str,
 	bisimilar: bool,
 	merges: bool,
-	keys: HashMap<K, (usize, Digest)>,
+	keys: HashMap<K, (usize, Fingerprint)>,
 	sampled: Sample<K>,
 	/// The first step to each key, even when its target never enters the queue.
 	firsts: Vec<(usize, Option<E>)>,

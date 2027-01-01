@@ -8,7 +8,7 @@ use std::hash::Hash;
 use std::sync::Mutex;
 
 use super::graph::{self, StateGraph};
-use super::recall::Share;
+use super::recall;
 use super::{Classes, Fairness, Property, Recorded, Scope, TOLD_APART, broken, canonical, judges};
 use crate::builder::Parallel;
 use crate::coverage::{Goal, Offer, Seen};
@@ -18,7 +18,7 @@ use crate::progress::Hook;
 use crate::search::{At, Check, Names, Node, Run};
 use crate::{Error, Machine, Stats, Trace};
 
-pub(super) fn search<M, F, C, K>(
+pub(super) fn search<M, F, C>(
 	run: Run<'_, M, C, Check>,
 	workers: Parallel,
 	properties: &[Property<'_, M, F>],
@@ -31,10 +31,8 @@ where
 	F: Scope<M> + Sync,
 	F::Class: Send,
 	C: GraphCanonical<M> + Sync,
-	C::Key: Send,
-	K: Share<C::Key>,
 {
-	let recorded = match record::<M, F, C, K>(run, workers, properties, names, seen, &mut progress)? {
+	let recorded = match record(run, workers, properties, names, seen, &mut progress)? {
 		Ok(recorded) => recorded,
 		Err(restart) => {
 			// A partial level at a state cap, or a panic. Discard the speculative
@@ -46,9 +44,9 @@ where
 				seen.observe(offer, depth, index, at);
 				false
 			};
-			let recorded = super::record::<M, F, C, K>(run, properties, names, Some(goal), resumed)?;
+			let recorded = super::record(run, properties, names, Some(goal), resumed)?;
 			restart.completed();
-			return super::finish::<M, F, C, K>(run, properties, recorded, progress);
+			return super::finish(run, properties, recorded, progress);
 		}
 	};
 	let Recorded {
@@ -59,7 +57,7 @@ where
 		visited,
 	} = recorded;
 	super::analyze(run.init, &nodes, stats, &mut progress)?;
-	broken::<M, F, C, K>(
+	broken(
 		run,
 		properties,
 		&nodes,
@@ -67,27 +65,25 @@ where
 		graph,
 		&classes,
 		workers.threads,
-		|states| K::recall_shared(visited, states),
+		|replay| visited.recall(replay.states()),
 	)?;
 	Ok((stats, nodes))
 }
 
 #[expect(clippy::type_complexity, reason = "a complete graph, a restart, or a verdict")]
-pub(super) fn record<M, F, C, K>(
+pub(super) fn record<M, F, C>(
 	run: Run<'_, M, C, Check>,
 	workers: Parallel,
 	properties: &[Property<'_, M, F>],
 	names: Names<'_>,
 	seen: &Seen<'_, Goal<'_, M>>,
 	progress: &mut Hook<'_>,
-) -> Result<Result<Recorded<F::Class, K::Shared>, Restart>, Error<Trace<M>>>
+) -> Result<Result<Recorded<F::Class, recall::Shared>, Restart>, Error<Trace<M>>>
 where
 	M: Machine + Send + Sync,
 	F: Scope<M> + Sync,
 	F::Class: Send,
 	C: GraphCanonical<M> + Sync,
-	C::Key: Send,
-	K: Share<C::Key>,
 {
 	let recording = Recording {
 		properties,
@@ -101,8 +97,8 @@ where
 		batches: (0..workers.threads.min(SHARDS)).map(|_| Mutex::default()).collect(),
 	};
 	let mut nodes = Vec::new();
-	let mut visited = Visited::default();
-	let search = run.pass::<K::Numbered, _>(workers, &recording, names, &mut nodes, progress, &mut visited);
+	let mut visited = Visited::<Number>::default();
+	let search = run.pass(workers, &recording, names, &mut nodes, progress, &mut visited);
 	let done = match search {
 		Ok(done) => done,
 		Err(restart) => return Ok(Err(restart)),
@@ -116,7 +112,7 @@ where
 		nodes,
 		graph,
 		classes,
-		visited: K::share(visited),
+		visited: recall::Shared::keep(visited),
 	}))
 }
 

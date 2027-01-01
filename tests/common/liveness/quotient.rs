@@ -161,16 +161,14 @@ impl Copies {
 		validate(&self.init, self.prop, &violation);
 	}
 
-	/// The stem's length, if the property breaks, which each way to match states agrees on, and
-	/// whether the cycle steps within a key.
+	/// The stem's length, if the property breaks, which an audited search agrees on, and whether
+	/// the cycle steps within a key.
 	pub fn run(&self) -> Option<(usize, bool)> {
 		let context = || format!("{:?} on {:?} by {:?}", self.prop, self.init.spec.steps, self.key);
 		let mut found = Vec::new();
 		for result in [
 			self.live(self.checker().assume_sound()),
-			self.live(self.checker().fingerprint().assume_sound()),
 			self.live(self.checker().audit()),
-			self.live(self.checker().fingerprint().audit()),
 		] {
 			if result.is_ok() {
 				found.push(None);

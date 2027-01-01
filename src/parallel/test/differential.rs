@@ -276,7 +276,6 @@ fn every_end_is_one_threads(shard: usize) {
 		let states = (next(3) == 0).then(|| next(nodes + 1) as usize);
 		let depth = (next(3) == 0).then(|| next(6) as usize);
 		let goal = next(nodes) as u32;
-		let exact = next(2) == 0;
 		let canonical = next(2) != 0;
 		// Assign whole groups of eight so every shard covers all thread counts.
 		if round / 8 % SHARDS != shard {
@@ -284,7 +283,6 @@ fn every_end_is_one_threads(shard: usize) {
 		}
 		let one = || -> Checker<'_, Maze> {
 			let mut one = checker(init.clone());
-			one.fingerprint = !exact;
 			(one.bounds.states, one.bounds.depth) = (states, depth);
 			one
 		};

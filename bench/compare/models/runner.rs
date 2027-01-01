@@ -52,19 +52,10 @@ fn measure_klaw<M: Fair<Class: Send> + Debug + Send + Sync>(mode: &str, model: M
 	// Not `threads(1)`, which runs the parallel search on one thread.
 	let eight = 8;
 	let report = match mode {
-		"klaw-exact-1" => checker.check(),
-		"klaw-exact-8" => checker.threads(eight).check(),
-		"klaw-check-1" => checker.fingerprint().assume_sound().check(),
-		"klaw-check-8" => checker.fingerprint().assume_sound().threads(eight).check(),
-		"klaw-exact-live-1" => checker.property(property).live(),
-		"klaw-exact-live-8" => checker.threads(eight).property(property).live(),
-		"klaw-live-1" => checker.fingerprint().assume_sound().property(property).live(),
-		"klaw-live-8" => checker
-			.fingerprint()
-			.assume_sound()
-			.threads(eight)
-			.property(property)
-			.live(),
+		"klaw-check-1" => checker.check(),
+		"klaw-check-8" => checker.threads(eight).check(),
+		"klaw-live-1" => checker.property(property).live(),
+		"klaw-live-8" => checker.threads(eight).property(property).live(),
 		_ => panic!("unknown klaw mode {mode}"),
 	}
 	.unwrap();
@@ -104,18 +95,12 @@ fn run<M: Next + Fair<Class: Send> + Debug + Send + Sync + 'static>(
 }
 
 /// Scaling uses the parallel search even for the one-thread baseline.
-fn measure_scaling(matching: &str, threads: usize) {
+fn measure_scaling(threads: usize) {
 	let model = configs::four_groups();
 	let inline_bytes = std::mem::size_of_val(&model);
 	let start = Instant::now();
-	let checker = klaw::checker(model).threads(threads);
-	let stats = match matching {
-		"exact" => checker.check(),
-		"128" => checker.fingerprint().assume_sound().check(),
-		_ => panic!("unknown matching strategy {matching}"),
-	}
-	.unwrap()
-	.stats;
+	let checker = klaw::checker(model);
+	let stats = checker.threads(threads).check().unwrap().stats;
 	let seconds = start.elapsed().as_secs_f64();
 	println!(
 		"pass,{},{},{inline_bytes},{seconds:.9},{}",
@@ -169,13 +154,13 @@ fn peak_rss() -> (usize, usize) {
 /// Measure what the command line names, taking Stateright's samples from `rival`.
 pub fn main(rival: &impl Rival) {
 	let args: Vec<_> = std::env::args().skip(1).collect();
-	if let [flag, matching, threads] = args.as_slice()
+	if let [flag, threads] = args.as_slice()
 		&& flag == "--scaling"
 	{
-		return measure_scaling(matching, threads.parse().unwrap());
+		return measure_scaling(threads.parse().unwrap());
 	}
 	let [case, tool] = args.as_slice() else {
-		panic!("expected: <case> <tool> or --scaling <matching> <threads>");
+		panic!("expected: <case> <tool> or --scaling <threads>");
 	};
 	match case.as_str() {
 		"credit-live" => run(rival, tool, configs::live(None), world::quiets()),

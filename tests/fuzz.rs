@@ -204,14 +204,9 @@ fn graph_fuzz_smoke() {
 		} = graph(seed);
 		let expected = oracle(&init.spec, prop);
 		let context = || format!("seed {seed}: {prop:?} on {:?}", init.spec.steps);
-		let runs = vec![
+		let runs = [
 			checker(init.clone()).property(prop.property()).live(),
 			checker(init.clone()).threads(2).property(prop.property()).live(),
-			checker(init.clone())
-				.fingerprint()
-				.assume_sound()
-				.property(prop.property())
-				.live(),
 		];
 		for result in runs {
 			match expected {

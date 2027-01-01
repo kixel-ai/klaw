@@ -39,12 +39,12 @@ fn matches_all_pairs_on_every_small_graph() {
 	assert!((cases / 4..cases * 3 / 4).contains(&broken), "{broken} of {cases}");
 }
 
-/// Larger graphs, each way to match states, audited or not, with and without fairness.
+/// Larger graphs, audited or not, with and without fairness.
 #[test]
 fn every_mode_matches_all_pairs() {
 	let mut next = random(0x1f83_d9ab_fb41_bd6b);
 	let mut deep = 0;
-	for _ in 0..4_000 {
+	for _ in 0..8_000 {
 		let nodes = 4 + next(5) as u8;
 		let init = walk(nodes, &steps(&mut next, nodes, 20));
 		let paths = all_pairs(&init.spec);
@@ -120,7 +120,7 @@ fn mixes_with_fair_properties() {
 fn a_quotient_matches_the_whole_graph() {
 	let mut next = random(0xcbbb_9d5d_c105_9ed8);
 	let (mut broken, mut inner) = (0, 0);
-	for _ in 0..3_000 {
+	for _ in 0..6_000 {
 		let nodes = 2 + next(3) as u8;
 		let mut lifted = Vec::new();
 		for (u, v, class) in steps(&mut next, nodes, 9) {
@@ -141,12 +141,9 @@ fn a_quotient_matches_the_whole_graph() {
 		};
 		let init = walk(2 * nodes, &lifted);
 		let paths = all_pairs(&init.spec);
-		for fingerprint in [false, true] {
-			let checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
-			let checker = if fingerprint { checker.fingerprint() } else { checker };
-			let result = checker.property(reach.property("reach", 2 * nodes)).properties();
-			broken += usize::from(agrees(&init, &paths, reach.wedged(&paths), result).is_some());
-		}
+		let checker = checker(init.clone()).quotient(|w: &Walk| w.at / 2).audit();
+		let result = checker.property(reach.property("reach", 2 * nodes)).properties();
+		broken += usize::from(agrees(&init, &paths, reach.wedged(&paths), result).is_some());
 	}
 	assert!(broken > 500, "{broken} broken");
 	assert!(inner > 500, "{inner} within a key");

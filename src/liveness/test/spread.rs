@@ -40,17 +40,12 @@ fn canonical_properties_match_brute_force_on_threads(shard: usize) {
 			workers.note();
 			key[walk.at as usize]
 		};
-		let one = |fingerprint| {
-			let mut one = checker(init.clone()).canonical(by).assume_sound();
-			one.fingerprint = fingerprint;
-			one
-		};
+		let one = || checker(init.clone()).canonical(by).assume_sound();
 		let shortest = kinds.map(|kind| kind.shortest(&init, &paths));
 		let first = shortest.iter().position(Option::is_some);
 		// The first state, then those it steps to.
 		let early = 1 + common::moves(&init.spec).filter(|step| step.0 == 0).count();
 		for threads in 1..=4 {
-			let fingerprint = (round + threads) % 2 == 0;
 			for (kind, shortest) in kinds.into_iter().zip(shortest) {
 				let property = kind.property("alone", total);
 				match threads {
@@ -58,8 +53,8 @@ fn canonical_properties_match_brute_force_on_threads(shard: usize) {
 					_ => workers.begin(early),
 				}
 				let result = match threads {
-					1 => one(fingerprint).property(property).properties(),
-					_ => spread(one(fingerprint), threads).property(property).properties(),
+					1 => one().property(property).properties(),
+					_ => spread(one(), threads).property(property).properties(),
 				};
 				crowded += usize::from(workers.met());
 				if let Ok(report) = &result {
@@ -75,7 +70,7 @@ fn canonical_properties_match_brute_force_on_threads(shard: usize) {
 				.zip(NAMES)
 				.map(|(kind, name)| kind.property(name, total));
 			workers.begin(early);
-			let result = spread(one(fingerprint), threads).with_properties(all).properties();
+			let result = spread(one(), threads).with_properties(all).properties();
 			let context = || format!("{kinds:?} on {:?}, {threads} threads", init.spec.steps);
 			match first {
 				None => assert!(result.is_ok(), "{}", context()),
@@ -127,7 +122,7 @@ fn ended<'g>(result: Ended<'g>, validate: impl Fn(&crate::Violation<Trace<At<'g>
 }
 
 /// The graphs of `tests/tlc_oracle.rs`, which checks that TLC gives the one-thread verdict of each:
-/// on 2 to 4 threads `live` by state, by fingerprint and by a key that steps may stay within, and
+/// on 2 to 4 threads `live` by state and by a key that steps may stay within, and
 /// `check`, end the same, by counterexamples that hold.
 fn tlc_graphs_end_as_on_one_thread(shard: usize) {
 	let workers = Workers::default();
@@ -161,20 +156,18 @@ fn tlc_graphs_end_as_on_one_thread(shard: usize) {
 					.filter(|(i, _)| asked == i + 1 || asked > PROPERTIES.len())
 					.map(|(_, name)| tlc::property(name).allow_vacuous())
 					.collect();
-				let whole = |fingerprint| {
-					let mut one = checker(At {
+				let whole = || {
+					checker(At {
 						node: 0,
 						graph,
 						parity: None,
-					});
-					one.fingerprint = fingerprint;
-					one
+					})
 				};
 				let by = |at: &At<'_>| {
 					workers.note();
 					at.node / copies
 				};
-				let reduced = || whole(seed % 2 == 0).quotient(by).assume_sound();
+				let reduced = || whole().quotient(by).assume_sound();
 				// The first state and those it steps to, each asked about once by a property, and by
 				// the key for every step.
 				let first = graph.edges.iter().filter(|edge| edge.from == 0).map(|edge| edge.to);
@@ -217,9 +210,7 @@ fn tlc_graphs_end_as_on_one_thread(shard: usize) {
 						*seen.entry(($way, kind)).or_default() += 1;
 					}};
 				}
-				same!("exact", whole(false), states, &watch, |violation: &_| graph
-					.validate(violation));
-				same!("fingerprint", whole(true), states, &watch, |violation: &_| graph
+				same!("plain", whole(), states, &watch, |violation: &_| graph
 					.validate(violation));
 				same!("quotient", reduced(), steps, &[], keyed);
 			}
@@ -228,7 +219,7 @@ fn tlc_graphs_end_as_on_one_thread(shard: usize) {
 	if cfg!(miri) {
 		return;
 	}
-	for way in ["exact", "fingerprint", "quotient"] {
+	for way in ["plain", "quotient"] {
 		for kind in ["pass", "a"].into_iter().chain(PROPERTIES) {
 			let n = seen.get(&(way, kind.to_owned())).copied().unwrap_or(0);
 			assert!(n >= 40 / SHARDS, "{way} {kind}: {seen:?}");

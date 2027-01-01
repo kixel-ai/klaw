@@ -9,8 +9,8 @@ use std::panic::AssertUnwindSafe;
 use crate::Checker;
 use crate::coverage::Offer;
 use crate::error::Breach;
-use crate::hash::Engine;
-use crate::matching::{Canonical, Matching, Visited};
+use crate::hash::{Engine, Fingerprint};
+use crate::matching::{Canonical, Note, Visited, fingerprint};
 use crate::progress::Hook;
 use crate::step::Taken;
 use crate::{Bound, Error, Exceeded, Machine, SearchPhase, Stats, Trace, ViolationKind, panic, step};
@@ -149,13 +149,13 @@ impl<M, C, D> Run<'_, M, C, D> {
 
 impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 	/// A check without goals records links only when reconstructing a failure.
-	pub(crate) fn check<K: Matching<C::Key>>(self, progress: &mut Hook<'_>) -> Result<Stats, Error<Trace<M>>> {
+	pub(crate) fn check(self, progress: &mut Hook<'_>) -> Result<Stats, Error<Trace<M>>> {
 		let goal = None::<fn(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>;
 		let at = At::new();
 		// The visited set is a temporary, so it and the frontier are freed before a replay
 		// allocates its own.
 		let first = std::panic::catch_unwind(AssertUnwindSafe(|| {
-			self.explore(goal, &mut Visited::<C::Key, K>::default(), &mut (), &at, progress)
+			self.explore(goal, &mut Visited::<()>::default(), &mut (), &at, progress)
 		}));
 		let first = first.unwrap_or_else(|payload| {
 			let Some(depth) = at.depth.get() else {
@@ -167,7 +167,7 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 			self.until(ReplayLimit::Verdict(depth)).search(
 				goal,
 				Names::NONE,
-				&mut Visited::<C::Key, K>::default(),
+				&mut Visited::<()>::default(),
 				&mut Vec::new(),
 				&mut Hook::default(),
 			);
@@ -186,7 +186,7 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Check> {
 		let replay = self.until(limit).search(
 			goal,
 			Names::NONE,
-			&mut Visited::<C::Key, K>::default(),
+			&mut Visited::<()>::default(),
 			&mut nodes,
 			&mut Hook::default(),
 		);
@@ -356,8 +356,8 @@ impl Tree for Vec<Node> {
 }
 
 /// What a search keeps of the states it visits beyond each one's way in, telling them apart
-/// by `K` matching their keys, `Q`s.
-pub(crate) trait Record<M: Machine, Q, K: Matching<Q>> {
+/// by the [`fingerprint`] of each.
+pub(crate) trait Record<M: Machine> {
 	/// What it knows a visited state by.
 	type Id;
 
@@ -366,13 +366,13 @@ pub(crate) trait Record<M: Machine, Q, K: Matching<Q>> {
 	/// What a search panics with on reaching a new state past the limit.
 	const OVERFLOW: &'static str = "more than 2^32 states";
 
-	/// Mark the state keyed `key`, whose probe is `probe`, visited as state `index`: `Ok` if
-	/// it is new, or else `Err` of the one already visited. A limit of its own is reported
-	/// through `at`, since the model is not to blame for it.
-	fn visit(&mut self, key: &Q, probe: K::Probe, index: u32, at: &At) -> Result<Self::Id, Self::Id>;
+	/// Mark the state whose fingerprint is `print` visited as state `index`: `Ok` if it is new,
+	/// or else `Err` of the one already visited. A limit of its own is reported through `at`,
+	/// since the model is not to blame for it.
+	fn visit(&mut self, print: Fingerprint, index: u32, at: &At) -> Result<Self::Id, Self::Id>;
 
-	/// The state keyed `key`, whose probe is `probe`, if visited, marking nothing.
-	fn seen(&self, key: &Q, probe: K::Probe) -> Option<Self::Id>;
+	/// The state whose fingerprint is `print`, if visited, marking nothing.
+	fn seen(&self, print: Fingerprint) -> Option<Self::Id>;
 
 	/// The next state in index order is about to be expanded, noting in `at` each property asked
 	/// of it.
@@ -391,15 +391,15 @@ pub(crate) trait Record<M: Machine, Q, K: Matching<Q>> {
 	fn step(&mut self, state: &M, event: &M::Event, next: &M, to: Self::Id, at: &At);
 }
 
-impl<M: Machine, Q, K: Matching<Q>> Record<M, Q, K> for Visited<Q, K> {
+impl<M: Machine, N: Note> Record<M> for Visited<N> {
 	type Id = ();
 
-	fn visit(&mut self, key: &Q, probe: K::Probe, _: u32, _: &At) -> Result<(), ()> {
-		if self.insert(key, probe) { Ok(()) } else { Err(()) }
+	fn visit(&mut self, print: Fingerprint, _: u32, _: &At) -> Result<(), ()> {
+		self.note(print, N::default()).map_err(|_| ())
 	}
 
-	fn seen(&self, key: &Q, probe: K::Probe) -> Option<()> {
-		self.contains(key, probe).then_some(())
+	fn seen(&self, print: Fingerprint) -> Option<()> {
+		self.find(print).map(|_| ())
 	}
 
 	fn expand(&mut self, _: &M, _: &At) {}
@@ -510,11 +510,11 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	/// note the named goal it asks; `None` spares offering any. `progress` is told how far it is, and may stop it.
 	///
 	/// If the model panics, panic again naming the events to where it did, if `tree` keeps them.
-	pub(crate) fn search<K: Matching<C::Key>>(
+	pub(crate) fn search(
 		self,
 		goal: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 		names: Names<'_>,
-		record: &mut impl Record<M, C::Key, K>,
+		record: &mut impl Record<M>,
 		tree: &mut impl Tree,
 		progress: &mut Hook<'_>,
 	) -> Search<M, D::Hit> {
@@ -533,9 +533,9 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	}
 
 	/// Visit the initial state, or `Err` of the verdict if it needs no expanding.
-	pub(crate) fn start<K: Matching<C::Key>>(
+	pub(crate) fn start(
 		self,
-		record: &mut impl Record<M, C::Key, K>,
+		record: &mut impl Record<M>,
 		tree: &mut impl Tree,
 		at: &At,
 	) -> Result<Level<M>, Search<M, D::Hit>> {
@@ -558,8 +558,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 			return Err(Search::Hit(hit, Stats::START, root()));
 		}
 		at.what.set(What::keying::<M, C>());
-		let key = self.canonical.key(init);
-		let _ = record.visit(&key, K::probe(Engine::detect(), &key), 0, at);
+		let _ = record.visit(fingerprint(self.canonical, Engine::detect(), init), 0, at);
 		tree.add(0, 0);
 		Ok(Level {
 			queue: VecDeque::from([init.clone()]),
@@ -570,7 +569,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	}
 
 	/// Search from the initial state, recording in `at` what it evaluates.
-	fn explore<K: Matching<C::Key>, R: Record<M, C::Key, K>>(
+	fn explore<R: Record<M>>(
 		self,
 		mut goal: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 		record: &mut R,
@@ -714,16 +713,14 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					.ok()
 					.filter(|&child| R::LIMIT.is_none_or(|limit| child < limit));
 				mark(keying);
-				let key = canonical.key(next);
-				let probe = K::probe(engine, &key);
+				let print = fingerprint(canonical, engine, next);
 				let bound = bounds.passed(stats.distinct, stats.depth);
 				// At a bound or out of indices, only look `next` up, so a state that cannot be
 				// admitted never grows the table.
 				let visited = match (bound, child) {
-					(None, Some(child)) => record.visit(&key, probe, child, at).map(Some),
-					_ => record.seen(&key, probe).map_or(Ok(None), Err),
+					(None, Some(child)) => record.visit(print, child, at).map(Some),
+					_ => record.seen(print).map_or(Ok(None), Err),
 				};
-				drop(key);
 				let new = match visited {
 					Ok(new) => new,
 					Err(to) => {

@@ -7,7 +7,6 @@
 //! A plain check omits the links until it needs a trace. Searches for witnesses keep them from
 //! the start. In either case events stay local, including events that aren't Send.
 
-use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
@@ -17,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::builder::Parallel;
 use crate::coverage::Offer;
-use crate::hash::Engine;
-use crate::matching::{Canonical, Matching, Note, Number, SHARDS, Visited, part};
+use crate::hash::{Engine, Fingerprint};
+use crate::matching::{Canonical, Note, Number, SHARDS, Visited, fingerprint, part};
 use crate::progress::Hook;
 use crate::search::{At, End, Mode, Names, Node, ReplayLimit, Run, Search};
 use crate::step::Taken;
@@ -186,26 +185,21 @@ impl<M, C, D> Run<'_, M, C, D>
 where
 	M: Machine + Send + Sync,
 	C: Canonical<M> + Sync,
-	C::Key: Send,
 	D: Mode + Sync,
 {
-	pub(crate) fn parallel<K>(
+	pub(crate) fn parallel(
 		self,
 		workers: Parallel,
 		goal: &mut impl Observe<M>,
 		names: Names<'_>,
 		nodes: &mut Vec<Node>,
 		progress: &mut Hook<'_>,
-	) -> Search<M, D::Hit>
-	where
-		K: Matching<C::Key>,
-		K::Shard: Send,
-	{
-		let mut visited = Visited::<C::Key, K>::default();
+	) -> Search<M, D::Hit> {
+		let mut visited = Visited::<()>::default();
 		let mut result = if goal.empty() {
-			self.pass::<K, _>(workers, &Bare, names, nodes, progress, &mut visited)
+			self.pass(workers, &Bare, names, nodes, progress, &mut visited)
 		} else {
-			self.pass::<K, _>(workers, goal, names, nodes, progress, &mut visited)
+			self.pass(workers, goal, names, nodes, progress, &mut visited)
 		};
 		if let Err(Restart::Stopped(stats, levels)) = result {
 			// Rebuild in parallel up to the interrupted level. Only our own hook runs
@@ -217,7 +211,7 @@ where
 					ControlFlow::Continue(())
 				}
 			});
-			let replay = self.pass::<K, _>(workers, goal, names, nodes, &mut stop, &mut visited);
+			let replay = self.pass(workers, goal, names, nodes, &mut stop, &mut visited);
 			let Ok(Search::Exceeded(Bound::Stopped, _, replayed, end)) = replay else {
 				panic!("a second search missed the interrupted level: check determinism")
 			};
@@ -229,7 +223,7 @@ where
 			// or a state limit. Only checked() announces the confirmed verdict.
 			let mut run = self;
 			run.bounds.depth = Some(self.bounds.depth.map_or(depth + 1, |d| d.min(depth + 1)));
-			result = run.pass::<K, _>(workers, goal, names, nodes, &mut Hook::default(), &mut visited);
+			result = run.pass(workers, goal, names, nodes, &mut Hook::default(), &mut visited);
 			assert!(
 				match &result {
 					Ok(Search::Done(_)) => false,
@@ -238,7 +232,7 @@ where
 					Err(_) => true,
 				},
 				"a second search found no violation where the first stopped: check determinism, \
-				 agreement of states sharing a key, and whether `Hash` skips fields compared by `Eq` under `fingerprint`"
+				 agreement of states sharing a key, and whether `Hash` feeds unequal states the same input"
 			);
 		}
 		let restart = match result {
@@ -259,7 +253,7 @@ where
 		let result = run.search(
 			(!goal.empty()).then_some(observe),
 			names,
-			&mut Visited::<C::Key, K>::default(),
+			&mut Visited::<()>::default(),
 			nodes,
 			resumed,
 		);
@@ -269,19 +263,15 @@ where
 		result
 	}
 
-	pub(crate) fn pass<K, G: Observe<M>>(
+	pub(crate) fn pass<N: Note, G: Observe<M>>(
 		self,
 		workers: Parallel,
 		goal: &G,
 		names: Names<'_>,
 		nodes: &mut Vec<Node>,
 		progress: &mut Hook<'_>,
-		visited: &mut Visited<C::Key, K>,
-	) -> Result<Search<M, D::Hit>, Restart>
-	where
-		K: Matching<C::Key>,
-		K::Shard: Send,
-	{
+		visited: &mut Visited<N>,
+	) -> Result<Search<M, D::Hit>, Restart> {
 		let start = match self.blame(nodes, names, |tree, at| {
 			if G::LINKS {
 				self.start(visited, tree, at)
@@ -379,7 +369,7 @@ where
 					offsets.clear();
 					for station in &shared.stations[..active] {
 						// Appending this block advances nodes.len() to the next worker's base.
-						if K::Note::NUMBERED {
+						if N::NUMBERED {
 							offsets.push((nodes.len() - before) as u32);
 						}
 						station.first.store(nodes.len(), Ordering::Relaxed);
@@ -387,7 +377,7 @@ where
 					}
 					debug_assert_eq!(nodes.len(), stats.distinct);
 					u32::try_from(stats.distinct - 1).expect("more than 2^32 states");
-					if K::Note::NUMBERED {
+					if N::NUMBERED {
 						if active > 1 && len != 0 {
 							*lock(&shared.level.offsets) = offsets.clone();
 							shared.level.resolve.store(true, Ordering::Release);
@@ -516,14 +506,12 @@ const AHEAD: usize = 2;
 const SPARES: usize = 4 * BIN;
 
 /// Successors to look up in one part of the visited set together.
-struct Bin<M: Machine, C: Canonical<M>, K: Matching<C::Key>> {
-	/// The part their probes belong to.
+struct Bin<M: Machine> {
+	/// The part their fingerprints belong to.
 	part: usize,
-	probes: Vec<K::Probe>,
+	prints: Vec<Fingerprint>,
 	parents: Vec<Node>,
 	states: Vec<M>,
-	/// The key of each state, unless the state is its own.
-	keys: Vec<C::Key>,
 	/// The expanded source slot and event of the step into each, if steps are offered, or else empty.
 	from: Vec<(u32, M::Event)>,
 	/// For graph recording only, the reserved edge and its target.
@@ -532,14 +520,13 @@ struct Bin<M: Machine, C: Canonical<M>, K: Matching<C::Key>> {
 	new: u64,
 }
 
-impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
+impl<M: Machine> Bin<M> {
 	fn empty(part: usize) -> Self {
 		Self {
 			part,
-			probes: Vec::with_capacity(BIN),
+			prints: Vec::with_capacity(BIN),
 			parents: Vec::new(),
 			states: Vec::with_capacity(BIN),
-			keys: Vec::new(),
 			from: Vec::new(),
 			edges: Vec::new(),
 			new: 0,
@@ -548,30 +535,25 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 
 	/// With an edge observer the invariant must hold before another worker can see the
 	/// entry. Otherwise check new states just outside the lock, keeping critical sections short.
-	fn look_up<D: Mode, G: Observe<M>>(
+	fn look_up<C: Canonical<M>, N: Note, D: Mode, G: Observe<M>>(
 		&mut self,
-		visited: &mut Visited<C::Key, K>,
-		shared: &Shared<'_, M, C, K, D, G>,
+		visited: &mut Visited<N>,
+		shared: &Shared<'_, M, C, N, D, G>,
 		last: Option<Bound>,
 		worker: usize,
 		mut next: usize,
 	) -> Result<(), Stopped> {
 		let steps = !self.from.is_empty();
-		for (i, &probe) in self.probes.iter().enumerate() {
-			let state = &self.states[i];
-			let key = match self.keys.get(i) {
-				Some(key) => Cow::Borrowed(key),
-				None => shared.run.canonical.key(state),
-			};
+		for (i, (&print, state)) in self.prints.iter().zip(&self.states).enumerate() {
 			let to = if let Some(bound) = last {
-				let Some(to) = visited.find(&key, probe) else {
+				let Some(to) = visited.find(print) else {
 					shared.past(bound, || self.parents[i], state);
 					continue;
 				};
 				to
 			} else {
-				let number = K::Note::new(worker, next);
-				match visited.note(&key, probe, number) {
+				let number = N::new(worker, next);
+				match visited.note(print, number) {
 					Err(to) => to,
 					Ok(()) => {
 						// No other thread sees the entry until we unlock. Validate it here
@@ -589,7 +571,7 @@ impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>> Bin<M, C, K> {
 					}
 				}
 			};
-			if K::Note::NUMBERED {
+			if N::NUMBERED {
 				self.edges[i].1 = to.number();
 			}
 		}
@@ -610,11 +592,11 @@ impl Drop for Unchecked<'_> {
 /// A link-free pass failed, the level overflowed the remaining state budget, or another worker halted.
 struct Stopped;
 
-struct Shared<'a, M, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G> {
+struct Shared<'a, M, C, N: Note, D: Mode, G> {
 	run: Run<'a, M, C, D>,
 	engine: Engine,
 	goal: &'a G,
-	stations: Vec<Station<M, C, K>>,
+	stations: Vec<Station<M, N>>,
 	level: Padded<Level>,
 	unclaimed: Padded<AtomicUsize>,
 	admitted: Padded<AtomicUsize>,
@@ -647,10 +629,10 @@ struct Level {
 
 /// One thread's side of what it shares with the others.
 #[repr(align(128))]
-struct Station<M, C: Canonical<M>, K: Matching<C::Key>> {
-	/// A part of the visited set, for any thread to use. Every probe belongs to one of the parts
+struct Station<M, N: Note> {
+	/// A part of the visited set, for any thread to use. Every fingerprint belongs to one of the parts
 	/// of the threads expanding the level, dealt again between two.
-	visited: Padded<Mutex<Visited<C::Key, K>>>,
+	visited: Padded<Mutex<Visited<N>>>,
 	/// The states it reached for even levels and for odd ones, of which one is being claimed, by
 	/// any thread, as the other is filled.
 	frontier: [Mutex<Vec<M>>; 2],
@@ -659,7 +641,7 @@ struct Station<M, C: Canonical<M>, K: Matching<C::Key>> {
 	parents: Mutex<Vec<Node>>,
 }
 
-impl<M, C: Canonical<M>, K: Matching<C::Key>> Default for Station<M, C, K> {
+impl<M, N: Note> Default for Station<M, N> {
 	fn default() -> Self {
 		Self {
 			visited: Padded::default(),
@@ -670,7 +652,7 @@ impl<M, C: Canonical<M>, K: Matching<C::Key>> Default for Station<M, C, K> {
 	}
 }
 
-impl<M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G: Observe<M>> Shared<'_, M, C, K, D, G> {
+impl<M: Machine, C: Canonical<M>, N: Note, D: Mode, G: Observe<M>> Shared<'_, M, C, N, D, G> {
 	/// Split the visited set, in `from` parts, into `to`, between two levels.
 	fn deal(&self, from: usize, to: usize) {
 		let whole = Visited::join(
@@ -792,8 +774,8 @@ impl Stats {
 }
 
 /// One thread, with what it reuses from state to state and level to level.
-struct Worker<'s, 'a, M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode, G: Observe<M>> {
-	shared: &'s Shared<'a, M, C, K, D, G>,
+struct Worker<'s, 'a, M: Machine, C, N: Note, D: Mode, G: Observe<M>> {
+	shared: &'s Shared<'a, M, C, N, D, G>,
 	index: usize,
 	local: G::Local,
 	parents: Vec<Node>,
@@ -808,11 +790,11 @@ struct Worker<'s, 'a, M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode,
 	/// The new states it reached, for the next level.
 	next: Vec<M>,
 	/// The bin it is filling for each part.
-	bins: Vec<Bin<M, C, K>>,
+	bins: Vec<Bin<M>>,
 	/// Emptied bins.
-	idle: Vec<Bin<M, C, K>>,
+	idle: Vec<Bin<M>>,
 	/// Full bins yet to be looked up.
-	full: Vec<Bin<M, C, K>>,
+	full: Vec<Bin<M>>,
 	/// States to clone over, reusing what they allocated.
 	spares: Vec<M>,
 	/// Expanded source states retained while bins still refer to them. Slots are stable so a
@@ -826,7 +808,7 @@ struct Worker<'s, 'a, M: Machine, C: Canonical<M>, K: Matching<C::Key>, D: Mode,
 }
 
 /// What a thread needs of the level it is expanding.
-struct Turn<'v, M, K: Matching<M>> {
+struct Turn<'v, N: Note> {
 	/// The previous state count plus what this worker admitted in earlier turns of this level.
 	base: usize,
 	depth: usize,
@@ -837,18 +819,18 @@ struct Turn<'v, M, K: Matching<M>> {
 	/// Whether its steps are offered to the goal.
 	steps: bool,
 	/// The visited set, held for the whole level by a thread expanding it alone.
-	visited: Option<&'v mut Visited<M, K>>,
+	visited: Option<&'v mut Visited<N>>,
 }
 
-impl<'s, 'a, M, C, K, D, G> Worker<'s, 'a, M, C, K, D, G>
+impl<'s, 'a, M, C, N, D, G> Worker<'s, 'a, M, C, N, D, G>
 where
 	M: Machine,
 	C: Canonical<M>,
-	K: Matching<C::Key>,
+	N: Note,
 	D: Mode,
 	G: Observe<M>,
 {
-	fn new(shared: &'s Shared<'a, M, C, K, D, G>, index: usize) -> Self {
+	fn new(shared: &'s Shared<'a, M, C, N, D, G>, index: usize) -> Self {
 		Self {
 			shared,
 			index,
@@ -871,7 +853,7 @@ where
 		}
 	}
 
-	fn station(&self) -> &'s Station<M, C, K> {
+	fn station(&self) -> &'s Station<M, N> {
 		&self.shared.stations[self.index]
 	}
 
@@ -921,7 +903,7 @@ where
 		let active = shared.level.active.load(Ordering::Relaxed);
 		let mut visited = (active == 1).then(|| lock(&station.visited));
 		let turn = &mut Turn {
-			base: if K::Note::NUMBERED {
+			base: if N::NUMBERED {
 				shared.level.before.load(Ordering::Relaxed) + lock(&station.parents).len()
 			} else {
 				0
@@ -947,7 +929,7 @@ where
 	}
 
 	/// Expand states of the level until none are left to claim, and look up what they reach.
-	fn sweep(&mut self, turn: &mut Turn<'_, C::Key, K>) -> Result<(), Stopped> {
+	fn sweep(&mut self, turn: &mut Turn<'_, N>) -> Result<(), Stopped> {
 		let shared = self.shared;
 		let Turn { depth, active, .. } = *turn;
 		while self.bins.len() < active {
@@ -964,7 +946,7 @@ where
 					return Err(Stopped);
 				}
 				shared.goal.expand(&mut self.local, index, &state);
-				if G::LINKS && (K::Note::NUMBERED || turn.steps) && turn.active > 1 && turn.last.is_none() {
+				if G::LINKS && (N::NUMBERED || turn.steps) && turn.active > 1 && turn.last.is_none() {
 					// Keep one worker-local arena slot until every bin edge from this state is
 					// consumed. This avoids an allocation for each source state.
 					let source = self.reserve_source();
@@ -977,7 +959,7 @@ where
 						self.look_up(AHEAD * turn.active, turn)?;
 					}
 				} else {
-					if K::Note::NUMBERED || turn.steps {
+					if N::NUMBERED || turn.steps {
 						self.step::<true>(index, &state, None, turn)?;
 					} else {
 						self.step::<false>(index, &state, None, turn)?;
@@ -1022,7 +1004,7 @@ where
 		index: u32,
 		state: &M,
 		source: Option<usize>,
-		turn: &mut Turn<'_, C::Key, K>,
+		turn: &mut Turn<'_, N>,
 	) -> Result<(), Stopped> {
 		let shared = self.shared;
 		let mode = shared.run.mode;
@@ -1077,18 +1059,14 @@ where
 				}
 				continue;
 			};
-			let key = shared.run.canonical.key(next);
-			let probe = K::probe(shared.engine, &key);
+			let print = fingerprint(shared.run.canonical, shared.engine, next);
 			// When a bound can cut the observed steps, look them up in event order.
 			// A later bin could otherwise hide an earlier edge or publish one past the cut.
 			if turn.visited.is_some() || (STEPS && turn.last.is_some()) {
 				let (to, new) = if let Some(bound) = turn.last {
 					let to = match &turn.visited {
-						Some(visited) => visited.find(&key, probe),
-						None => {
-							let part = part::<C::Key, K>(probe, turn.active);
-							lock(&shared.stations[part].visited).find(&key, probe)
-						}
+						Some(visited) => visited.find(print),
+						None => lock(&shared.stations[part(print, turn.active)].visited).find(print),
 					};
 					let Some(to) = to else {
 						shared.past(bound, via, next);
@@ -1098,8 +1076,8 @@ where
 					(to, false)
 				} else {
 					let visited = turn.visited.as_mut().expect("only a single worker admits inline");
-					let number = K::Note::new(self.index, turn.base + self.next.len());
-					match visited.note(&key, probe, number) {
+					let number = N::new(self.index, turn.base + self.next.len());
+					match visited.note(print, number) {
 						Ok(()) => {
 							shared.admit(1)?;
 							shared.keeps(next, via)?;
@@ -1108,9 +1086,8 @@ where
 						Err(to) => (to, false),
 					}
 				};
-				drop(key);
 				if STEPS && observe() {
-					if K::Note::NUMBERED {
+					if N::NUMBERED {
 						let slot = shared.goal.reserve(&mut self.local);
 						shared.goal.edge(
 							&mut self.local,
@@ -1132,19 +1109,14 @@ where
 				}
 				continue;
 			}
-			let key = match key {
-				Cow::Borrowed(_) => None,
-				Cow::Owned(key) => Some(key),
-			};
-			let part = part::<C::Key, K>(probe, turn.active);
+			let part = part(print, turn.active);
 			let bin = &mut self.bins[part];
-			bin.probes.push(probe);
+			bin.prints.push(print);
 			if G::LINKS {
 				bin.parents.push(via());
 			}
 			bin.states.push(self.spare.take().expect("stepped"));
-			bin.keys.extend(key);
-			if K::Note::NUMBERED {
+			if N::NUMBERED {
 				bin.edges
 					.push((shared.goal.reserve(&mut self.local), Number::default()));
 			}
@@ -1222,7 +1194,7 @@ where
 
 	/// Look up the full bins whose part no other thread holds, then wait for the parts of others
 	/// until at most `ahead` are left.
-	fn look_up(&mut self, ahead: usize, turn: &Turn<'_, C::Key, K>) -> Result<(), Stopped> {
+	fn look_up(&mut self, ahead: usize, turn: &Turn<'_, N>) -> Result<(), Stopped> {
 		let shared = self.shared;
 		for i in (0..self.full.len()).rev() {
 			if let Some(mut visited) = try_lock(&shared.stations[self.full[i].part].visited) {
@@ -1249,7 +1221,7 @@ where
 		Ok(())
 	}
 
-	fn keep(&mut self, mut bin: Bin<M, C, K>, depth: usize, steps: bool) -> Result<(), Stopped> {
+	fn keep(&mut self, mut bin: Bin<M>, depth: usize, steps: bool) -> Result<(), Stopped> {
 		let shared = self.shared;
 		let new = std::mem::take(&mut bin.new);
 		let checked = !bin.from.is_empty();
@@ -1265,7 +1237,7 @@ where
 			let source = source as usize;
 			if !shared.invalid.load(Ordering::Relaxed) {
 				let before = self.sources[source].as_ref().expect("source arena slot");
-				if K::Note::NUMBERED {
+				if N::NUMBERED {
 					let (slot, to) = bin.edges[i];
 					shared.goal.edge(
 						&mut self.local,
@@ -1299,8 +1271,7 @@ where
 			}
 			self.next.push(state);
 		}
-		bin.probes.clear();
-		bin.keys.clear();
+		bin.prints.clear();
 		bin.parents.clear();
 		bin.edges.clear();
 		self.idle.push(bin);
@@ -1308,7 +1279,7 @@ where
 	}
 
 	/// Hand over the next level's states, then wait on the first thread until every one is done.
-	fn finish(&mut self, turn: &mut Turn<'_, C::Key, K>) {
+	fn finish(&mut self, turn: &mut Turn<'_, N>) {
 		let shared = self.shared;
 		let reached = self.next.len();
 		if G::LINKS {

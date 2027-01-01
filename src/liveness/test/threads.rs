@@ -7,11 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::super::lasso::{Form, Path, Search};
-use super::super::recall::Share;
 use super::super::threads;
 use super::*;
 use crate::builder::{Full, Identity, Quotient};
-use crate::matching::{Exact, GraphCanonical, Wide};
+use crate::matching::GraphCanonical;
 use crate::search::Names;
 use crate::tests::{SHARDS, shards, spread};
 use crate::{Bounds, Checker, Report};
@@ -395,7 +394,6 @@ fn every_end(quotient: bool, shard: usize) {
 			replay: None,
 		};
 		let goal = next(nodes) as u32;
-		let exact = next(2) == 0;
 		let seed = next(1 << 32) as u32;
 		let graph_seed = next(1 << 32) as u32;
 		let mask = next(1 << 32) as u32;
@@ -409,7 +407,6 @@ fn every_end(quotient: bool, shard: usize) {
 		}
 		let one = || -> Checker<'_, Maze> {
 			let mut one = checker(init.clone());
-			one.fingerprint = !exact;
 			one.bounds = bounds;
 			one
 		};
@@ -431,7 +428,7 @@ fn every_end(quotient: bool, shard: usize) {
 		for (way, (got, expected)) in &ends {
 			assert_eq!(
 				got, expected,
-				"{way} by {mask}, {threads} threads, exact {exact}, goal {goal}, {bounds:?}, {:?}",
+				"{way} by {mask}, {threads} threads, goal {goal}, {bounds:?}, {:?}",
 				init.spec
 			);
 		}
@@ -558,11 +555,10 @@ fn a_complete_search_takes_each_step_once() {
 	}
 
 	for threads in [1, 4] {
-		for fingerprint in [false, true] {
+		for turns in [false, true] {
 			for live in [false, true] {
 				let mut search = spread(checker(Fan(0)), threads);
-				search.fingerprint = fingerprint;
-				if fingerprint {
+				if turns {
 					search = search.on_progress(|_| ControlFlow::Continue(()));
 				}
 				let marks = AtomicUsize::new(0);
@@ -618,15 +614,12 @@ fn workers_must_agree_on_the_strength_of_a_class() {
 			(2, 0, Promise::Weak(0)),
 		],
 	);
-	for fingerprint in [false, true] {
-		let mut search = spread(checker(init.clone()), 2).on_progress(|_| std::ops::ControlFlow::Continue(()));
-		search.fingerprint = fingerprint;
-		let message = caught(|| format!("{:?}", search.property(Prop::Eventually(0).property()).live().is_ok()));
-		assert!(
-			message.contains("promises class 0 both weak and strong fairness"),
-			"{message}"
-		);
-	}
+	let search = spread(checker(init.clone()), 2).on_progress(|_| std::ops::ControlFlow::Continue(()));
+	let message = caught(|| format!("{:?}", search.property(Prop::Eventually(0).property()).live().is_ok()));
+	assert!(
+		message.contains("promises class 0 both weak and strong fairness"),
+		"{message}"
+	);
 }
 
 /// Check shortest paths independently of either recorder and of the order in
@@ -648,43 +641,26 @@ fn shortest_counterexamples_match_brute_force() {
 		let prop = Prop::random(&mut next, nodes);
 		let stem = oracle(&init.spec, prop);
 		for threads in [1, 4] {
-			for fingerprint in [false, true] {
-				let start = || {
-					let mut search = checker(init.clone());
-					search.fingerprint = fingerprint;
-					search
-				};
-				macro_rules! check {
-					($search:expr) => {{
-						let search = || spread($search, threads);
-						let reached = search()
-							.property(reach.property("reach", nodes))
-							.properties();
-						recover::agrees(&init, &paths, wedged, reached);
-						deadline::agrees(
-							&init,
-							due,
-							missed,
-							search().property(due.property()).properties(),
-						);
-						past::agrees(
-							&init,
-							rule,
-							search().property(rule.property("past")).properties(),
-						);
-						let result = search().property(prop.property()).live();
-						if let Some(expected) = stem {
-							let broken = violation(result);
-							assert_eq!(broken.trace().events.len(), expected);
-							validate(&init, prop, &broken);
-						} else {
-							result.unwrap();
-						}
-					}};
-				}
-				check!(start());
-				check!(start().quotient(|w| w.at).assume_sound());
+			let start = || checker(init.clone());
+			macro_rules! check {
+				($search:expr) => {{
+					let search = || spread($search, threads);
+					let reached = search().property(reach.property("reach", nodes)).properties();
+					recover::agrees(&init, &paths, wedged, reached);
+					deadline::agrees(&init, due, missed, search().property(due.property()).properties());
+					past::agrees(&init, rule, search().property(rule.property("past")).properties());
+					let result = search().property(prop.property()).live();
+					if let Some(expected) = stem {
+						let broken = violation(result);
+						assert_eq!(broken.trace().events.len(), expected);
+						validate(&init, prop, &broken);
+					} else {
+						result.unwrap();
+					}
+				}};
 			}
+			check!(start());
+			check!(start().quotient(|w| w.at).assume_sound());
 		}
 	}
 }
@@ -703,19 +679,19 @@ fn maze_nodes(init: &Maze, nodes: &[Node]) -> Vec<(u32, usize)> {
 	path
 }
 
-fn same_graph<K, C>(init: &Maze, canonical: &C, properties: &[Property<'_, Maze>], threads: &[usize]) -> (usize, usize)
-where
-	C: GraphCanonical<Maze> + Sync,
-	C::Key: Send,
-	K: Share<C::Key>,
-{
+fn same_graph(
+	init: &Maze,
+	canonical: &(impl GraphCanonical<Maze> + Sync),
+	properties: &[Property<'_, Maze>],
+	threads: &[usize],
+) -> (usize, usize) {
 	let run = Run {
 		init,
 		bounds: Bounds::default(),
 		canonical,
 		mode: Check,
 	};
-	let one = record::<_, _, _, K>(
+	let one = record(
 		run,
 		properties,
 		Names::NONE,
@@ -727,7 +703,7 @@ where
 	for &threads in threads {
 		let workers = spread(checker(init.clone()), threads).searches;
 		let goals = crate::coverage::Goals::default();
-		let many = threads::record::<_, _, _, K>(
+		let many = threads::record(
 			run,
 			workers,
 			properties,
@@ -795,11 +771,8 @@ fn small_graphs_are_one_threads() {
 		let init = maze(&mut next, nodes, 5, classes, overlaps, Vec::new());
 		let properties = properties(next(3) as u32 * 0x1234_5677);
 		let threads = [1, 1 + round % 8];
-		let (_, sets) = same_graph::<Exact, _>(&init, &Identity, &properties, &threads);
-		same_graph::<Wide, _>(&init, &Identity, &properties, &threads);
-		let key = Quotient(|maze: &Maze| maze.at);
-		same_graph::<Exact, _>(&init, &key, &properties, &threads);
-		same_graph::<Wide, _>(&init, &key, &properties, &threads);
+		let (_, sets) = same_graph(&init, &Identity, &properties, &threads);
+		same_graph(&init, &Quotient(|maze: &Maze| maze.at), &properties, &threads);
 		overlapping += usize::from(sets > 0);
 	}
 	assert!(cfg!(miri) || (100..400).contains(&overlapping), "{overlapping} overlap");
@@ -935,7 +908,7 @@ fn analyzes_as_one_thread_does(shard: usize) {
 				canonical: &Identity,
 				mode: Check,
 			};
-			let one = record::<_, _, _, Exact>(
+			let one = record(
 				run,
 				&properties,
 				Names::NONE,
@@ -1026,19 +999,10 @@ shards!(analyzes_as_one_thread_does);
 /// Levels wide enough to fill bins, and graphs large enough to split the tables and fill several
 /// chunks and blocks of each array.
 #[test]
-fn a_large_graph_is_one_threads_exactly() {
-	a_large_graph_is_one_threads::<Exact>();
-}
-
-#[test]
-fn a_large_graph_is_one_threads_by_fingerprint() {
-	a_large_graph_is_one_threads::<Wide>();
-}
-
-fn a_large_graph_is_one_threads<K: Share<Maze>>() {
+fn a_large_graph_is_one_threads() {
 	let nodes = if cfg!(miri) { 40 } else { 90_000 };
 	let init = maze(&mut random(0xbb67_ae85_84ca_a73b), nodes, 12, 300, 40, Vec::new());
-	let (edges, sets) = same_graph::<K, _>(&init, &Identity, &properties(0), &[2, 8]);
+	let (edges, sets) = same_graph(&init, &Identity, &properties(0), &[2, 8]);
 	assert!(cfg!(miri) || edges > 1 << 18, "{edges} edges fill no chunk");
 	assert!(cfg!(miri) || sets > 1 << 12, "{sets} sets");
 }
@@ -1077,47 +1041,41 @@ fn a_stutter_is_told_by_its_key() {
 	}
 
 	let recovers = [Property::recoverable("recovers", |_: &Turning| true)];
-	for fingerprint in [false, true] {
-		let one = || {
-			let mut one = checker(Turning(false));
-			one.fingerprint = fingerprint;
-			one
-		};
-		let expected = one()
-			.quotient(|_| ())
-			.assume_sound()
+	let one = || checker(Turning(false));
+	let expected = one()
+		.quotient(|_| ())
+		.assume_sound()
+		.with_properties(recovers.iter())
+		.properties()
+		.unwrap()
+		.stats;
+	for threads in 1..=4 {
+		let report = spread(one().quotient(|_| ()).assume_sound(), threads)
 			.with_properties(recovers.iter())
 			.properties()
-			.unwrap()
-			.stats;
-		for threads in 1..=4 {
-			let report = spread(one().quotient(|_| ()).assume_sound(), threads)
-				.with_properties(recovers.iter())
-				.properties()
-				.unwrap();
-			assert_eq!((report.stats, report.stats.distinct), (expected, 1));
-			let end = caught(|| {
-				format!(
-					"{:?}",
-					spread(one(), threads)
-						.with_properties(recovers.iter())
-						.properties()
-						.is_ok()
-				)
-			});
-			assert!(end.contains(TOLD_APART), "{end}");
-			let end = caught(|| {
-				let apart = one().quotient(|turning: &Turning| turning.0).assume_sound();
-				format!(
-					"{:?}",
-					spread(apart, threads)
-						.with_properties(recovers.iter())
-						.properties()
-						.is_ok()
-				)
-			});
-			assert!(end.contains(TOLD_APART), "{end}");
-		}
+			.unwrap();
+		assert_eq!((report.stats, report.stats.distinct), (expected, 1));
+		let end = caught(|| {
+			format!(
+				"{:?}",
+				spread(one(), threads)
+					.with_properties(recovers.iter())
+					.properties()
+					.is_ok()
+			)
+		});
+		assert!(end.contains(TOLD_APART), "{end}");
+		let end = caught(|| {
+			let apart = one().quotient(|turning: &Turning| turning.0).assume_sound();
+			format!(
+				"{:?}",
+				spread(apart, threads)
+					.with_properties(recovers.iter())
+					.properties()
+					.is_ok()
+			)
+		});
+		assert!(end.contains(TOLD_APART), "{end}");
 	}
 }
 

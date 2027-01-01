@@ -491,16 +491,7 @@ fn checker_threads_accept_a_callback_in_either_builder_order() {
 				"find" => assert!(search.find(|_| false).unwrap().is_none()),
 				"live" => {
 					let broken = Property::settles("P", |g: &Grid| g.at == (0, 0));
-					assert_eq!(
-						search
-							.fingerprint()
-							.assume_sound()
-							.property(broken)
-							.live()
-							.unwrap_err()
-							.rule(),
-						Some("P")
-					);
+					assert_eq!(search.property(broken).live().unwrap_err().rule(), Some("P"));
 					assert_eq!(phases.pop(), Some(SearchPhase::Analyze));
 				}
 				_ => {

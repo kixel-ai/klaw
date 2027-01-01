@@ -124,17 +124,13 @@ fn rules_fuzz_smoke() {
 		}
 		let run = std::panic::AssertUnwindSafe(|| {
 			agrees!(&plain, false, checker(Walk::new(&plain)));
-			agrees!(&plain, false, checker(Walk::new(&plain)).fingerprint().audit());
+			agrees!(&plain, false, checker(Walk::new(&plain)).audit());
 			agrees!(&plain, true, checker(Walk::new(&plain)).threads(2));
 			agrees!(&mirrored, false, checker(Walk::new(&mirrored)).canonical(node).audit());
 			agrees!(
 				&mirrored,
 				true,
-				checker(Walk::new(&mirrored))
-					.canonical(node)
-					.fingerprint()
-					.assume_sound()
-					.threads(2)
+				checker(Walk::new(&mirrored)).canonical(node).assume_sound().threads(2)
 			);
 		});
 		if let Err(panic) = std::panic::catch_unwind(run) {

@@ -20,11 +20,10 @@ pub(crate) use support::violation;
 
 use super::*;
 use crate::coverage::Offer;
-use crate::matching::{Exact, Matching, Wide};
 use crate::search::{Names, Search};
 
 /// A walk from 0 to 1 or 2, then from 2 back to 0 or, if `exit`, on to 3, which breaks the
-/// invariant. 1 and 2 feed `Hash` the same input, so only exact matching tells them apart.
+/// invariant. 1 and 2 feed `Hash` the same input, which breaks its contract with [`Machine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Colliding {
 	pub(crate) at: u8,
@@ -128,41 +127,49 @@ pub(crate) fn message<T>(run: impl FnOnce() -> T) -> String {
 	}
 }
 
+/// States that feed `Hash` the same input are taken to be one, so a search passes a broken model,
+/// which an audit refuses.
 #[test]
-fn matches_exactly_unless_told_to_fingerprint() {
+fn a_hash_that_skips_a_field_needs_an_audit() {
 	let exit = Colliding { at: 0, exit: true };
 	let back = Colliding { at: 0, exit: false };
-	let violation = violation(checker(exit.clone()).check());
-	assert_eq!(violation.rule, "NoThree");
-	assert_eq!(violation.trace().events, [2, 3]);
-	assert!(checker(back.clone()).find(|c| c.at == 2).unwrap().is_some());
-
-	// A fingerprint, however wide, merges 2 into 1, never expanding it.
-	let stats = checker(exit).fingerprint().assume_sound().check().unwrap().stats;
+	// 2 is merged into 1, so never expanded, and the step from it that breaks the rule never taken.
+	let stats = checker(exit.clone()).check().unwrap().stats;
 	assert_eq!((stats.distinct, stats.generated), (2, 2));
-	assert!(
-		checker(back.clone())
-			.fingerprint()
-			.assume_sound()
-			.find(|c| c.at == 2)
-			.unwrap()
-			.is_none()
-	);
+	assert!(checker(back.clone()).find(|c| c.at == 2).unwrap().is_none());
 
-	// Which an audit of the same search refuses.
-	let audit = || drop(checker(back.clone()).fingerprint().audit().check());
-	let panic = std::panic::catch_unwind(audit).unwrap_err();
-	let message = panic.downcast_ref::<String>().unwrap();
-	assert!(message.contains("Hash collision"), "{message}");
+	let refused = |run: &dyn Fn()| message(run);
+	for search in [
+		refused(&|| drop(checker(exit.clone()).audit().check())),
+		refused(&|| drop(checker(exit.clone()).audit_limit(3).check())),
+		refused(&|| drop(checker(back.clone()).audit().find(|c| c.at == 2))),
+	] {
+		assert!(
+			search.contains("Hash collision for unequal states after [1] and [2]"),
+			"{search}"
+		);
+	}
+
+	// A key that hashes well hides the states' own `Hash` from the search, but not from its audit,
+	// as a search without the key would read it.
+	let whole = |c: &Colliding| (c.at, c.exit);
+	checker(back.clone()).quotient(whole).assume_sound().check().unwrap();
+	for audited in [
+		refused(&|| drop(checker(back.clone()).canonical(whole).audit().check())),
+		refused(&|| drop(checker(back.clone()).quotient(whole).audit().check())),
+		refused(&|| drop(checker(back.clone()).quotient(whole).audit_merges().check())),
+	] {
+		assert!(
+			audited.contains("Hash collision for unequal states after [1] and [2]"),
+			"{audited}"
+		);
+	}
 
 	// A reduced search fingerprints the key, even during a merge audit.
-	let reduced = || checker(back).quotient(Clone::clone).fingerprint().audit_merges();
-	let collision = || drop(reduced().check());
-	let panic = std::panic::catch_unwind(collision).unwrap_err();
-	let message = panic.downcast_ref::<String>().unwrap();
+	let reduced = message(|| drop(checker(back).quotient(Clone::clone).audit_merges().check()));
 	assert!(
-		message.contains("Hash collision for unequal quotient keys after [1] and [2]"),
-		"{message}"
+		reduced.contains("Hash collision for unequal quotient keys after [1] and [2]"),
+		"{reduced}"
 	);
 }
 
@@ -177,7 +184,7 @@ pub(crate) enum Rule {
 }
 
 /// A walk along a random graph whose events are its edges, whose rules break at chosen
-/// nodes, and whose `Hash` may merge nodes, so fingerprint and exact matching differ.
+/// nodes, and whose `Hash` may merge nodes, breaking its contract with [`Machine`].
 #[derive(Clone)]
 pub(crate) struct Net {
 	pub(crate) at: u8,
@@ -287,7 +294,7 @@ fn steps_a_state_once_past_a_deeper_failure_for_its_quietness() {
 		let search = checker(init).run(Check).search(
 			Some(|_: &Offer<'_, _>, _, _, _: Option<&At>| false),
 			Names::NONE,
-			&mut Visited::<Net, Wide>::default(),
+			&mut Visited::<()>::default(),
 			&mut (),
 			&mut Hook::default(),
 		);
@@ -338,7 +345,7 @@ fn outcome(result: Result<Stats, Error<Trace<Net>>>) -> String {
 }
 
 /// What a search keeping each state's way in from the start reports.
-fn direct<K: Matching<Net>>(init: &Net, bounds: Bounds) -> String {
+fn direct(init: &Net, bounds: Bounds) -> String {
 	let mut nodes = Vec::new();
 	let run = Run {
 		init,
@@ -349,7 +356,7 @@ fn direct<K: Matching<Net>>(init: &Net, bounds: Bounds) -> String {
 	let done = run.search(
 		Some(|_: &Offer<'_, _>, _, _, _: Option<&At>| false),
 		Names::NONE,
-		&mut Visited::<Net, K>::default(),
+		&mut Visited::<()>::default(),
 		&mut nodes,
 		&mut Hook::default(),
 	);
@@ -368,7 +375,7 @@ fn check_replays_what_a_search_keeping_parents_reports() {
 		seed % bound
 	};
 	let mut seen = HashMap::<String, usize>::new();
-	for _ in 0..5_000 {
+	for _ in 0..10_000 {
 		let nodes = 1 + next(8);
 		let edges = (0..next(16)).map(|_| (next(nodes) as u8, next(nodes) as u8)).collect();
 		let rules = [Rule::Invariant, Rule::Step, Rule::Transition, Rule::Quiet];
@@ -386,26 +393,19 @@ fn check_replays_what_a_search_keeping_parents_reports() {
 			depth: (next(3) == 0).then(|| next(4) as usize),
 			replay: None,
 		};
-		for exact in [false, true] {
-			let mut checker = checker(init.clone());
-			checker.fingerprint = !exact;
-			checker.bounds = bounds;
-			let got = outcome(checker.check().map(|report| report.stats));
-			let expected = if exact {
-				direct::<Exact>(&init, bounds)
-			} else {
-				direct::<Wide>(&init, bounds)
-			};
-			assert_eq!(got, expected, "{:?} {:?}", init.spec.edges, init.spec.broken);
-			let kind = match got.split_once(' ') {
-				Some(("invariant", rest)) if rest.starts_with("[] ") => "initial invariant",
-				Some((kind, _)) if kind.starts_with("States") => "States",
-				Some((kind, _)) if kind.starts_with("Depth") => "Depth",
-				Some((kind, _)) => kind,
-				None => unreachable!(),
-			};
-			*seen.entry(kind.to_string()).or_default() += 1;
-		}
+		let mut checker = checker(init.clone());
+		checker.bounds = bounds;
+		let got = outcome(checker.check().map(|report| report.stats));
+		let expected = direct(&init, bounds);
+		assert_eq!(got, expected, "{:?} {:?}", init.spec.edges, init.spec.broken);
+		let kind = match got.split_once(' ') {
+			Some(("invariant", rest)) if rest.starts_with("[] ") => "initial invariant",
+			Some((kind, _)) if kind.starts_with("States") => "States",
+			Some((kind, _)) if kind.starts_with("Depth") => "Depth",
+			Some((kind, _)) => kind,
+			None => unreachable!(),
+		};
+		*seen.entry(kind.to_string()).or_default() += 1;
 	}
 	// Every verdict is well represented.
 	for kind in [
@@ -543,7 +543,7 @@ fn threads_report_what_one_thread_does(shard: usize) {
 		seed % bound
 	};
 	let mut seen = HashMap::<String, usize>::new();
-	for round in 0..800 {
+	for round in 0..1_200 {
 		let nodes = 1 + next(48);
 		let edges = (0..next(2 * nodes))
 			.map(|_| (next(nodes) as u8, next(nodes) as u8))
@@ -553,9 +553,8 @@ fn threads_report_what_one_thread_does(shard: usize) {
 		let broken = (0..next(4))
 			.map(|_| (rules[next(5) as usize], next(nodes) as u8))
 			.collect();
-		// A fingerprint keeps whichever merged state a thread reaches first, so only exact
-		// matching merges states in `Hash`.
-		let merged = if next(2) == 0 { u8::MAX } else { next(nodes) as u8 };
+		// Threads keep whichever of two states that `Hash` alike they reach first, so none do here.
+		let merged = u8::MAX;
 		let spec = Spec { edges, broken, merged };
 		let init = Net {
 			at: 0,
@@ -574,44 +573,38 @@ fn threads_report_what_one_thread_does(shard: usize) {
 		let at = move |net: &Net| net.at == goal;
 		// The first edge into the node may be missed, but any later one counts too.
 		let into = move |_: &Net, edge: &usize, net: &Net| net.at == goal && edge.is_multiple_of(2);
-		for exact in [false, true] {
-			if !exact && merged != u8::MAX {
-				continue;
-			}
-			let one = || {
-				let mut one = checker(init.clone());
-				one.fingerprint = !exact;
-				one.bounds = bounds;
-				one
-			};
-			let checked = one().check();
-			let rule = checked.as_ref().err().and_then(Error::rule).map(str::to_owned);
-			let expected = parity(checked);
-			let expected_find = [
-				witness(one().find(at)),
-				witness(one().find_quiet(at)),
-				witness(one().find_step(into)),
+		let one = || {
+			let mut one = checker(init.clone());
+			one.bounds = bounds;
+			one
+		};
+		let checked = one().check();
+		let rule = checked.as_ref().err().and_then(Error::rule).map(str::to_owned);
+		let expected = parity(checked);
+		let expected_find = [
+			witness(one().find(at)),
+			witness(one().find_quiet(at)),
+			witness(one().find_step(into)),
+		];
+		for threads in [1, 3, 8] {
+			let context = || format!("{threads:?} {:?} {:?} {bounds:?}", init.spec.edges, init.spec.broken);
+			let many = || spread(one(), threads);
+			assert_eq!(parity(many().check()), expected, "{}", context());
+			let found = [
+				witness(many().find(at)),
+				witness(many().find_quiet(at)),
+				witness(many().find_step(into)),
 			];
-			for threads in [1, 3, 8] {
-				let context = || format!("{threads:?} {:?} {:?} {bounds:?}", init.spec.edges, init.spec.broken);
-				let many = || spread(one(), threads);
-				assert_eq!(parity(many().check()), expected, "{}", context());
-				let found = [
-					witness(many().find(at)),
-					witness(many().find_quiet(at)),
-					witness(many().find_step(into)),
-				];
-				assert_eq!(found, expected_find, "{}", context());
-			}
-			for kind in [&expected].into_iter().chain(&expected_find) {
-				let kind = kind.split([' ', '(']).next().unwrap();
-				let kind = if kind == "broken" {
-					rule.as_deref().unwrap()
-				} else {
-					kind
-				};
-				*seen.entry(kind.to_string()).or_default() += 1;
-			}
+			assert_eq!(found, expected_find, "{}", context());
+		}
+		for kind in [&expected].into_iter().chain(&expected_find) {
+			let kind = kind.split([' ', '(']).next().unwrap();
+			let kind = if kind == "broken" {
+				rule.as_deref().unwrap()
+			} else {
+				kind
+			};
+			*seen.entry(kind.to_string()).or_default() += 1;
 		}
 	}
 	// Every verdict is well represented.
@@ -688,54 +681,49 @@ fn canonical_threads_report_what_one_thread_does() {
 		trace.events.len()
 	};
 	let all_live = |relay: &Relay| relay.subs.iter().all(|sub| sub.live);
-	for exact in [false, true] {
-		let one = |bug| {
-			let checker = checker(Relay::new(bug)).canonical(Relay::canonical);
-			if exact { checker } else { checker.fingerprint() }.assume_sound()
-		};
-		let many = |bug, threads| spread(one(bug), threads);
-		let expected = one(Bug::None).check().unwrap().stats;
-		let expected_finds = [
-			one(Bug::None).find(all_live),
-			one(Bug::None).find_quiet(|_| true),
-			one(Bug::None).find_step(cancels),
-		]
-		.map(|found| events(&found.unwrap().unwrap()));
-		for threads in [1, 3, 8] {
-			let stats = many(Bug::None, threads).check().unwrap().stats;
+	let one = |bug| checker(Relay::new(bug)).canonical(Relay::canonical).assume_sound();
+	let many = |bug, threads| spread(one(bug), threads);
+	let expected = one(Bug::None).check().unwrap().stats;
+	let expected_finds = [
+		one(Bug::None).find(all_live),
+		one(Bug::None).find_quiet(|_| true),
+		one(Bug::None).find_step(cancels),
+	]
+	.map(|found| events(&found.unwrap().unwrap()));
+	for threads in [1, 3, 8] {
+		let stats = many(Bug::None, threads).check().unwrap().stats;
+		assert_eq!(
+			(stats.distinct, stats.generated, stats.depth),
+			(expected.distinct, expected.generated, expected.depth)
+		);
+		let report = many(Bug::None, threads)
+			.cover("live", all_live)
+			.cover_quiet("quiet", |_| true)
+			.cover_step("cancel", cancels)
+			.check()
+			.unwrap();
+		let got = report.witnesses().iter().map(|witness| events(&witness.path));
+		assert_eq!(got.collect::<Vec<_>>(), expected_finds);
+		let found = [
+			many(Bug::None, threads).find(all_live),
+			many(Bug::None, threads).find_quiet(|_| true),
+			many(Bug::None, threads).find_step(cancels),
+		];
+		assert_eq!(found.map(|found| events(&found.unwrap().unwrap())), expected_finds);
+		for bug in [Bug::Invariant, Bug::Transition, Bug::Quiet] {
+			let expected = violation(one(bug).check());
+			let got = violation(many(bug, threads).check());
 			assert_eq!(
-				(stats.distinct, stats.generated, stats.depth),
-				(expected.distinct, expected.generated, expected.depth)
+				(got.rule.as_ref(), events(got.trace())),
+				(expected.rule.as_ref(), events(expected.trace()))
 			);
-			let report = many(Bug::None, threads)
-				.cover("live", all_live)
-				.cover_quiet("quiet", |_| true)
-				.cover_step("cancel", cancels)
-				.check()
-				.unwrap();
-			let got = report.witnesses().iter().map(|witness| events(&witness.path));
-			assert_eq!(got.collect::<Vec<_>>(), expected_finds);
-			let found = [
-				many(Bug::None, threads).find(all_live),
-				many(Bug::None, threads).find_quiet(|_| true),
-				many(Bug::None, threads).find_step(cancels),
-			];
-			assert_eq!(found.map(|found| events(&found.unwrap().unwrap())), expected_finds);
-			for bug in [Bug::Invariant, Bug::Transition, Bug::Quiet] {
-				let expected = violation(one(bug).check());
-				let got = violation(many(bug, threads).check());
-				assert_eq!(
-					(got.rule.as_ref(), events(got.trace())),
-					(expected.rule.as_ref(), events(expected.trace()))
-				);
-			}
 		}
 	}
 }
 
 #[test]
 fn errors_debug_as_they_display() {
-	let same = |error: Error<Trace<Colliding>>, start: &str| {
+	fn same<M: Machine>(error: Error<Trace<M>>, start: &str) {
 		let text = error.to_string();
 		assert!(text.starts_with(start), "{text}");
 		assert_eq!(format!("{error:?}"), text);
@@ -746,16 +734,27 @@ fn errors_debug_as_they_display() {
 			Error::Vacuous(vacuous) => format!("{vacuous:?}"),
 		};
 		assert_eq!(payload, text);
+	}
+	// Out to 1 or 2, then from 2 on to `last`.
+	let net = |last, broken| {
+		checker(Net {
+			at: 0,
+			spec: Arc::new(Spec {
+				edges: vec![(0, 1), (0, 2), (2, last)],
+				broken,
+				merged: u8::MAX,
+			}),
+		})
 	};
-	let exit = || checker(Colliding { at: 0, exit: true });
-	let back = || checker(Colliding { at: 0, exit: false });
-	same(exit().check().unwrap_err(), "NoThree broken after 2 steps:\n0: ");
+	let exit = || net(3, vec![(Rule::Invariant, 3)]);
+	let back = || net(0, vec![]);
+	same(exit().check().unwrap_err(), "invariant broken after 2 steps:\n0: ");
 	same(exit().max_states(1).check().unwrap_err(), "States(1) exceeded after 1 ");
 	same(
 		back().cover("never", |_| false).check().unwrap_err(),
 		"uncovered goals [\"never\"]",
 	);
-	let one = Property::eventually("AtOne", |c: &Colliding| c.at == 1);
+	let one = Property::eventually("AtOne", |c: &Net| c.at == 1);
 	same(
 		back().property(one).live().unwrap_err(),
 		"AtOne broken by a lasso of 0 steps that then",
