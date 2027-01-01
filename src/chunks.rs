@@ -7,7 +7,7 @@ use std::thread;
 mod test;
 
 /// Target size for an array with a single partially filled tail.
-pub(crate) const CHUNK_BYTES: usize = 1 << 20;
+pub(crate) const CHUNK_BYTES: usize = if cfg!(miri) { 1 << 12 } else { 1 << 20 };
 
 /// A vector of power-of-two chunks targeting `BYTES` each (1 MiB for graph arrays).
 /// Only the first grows like a `Vec`, so a short search stays small.

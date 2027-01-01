@@ -436,7 +436,7 @@ def evaluate(tasks, args):
 
 
 def main():
-	tasks = {task.name: task for task in sorted(TASKS.iterdir())}
+	tasks = {task.name: task for task in sorted(TASKS.iterdir()) if task.is_dir()}
 	parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 	mode = parser.add_mutually_exclusive_group(required=True)
 	mode.add_argument("--verify-reference", action="store_true", help="grade the reference solutions with this checkout's klaw")

@@ -3,6 +3,9 @@
 
 use klaw::{Machine, Step, WalkError, walk};
 
+/// How many subscriptions each subscriber makes. Under Miri, just enough to break every rule.
+const TRIES: u8 = if cfg!(miri) { 1 } else { 2 };
+
 /// Three interchangeable subscribers to a relay that deduplicates them into one upstream
 /// subscription: each subscribes and unsubscribes by a message the relay takes in any order,
 /// and the relay subscribes upstream while any subscriber is joined. `bug` picks a rule to
@@ -23,7 +26,7 @@ pub struct Sub {
 	pub want: bool,
 	/// Whether the relay told it the subscription is live.
 	pub live: bool,
-	/// Subscriptions made, up to two.
+	/// Subscriptions made, up to [`TRIES`].
 	pub tries: u8,
 }
 
@@ -133,7 +136,7 @@ impl Machine for Relay {
 			RelayEvent::Want(id) => {
 				let id = *id;
 				let sub = self.subs[usize::from(id)];
-				if sub.want || sub.tries == 2 || self.in_flight(id) {
+				if sub.want || sub.tries == TRIES || self.in_flight(id) {
 					return cx.refuse();
 				}
 				let (next, commit) = cx.mutate();

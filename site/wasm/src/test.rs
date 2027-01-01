@@ -29,6 +29,7 @@ fn passes(model: &str, distinct: usize, witnesses: &[&str]) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes of safe code, and `abi::test` interprets a whole model")]
 fn moq_mints_credit() {
 	let json = violation("moq", "WithinCredit", 6, 99);
 	assert!(json.contains(r#"{"path":"groups[0].stop.0","before":"InTime","after":"Late"}"#));
@@ -37,6 +38,7 @@ fn moq_mints_credit() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes of safe code, and `abi::test` interprets a whole model")]
 fn ring_overwrites_a_slot() {
 	let json = violation("ring", "SlotOverwritten", 6, 55);
 	assert!(json.contains(r#""outputs":["push Item(0, 0)"]"#));
@@ -55,6 +57,7 @@ fn ring_overwrites_a_slot() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes of safe code, and `abi::test` interprets a whole model")]
 fn semaphore_loses_a_wakeup() {
 	let json = violation("semaphore", "LostWakeup", 5, 404);
 	assert!(json.contains(r#"{"path":"waiting[1]","before":null,"after":"1"}"#));
@@ -71,6 +74,7 @@ fn semaphore_loses_a_wakeup() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "minutes of safe code, and `abi::test` interprets a whole model")]
 fn the_clock_stops_a_search() {
 	for model in catalog::MODELS {
 		let request = format!("model={}&variant=fixed", model.id);

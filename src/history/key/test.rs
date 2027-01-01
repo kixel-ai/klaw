@@ -35,11 +35,12 @@ fn admitting_at_once_matches_admitting_in_two_and_a_set() {
 		let mut admitted = HashSet::new();
 		let mut random = 0x243f_6a88_85a3_08d3_u64;
 		let mut firsts = 0;
-		for turn in 0..2_000 {
+		let turns = if cfg!(miri) { 100 } else { 2_000 };
+		for turn in 0..turns {
 			random = random
 				.wrapping_mul(0x5851_f42d_4c95_7f2d)
 				.wrapping_add(0x1405_7b7e_f767_814f);
-			let (state, depth) = (random >> 58, turn / 200);
+			let (state, depth) = (random >> 58, turn * 10 / turns);
 			let first = admitted.insert((state, if per_depth { depth } else { 0 }));
 			firsts += usize::from(first);
 			assert_eq!(once.project_and_admit(&state, depth, per_depth, &()), first);
@@ -51,7 +52,7 @@ fn admitting_at_once_matches_admitting_in_two_and_a_set() {
 			};
 			assert_eq!(either, first);
 		}
-		assert!((64..1_000).contains(&firsts), "{firsts} first of 2,000");
+		assert!(cfg!(miri) || (64..1_000).contains(&firsts), "{firsts} first of {turns}");
 	}
 }
 

@@ -98,6 +98,16 @@ fn quotient_verdicts_match_tiny_graphs(shard: usize) {
 
 shards!(quotient_verdicts_match_tiny_graphs);
 
+/// Whether a shard takes the graph at `index`. Miri samples a few from across them all, and for each shard one whose root
+/// leads to two states, `0 -> 1` then `0 -> 2` with either tag each, so that a level spreads over threads.
+fn takes(shard: usize, index: usize) -> bool {
+	if cfg!(miri) {
+		index % 100 == shard || index == [59, 60, 77, 78][shard]
+	} else {
+		index % SHARDS == shard
+	}
+}
+
 /// Every small graph with drawn rules, goals, and bounds: `check` and `find`, on one thread and
 /// on several each spreading a level over all of them, report what the graph's breadth-first
 /// order says they must, however many copies of it a key merges.
@@ -106,7 +116,7 @@ fn safety_verdicts(shape: Shape, shard: usize) {
 	// Passes that a key makes shorter, and those that count an idle step.
 	let (mut merged, mut idled) = (0, 0);
 	for (index, graph, turn, limits) in graphs(shape) {
-		if index % SHARDS != shard {
+		if !takes(shard, index) {
 			continue;
 		}
 		let order = Order::new(&graph);
@@ -191,6 +201,9 @@ fn safety_verdicts(shape: Shape, shard: usize) {
 			}
 		}
 	}
+	if cfg!(miri) {
+		return;
+	}
 	for kind in [
 		"pass",
 		"invariant at 0",
@@ -233,7 +246,10 @@ fn safety_verdicts(shape: Shape, shard: usize) {
 fn coverage_matches_offer_order(shard: usize) {
 	let (mut covered, mut uncovered, mut revisits) = (0, 0, 0);
 	let mut threaded = [0; 4];
-	for (turn, graph, mirrored) in coverage_graphs().skip(shard).step_by(SHARDS) {
+	for (index, (turn, graph, mirrored)) in coverage_graphs().enumerate() {
+		if !takes(shard, index) {
+			continue;
+		}
 		let order = Order::new(&graph);
 		let all = order.goals(&graph);
 		revisits += usize::from(all[5].1.is_some());
@@ -284,6 +300,9 @@ fn coverage_matches_offer_order(shard: usize) {
 				}
 			}
 		}
+	}
+	if cfg!(miri) {
+		return;
 	}
 	let least = 1_000 / SHARDS;
 	assert!(threaded.iter().all(|&n| n > least), "{threaded:?}");

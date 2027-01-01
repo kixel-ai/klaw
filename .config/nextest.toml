@@ -8,3 +8,11 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 [[profile.default.overrides]]
 filter = 'test(a_large_graph_is_one_threads) | test(counts_match_one_thread_with_full_bins) | test(wide_levels_)'
 threads-required = 8
+
+# One interpreter a test, for `just miri`. Miri runs a test's threads on one, so none needs more than a slot.
+[profile.miri]
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.miri.overrides]]
+filter = 'all()'
+threads-required = 1

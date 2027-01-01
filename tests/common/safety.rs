@@ -11,7 +11,7 @@ use klaw::{Fair, Fairness, Machine, Step};
 /// outputs, so lists cover refusals, self-loops, converging paths, parallel edges with
 /// different outputs, nodes with no edge out, and unreachable nodes.
 pub const NODES: u8 = 3;
-pub const EDGES: usize = 3;
+pub const EDGES: usize = if cfg!(miri) { 2 } else { 3 };
 pub const TAGS: u8 = 2;
 /// The output whose step breaks the step's own rule and the transition rule, where a graph sets each.
 pub const BAD: u8 = 1;

@@ -28,5 +28,4 @@ Cut per-run blocking `just ci` and merge-queue (`Queue / Check`) CPU burn on `sr
 
 ## Related
 
-- [default-include-sanitizers-and-fix-guards.md](/quest/m8/default-include-sanitizers-and-fix-guards.md) - speeds up `manifest-check` in `phase = "fast"`
 - [consolidate-nightly-ci-jobs-and-add-pre-release-gate.md](/quest/m8/consolidate-nightly-ci-jobs-and-add-pre-release-gate.md) - consolidates fast Nightly jobs and adds mandatory Miri/TSan + `fuzz-smoke` pre-release verification

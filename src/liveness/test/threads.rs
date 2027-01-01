@@ -498,7 +498,7 @@ fn a_complete_search_takes_each_step_once() {
 	use std::ops::ControlFlow;
 	use std::rc::Rc;
 
-	const WIDTH: usize = 256;
+	const WIDTH: usize = if cfg!(miri) { 16 } else { 256 };
 	static EVENTS: AtomicUsize = AtomicUsize::new(0);
 	static STEPS: AtomicUsize = AtomicUsize::new(0);
 	static INVARIANTS: AtomicUsize = AtomicUsize::new(0);
@@ -1610,7 +1610,7 @@ fn a_class_that_panics_is_never_half_added() {
 /// yet the one lasso there is always reads the same: by step, then by name.
 #[test]
 fn lasso_fairness_reads_the_same_on_any_threads() {
-	const WIDE: u32 = 64;
+	const WIDE: u32 = if cfg!(miri) { 8 } else { 64 };
 	const GOAL: u32 = WIDE + 1;
 	const BACK: u32 = WIDE + 2;
 	let weak = |classes: &[u32]| classes.iter().map(|&class| Fairness::Weak(class)).collect::<Vec<_>>();

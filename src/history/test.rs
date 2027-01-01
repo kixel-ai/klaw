@@ -1516,7 +1516,7 @@ fn history_key_audit_matches_random_non_clone_models() {
 	let mut violations = 0;
 	let mut witnesses = 0;
 	let mut depth_exceeded = 0;
-	for seed in 0..128 {
+	for seed in 0..if cfg!(miri) { 4 } else { 128 } {
 		let exact = history(Model::from_seed(seed)).up_to(4).check();
 		let reduced = history(Model::from_seed(seed))
 			.up_to(4)
@@ -1592,10 +1592,22 @@ fn history_key_audit_matches_random_non_clone_models() {
 			witnesses += 1;
 		}
 	}
-	assert!(cap_exceeded > 0, "random differential never exercised max_histories");
-	assert!(violations > 0, "random differential never found a broken rule");
-	assert!(witnesses > 0, "random differential never found a non-empty witness");
-	assert!(depth_exceeded > 0, "random differential never exercised max_depth");
+	assert!(
+		cfg!(miri) || cap_exceeded > 0,
+		"random differential never exercised max_histories"
+	);
+	assert!(
+		cfg!(miri) || violations > 0,
+		"random differential never found a broken rule"
+	);
+	assert!(
+		cfg!(miri) || witnesses > 0,
+		"random differential never found a non-empty witness"
+	);
+	assert!(
+		cfg!(miri) || depth_exceeded > 0,
+		"random differential never exercised max_depth"
+	);
 }
 
 #[test]
@@ -1690,7 +1702,7 @@ fn history_key_admission_matches_one_worker() {
 		}
 	}
 	let (mut passed, mut broken, mut exceeded) = (0, 0, 0);
-	for salt in 0..200 {
+	for salt in 0..if cfg!(miri) { 2 } else { 200 } {
 		for histories in [None, Some(3), Some(12)] {
 			for complete in [false, true] {
 				let search = || {
@@ -1715,7 +1727,7 @@ fn history_key_admission_matches_one_worker() {
 		}
 	}
 	assert!(
-		passed > 50 && broken > 50 && exceeded > 50,
+		cfg!(miri) || passed > 50 && broken > 50 && exceeded > 50,
 		"{passed} {broken} {exceeded}"
 	);
 }
@@ -1852,6 +1864,8 @@ fn keyed_audit_key_equality_checks_are_bounded_by_sampling() {
 	use std::hash::{Hash, Hasher};
 	use std::sync::Arc;
 
+	const LENGTH: usize = if cfg!(miri) { 64 } else { 4096 };
+
 	#[derive(Clone)]
 	struct Key {
 		value: usize,
@@ -1889,7 +1903,7 @@ fn keyed_audit_key_equality_checks_are_bounded_by_sampling() {
 		}
 
 		fn events(&self, _: &[()], state: &State, out: &mut Vec<()>) {
-			if state.value < 4096 {
+			if state.value < LENGTH {
 				out.push(());
 			}
 		}
@@ -1906,7 +1920,7 @@ fn keyed_audit_key_equality_checks_are_bounded_by_sampling() {
 	let report = history(Model {
 		equalities: equalities.clone(),
 	})
-	.up_to(4096)
+	.up_to(LENGTH)
 	.key(|state| Key {
 		value: state.value,
 		equalities: state.equalities.clone(),
@@ -1914,7 +1928,7 @@ fn keyed_audit_key_equality_checks_are_bounded_by_sampling() {
 	.audit()
 	.check();
 	assert!(report.is_ok());
-	assert!(equalities.load(Ordering::Relaxed) < 4096 * 600);
+	assert!(equalities.load(Ordering::Relaxed) < LENGTH * 600);
 }
 
 #[test]

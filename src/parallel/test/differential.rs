@@ -362,7 +362,7 @@ fn a_goal_reached_first_hides_its_later_panic() {
 		maze.panics(Fault::InGoal);
 		maze.at == 2
 	};
-	for round in 0..200 {
+	for round in 0..if cfg!(miri) { 7 } else { 200 } {
 		let threads = 2 + round % 7;
 		let late = spread(checker(fan(vec![(Fault::InGoal, 3), (Fault::InGoal, 63)])), threads);
 		let report = late.cover("two", two).check().unwrap();

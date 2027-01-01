@@ -536,6 +536,9 @@ where
 						.unwrap_or_else(|(_, payload)| resume_unwind(payload));
 					if turn.sole && first && last_offer {
 						self.carried = child;
+					} else {
+						// Its drop may panic, which leaks a block's value: rust-lang/rust#47949.
+						drop(child);
 					}
 					(verdict, key, quiet, None)
 				}

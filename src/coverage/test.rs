@@ -758,7 +758,7 @@ fn converging_steps_ask_nothing_of_a_bad_state() {
 /// it, and replaying the witnesses checks none.
 #[test]
 fn a_step_goal_checks_no_invariant_again() {
-	let nodes = 100;
+	let nodes = if cfg!(miri) { 10 } else { 100 };
 	let edges = vec![(0..nodes).collect::<Vec<_>>(); nodes];
 	for (threads, live) in (1..=4).flat_map(|threads| [(threads, false), (threads, true)]) {
 		let init = Noted::new(edges.clone(), &[]);

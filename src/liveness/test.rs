@@ -13,6 +13,8 @@ use common::{N, Promise, Promises, Prop, Walk, WalkStep, oracle, random, validat
 use super::fair::{self, SEARCHED};
 use super::store::{Chunks, Id, Offsets, Packed};
 use super::*;
+use crate::chunks::CHUNK_BYTES;
+use crate::matching::SPLIT;
 use crate::tests::{Colliding, SHARDS, shards, spread, support, violation};
 use crate::{Error, Graph, Property, Step, checker};
 
@@ -202,7 +204,7 @@ fn matches_brute_force_with_several_properties(shard: usize) {
 	let mut next = random(0x6a09_e667_f3bc_c908);
 	// How often each position was the first broken, and how often none was.
 	let mut first = [0; 6];
-	for case in 0..6_000 {
+	for case in 0..if cfg!(miri) { 2 * SHARDS } else { 6_000 } {
 		let nodes = 2 + next(5) as u8;
 		let steps: Vec<WalkStep> = (0..next(12))
 			.map(|_| {
@@ -238,7 +240,7 @@ fn matches_brute_force_with_several_properties(shard: usize) {
 			matches_oracle_together(&init, &props, expected);
 		}
 	}
-	assert!(first.iter().all(|&n| n >= 50 / SHARDS), "{first:?}");
+	assert!(cfg!(miri) || first.iter().all(|&n| n >= 50 / SHARDS), "{first:?}");
 }
 
 shards!(matches_brute_force_with_several_properties);
@@ -259,8 +261,11 @@ fn matches_brute_force_with_many_classes(shard: usize) {
 		(255, 8),
 		(256, 8),
 		(300, 8),
-	] {
-		for case in 0..cases {
+	]
+	.into_iter()
+	.filter(|&(classes, _)| !cfg!(miri) || classes < 255)
+	{
+		for case in 0..if cfg!(miri) { SHARDS } else { cases } {
 			let nodes = 2 + next(3) as u8;
 			// Each class at least once, then some unfair steps, or none for one class alone.
 			let unfair = if case % 2 == 0 { 0 } else { 1 + next(4) };
@@ -296,7 +301,10 @@ fn matches_brute_force_with_many_classes(shard: usize) {
 			broken += usize::from(expected.is_some());
 		}
 	}
-	assert!((100 / SHARDS..350 / SHARDS).contains(&broken), "{broken} broken");
+	assert!(
+		cfg!(miri) || (100 / SHARDS..350 / SHARDS).contains(&broken),
+		"{broken} broken"
+	);
 }
 
 shards!(matches_brute_force_with_many_classes);
@@ -355,16 +363,16 @@ fn components(edges: &[Vec<(u32, Vec<usize>)>], strong: &[bool], within: u64) ->
 /// Splitting parts of random graphs of up to 40 states, sparse to dense, into fair components
 /// against [`components`], on one thread and several.
 fn splits_into_the_fair_components(shard: usize) {
-	let (kept, overlapping) = split_graphs(3_000, Some(shard));
-	assert!(kept.iter().all(|&n| n > 1_000 / SHARDS), "{kept:?}");
+	let (kept, overlapping) = split_graphs(if cfg!(miri) { SHARDS } else { 3_000 }, Some(shard));
+	assert!(cfg!(miri) || kept.iter().all(|&n| n > 1_000 / SHARDS), "{kept:?}");
 	assert!(
-		(500 / SHARDS..2_500 / SHARDS).contains(&overlapping),
+		cfg!(miri) || (500 / SHARDS..2_500 / SHARDS).contains(&overlapping),
 		"{overlapping} overlapping"
 	);
 }
 
-// The sixth graph is the first to keep a multi-state component. Exercise the
-// same oracle under Miri without interpreting all four 3,000-graph draws.
+// The sixth graph is the first to keep a multi-state component, which the sharded draws above stop
+// short of under Miri.
 #[test]
 fn splits_into_the_fair_components_sample() {
 	let (kept, overlapping) = split_graphs(6, None);
@@ -558,7 +566,7 @@ fn packs_values_as_they_widen() {
 	let mut plain = Vec::new();
 	for (bits, width) in [(0, 0), (1, 1), (2, 2), (3, 4), (7, 8), (9, 16), (31, 32), (32, 32)] {
 		let most = u32::try_from((1u64 << bits) - 1).unwrap();
-		for i in 0..1_000 + next(64) {
+		for i in 0..if cfg!(miri) { 32 } else { 1_000 } + next(64) {
 			let value = if i == 0 { most } else { next(1 << bits) as u32 };
 			packed.push(value);
 			plain.push(value);
@@ -589,13 +597,13 @@ fn chunks_keep_every_value() {
 		assert!(chunks.iter().cloned().eq((0..n).map(&value)));
 		assert!(chunks.into_iter().eq((0..n).map(value)));
 	}
-	keeps(600_000, |i| i as u32);
+	keeps(600_000 / ((1 << 20) / CHUNK_BYTES), |i| i as u32);
 	keeps(5, |i| vec![i; 3]);
 	keeps(5, |_| ());
 	// Values this large need a larger stack than a test's.
 	std::thread::Builder::new()
 		.stack_size(1 << 26)
-		.spawn(|| keeps(3, |i| [i as u8; (1 << 20) + 1]))
+		.spawn(|| keeps(3, |i| [i as u8; CHUNK_BYTES + 1]))
 		.expect("a thread")
 		.join()
 		.expect("large values keep");
@@ -623,8 +631,8 @@ fn numbers_fingerprints_as_a_map_does() {
 	let mut next = random(0x510e_527f_ade6_82d1);
 	let mut map = HashMap::new();
 	let mut index = Index::new();
-	for _ in 0..80_000 {
-		let key = next(60_000);
+	for _ in 0..5 * SPLIT {
+		let key = next(4 * SPLIT as u64);
 		// Four to each of either half, though no two alike in both.
 		let half = |key: u64| (key / 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
 		let print = [
@@ -637,7 +645,7 @@ fn numbers_fingerprints_as_a_map_does() {
 		assert_eq!(index.insert(print), known.map_or(Ok(number), Err));
 		map.entry(key).or_insert(number);
 	}
-	assert!(map.len() > 2 << 14, "never split");
+	assert!(map.len() > 2 * SPLIT, "never split");
 }
 
 #[test]

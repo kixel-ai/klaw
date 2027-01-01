@@ -79,3 +79,6 @@ pub unsafe extern "C" fn run_model(ptr: *mut u8, len: usize) -> u64 {
 	// The page builds requests from `list_models`, so a bad one is a bug to report as a panic is.
 	give(crate::run(&request, klaw_now_ms).unwrap_or_else(|problem| panic!("bad request {request:?}: {problem}")))
 }
+
+#[cfg(test)]
+mod test;

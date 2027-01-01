@@ -5,7 +5,8 @@
 //! [`catalog::json`] lists the models and what a request may choose. On WASM, the `abi` module
 //! exports both to `site/worker.js`; elsewhere this is a plain library, so the tests run natively.
 
-#[cfg(target_arch = "wasm32")]
+// Its tests need pointers as narrow as WASM's, which `just miri` interprets.
+#[cfg(any(target_arch = "wasm32", all(test, target_pointer_width = "32")))]
 mod abi;
 pub mod buffer;
 pub mod catalog;

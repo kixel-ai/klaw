@@ -375,7 +375,7 @@ fn check_replays_what_a_search_keeping_parents_reports() {
 		seed % bound
 	};
 	let mut seen = HashMap::<String, usize>::new();
-	for _ in 0..10_000 {
+	for _ in 0..if cfg!(miri) { 40 } else { 10_000 } {
 		let nodes = 1 + next(8);
 		let edges = (0..next(16)).map(|_| (next(nodes) as u8, next(nodes) as u8)).collect();
 		let rules = [Rule::Invariant, Rule::Step, Rule::Transition, Rule::Quiet];
@@ -418,7 +418,10 @@ fn check_replays_what_a_search_keeping_parents_reports() {
 		"States",
 		"Depth",
 	] {
-		assert!(seen.get(kind).is_some_and(|&n| n >= 200), "{kind}: {seen:?}");
+		assert!(
+			cfg!(miri) || seen.get(kind).is_some_and(|&n| n >= 200),
+			"{kind}: {seen:?}"
+		);
 	}
 }
 
@@ -543,7 +546,7 @@ fn threads_report_what_one_thread_does(shard: usize) {
 		seed % bound
 	};
 	let mut seen = HashMap::<String, usize>::new();
-	for round in 0..1_200 {
+	for round in 0..if cfg!(miri) { 2 * SHARDS } else { 1_200 } {
 		let nodes = 1 + next(48);
 		let edges = (0..next(2 * nodes))
 			.map(|_| (next(nodes) as u8, next(nodes) as u8))
@@ -619,7 +622,10 @@ fn threads_report_what_one_thread_does(shard: usize) {
 		"found",
 		"none",
 	] {
-		assert!(seen.get(kind).is_some_and(|&n| n >= 20 / SHARDS), "{kind}: {seen:?}");
+		assert!(
+			cfg!(miri) || seen.get(kind).is_some_and(|&n| n >= 20 / SHARDS),
+			"{kind}: {seen:?}"
+		);
 	}
 }
 
@@ -674,8 +680,8 @@ fn threads_report_a_verdict_one_thread_reaches_before_a_panic() {
 
 /// On several threads, which state of a key a level keeps depends on which thread reaches
 /// it first, yet the counts are one thread's, and each shortest trace replays.
-#[test]
-fn canonical_threads_report_what_one_thread_does() {
+fn canonical_threads_report_what_one_thread_does(shard: usize) {
+	let threads = [1, 2, 3, 8][shard];
 	let events = |trace: &Trace<Relay>| {
 		trace.replay().finish();
 		trace.events.len()
@@ -690,36 +696,36 @@ fn canonical_threads_report_what_one_thread_does() {
 		one(Bug::None).find_step(cancels),
 	]
 	.map(|found| events(&found.unwrap().unwrap()));
-	for threads in [1, 3, 8] {
-		let stats = many(Bug::None, threads).check().unwrap().stats;
+	let stats = many(Bug::None, threads).check().unwrap().stats;
+	assert_eq!(
+		(stats.distinct, stats.generated, stats.depth),
+		(expected.distinct, expected.generated, expected.depth)
+	);
+	let report = many(Bug::None, threads)
+		.cover("live", all_live)
+		.cover_quiet("quiet", |_| true)
+		.cover_step("cancel", cancels)
+		.check()
+		.unwrap();
+	let got = report.witnesses().iter().map(|witness| events(&witness.path));
+	assert_eq!(got.collect::<Vec<_>>(), expected_finds);
+	let found = [
+		many(Bug::None, threads).find(all_live),
+		many(Bug::None, threads).find_quiet(|_| true),
+		many(Bug::None, threads).find_step(cancels),
+	];
+	assert_eq!(found.map(|found| events(&found.unwrap().unwrap())), expected_finds);
+	for bug in [Bug::Invariant, Bug::Transition, Bug::Quiet] {
+		let expected = violation(one(bug).check());
+		let got = violation(many(bug, threads).check());
 		assert_eq!(
-			(stats.distinct, stats.generated, stats.depth),
-			(expected.distinct, expected.generated, expected.depth)
+			(got.rule.as_ref(), events(got.trace())),
+			(expected.rule.as_ref(), events(expected.trace()))
 		);
-		let report = many(Bug::None, threads)
-			.cover("live", all_live)
-			.cover_quiet("quiet", |_| true)
-			.cover_step("cancel", cancels)
-			.check()
-			.unwrap();
-		let got = report.witnesses().iter().map(|witness| events(&witness.path));
-		assert_eq!(got.collect::<Vec<_>>(), expected_finds);
-		let found = [
-			many(Bug::None, threads).find(all_live),
-			many(Bug::None, threads).find_quiet(|_| true),
-			many(Bug::None, threads).find_step(cancels),
-		];
-		assert_eq!(found.map(|found| events(&found.unwrap().unwrap())), expected_finds);
-		for bug in [Bug::Invariant, Bug::Transition, Bug::Quiet] {
-			let expected = violation(one(bug).check());
-			let got = violation(many(bug, threads).check());
-			assert_eq!(
-				(got.rule.as_ref(), events(got.trace())),
-				(expected.rule.as_ref(), events(expected.trace()))
-			);
-		}
 	}
 }
+
+shards!(canonical_threads_report_what_one_thread_does);
 
 #[test]
 fn errors_debug_as_they_display() {

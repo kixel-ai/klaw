@@ -85,8 +85,9 @@ pub(crate) fn fingerprint<M, C: Canonical<M>>(canonical: &C, engine: Engine, sta
 	engine.digest(&*canonical.key(state))
 }
 
-/// How many shards the visited states of a large search split into, as a power of two.
-const SHARD_BITS: u32 = 10;
+/// How many shards the visited states of a large search split into, as a power of two. Miri takes seconds to set up 1,024
+/// of them, which each search on several threads does.
+const SHARD_BITS: u32 = if cfg!(miri) { 4 } else { 10 };
 pub(crate) const SHARDS: usize = 1 << SHARD_BITS;
 
 /// Which of [`Shards`] holds `print`, by the top bits of the half its shard does not place it by.
@@ -290,7 +291,7 @@ impl<T> Shards<T> {
 }
 
 /// How many states a [`Visited`] keeps in one table before moving them into shards.
-pub(crate) const SPLIT: usize = 1 << 14;
+pub(crate) const SPLIT: usize = if cfg!(miri) { 1 << 6 } else { 1 << 14 };
 
 /// The visited states of a search, or a part of them.
 pub(crate) struct Visited<N: Note = ()>(Tables<N::Set>);

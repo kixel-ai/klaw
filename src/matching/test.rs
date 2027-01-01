@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::{Note, Number, SPLIT, Tables, Visited, part};
+use super::{Note, Number, SHARDS, SPLIT, Tables, Visited, part};
 use crate::hash::{Engine, Fingerprint};
 
 /// A note that names `id`, where notes are kept.
@@ -59,7 +59,7 @@ fn numbered_matches_a_map() {
 fn numbers_stay_with_their_states() {
 	for print in [hashed, colliding] {
 		let mut visited = Visited::<Number>::default();
-		for (round, count) in [1, 3, 64, 1024, 7].into_iter().enumerate() {
+		for (round, count) in [1, 3, SHARDS / 16, SHARDS, 7].into_iter().enumerate() {
 			let mut parts = visited.split(count);
 			for id in 0..(round as u64 + 1) * (SPLIT as u64 / 2) {
 				let print = print(id);
@@ -108,7 +108,10 @@ fn splits_and_joins<N: Note>(print: fn(u64) -> Fingerprint) {
 		for id in 0..states {
 			assert!(visited.note(print(id), N::default()).is_ok());
 		}
-		for (round, count) in [1, 2, 3, 64, 1000, 1024, 5, 1].into_iter().enumerate() {
+		for (round, count) in [1, 2, 3, SHARDS / 16, SHARDS * 125 / 128, SHARDS, 5, 1]
+			.into_iter()
+			.enumerate()
+		{
 			let mut parts = visited.split(count);
 			assert_eq!(parts.len(), count);
 			let added = states + round as u64;

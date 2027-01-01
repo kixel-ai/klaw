@@ -160,7 +160,7 @@ fn properties() -> [Property<'static, Net>; 5] {
 /// several threads counts what one does.
 fn stops_exactly_where_told(shard: usize) {
 	let mut seen = BTreeMap::<&str, usize>::new();
-	for (round, net) in nets(0x9e37_79b9_7f4a_7c15, 1200, 10, 2).enumerate() {
+	for (round, net) in nets(0x9e37_79b9_7f4a_7c15, if cfg!(miri) { SHARDS } else { 1200 }, 10, 2).enumerate() {
 		if round % SHARDS != shard {
 			continue;
 		}
@@ -376,7 +376,10 @@ fn stops_exactly_where_told(shard: usize) {
 		"past",
 		"rule",
 	] {
-		assert!(seen.get(kind).is_some_and(|&n| n >= 20 / SHARDS), "{kind}: {seen:?}");
+		assert!(
+			cfg!(miri) || seen.get(kind).is_some_and(|&n| n >= 20 / SHARDS),
+			"{kind}: {seen:?}"
+		);
 	}
 }
 

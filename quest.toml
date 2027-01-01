@@ -57,9 +57,11 @@ paths = [
     "Cargo.toml",
     "README.md",
     "VISION.md",
-    "clippy.toml",
+    "**/clippy.toml",
+    "**/.clippy.toml",
     "eval/cold-start/tasks/",
     "llms.txt",
+    "quest.toml",
     "site/wasm/Cargo.lock",
     "site/wasm/Cargo.toml",
     "site/wasm/src/",
@@ -193,7 +195,7 @@ export CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS"
 export CARGO_TARGET_DIR=$PWD/.tmp/target-site
 cargo test --manifest-path site/wasm/Cargo.toml --locked --lib
 cargo clippy --manifest-path site/wasm/Cargo.toml --locked --all-targets -- -D warnings
-cargo clippy --manifest-path site/wasm/Cargo.toml --locked --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --manifest-path site/wasm/Cargo.toml --locked --all-targets --target wasm32-unknown-unknown -- -D warnings
 just site
 """
 
@@ -259,10 +261,16 @@ run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" RUST_TEST_THREADS="$QUEST_WORKERS" CARG
 
 # Miri uses a separate pinned nightly shell and a different target directory from the stable
 # gate. Its fixed scheduler-seed sweep is intentionally sampled, so this is nightly evidence.
+# Each slice gets a runner of its own, as one would near the job's limit. manifests.py checks that none is missing.
 [tests.miri]
 tier = "nightly"
-paths = ["site/wasm/", "src/", "tests/", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
-run = 'just miri'
+paths = ["site/wasm/", "src/", "tests/", ".config/nextest.toml", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
+run = 'just miri 1/2'
+
+[tests.miri-2]
+tier = "nightly"
+paths = ["src/", "tests/", ".config/nextest.toml", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
+run = 'just miri 2/2'
 
 # ThreadSanitizer is Linux x86-64-only and instruments std with the same pinned nightly shell.
 [tests.tsan]

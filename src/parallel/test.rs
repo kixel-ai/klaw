@@ -96,7 +96,12 @@ fn run(init: &Web, bounds: Bounds, canonical: &(impl Canonical<Web> + Sync), thr
 /// state and by canonical key: the counts are the one-thread search's, and a bound or a broken rule stops the pass at the level that reaches it.
 #[test]
 fn counts_match_one_thread_with_full_bins() {
-	for (nodes, degree) in [(30, 2), (3_000, 3), (20_000, 12)] {
+	let webs: &[_] = if cfg!(miri) {
+		&[(30, 2), (100, 3)]
+	} else {
+		&[(30, 2), (3_000, 3), (20_000, 12)]
+	};
+	for &(nodes, degree) in webs {
 		let web = Web::new(nodes, degree);
 		let one = checker(web.clone()).check().unwrap().stats;
 		let key = Symmetry(|web: &Web| web.at.clone());

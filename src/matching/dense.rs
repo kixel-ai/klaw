@@ -40,7 +40,7 @@ pub(crate) struct Table<T, S, const BYTES: usize> {
 
 /// Each shard can have a partial tail. At 16 KiB this bounds their unused space to
 /// 16 MiB combined.
-const SHARD_BYTES: usize = 16 << 10;
+const SHARD_BYTES: usize = if cfg!(miri) { 1 << 8 } else { 16 << 10 };
 pub(crate) type Dense = Table<(Fingerprint, Number), Slots, SHARD_BYTES>;
 pub(crate) type Index = Table<Fingerprint, Tables<Slots>, CHUNK_BYTES>;
 

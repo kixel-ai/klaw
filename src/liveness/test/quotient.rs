@@ -13,7 +13,7 @@ use crate::{Error, Graph, Property, Report, Stats, Trace, checker};
 fn audits_accept_exactly_the_sound_quotients() {
 	let mut next = random(0x9b05_688c_2b3e_6c1f);
 	let (mut rejected, mut broken, mut shorter) = (0, 0, 0);
-	let cases = 6_000;
+	let cases = if cfg!(miri) { 8 } else { 6_000 };
 	for _ in 0..cases {
 		let nodes = 1 + next(3) as u8;
 		let copies: Vec<u8> = (0..nodes).map(|_| 1 + next(2) as u8).collect();
@@ -121,6 +121,9 @@ fn audits_accept_exactly_the_sound_quotients() {
 		assert!(got <= expected, "{got:?} past {expected:?}: {}", context());
 		broken += usize::from(got.is_some());
 		shorter += usize::from(got < expected);
+	}
+	if cfg!(miri) {
+		return;
 	}
 	assert!(rejected >= cases / 20, "{rejected} of {cases} rejected");
 	assert!(

@@ -47,6 +47,7 @@
           devShells.miri = pkgs.mkShell {
             packages = [
               pkgs.just
+              pkgs.cargo-nextest
               pkgs.clang
               pkgs.llvmPackages.llvm
               (
