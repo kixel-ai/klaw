@@ -1,5 +1,5 @@
-# m8 — 0.10.x verification hardening, mechanical guards, and 0.10.1 release
+# m8 — 0.10.x hardening, verification, CI, site, and evals
 
 ## Goal
 
-Close the oracle, fuzzer, Miri/TSan, memory-budget, mechanical-guard, CI/release, WASM/browser, consumer skill/doc, and eval-grader gaps surfaced by the post-`m7` audits, trim liveness stem overhead, and cut `0.10.1` once the `m0` bug fixes land — keeping the `0.10.x` public API non-breaking until `moq-dev/moq` merges its upgrade to `0.10.x` ([moq-dev/moq#14949](https://github.com/moq-dev/moq/issues/14949)).
+Close the verification, sanitizer, mechanical-guard, keyed-history, CI/release, site chart/browser, and cold-start eval gaps surfaced by the post-`0.10.1` audits — keeping the `0.10.x` public API non-breaking until `moq-dev/moq` merges its upgrade to `0.10.x` ([moq-dev/moq#14949](https://github.com/moq-dev/moq/issues/14949)).
