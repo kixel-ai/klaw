@@ -1,0 +1,31 @@
+# [S] Release klaw 0.11.0
+
+## Hosts
+
+- linux - `just site-browser-check` and Linux `bench/compare` verification require Linux
+
+## Goal
+
+Cut `klaw 0.11.0` once `moq-dev/moq#14949` merges and the `m9` breaking changes (always-128-bit matching from PR `#282`, typestate tightening, and deeper auditing) are on `main`: bump crate/starter/site versions, date `CHANGELOG.md`, verify the post-`#282` benchmark baseline and published charts are fresh, verify site/browser/eval/manifest gates, and trigger crates.io + `klaw.kixel.me` release.
+
+## Plan
+
+- Decided 2027-01-01 (maintainer, `/quest-plan`): ✅ **Track the `0.11.0` release as its own gated quest waiting on `moq-dev/moq#14949`, while keeping `bench/compare/run.py`'s `BASE` re-pin ungated immediately after PR `#282`** — keeps breaking `0.11.0` engine and typestate work unblocked on `main` and prevents `bench-regress` from comparing a 128-bit head against an exact-matching baseline while waiting on `moq` (rejected: blocking all `m9` landings on `moq-dev/moq#14949`; holding the `BASE` re-pin until `0.11.0` releases; publishing `0.11.0` immediately without waiting for `moq-dev/moq`).
+- **Pre-release checklist:**
+  - Verify `moq-dev/moq#14949` is merged (`Cargo.toml` on `moq-dev/moq` `main` depends on `klaw = "0.10"` or `#14949` closed as `COMPLETED` with a merged PR).
+  - Verify PR `#282` (`always-128-bit`) and both required `m9` quests have landed on `main`, and verify `bench/compare/run.py`'s `BASE` has already been re-pinned past PR `#282` (with `BASE_CHECKER` removed); if not yet re-pinned, update `BASE` and remove `BASE_CHECKER` before cutting `0.11.0`.
+  - Refresh `bench/compare/results.csv`, `bench/compare/scaling.csv`, and `assets/charts/*.svg` if benchmark measurements changed materially, updating `COMMIT`/`KLAW` metadata cleanly.
+- **Version bump and release hygiene (per `CONTRIBUTING.md`):**
+  - Bump `Cargo.toml` to `0.11.0`, date `## [0.11.0]` in `CHANGELOG.md` with a 1–2 sentence summary, and update `llms.txt` (`klaw@0.11`), `eval/cold-start/tasks/*/starter/Cargo.toml`, and `site/wasm/Cargo.lock` (`cargo update --manifest-path site/wasm/Cargo.toml --workspace`).
+  - Run `just fix`, `nix develop --command quest gate just ci`, `just site-check`, and `just site-browser-check`.
+  - After release lands on `main`, confirm `.github/workflows/release.yml` publishes `0.11.0` to crates.io, signs provenance, tags `v0.11.0`, and deploys `klaw.kixel.me`.
+  - File a follow-up issue in `moq-dev/moq` for upgrading to `klaw 0.11.0` (removing `.fingerprint()` calls and adopting any tightened typestates).
+
+## Waiting
+
+- moq-dev/moq: merge `moq-dev/moq`'s upgrade to `klaw 0.10.x` ([moq-dev/moq#14949](https://github.com/moq-dev/moq/issues/14949)) before publishing `0.11.0` to crates.io; verify `Cargo.toml` on `moq-dev/moq` `main` depends on `klaw = "0.10"` or `#14949` has `stateReason == COMPLETED` with a merged PR
+
+## Required
+
+- [tighten-history-and-refinement-typestates.md](/quest/m9/tighten-history-and-refinement-typestates.md) - breaking typestate tightening included in `0.11.0`
+- [deepen-reduction-and-hash-coverage-audits.md](/quest/m9/deepen-reduction-and-hash-coverage-audits.md) - multi-step merge audit and exact-prefix `Hash` guard included in `0.11.0`
