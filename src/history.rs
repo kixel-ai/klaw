@@ -7,7 +7,7 @@ use std::ops::{ControlFlow, Range};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::audit::policy::{AuditReady, Audited, Exact, Unaudited};
-use crate::builder::Full;
+use crate::builder::{Full, Parallel};
 use crate::coverage::Goals;
 use crate::error::Breach;
 use crate::panic::{Payload, blame, context};
@@ -644,7 +644,8 @@ impl<H> Peeked<H> {
 			Self::Evaluated(Verdict::Disabled) => Tag::Disabled,
 			Self::Evaluated(Verdict::Accepted(holding)) if holding.is_empty() => Tag::Accepted,
 			Self::Evaluated(Verdict::Accepted(_)) => Tag::Goals,
-			Self::Evaluated(Verdict::Broken(_)) | Self::GoalPanic(_) | Self::Panic(_) => Tag::Stop,
+			Self::GoalPanic(_) => Tag::GoalPanic,
+			Self::Evaluated(Verdict::Broken(_)) | Self::Panic(_) => Tag::Stop,
 		}
 	}
 }
@@ -674,7 +675,10 @@ enum Tag {
 	Accepted,
 	/// Its first offer is accepted and reaches goals, in a [`Peeked`].
 	Goals,
-	/// Its first offer breaks a rule or panics, in a [`Peeked`].
+	/// A goal panics on its first offer, in a [`Peeked`]. An earlier history may reach that goal before
+	/// the search gets here, so this ends nothing.
+	GoalPanic,
+	/// Its first offer breaks a rule or panics anywhere else, in a [`Peeked`].
 	Stop,
 }
 
@@ -947,6 +951,16 @@ impl<'a, H: History + 'a, G, A: AuditReady> Histories<'a, H, DepthPolicy, Full, 
 	/// is resumed after printing it. Histories are evaluated breadth first, so it is a shortest
 	/// one panicking in [`init`](History::init), [`step`](History::step), [`events`](History::events), or the
 	/// [invariant](History::invariant).
+	///
+	/// # Callbacks past the reported history
+	///
+	/// Without a key, an audit, [`max_histories`](Histories::max_histories), or
+	/// [`on_progress`](Histories::on_progress), an accepted history's state may be moved into its first
+	/// offer as soon as it is checked, before the shorter histories still to come. So a check that
+	/// fails may already have called the model and its goals on histories up to two events longer than
+	/// the one it reports, and a model that shares state through `&self` must allow for that. Whatever
+	/// those calls break or panic with is ignored, though the panic hook still prints the message.
+	/// Builds where panics abort evaluate nothing early.
 	pub fn check(mut self) -> CheckResult<H::Event> {
 		let evaluator = Evaluator::new(
 			&self.model,
@@ -958,9 +972,15 @@ impl<'a, H: History + 'a, G, A: AuditReady> Histories<'a, H, DepthPolicy, Full, 
 			&self.goals.0,
 		)
 		.watched_by(&self.progress);
-		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
-			Vec::new()
-		}) {
+		let alone = Parallel { threads: 1, spread: 1 };
+		match search(
+			&evaluator,
+			self.depth.0,
+			self.histories,
+			&mut self.progress,
+			alone,
+			|_| Vec::new(),
+		) {
 			Outcome::Complete(stats, hits) => self.goals.histories(stats, hits),
 			Outcome::Hit(breach, stats, events) => Err(broken(breach, stats, events)),
 			Outcome::Exceeded(exceeded) => Err(Error::Exceeded(exceeded)),
@@ -971,11 +991,14 @@ impl<'a, H: History + 'a, G, A: AuditReady> Histories<'a, H, DepthPolicy, Full, 
 impl<H: History, A: AuditReady> Histories<'_, H, DepthPolicy, Full, crate::builder::NoGoals, A> {
 	/// A shortest accepted history with at most the depth's events whose observation `goal` holds
 	/// of, or `None` once every one is checked without it.
+	///
+	/// As in [`check`](Histories::check), callbacks, `goal` included, may already have run on longer
+	/// histories than the one returned, and a panic ignored there is still printed.
 	pub fn find(self, goal: impl Fn(&H, &H::State) -> bool) -> Found<H::Event> {
 		self.seek(false, any(goal))
 	}
 
-	/// As [`find`](Histories::find), for a terminal history.
+	/// As [`find`](Histories::find), for a terminal history, early callbacks included.
 	pub fn find_quiet(self, goal: impl Fn(&H, &H::State) -> bool) -> Found<H::Event> {
 		self.seek(true, quiet(goal))
 	}
@@ -992,9 +1015,15 @@ impl<H: History, A: AuditReady> Histories<'_, H, DepthPolicy, Full, crate::build
 			&goals,
 		)
 		.watched_by(&self.progress);
-		match search(&evaluator, self.depth.0, self.histories, &mut self.progress, |_| {
-			Vec::new()
-		}) {
+		let alone = Parallel { threads: 1, spread: 1 };
+		match search(
+			&evaluator,
+			self.depth.0,
+			self.histories,
+			&mut self.progress,
+			alone,
+			|_| Vec::new(),
+		) {
 			Outcome::Complete(_, mut hits) => Ok(hits.pop().flatten()),
 			Outcome::Hit((), _, events) => Ok(Some(events)),
 			Outcome::Exceeded(exceeded) => Err(exceeded),
@@ -1680,12 +1709,14 @@ impl<E, H> Default for Extended<'_, E, H> {
 ///
 /// `ahead` may extend a level's first parents before the search reaches them, such as on several
 /// threads. The search takes what it found in the order one thread would find it, and evaluates
-/// each history it left out only once reached, so it decides nothing but who replays.
+/// each history it left out only once reached, so it decides nothing but who replays. `searches` is
+/// how many threads it may use, which decides what is worth looking ahead for here.
 fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	evaluator: &Evaluator<'a, H, D, G>,
 	limit: Limit,
 	histories: Option<usize>,
 	progress: &mut Hook<'_>,
+	searches: Parallel,
 	ahead: impl Fn(&Level<'_, H::Event>) -> Vec<Extended<'a, H::Event, D::Hit>>,
 ) -> Outcome<H::Event, D::Hit> {
 	// The longest histories checked, and the longest replayed: under `max_depth`, one event more,
@@ -1811,7 +1842,9 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 				Tag::Settled => buffered_quiet = Some(quiet_values.next().expect("buffered quiet value")),
 				Tag::Disabled => peeked = Some(Peeked::Evaluated(Verdict::Disabled)),
 				Tag::Accepted => peeked = Some(Peeked::Evaluated(Verdict::Accepted(Vec::new()))),
-				Tag::Goals | Tag::Stop => peeked = Some(peeked_values.next().expect("buffered first offer")),
+				Tag::Goals | Tag::GoalPanic | Tag::Stop => {
+					peeked = Some(peeked_values.next().expect("buffered first offer"))
+				}
 			}
 			if matches!(tag, Tag::Accepted | Tag::Goals) && keep {
 				// The first offer is the next evaluated, so its offers wait where any other's would.
@@ -2054,8 +2087,15 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 							if let Some(state) = live.take()
 								&& !scratch.offered.is_empty()
 							{
-								let peeked = evaluator.peek(&mut path, state, peek, &hits, &mut scratch);
-								ahead = Some(Ahead::Peeked(peeked, std::mem::take(&mut scratch.peeked)));
+								// The next level's threads can replay this first offer in `length + 1` steps, sharing
+								// those of the whole level, where trying it here is one step that they all wait for.
+								if threads::workers(next_ends.len() + 1, searches) > length + 1 {
+									// One thread moves this state into that offer, so it never sees its drop panic.
+									let _ = catch_unwind(AssertUnwindSafe(|| drop(state)));
+								} else {
+									let peeked = evaluator.peek(&mut path, state, peek, &hits, &mut scratch);
+									ahead = Some(Ahead::Peeked(peeked, std::mem::take(&mut scratch.peeked)));
+								}
 							}
 							next_offers.append(worker_offers.as_mut().unwrap_or(&mut scratch.offered));
 							let Ok(parent) = u32::try_from(parent) else {
@@ -2087,7 +2127,7 @@ fn search<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 										next_peeked_counts.push(offers_end(offers.len()));
 										next_peeked_offers.append(&mut offers);
 									}
-									if matches!(tag, Tag::Goals | Tag::Stop) {
+									if matches!(tag, Tag::Goals | Tag::GoalPanic | Tag::Stop) {
 										next_peeked_values.push(peeked);
 									}
 									// Keep the buffer for the next one evaluated here.

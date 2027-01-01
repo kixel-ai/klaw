@@ -124,6 +124,8 @@ miri:
             history::test::a_failure_seen_once_never_passes
             history::test::max_histories_match_a_listing::
             history::test::a_callback_stops_a_history_search_where_told
+            history::test::threads_lookahead_matches_leaving_offers_to_their_turn::
+            history::threads::test::
         )
         run_miri() {
             MIRIFLAGS="$1" cargo miri test --locked "${@:3}" -- --test-threads 1 "$2" </dev/null |
@@ -173,12 +175,8 @@ tsan:
             tasks::test::
             tests::threads_report_
             oracle::canonical_properties_replay_shortest_violations
-            history::test::a_failure_seen_once_never_passes
-            history::test::empty_offers_buffer_quiet_faults_in_parent_order
-            history::test::keyed_parallel_audit_and_find_keep_the_first_witness
+            history::
             liveness::test::
-            history::test::threads
-            history::test::history_key_parallel_workers_match_serial
         )
         for test in "${tests[@]}"; do
             run_tsan "$test" --lib

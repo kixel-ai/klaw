@@ -123,6 +123,24 @@ impl History for Binary {
 	}
 }
 
+/// As `Binary`, with events that outweigh everything else a level keeps.
+struct Large;
+
+impl History for Large {
+	type Event = [u64; 8];
+	type State = ();
+
+	fn init(&self, _: &mut klaw::Rules) {}
+
+	fn events(&self, _: &[[u64; 8]], _: &(), out: &mut Vec<[u64; 8]>) {
+		out.extend([[0; 8], [1; 8]]);
+	}
+
+	fn step(&self, (): (), _: &[u64; 8], cx: HistoryStep<'_, ()>) -> Transition {
+		cx.accept(())
+	}
+}
+
 /// Every history of one event is a dead end.
 struct DeadEnds;
 
@@ -219,6 +237,11 @@ fn memory_budget() {
 	});
 	budget("history", (1 << 13) - 1, 109, 9, || {
 		klaw::history(Binary).up_to(12).check().unwrap().stats.distinct
+	});
+	// Identical in five Linux x86-64 runs on Rust 1.101, at 126.2 B/state. Offers are 64 bytes, so this
+	// bounds the events a level holds for first offers evaluated early, which one-byte ones hide.
+	budget("history large events", (1 << 13) - 1, 114, 127, || {
+		klaw::history(Large).up_to(12).check().unwrap().stats.distinct
 	});
 	budget("history dead ends", usize::from(DEAD_ENDS) + 1, 48, 31, || {
 		klaw::history(DeadEnds).up_to(2).check().unwrap().stats.distinct

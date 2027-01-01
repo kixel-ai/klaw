@@ -114,8 +114,9 @@ where
 	///
 	/// # Panics
 	///
-	/// As [`Histories::check`], for the history one thread would panic at. A panic from a history
-	/// one thread would not evaluate changes nothing, though its message is still printed.
+	/// As [`Histories::check`], for the history one thread would panic at. On any number of threads, a
+	/// panic found past the history the check ends at changes nothing, though its message is still
+	/// printed.
 	pub fn check(mut self) -> super::CheckResult<H::Event> {
 		let evaluator = Evaluator::new(
 			&self.model,
@@ -128,7 +129,14 @@ where
 		)
 		.watched_by(&self.progress);
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
-		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
+		let outcome = search(
+			&evaluator,
+			self.depth.0,
+			self.histories,
+			&mut self.progress,
+			self.searches,
+			ahead,
+		);
 		match outcome {
 			Outcome::Complete(stats, hits) => self.goals.histories(stats, hits),
 			Outcome::Hit(breach, stats, events) => Err(broken(breach, stats, events)),
@@ -165,7 +173,14 @@ where
 		)
 		.watched_by(&self.progress);
 		let ahead = |level: &Level<'_, H::Event>| spread(&evaluator, level, self.searches);
-		let outcome = search(&evaluator, self.depth.0, self.histories, &mut self.progress, ahead);
+		let outcome = search(
+			&evaluator,
+			self.depth.0,
+			self.histories,
+			&mut self.progress,
+			self.searches,
+			ahead,
+		);
 		match outcome {
 			Outcome::Complete(_, mut hits) => Ok(hits.pop().flatten()),
 			Outcome::Hit((), _, events) => Ok(Some(events)),
@@ -174,12 +189,17 @@ where
 	}
 }
 
+/// How many threads extend `parents` histories: one for each `spread` of them, up to `threads`.
+pub(super) fn workers(parents: usize, Parallel { threads, spread }: Parallel) -> usize {
+	(parents / spread).clamp(1, threads)
+}
+
 /// Extend `level`'s first parents, in order, on up to `threads` threads, one for each `spread` of
 /// them: all of them unless one breaks a rule or panics or they fill the bound, and none where one thread is enough.
 fn spread<'a, H, D, G>(
 	evaluator: &Evaluator<'a, H, D, G>,
 	level: &Level<'_, H::Event>,
-	Parallel { threads, spread }: Parallel,
+	searches: Parallel,
 ) -> Vec<Extended<'a, H::Event, D::Hit>>
 where
 	H: History + Sync,
@@ -191,7 +211,7 @@ where
 	// A single parent over budget stays with the caller, which can poll between children.
 	let start = level.slot;
 	let before = if start == 0 { 0 } else { level.ends[start - 1] as usize };
-	let budget = level.budget.max(POLL.saturating_mul(threads));
+	let budget = level.budget.max(POLL.saturating_mul(searches.threads));
 	let parents = if budget >= level.offers.len() + level.parents.len() {
 		level.parents.len() - start
 	} else {
@@ -209,7 +229,7 @@ where
 	} else {
 		parents
 	};
-	let workers = (parents / spread).clamp(1, threads);
+	let workers = workers(parents, searches);
 	if workers == 1 {
 		return Vec::new();
 	}
@@ -273,8 +293,9 @@ fn extend<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 ) -> Extended<'a, H::Event, D::Hit> {
 	let mut extended = Extended::default();
 	let tag = level.tag(slot);
-	// The search already holds all it needs of a settled parent, or one it likely ends at.
-	if matches!(tag, Tag::Passed | Tag::Settled) || tag.ends(evaluator.found().is_some()) {
+	// The search already holds all it needs of a settled parent, or one it likely ends at. Past a stale
+	// goal panic it tries the first offer again, which the children found here would leave out.
+	if matches!(tag, Tag::Passed | Tag::Settled | Tag::GoalPanic) || tag.ends(evaluator.found().is_some()) {
 		return extended;
 	}
 	// It holds the first offer's verdict too, which may be enough.

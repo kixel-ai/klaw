@@ -5,8 +5,16 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+### Changed
+
+- A threaded `History` search leaves first offers to the next level's threads where enough of them share it, instead of
+  trying each on the calling thread. With 200 histories of one event, one offer each and 2 ms steps, eight threads took
+  0.65× the time. Searches whose steps are nearly free can take slightly longer.
+
 ### Fixed
 
+- A goal panic that an earlier history makes irrelevant no longer leaves the rest of a threaded `History` search's level
+  to one thread.
 - A `live` or `properties` search on one thread that reaches its limit of 2^32 - 2 states reports that limit directly,
   where it used to blame the model's `Hash`, `Eq` or key.
 

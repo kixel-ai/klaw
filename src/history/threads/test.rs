@@ -92,6 +92,7 @@ fn speculative_key_panic_after_the_first_excess_is_ignored() {
 		builder.depth.0,
 		builder.histories,
 		&mut Default::default(),
+		Parallel { threads: 2, spread: 1 },
 		ahead,
 	);
 	let Outcome::Exceeded(err) = result else {
