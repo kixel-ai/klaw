@@ -1458,10 +1458,15 @@ impl<'p, M: Machine, F: Scope<M>, Q, K: Recall<Q>> Recorder<'p, M, F, Q, K> {
 impl<M: Machine, F: Scope<M>, Q, K: Recall<Q>> Record<M, Q, K> for Recorder<'_, M, F, Q, K> {
 	type Id = u32;
 
-	fn visit(&mut self, key: &Q, probe: K::Probe, index: u32) -> Result<u32, u32> {
+	const LIMIT: Option<u32> = Some(graph::MOST as u32);
+	const OVERFLOW: &'static str = graph::OVERFLOW;
+
+	fn visit(&mut self, key: &Q, probe: K::Probe, index: u32, at: &At) -> Result<u32, u32> {
 		let visited = K::number(&mut self.index, key, probe);
 		if let Ok(new) = visited {
-			graph::admit(new as usize);
+			if new as usize >= graph::MOST {
+				at.overflow(graph::OVERFLOW);
+			}
 			debug_assert_eq!(new, index, "states are numbered as visited");
 		}
 		visited

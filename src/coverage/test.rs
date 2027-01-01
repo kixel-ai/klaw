@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::tests::spread;
+use crate::tests::{message, spread};
 
 /// A ring of `size` states, stepped forward or back to zero, counting its calls.
 #[derive(Clone, Debug)]
@@ -269,16 +269,6 @@ fn a_check_asks_no_goal_past_a_broken_rule() {
 }
 
 /// The message `run` panics with.
-fn message<T>(run: impl FnOnce() -> T) -> String {
-	let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(run)) else {
-		panic!("did not panic");
-	};
-	match payload.downcast::<String>() {
-		Ok(message) => *message,
-		Err(payload) => payload.downcast_ref::<&str>().expect("a string payload").to_string(),
-	}
-}
-
 /// Two counters, each raised to 3, which end where both are. Neither `Send` nor `Sync`, unless `P`
 /// is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

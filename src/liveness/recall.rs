@@ -204,7 +204,7 @@ struct Again<Q: Hash> {
 impl<M: Machine, Q: Hash> Record<M, Q, Wide> for Again<Q> {
 	type Id = ();
 
-	fn visit(&mut self, key: &Q, probe: [u64; 2], index: u32) -> Result<(), ()> {
+	fn visit(&mut self, key: &Q, probe: [u64; 2], index: u32, _: &At) -> Result<(), ()> {
 		if !self.seen.insert(key, probe) {
 			return Err(());
 		}

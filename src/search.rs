@@ -361,9 +361,15 @@ pub(crate) trait Record<M: Machine, Q, K: Matching<Q>> {
 	/// What it knows a visited state by.
 	type Id;
 
+	/// How many states it holds, or `None` if as many as a `u32` indexes.
+	const LIMIT: Option<u32> = None;
+	/// What a search panics with on reaching a new state past the limit.
+	const OVERFLOW: &'static str = "more than 2^32 states";
+
 	/// Mark the state keyed `key`, whose probe is `probe`, visited as state `index`: `Ok` if
-	/// it is new, or else `Err` of the one already visited.
-	fn visit(&mut self, key: &Q, probe: K::Probe, index: u32) -> Result<Self::Id, Self::Id>;
+	/// it is new, or else `Err` of the one already visited. A limit of its own is reported
+	/// through `at`, since the model is not to blame for it.
+	fn visit(&mut self, key: &Q, probe: K::Probe, index: u32, at: &At) -> Result<Self::Id, Self::Id>;
 
 	/// The state keyed `key`, whose probe is `probe`, if visited, marking nothing.
 	fn seen(&self, key: &Q, probe: K::Probe) -> Option<Self::Id>;
@@ -388,7 +394,7 @@ pub(crate) trait Record<M: Machine, Q, K: Matching<Q>> {
 impl<M: Machine, Q, K: Matching<Q>> Record<M, Q, K> for Visited<Q, K> {
 	type Id = ();
 
-	fn visit(&mut self, key: &Q, probe: K::Probe, _: u32) -> Result<(), ()> {
+	fn visit(&mut self, key: &Q, probe: K::Probe, _: u32, _: &At) -> Result<(), ()> {
 		if self.insert(key, probe) { Ok(()) } else { Err(()) }
 	}
 
@@ -423,7 +429,7 @@ impl At {
 	}
 
 	#[cold]
-	fn overflow(&self, message: &'static str) -> ! {
+	pub(crate) fn overflow(&self, message: &'static str) -> ! {
 		self.depth.set(None);
 		panic!("{message}")
 	}
@@ -553,7 +559,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		}
 		at.what.set(What::keying::<M, C>());
 		let key = self.canonical.key(init);
-		let _ = record.visit(&key, K::probe(Engine::detect(), &key), 0);
+		let _ = record.visit(&key, K::probe(Engine::detect(), &key), 0, at);
 		tree.add(0, 0);
 		Ok(Level {
 			queue: VecDeque::from([init.clone()]),
@@ -564,10 +570,10 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 	}
 
 	/// Search from the initial state, recording in `at` what it evaluates.
-	fn explore<K: Matching<C::Key>>(
+	fn explore<K: Matching<C::Key>, R: Record<M, C::Key, K>>(
 		self,
 		mut goal: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
-		record: &mut impl Record<M, C::Key, K>,
+		record: &mut R,
 		tree: &mut impl Tree,
 		at: &At,
 		progress: &mut Hook<'_>,
@@ -703,8 +709,10 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					}
 					continue;
 				};
-				// `None` once 2^32 states are indexed, so only a new state past them stops the search.
-				let child = u32::try_from(stats.distinct).ok();
+				// `None` once `record` is full, so only a new state past its limit stops the search.
+				let child = u32::try_from(stats.distinct)
+					.ok()
+					.filter(|&child| R::LIMIT.is_none_or(|limit| child < limit));
 				mark(keying);
 				let key = canonical.key(next);
 				let probe = K::probe(engine, &key);
@@ -712,7 +720,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				// At a bound or out of indices, only look `next` up, so a state that cannot be
 				// admitted never grows the table.
 				let visited = match (bound, child) {
-					(None, Some(child)) => record.visit(&key, probe, child).map(Some),
+					(None, Some(child)) => record.visit(&key, probe, child, at).map(Some),
 					_ => record.seen(&key, probe).map_or(Ok(None), Err),
 				};
 				drop(key);
@@ -735,7 +743,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 					continue;
 				}
 				let (Some(child), Some(to)) = (child, new) else {
-					at.overflow("more than 2^32 states");
+					at.overflow(R::OVERFLOW);
 				};
 				let next = spare.take().expect("stepped");
 				let Ok(position) = u32::try_from(position) else {
@@ -836,3 +844,6 @@ pub(crate) fn path<M: Machine>(init: &M, nodes: &[Node], index: u32) -> (Vec<M::
 		.collect();
 	(events, state)
 }
+
+#[cfg(test)]
+mod test;

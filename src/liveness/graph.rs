@@ -10,12 +10,14 @@ use super::store::{Chunks, Offsets, Packed};
 
 /// The most states a graph holds, so each index, one past each, and one more fit in a `u32`.
 pub(super) const MOST: usize = u32::MAX as usize - 1;
+/// What a search panics with on reaching a new state past [`MOST`].
+pub(super) const OVERFLOW: &str = "more than 2^32 - 2 states in a liveness check";
 
 /// # Panics
 ///
 /// If a graph may not hold a state numbered `index`.
 pub(super) fn admit(index: usize) {
-	assert!(index < MOST, "more than 2^32 - 2 states in a liveness check");
+	assert!(index < MOST, "{OVERFLOW}");
 }
 
 /// The label at `index`, counted from one.

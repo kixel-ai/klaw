@@ -5,6 +5,11 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+### Fixed
+
+- A `live` or `properties` search on one thread that reaches its limit of 2^32 - 2 states reports that limit directly,
+  where it used to blame the model's `Hash`, `Eq` or key.
+
 ## [0.10.1] - 2027-01-01
 
 Fixes wrong, hidden and misattributed results in keyed histories, refinement, audits, walks and parallel searches.

@@ -8,6 +8,7 @@ mod sharding;
 pub(crate) mod support;
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use relay::{Bug, Relay, cancels};
@@ -55,6 +56,72 @@ impl Machine for Colliding {
 
 	fn quiet(&self) -> Result<(), &'static str> {
 		Ok(())
+	}
+}
+
+/// What of a [`Chain`] panics, and at which node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Boom {
+	Never,
+	Hash(u8),
+	Eq(u8),
+	Fairness(u8),
+}
+
+/// A chain of `nodes` nodes, each stepping to every one before it and itself, then to the next.
+#[derive(Clone, Debug)]
+pub(crate) struct Chain {
+	pub(crate) at: u8,
+	pub(crate) nodes: u8,
+	pub(crate) boom: Boom,
+}
+
+impl PartialEq for Chain {
+	fn eq(&self, other: &Self) -> bool {
+		assert!(self.boom != Boom::Eq(self.at), "eq boom");
+		self.at == other.at
+	}
+}
+
+impl Eq for Chain {}
+
+impl Hash for Chain {
+	fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+		assert!(self.boom != Boom::Hash(self.at), "hash boom");
+		self.at.hash(hasher);
+	}
+}
+
+impl Machine for Chain {
+	/// The node to go to.
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		out.extend((0..=self.at + 1).filter(|&to| to < self.nodes));
+	}
+
+	fn step(&self, to: &u8, cx: Step<'_, Self>) -> crate::Transition {
+		cx.update(|next| next.at = *to)
+	}
+}
+
+impl Fair for Chain {
+	type Class = ();
+
+	fn fairness(&self, _: &u8, next: &Self, out: &mut Vec<Fairness>) {
+		assert!(self.boom != Boom::Fairness(next.at), "fairness boom");
+		out.push(Fairness::Weak(()));
+	}
+}
+
+/// What `run` panics with.
+pub(crate) fn message<T>(run: impl FnOnce() -> T) -> String {
+	let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(run)) else {
+		panic!("did not panic");
+	};
+	match payload.downcast::<String>() {
+		Ok(message) => *message,
+		Err(payload) => payload.downcast_ref::<&str>().expect("a string payload").to_string(),
 	}
 }
 
