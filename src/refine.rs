@@ -4,7 +4,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
-use crate::step::Taken;
+use crate::step::{Broken, Taken};
 use crate::{Fair, Fairness, Machine, Step, Transition};
 
 /// Use existential matching of a concrete step against the abstract machine's enabled events.
@@ -71,7 +71,9 @@ where
 /// accepted concrete step must either leave its projection unchanged or reach it with one accepted
 /// abstract step, or the step breaks RefinementStep or the abstract rule it failed. Invariants of
 /// the concrete and projected states are checked as any invariant is, once a search admits the
-/// state. By default a concrete quiet state must also have no enabled abstract event.
+/// state. So the projection runs on a state before its concrete invariant does: it must handle
+/// concrete states that break the invariant, and a step breaking both is reported as
+/// RefinementStep. By default a concrete quiet state must also have no enabled abstract event.
 /// The adapter checks safety and step simulation. It does not inherit abstract fairness or prove
 /// abstract progress. State predicates and liveness properties can express projected progress
 /// explicitly over this adapter.
@@ -98,6 +100,9 @@ where
 ///
 /// The initial projection is compared with abstract_init once. A mismatch is retained as the
 /// constant RefinementInit violation without adding abstract state to every visited node.
+///
+/// `project` runs on each state a step reaches before the concrete
+/// [invariant](Machine::invariant) is checked there, so it must not assume that the invariant holds.
 ///
 /// ```
 /// use klaw::{Machine, Step, checker, refinement};
@@ -366,7 +371,20 @@ where
 
 	fn step(&self, event: &Self::Event, cx: Step<'_, Self>) -> Transition {
 		let mut cx = cx;
-		let mut spare = None;
+		let (mut spare, closures) = match cx.spare().take() {
+			Some(old) => (Some(old.concrete), Some((old.project, old.mapping))),
+			None => (None, None),
+		};
+		let refine = |concrete| {
+			let (project, mapping) = closures.unwrap_or_else(|| (self.project.clone(), self.mapping.clone()));
+			Refinement {
+				concrete,
+				project,
+				mapping,
+				init_mismatch: self.init_mismatch,
+				abstract_state: PhantomData,
+			}
+		};
 		let output_len = cx.outputs().as_ref().map(|outputs| outputs.len());
 		let Ok(taken) = Taken::new(&self.concrete, event, &mut spare, cx.outputs()) else {
 			if let Some(output_len) = output_len
@@ -374,6 +392,8 @@ where
 			{
 				outputs.truncate(output_len);
 			}
+			// Left for the next step to build in, as by any refusal.
+			*cx.spare() = spare.map(refine);
 			return cx.refuse();
 		};
 		// The projection runs before the concrete invariant is checked, so it must handle concrete
@@ -381,20 +401,18 @@ where
 		let broken = taken.broken.or_else(|| {
 			let rule = self.abstract_step(event, taken.next).err()?;
 			// A broken concrete transition rule is reported first, by `transition`.
-			let concrete_next = taken.next.unwrap_or(&self.concrete);
-			self.concrete.transition(event, concrete_next).is_ok().then_some(rule)
+			Some(Broken { rule, yields: true })
 		});
-		let mut commit = match spare {
-			Some(concrete) => cx.replace(Refinement {
-				concrete,
-				project: self.project.clone(),
-				mapping: self.mapping.clone(),
-				init_mismatch: self.init_mismatch,
-				abstract_state: PhantomData,
-			}),
-			None => cx.stay(),
+		let moved = taken.next.is_some();
+		let mut commit = if moved {
+			cx.replace(refine(spare.expect("the next state")))
+		} else {
+			*cx.spare() = spare.map(refine);
+			cx.stay()
 		};
-		commit.rule(broken.map_or(Ok(()), Err));
+		if let Some(broken) = broken {
+			commit.broken(broken);
+		}
 		commit.done()
 	}
 

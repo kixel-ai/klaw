@@ -37,11 +37,18 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   state less. An exhaustive and a merging async model ran about 4% faster, recovering what 0.10.1 cost them.
 - A parallel search that observes steps, such as `.live()`, no longer explores again in serial order when `max_depth`
   cuts it off. Only a panic still needs that second pass.
+- `Refinement` builds the next concrete state over a discarded one, as an unrefined search does, where it used to clone
+  a fresh one on every step.
 
 ### Fixed
 
 - A `live` or `properties` search on one thread that reaches its limit of 2^32 - 2 states reports that limit directly,
-  where it used to blame the model's `Hash`, `Eq` or key.
+  where it used to blame the model's `Hash`, `Eq` or key. On several threads it names that same limit however far a
+  level passes it.
+- A panic in the concrete `transition` of a `Refinement` step that no abstract step matches is blamed on `transition`.
+  It used to be blamed on `step`, and a `find`, which checks no rules, could hit it.
+- An audit that panics copying, comparing or hashing the target of a rule-breaking step no longer names that step twice,
+  and one that panics comparing or hashing a fairness class names the step promising it.
 
 ## [0.10.1] - 2027-01-01
 

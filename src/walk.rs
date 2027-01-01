@@ -161,7 +161,10 @@ impl<M: Machine> Walk<M> {
 			}
 		}
 		let quiet = blame(|| self.state.quiet(), || context("`quiet`", &self.trace.events, None));
-		quiet.map_err(|rule| self.violation(rule, ViolationKind::Quiet, None))
+		quiet.map_err(|rule| {
+			let kind = ViolationKind::Quiet;
+			self.violation(Breach { rule, kind }, None)
+		})
 	}
 
 	/// The state reached, the initial state before the first step.
@@ -208,7 +211,10 @@ impl<M: Machine> Walk<M> {
 				|| self.trace.init.invariant(),
 				|| context("`invariant`", &self.trace.events, None),
 			);
-			invariant.map_err(|rule| self.violation(rule, ViolationKind::Invariant, None))?;
+			invariant.map_err(|rule| {
+				let kind = ViolationKind::Invariant;
+				self.violation(Breach { rule, kind }, None)
+			})?;
 			self.checked = true;
 		}
 		Ok(())
@@ -254,21 +260,22 @@ impl<M: Machine> Walk<M> {
 			return Err(refusal(event, None));
 		};
 		// A step that stays put reaches a state whose invariant already held.
-		let kind = taken.kind();
 		let step = blame(
-			|| taken.check(&self.state, &event),
+			|| taken.breach(&self.state, &event),
 			|| context("`transition`", &self.trace.events, Some(&event)),
 		);
-		let result = step.map_err(|rule| (rule, kind)).and_then(|()| {
+		let breach = step.or_else(|| {
 			let invariant = || taken.next.map_or(Ok(()), M::invariant);
 			// As a check names it, by the events to the state it is asked of.
 			let to = || Vec::from_iter(self.trace.events.iter().chain([&event]));
-			blame(invariant, || context("`invariant`", &to(), None)).map_err(|rule| (rule, ViolationKind::Invariant))
+			let rule = blame(invariant, || context("`invariant`", &to(), None)).err()?;
+			let kind = ViolationKind::Invariant;
+			Some(Breach { rule, kind })
 		});
 		let moved = taken.next.is_some();
-		if let Err((rule, kind)) = result {
+		if let Some(breach) = breach {
 			drop(pending);
-			return Err(self.violation(rule, kind, Some(event)));
+			return Err(self.violation(breach, Some(event)));
 		}
 		if moved {
 			std::mem::swap(&mut self.state, self.spare.as_mut().expect("the next state"));
@@ -278,11 +285,11 @@ impl<M: Machine> Walk<M> {
 		Ok(())
 	}
 
-	/// `rule`, of a `kind`, broken by the path so far and then `last`.
-	fn violation(&self, rule: &'static str, kind: ViolationKind, last: Option<M::Event>) -> WalkError<M> {
+	/// The `breach` of a rule by the path so far and then `last`.
+	fn violation(&self, breach: Breach, last: Option<M::Event>) -> WalkError<M> {
 		let mut trace = self.trace.clone();
 		trace.events.extend(last);
-		WalkError::Violation(Box::new(Breach { rule, kind }.violation(trace, None)))
+		WalkError::Violation(Box::new(breach.violation(trace, None)))
 	}
 }
 

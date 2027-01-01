@@ -1625,3 +1625,126 @@ fn an_audit_takes_each_abstract_step_twice_per_concrete_step() {
 	// The audit takes the one concrete step twice, and the search once more.
 	assert_eq!(ABSTRACT_STEPS.with(Cell::get), 2 * 2 + 1);
 }
+
+/// Steps 0, 1, 2, where the abstract machine has no step to 2 and `transition` panics on it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PanicsInTransition(u8);
+
+impl Machine for PanicsInTransition {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		out.extend((self.0 < 2).then_some(self.0 + 1));
+	}
+
+	fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		cx.update(|next| next.0 = *event)
+	}
+
+	fn transition(&self, _: &u8, next: &Self) -> Result<(), &'static str> {
+		assert!(next.0 != 2, "transition boom");
+		Ok(())
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+#[test]
+fn a_panicking_transition_is_blamed_where_no_abstract_step_matches() {
+	let build = || {
+		refinement(PanicsInTransition(0), Abstract(0), |concrete: &PanicsInTransition| {
+			Abstract([0, 1, 3][usize::from(concrete.0)])
+		})
+	};
+	let told = |run: &dyn Fn()| {
+		let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).expect_err("did not panic");
+		*error.downcast::<String>().expect("a message")
+	};
+	let runs: [(&str, &dyn Fn()); 4] = [
+		("check", &|| drop(checker(build()).check())),
+		("audit", &|| drop(checker(build()).audit().check())),
+		("parallel", &|| drop(checker(build()).threads(2).check())),
+		("walk", &|| drop(walk(build()).run([1, 2]))),
+	];
+	for (name, run) in runs {
+		assert_eq!(
+			told(run),
+			"klaw: `transition` panicked on 2 after events [1]: transition boom",
+			"{name}"
+		);
+	}
+	// A find checks no rules, so it asks `transition` nothing.
+	assert!(checker(build()).find(|_| false).unwrap().is_none());
+}
+
+thread_local! {
+	/// How many [`Heap`]s were cloned afresh rather than over another.
+	static FRESH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A ring whose first node is reached again and again, and whose last event is refused once tried.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Heap(Vec<u8>);
+
+impl Clone for Heap {
+	fn clone(&self) -> Self {
+		FRESH.with(|fresh| fresh.set(fresh.get() + 1));
+		Self(self.0.clone())
+	}
+
+	fn clone_from(&mut self, source: &Self) {
+		self.0.clone_from(&source.0);
+	}
+}
+
+impl Machine for Heap {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		out.extend([0, (self.0[0] + 1) % 50, 0, 200, 0, u8::MAX]);
+	}
+
+	fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+		match *event {
+			200 => cx.stay().done(),
+			event => cx.try_update(|next| {
+				next.0[0] = event;
+				event != u8::MAX
+			}),
+		}
+	}
+}
+
+/// A refused, repeated or unchanged step leaves its spare for the next, as it does unrefined.
+#[test]
+fn a_refinement_clones_its_concrete_state_no_more_often_than_a_bare_machine() {
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct Anywhere(u8);
+
+	impl Machine for Anywhere {
+		type Event = u8;
+
+		fn events(&self, out: &mut Vec<u8>) {
+			out.extend(0..50);
+		}
+
+		fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+			cx.update(|next| next.0 = *event)
+		}
+	}
+
+	let fresh = |run: &dyn Fn() -> klaw::Stats| {
+		FRESH.with(|fresh| fresh.set(0));
+		let stats = run();
+		(stats, FRESH.with(Cell::get))
+	};
+	let heap = || Heap(vec![0; 64]);
+	let bare = fresh(&|| checker(heap()).check().unwrap().stats);
+	let once = || refinement(heap(), Anywhere(0), |heap: &Heap| Anywhere(heap.0[0]));
+	assert_eq!(fresh(&|| checker(once()).check().unwrap().stats), bare);
+	// Nested, each layer hands its spare to the next.
+	let twice = || refinement(once(), Anywhere(0), |once| Anywhere(once.concrete().0[0]));
+	assert_eq!(fresh(&|| checker(twice()).check().unwrap().stats), bare);
+}

@@ -199,7 +199,7 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 		let event = edge.event;
 		let (equal, clone_hash) = guard(
 			MATCHING,
-			|| edge.reached(),
+			|| edge.here(),
 			Some(event),
 			|| {
 				let clone = next.clone();
@@ -220,11 +220,10 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 			"step for {event:?} after {} led back to an equal state of unequal `Hash`: {next:?}",
 			edge.here()
 		);
-		let prior = self
-			.seen
-			.get(next)
-			.and_then(|seen| (seen.hash != hash).then_some(seen.index))
-			.or_else(|| self.sampled.conflict(next, hash));
+		let prior = match self.seen.get(next) {
+			Some(seen) => (seen.hash != hash).then_some(seen.index),
+			None => self.sampled.conflict(next, hash),
+		};
 		if let Some(at) = prior {
 			panic!(
 				"equal states of unequal `Hash` after {} and {}: {next:?}",

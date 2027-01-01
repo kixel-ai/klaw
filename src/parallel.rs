@@ -56,7 +56,16 @@ pub(crate) trait Observe<M: Machine>: Sync {
 	/// Exchange a worker's level buffer at the start and end of a turn. A progress
 	/// callback can split one level into several turns.
 	fn exchange(&self, _: &mut Self::Local, _: usize) {}
-	fn level(&self, _: usize, _: &[u32]) {}
+
+	/// # Panics
+	///
+	/// If it may not hold a state numbered `index`, the last of those found so far. Asked at
+	/// each level's end, before [`level`](Observe::level).
+	fn admit(&self, index: usize) {
+		u32::try_from(index).expect("more than 2^32 states");
+	}
+
+	fn level(&self, _: &[u32]) {}
 
 	/// Discard speculative observations before reconstructing serial order.
 	fn reset(&mut self) {}
@@ -376,7 +385,7 @@ where
 						nodes.append(&mut lock(&station.parents));
 					}
 					debug_assert_eq!(nodes.len(), stats.distinct);
-					u32::try_from(stats.distinct - 1).expect("more than 2^32 states");
+					goal.admit(stats.distinct - 1);
 					if N::NUMBERED {
 						if active > 1 && len != 0 {
 							*lock(&shared.level.offsets) = offsets.clone();
@@ -395,7 +404,7 @@ where
 								});
 							}
 						}
-						goal.level(stats.distinct, &offsets);
+						goal.level(&offsets);
 						if len == 0 {
 							*visited = Visited::join(
 								shared.stations[..active]
@@ -1027,7 +1036,7 @@ where
 				parent: index,
 				event: u32::try_from(position).expect("more than 2^32 events"),
 			};
-			if let Some(hit) = mode.rule(taken.kind(), || taken.check(state, &event)) {
+			if let Some(hit) = mode.step(&taken, state, &event) {
 				if !G::LINKS {
 					return Err(Stopped);
 				}

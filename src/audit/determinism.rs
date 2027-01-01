@@ -4,7 +4,10 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::liveness::Scope;
-use crate::step::Taken;
+use crate::step::{Broken, Taken};
+
+/// The model's code an audit runs to tell its fairness classes apart.
+const CLASS: &str = "`Hash` or `Eq` of a fairness class";
 
 /// Panic, naming `what` the model was asked twice, unless it answered alike.
 fn same<T: PartialEq + fmt::Debug>(first: &T, again: &T, what: impl FnOnce() -> String) {
@@ -67,7 +70,8 @@ pub(super) fn step<M: Machine>(
 		here()
 	);
 	let what = |what| format!("{what} for {event:?} after {}", here());
-	same(&broken, &again, || what("step rule"));
+	let rule = |broken: Option<Broken>| broken.map(|broken| broken.rule);
+	same(&rule(broken), &rule(again), || what("step rule"));
 	same(&Items(outputs), &Items(others), || what("step output"));
 	let check = |next: &M| {
 		let taken = Taken {
@@ -170,7 +174,10 @@ impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
 		};
 		let (first, again) = (fairness(), fairness());
 		// Neither their order nor a repeat says anything more.
-		if HashSet::<_>::from_iter(&first) != HashSet::from_iter(&again) {
+		let differ = guard(CLASS, here, Some(event), || {
+			HashSet::<_>::from_iter(&first) != HashSet::from_iter(&again)
+		});
+		if differ {
 			let [first, again] = [first, again]
 				.map(|promises| Vec::from_iter(promises.into_iter().map(|(class, strong)| promise(class, strong))));
 			panic!(
@@ -181,7 +188,10 @@ impl<M: Machine, F: Scope<M>> Temporal<M> for Promises<'_, M, F> {
 		let number = |(class, strong)| {
 			let name = format!("{class:?}");
 			let number = self.classes.len();
-			let (number, prior, at) = self.classes.entry(class).or_insert_with(|| (number, strong, there()));
+			let classes = &mut self.classes;
+			let (number, prior, at) = guard(CLASS, here, Some(event), move || {
+				classes.entry(class).or_insert_with(|| (number, strong, there()))
+			});
 			assert!(
 				*prior == strong,
 				"fairness promises class {name} both weak and strong fairness, by the steps to {at} and {}",

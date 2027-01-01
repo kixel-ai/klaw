@@ -166,11 +166,15 @@ impl<C: Clone + fmt::Debug + Eq + Hash> Writer<C> {
 				continue;
 			};
 			let local = self.classes.known(&class, strong, &self.strong).unwrap_or_else(|| {
-				let mut shared = lock(shared);
-				let Shared { classes, graph, .. } = &mut *shared;
-				let number = (classes.known(&class, strong, &graph.strong))
-					.unwrap_or_else(|| classes.add(class.clone(), strong, &mut graph.strong));
-				let label = graph.sets.label(&[number], graph.strong.len());
+				let (number, label) = {
+					let mut shared = lock(shared);
+					let Shared { classes, graph, .. } = &mut *shared;
+					let number = (classes.known(&class, strong, &graph.strong))
+						.unwrap_or_else(|| classes.add(class.clone(), strong, &mut graph.strong));
+					(number, graph.sets.label(&[number], graph.strong.len()))
+				};
+				// Unlocked, as this calls the class's `Clone` and `Hash`. One that panics leaves the
+				// shared class whole and this worker's own not added.
 				let local = self.classes.add(class, strong, &mut self.strong);
 				self.numbers.push((number, label));
 				local
@@ -268,8 +272,11 @@ where
 		std::mem::swap(&mut local.batch, &mut lock(&self.batches[worker]));
 	}
 
-	fn level(&self, distinct: usize, offsets: &[u32]) {
-		graph::admit(distinct - 1);
+	fn admit(&self, index: usize) {
+		graph::admit(index);
+	}
+
+	fn level(&self, offsets: &[u32]) {
 		let mut shared = lock(&self.shared);
 		let Shared { graph, rows, .. } = &mut *shared;
 		let mut batches: Vec<_> = self.batches[..offsets.len()].iter().map(lock).collect();
@@ -314,3 +321,6 @@ where
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

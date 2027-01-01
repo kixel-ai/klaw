@@ -213,7 +213,8 @@ Parallel runs preserve complete-search verdicts, distinct counts, shortest witne
 | `.threads(0)` | Panics immediately. More than one thread on threadless WASM is rejected. |
 | `history(..)` without `.max_depth(d)` or `.up_to(d)` | Does not compile. |
 | History with `max_states`, `canonical`, `quotient`, `audit_limit`, `live`, `properties`, `cover_step`, or `find_step` | Does not compile. Use `.max_histories(n)` for a history cap. |
-| `history(..).key(snapshot)` before `.audit()` or `.assume_sound()` | Does not compile. |
+| `history(..).key(snapshot)` then a terminal, with no `.audit()`, `.audit_merges()`, or `.assume_sound()` after the key | Does not compile. A key is `Clone + Eq + Hash + Send + 'static`. |
+| `history(..).audit().key(snapshot)` then `.assume_sound()` or `.audit_merges()` | Compiles, then panics. Choose the audit after `.key(..)` only. |
 | `history(..).key(snapshot).audit_merges()` | Works with `check` and `find*`, retaining one representative per key. |
 | `.cover*()` then `find*` | Does not compile. End with `check`. |
 | Property predicates | Must be `Send + Sync`; coverage predicates are `Sync`, even on one thread. |

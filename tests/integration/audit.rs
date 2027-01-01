@@ -2126,3 +2126,178 @@ fn equal_states_and_keys_beyond_the_prefix() {
 		});
 	}
 }
+
+/// The step into a rule-breaking target is named once, as the event, not also as a step taken.
+#[test]
+fn a_panic_comparing_a_rule_breaking_target_names_its_step_once() {
+	#[derive(Debug, PartialEq, Eq, Hash)]
+	struct Uncopied(u8);
+
+	impl Clone for Uncopied {
+		fn clone(&self) -> Self {
+			assert!(self.0 != 2, "clone boom");
+			Self(self.0)
+		}
+	}
+
+	impl Machine for Uncopied {
+		type Event = u8;
+
+		fn events(&self, out: &mut Vec<u8>) {
+			out.push(self.0 + 1);
+		}
+
+		fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+			let (next, mut commit) = cx.mutate();
+			next.0 = *event;
+			commit.require(*event != 2, "NotTwo");
+			commit.done()
+		}
+	}
+
+	assert_eq!(
+		told(|| drop(checker(Uncopied(0)).canonical(|state| state.0).audit().check())),
+		"klaw: `Hash` or `Eq` panicked on 2 after events [1]: clone boom"
+	);
+}
+
+/// A rule-breaking step into an admitted state of the same hash needs no look at the others.
+#[test]
+fn a_rule_breaking_step_into_a_known_state_compares_it_with_no_other() {
+	const LEAVES: u8 = 200;
+
+	thread_local!(static UNEQUAL: Cell<usize> = const { Cell::new(0) });
+
+	/// A root with many leaves, one of which steps to another, breaking a rule, if `breaks`.
+	#[derive(Clone, Debug, Eq)]
+	struct Star {
+		at: u8,
+		breaks: bool,
+	}
+
+	impl PartialEq for Star {
+		fn eq(&self, other: &Self) -> bool {
+			UNEQUAL.with(|unequal| unequal.set(unequal.get() + usize::from(self.at != other.at)));
+			self.at == other.at
+		}
+	}
+
+	impl Hash for Star {
+		fn hash<H: Hasher>(&self, state: &mut H) {
+			self.at.hash(state);
+		}
+	}
+
+	impl Machine for Star {
+		type Event = u8;
+
+		fn events(&self, out: &mut Vec<u8>) {
+			match self.at {
+				0 => out.extend(1..=LEAVES),
+				1 if self.breaks => out.push(2),
+				_ => {}
+			}
+		}
+
+		fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+			let (next, mut commit) = cx.mutate();
+			next.at = *event;
+			commit.require(self.at == 0, "FromRoot");
+			commit.done()
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let compared = |breaks| {
+		UNEQUAL.with(|unequal| unequal.set(0));
+		let result = checker(Star { at: 0, breaks })
+			.canonical(|star| star.at)
+			.audit()
+			.check();
+		assert_eq!(result.is_err(), breaks);
+		UNEQUAL.with(Cell::get)
+	};
+	// Hash tables compare a few unequal states by chance.
+	let (without, with) = (compared(false), compared(true));
+	assert!(
+		with < without + usize::from(LEAVES) / 2,
+		"{with} comparisons, or {without} without the step"
+	);
+}
+
+/// Wherever an audit hashes or compares a fairness class, a panic names the step promising it.
+#[test]
+fn a_panicking_fairness_class_names_its_step() {
+	thread_local!(static LEFT: Cell<usize> = const { Cell::new(0) });
+
+	fn call() {
+		LEFT.with(|left| left.set(left.get().checked_sub(1).expect("class boom")));
+	}
+
+	#[derive(Clone, Debug, Eq)]
+	struct Class(u8);
+
+	impl PartialEq for Class {
+		fn eq(&self, other: &Self) -> bool {
+			call();
+			self.0 == other.0
+		}
+	}
+
+	impl Hash for Class {
+		fn hash<H: Hasher>(&self, state: &mut H) {
+			call();
+			self.0.hash(state);
+		}
+	}
+
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct Line(u8);
+
+	impl Machine for Line {
+		type Event = u8;
+
+		fn events(&self, out: &mut Vec<u8>) {
+			out.extend((self.0 < 3).then_some(self.0 + 1));
+		}
+
+		fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+			cx.update(|next| next.0 = *event)
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	impl Fair for Line {
+		type Class = Class;
+
+		fn fairness(&self, _: &u8, _: &Self, out: &mut Vec<Fairness<Class>>) {
+			out.extend([Fairness::Weak(Class(0)), Fairness::Weak(Class(1))]);
+		}
+	}
+
+	let mut steps = HashSet::new();
+	for calls in 0.. {
+		LEFT.with(|left| left.set(calls));
+		let done = Property::eventually("done", |line: &Line| line.0 == 3);
+		let result = catch_unwind(AssertUnwindSafe(|| {
+			checker(Line(0)).audit().property(done).live().unwrap()
+		}));
+		let Err(error) = result else { break };
+		let message = error.downcast::<String>().expect("a message");
+		let Some(rest) = message.strip_prefix("klaw: `Hash` or `Eq` of a fairness class panicked on ") else {
+			// The audit passed. The search after it blames `fairness`.
+			assert!(message.starts_with("klaw: `fairness` panicked on "), "{message}");
+			continue;
+		};
+		let (step, _) = rest.split_once(": class boom").expect("the class's own message");
+		steps.insert(step.to_owned());
+	}
+	let expected = ["1 after events []", "2 after events [1]", "3 after events [1, 2]"];
+	assert_eq!(steps, HashSet::from(expected.map(str::to_owned)));
+}

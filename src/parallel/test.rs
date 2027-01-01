@@ -9,10 +9,10 @@ mod cut;
 mod differential;
 
 use super::crew::Bell;
-use super::{Spread, active};
+use super::{Observe, Spread, active, lock};
 use crate::coverage::Offer;
-use crate::matching::Canonical;
-use crate::search::{Names, Search};
+use crate::matching::{Canonical, Visited};
+use crate::search::{At, Names, Search};
 use crate::{
 	Bounds, Check, Checker, Fair, Fairness, Identity, Machine, Parallel, Property, Run, Stats, Step, Symmetry, checker,
 };
@@ -457,4 +457,66 @@ fn a_ring_is_never_lost() {
 		}
 	});
 	assert_eq!(turn.into_inner(), TURNS);
+}
+
+/// An observer's own limit is reported in its own words, asked about each level's last state
+/// before the observer records that level.
+#[test]
+fn an_observer_s_limit_ends_the_level_that_passes_it() {
+	struct Full {
+		most: usize,
+		asked: Mutex<Vec<usize>>,
+	}
+
+	impl Observe<Web> for Full {
+		type Local = ();
+
+		fn steps(&self) -> bool {
+			false
+		}
+
+		fn offer(&self, (): &mut (), _: &Offer<'_, Web>, _: usize, _: u32, _: Option<&At>) -> bool {
+			false
+		}
+
+		fn admit(&self, index: usize) {
+			lock(&self.asked).push(index);
+			assert!(index < self.most, "full");
+		}
+	}
+
+	let web = Web::new(100, 3);
+	let Stats { distinct, depth, .. } = checker(web.clone()).check().unwrap().stats;
+	let pass = |most, threads| {
+		let full = Full {
+			most,
+			asked: Mutex::default(),
+		};
+		let run = Run {
+			init: &web,
+			bounds: Bounds {
+				states: None,
+				depth: None,
+				replay: None,
+			},
+			canonical: &Identity,
+			mode: Check,
+		};
+		let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			let (nodes, progress) = (&mut Vec::new(), &mut crate::Hook::default());
+			let visited = &mut Visited::<()>::default();
+			let done = run.pass(workers(threads), &full, Names::NONE, nodes, progress, visited);
+			assert!(matches!(done, Ok(Search::Done(_))));
+		}));
+		let said = passed.err().map(|payload| *payload.downcast::<&str>().unwrap());
+		(said, full.asked.into_inner().unwrap())
+	};
+	for threads in [1, 4] {
+		let (said, asked) = pass(distinct, threads);
+		assert_eq!(said, None);
+		// Once a level, and the last reaches nothing new.
+		assert_eq!((asked.len(), asked.last()), (depth + 1, Some(&(distinct - 1))));
+		let (said, stopped) = pass(distinct - 1, threads);
+		assert_eq!((said, &stopped[..]), (Some("full"), &asked[..depth]));
+	}
 }
