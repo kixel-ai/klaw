@@ -59,7 +59,10 @@ nothing, and builds that with klaw from crates.io.
   [`VISION.md`](../../VISION.md). The runner passes through only supported provider keys and strips unrelated
   `*_API_KEY` and `*_TOKEN` variables from the agent environment.
 - klaw's published source includes its examples and tests, so a used `~/.cargo/registry` can leak them. `--cargo-home DIR`
-  gives each attempt its own `CARGO_HOME` inside `DIR`, which is refused if klaw's source is already in it.
+  gives each attempt its own `CARGO_HOME` inside `DIR`, which is refused if klaw's source is already in it, from a
+  registry or a git dependency.
+- The agent inherits no `CARGO_TARGET_DIR`. One that sets its own still counts as having run Cargo, since building the
+  starter changes its `Cargo.lock`.
 - For a strict run, `--sandbox CMD` wraps the runner in a command such as `bwrap` or `docker run` that hides the rest of the
   disk. It replaces `{workspace}` with the attempt's directory.
 - An agent's own instruction files and memory apply unless the runner turns them off.
@@ -74,7 +77,7 @@ scores. Each manual run writes these files to the results directory.
 
 | Score | Yes means |
 | :--- | :--- |
-| `first_try_compile` | The submission compiles as written, and the agent left no sign of running Cargo, which the prompt forbids |
+| `first_try_compile` | The submission compiles as written, against the buggy and the fixed code, and the agent left no sign of running Cargo, which the prompt forbids |
 | `audit` | On the fixed code, the model passes an `.audit()` the grader runs itself |
 | `witnesses` | On the fixed code, each required witness is reached by the trace it should be |
 | `catches_bug` | On the buggy code, the check reports the planted bug by name, with a shortest trace or the right kind of lasso |

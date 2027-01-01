@@ -36,6 +36,17 @@ GRADE_SECONDS = 300
 GRADE_BYTES = 16 << 30 if sys.platform == "linux" else None
 AGENT_CREDENTIALS = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"}
 SECRET_SUFFIXES = ("_API_KEY", "_TOKEN")
+# Each would send an attempt's build output outside its workspace, where others could find it.
+TARGET_DIRS = {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}
+# What one attempt's Cargo home takes from the shared one. Cargo reads `config` and `config.toml`.
+CARGO_HOME_SEEDS = {"registry", "git", "config", "config.toml", ".package-cache"}
+# Where a Cargo home keeps klaw's source: a registry's cache, index, and src, and a git dependency's clones.
+KLAW_SOURCES = ("**/registry/*/*/klaw-*", "**/git/db/klaw-*", "**/git/checkouts/klaw-*")
+# The Rust tokens that can hold a comment's opening, and the openings themselves.
+RUST_TOKEN = re.compile(
+	r"""//[^\n]*|/\*|r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.[^'\n]*|[^'\\\n])'""", re.DOTALL
+)
+BLOCK_EDGE = re.compile(r"/\*|\*/")
 
 
 def build_env(base=None, **overrides):
@@ -80,6 +91,32 @@ def replace_once(text, old, new, where):
 	return text.replace(old, new)
 
 
+def strip_comments(code):
+	"""Drop Rust comments, keeping what only looks like one inside a string or character literal."""
+	kept, at = [], 0
+	while token := RUST_TOKEN.search(code, at):
+		kept.append(code[at : token.start()])
+		at = token.end()
+		if token[0] == "/*":
+			# Block comments nest, and separate the tokens around them.
+			depth = 1
+			while depth:
+				edge = BLOCK_EDGE.search(code, at)
+				if edge is None:
+					return "".join(kept)
+				depth += 1 if edge[0] == "/*" else -1
+				at = edge.end()
+			kept.append(" ")
+		elif not token[0].startswith("//"):
+			kept.append(token[0])
+	return "".join(kept) + code[at:]
+
+
+def read_lock(starter):
+	lock = starter / "Cargo.lock"
+	return lock.read_bytes() if lock.is_file() else None
+
+
 class Grader:
 	"""Grades submissions against published klaw, or against this checkout's."""
 
@@ -110,6 +147,14 @@ class Grader:
 		found = re.findall(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED)$", output, re.MULTILINE)
 		return code == 0, {name: result == "ok" for name, result in found if name.startswith(prefix)}
 
+	def listed(self, crate, prefix, log):
+		"""Name every test compiled under `prefix`, whether or not it would finish."""
+		code, output = self.cargo(crate, "--", "--list", prefix, stderr=subprocess.DEVNULL)
+		if code != 0:
+			log.append(f"listing {prefix} tests exited {code}:\n{output}")
+			return set()
+		return {name for name in re.findall(r"^(\S+): test$", output, re.MULTILINE) if name.startswith(prefix)}
+
 	def crate(self, task, manifest, submission, *, fixed):
 		"""Assemble the starter with `submission`, and with the production fix if `fixed`."""
 		crate = self.scratch / task.name / ("fixed" if fixed else "buggy")
@@ -133,33 +178,33 @@ class Grader:
 		"""Return the scores, the grader's own tests by tree, and the log."""
 		manifest = tomllib.loads((task / "task.toml").read_text(encoding="utf-8"))
 		scores = dict.fromkeys(SCORES, False)
-		code = re.sub(r"//.*|/\*.*?\*/", "", submission)
+		code = strip_comments(submission)
 		missing = [call for call in manifest["uses"] if call not in code]
 		scores["uses_api"] = not missing
 		log = [f"missing calls: {missing}"]
-		own, grades = {}, {}
+		own, grades, expected = {}, {}, {}
 		for tree in ("buggy", "fixed"):
 			crate = self.crate(task, manifest, submission, fixed=tree == "fixed")
 			built, output = self.cargo(crate, "--no-run")
 			log.append(output)
 			if built != 0:
 				break
-			scores["first_try_compile"] = True
 			own[tree] = self.tests(crate, "model::", log)
 			shutil.copy(task / "grade.rs", crate / "src")
 			with (crate / "src" / "lib.rs").open("a", encoding="utf-8") as lib:
 				lib.write("\n#[cfg(test)]\nmod grade;\n")
 			built, output = self.cargo(crate, "--no-run")
 			log.append(output)
+			expected[tree] = self.listed(crate, "grade::", log) if built == 0 else set()
 			grades[tree] = self.tests(crate, "grade::", log)[1] if built == 0 else {}
 		if len(own) == 2:
+			scores["first_try_compile"] = True
 			passes, tests = own["fixed"]
 			# Only a test that ran and failed counts, not a timeout.
 			scores["own_tests"] = passes and bool(tests) and False in own["buggy"][1].values()
 		if len(grades) == 2:
 			buggy, fixed = grades["buggy"], grades["fixed"]
-			expected = set(re.findall(r"#\[test\]\s+fn (\w+)", (task / "grade.rs").read_text(encoding="utf-8")))
-			ran = {name.rsplit("::", 1)[1] for name in buggy} == expected == {name.rsplit("::", 1)[1] for name in fixed}
+			ran = all(expected[tree] and grades[tree].keys() == expected[tree] for tree in grades)
 			scores["catches_bug"] = buggy.get(CATCHES, False)
 			scores["audit"] = fixed.get(AUDIT, False)
 			scores["witnesses"] = fixed.get(WITNESSES, False)
@@ -208,6 +253,7 @@ def agent_env(workspace, cargo_home, *, local):
 		for name, value in os.environ.items()
 		if (name == "PATH" or str(ROOT) not in value)
 		and (not name.endswith(SECRET_SUFFIXES) or name in AGENT_CREDENTIALS)
+		and name not in TARGET_DIRS
 	}
 	env["PATH"] = os.pathsep.join(entry for entry in env["PATH"].split(os.pathsep) if str(ROOT) not in entry)
 	env["PWD"] = str(workspace)
@@ -255,7 +301,7 @@ def evaluate(tasks, args):
 	if args.cargo_home is not None:
 		args.cargo_home = args.cargo_home.resolve()
 		args.cargo_home.mkdir(parents=True, exist_ok=True)
-		if leaks := list(args.cargo_home.glob("**/registry/*/*/klaw-*")):
+		if leaks := [path for pattern in KLAW_SOURCES for path in args.cargo_home.glob(pattern)]:
 			sys.exit(f"--cargo-home holds klaw's source, which the agent could read: {leaks[0]}")
 	preflight(tasks, local=args.local, cargo_home=args.cargo_home)
 	started = datetime.now(timezone.utc)
@@ -277,7 +323,8 @@ def evaluate(tasks, args):
 			shutil.copytree(ROOT / "src", sandbox_root / "src")
 			shutil.copytree(ROOT / "skills" / "klaw", sandbox_root / "skills" / "klaw")
 		resolver = temp / "resolv.conf"
-		resolver.write_bytes(Path("/etc/resolv.conf").read_bytes())
+		if args.sandbox:
+			resolver.write_bytes(Path("/etc/resolv.conf").read_bytes())
 		# Graded only after every agent is done, so none finds a grader or a copy of klaw that grading downloads.
 		attempts = []
 		for task in tasks:
@@ -310,13 +357,14 @@ def evaluate(tasks, args):
 				cargo_home.mkdir(exist_ok=True)
 				if args.local and args.cargo_home is not cargo_home:
 					for entry in args.cargo_home.iterdir():
-						if entry.name not in {"registry", "git", "config", ".package-cache"}:
+						if entry.name not in CARGO_HOME_SEEDS:
 							continue
 						target = cargo_home / entry.name
 						if entry.is_dir():
 							shutil.copytree(entry, target, dirs_exist_ok=True)
 						else:
 							shutil.copy2(entry, target)
+			seeded_lock = read_lock(workspace / "starter")
 			command = [
 				part.replace("{workspace}", str(workspace))
 				.replace("{root}", str(sandbox_root))
@@ -340,8 +388,9 @@ def evaluate(tasks, args):
 			saved.mkdir()
 			(saved / "runner.log").write_text(output, encoding="utf-8")
 			starter = workspace / "starter"
-			# Cargo leaves these, so what was graded may not be the first try.
-			ran_cargo = (starter / "target").exists() or ((not args.local) and (starter / "Cargo.lock").exists())
+			# Cargo leaves these, so what was graded may not be the first try. Any build adds the starter's own package to
+			# the lock file, even one whose target directory is elsewhere.
+			ran_cargo = (starter / "target").exists() or read_lock(starter) != seeded_lock
 			file = starter / SUBMISSION
 			submission = file.read_text(encoding="utf-8", errors="replace") if file.is_file() else ""
 			(saved / "model.rs").write_text(submission, encoding="utf-8")
