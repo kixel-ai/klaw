@@ -5,17 +5,31 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ## [Unreleased]
 
+## [0.10.1] - 2027-01-01
+
+Fixes wrong, hidden and misattributed results in keyed histories, refinement, audits, walks and parallel searches.
+Branching histories and failing liveness checks also run faster, and no public API changes.
+
 ### Changed
 
-- Unaudited, unkeyed `History` searches without `on_progress` or `max_histories` evaluate each
-  accepted history's first offer while its state is live, sparing that offer's prefix rebuild.
-  Verdicts, counts and witnesses are unchanged. A state may now be moved into its first step where
-  it used to be dropped.
+- An unkeyed, unaudited `History` search without `on_progress` or `max_histories` can evaluate an accepted history's
+  first offer while its state is live, sparing a rebuild of that prefix. A branching async model ran 1.2× as fast.
+  Verdicts, counts and witnesses are unchanged, with one exception: a state may move into its first step where it used
+  to be dropped, so a panic in its `Drop` there can go unseen. Callbacks may run on a few histories past the one
+  reported. Builds where panics abort do not look ahead.
 - `Refinement` reports a broken abstract invariant as `ViolationKind::Invariant` at every depth. Past
   the initial state it was `ViolationKind::StepRule`.
 - `Refinement` reports `RefinementStep` before the concrete invariant when one step breaks both, with
   or without bounds.
 - A broken `settles` or `steps_settle` reuses the search's own path as its stem, and the stem search for a broken `eventually` or `leads_to` stops at the nearest fair component. On 2.1M-state graphs with cheap steps, these failing checks took 7–16% less time on eight threads.
+- A parallel search that observes steps, such as `.live()`, may explore again in serial order when `max_depth` cuts
+  it off, so that it reports the same result as one thread. With eight threads, two large models that hit the limit
+  took 2.6–2.9× as long as without that second pass.
+- An unkeyed, unaudited `History` search checks a history that no event extends while its state is live, instead of
+  replaying it. A branching async model ran 31% more histories per second.
+- A keyed `History` search takes the key from the live state instead of replaying the history for it, and no longer
+  boxes each key.
+- A `Refinement` checks the concrete rules once per accepted step instead of twice, and its states are smaller.
 
 ### Fixed
 
@@ -32,6 +46,9 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - Progress polling no longer overflows near `usize::MAX`. The serial search's 2³² state and event limits no longer blame model callbacks.
 - `LassoFairness` and the violation text list classes by step, then by `Debug` text. Parallel searches used to list them in the order their threads met them.
 - When a fairness class panics in `Clone`, `Eq` or `Hash`, or is promised both strengths, a parallel liveness search no longer reports another thread's `PoisonError` instead.
+- `audit()` checks that a reduced key's `Clone` keeps what `Eq` and `Hash` read. It no longer calls the key on a state
+  that breaks a rule, nor tries the next state's invariant where only state goals are set, and it reports events that
+  change between calls as that rather than as duplicates.
 - Keyed history searches respect `max_histories` when two paths reach the same excluded
   state. Merge audits at `max_depth` still check whether an event is accepted, without
   evaluating the next state's invariant, key, or goals.
