@@ -29,6 +29,7 @@ impl<T> Deref for Padded<T> {
 
 /// Lock `mutex`, though a thread panicked holding it: the search then stops, or reads only what
 /// a panic leaves whole.
+#[allow(clippy::disallowed_methods, reason = "central poison-recovering lock helper")]
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 	mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

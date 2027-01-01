@@ -1,5 +1,7 @@
 //! How bytes cross between WASM and its host: as a `u64` holding a pointer and a length.
 
+#![allow(unsafe_code, reason = "reclaims leaked boxed slices by pointer and length")]
+
 /// Pack a WASM pointer and a length, the pointer in the high half.
 pub fn pack(ptr: u32, len: u32) -> u64 {
 	u64::from(ptr) << 32 | u64::from(len)

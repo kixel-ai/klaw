@@ -1,0 +1,6 @@
+# A thread that panics holding a lock poisons it, and unwrapping that hides the first panic behind a second.
+disallowed-methods = [
+    { path = "std::sync::Mutex::lock", reason = "use `crate::parallel::lock`, which recovers from poison" },
+    { path = "std::sync::RwLock::read", reason = "recover from poison in one helper, as `crate::parallel::lock` does" },
+    { path = "std::sync::RwLock::write", reason = "recover from poison in one helper, as `crate::parallel::lock` does" },
+]

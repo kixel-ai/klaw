@@ -3,7 +3,7 @@
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use hashbrown::HashTable;
 
@@ -11,6 +11,7 @@ use crate::ViolationKind;
 use crate::audit::sample::Sample;
 use crate::hash::Engine;
 use crate::panic::{blame, context};
+use crate::parallel::lock;
 
 /// An owned projected key waiting to be admitted to the search's table.
 pub(super) struct Token<'a> {
@@ -150,8 +151,8 @@ struct TypedStore<K, F, S> {
 }
 
 impl<K, F, S> TypedStore<K, F, S> {
-	fn lock(&self) -> std::sync::MutexGuard<'_, Inner<K>> {
-		self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+	fn lock(&self) -> MutexGuard<'_, Inner<K>> {
+		lock(&self.inner)
 	}
 }
 

@@ -9,6 +9,53 @@ default:
 ci *args:
     quest test --tier gate --all {{ args }}
 
+# Diffs against the merge base of HEAD and `base`, or else the ref `quest changed` picks. Leaves out advisories and
+# bench-regress, which no diff selects.
+# Run what this branch's diff calls for: affected gate tests, fuzz smoke, the site, Miri, and ThreadSanitizer.
+verify base='':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    base={{ quote(base) }}
+    base=$(quest changed --base ${base:+"$base"})
+    merge_base=$(quest changed --merge-base "$base")
+    changed=$(quest changed "$base")
+    # Read before the tests run, so no file one leaves counts as a change.
+    picked=$(quest test --tier nightly --base "$base" --json | jq -r '.include[].task')
+    picks() { grep -qx "$1" <<<"$picked"; }
+
+    # Full Miri and TSan sweeps are slow, so only these paths and files that share state between threads or hold
+    # `unsafe`, before or after the change, call for them.
+    sanitize=false
+    paths='^(src/(parallel|history/threads|liveness/(threads|flood)|history/key|coverage|chunks|tasks|hash/aes)(\.rs$|/)|site/wasm/src/)'
+    shared='Atomic|Mutex|RwLock|UnsafeCell|thread::|\bunsafe\b'
+    while IFS= read -r file; do
+        if [[ $file =~ $paths ]]; then sanitize=true; fi
+        if [[ $file != *.rs ]]; then continue; fi
+        if [[ -f $file ]] && grep -qE "$shared" -- "$file"; then sanitize=true; fi
+        if git grep -qE "$shared" "$merge_base" -- "$file"; then sanitize=true; fi
+    done <<<"$changed"
+
+    quest test --tier nightly --base "$base" \
+        --skip advisories --skip bench-regress --skip miri --skip tsan --skip site
+    if picks site; then just site-check; fi
+    if [[ $sanitize == true ]]; then
+        just miri
+        if [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]]; then
+            just tsan
+        else
+            echo >&2
+            echo "==================== NOT VERIFIED: ThreadSanitizer ====================" >&2
+            echo "This diff changes concurrent or unsafe code, and \`just tsan\` requires" >&2
+            echo "linux/x86_64. Run \`just tsan\` on such a host before landing it." >&2
+            echo "=======================================================================" >&2
+        fi
+    elif picks miri; then
+        echo "Skipped Miri and ThreadSanitizer: this diff changes files they read, but no concurrent or unsafe code." >&2
+        echo "Run \`just miri\` and \`just tsan\` if it changes their recipes, toolchain, or dependencies." >&2
+    fi
+    # Last, as Chromium is in only the Linux dev shell.
+    if grep -q '^site/' <<<"$changed"; then just site-browser-check; fi
+
 # Lint and format-check the crate, its docs, workflows, dependency tree, and quest tree.
 check *args:
     quest test --all --only lint --only actionlint --only manifest-check --only deny --only clippy --only doc --only quest-check {{ args }}

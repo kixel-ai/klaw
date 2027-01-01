@@ -16,8 +16,11 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 klaw = { path = "../.." }
 
+[lints.rust]
+unsafe_code = "deny"
+
 [lints.clippy]
-allow_attributes_without_reason = "warn"
+allow_attributes_without_reason = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [workspace]

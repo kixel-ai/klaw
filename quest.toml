@@ -49,8 +49,27 @@ zizmor --offline --quiet .github
 [tests.manifest-check]
 tier = "gate"
 phase = "fast"
-paths = [".github/scripts/manifests.py", "CHANGELOG.md", "Cargo.toml", "eval/cold-start/tasks/", "site/wasm/Cargo.lock"]
-run = "python3 .github/scripts/manifests.py"
+paths = [
+    ".github/scripts/manifests.py",
+    ".github/scripts/test_manifests.py",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "Cargo.toml",
+    "README.md",
+    "VISION.md",
+    "clippy.toml",
+    "eval/cold-start/tasks/",
+    "llms.txt",
+    "site/wasm/Cargo.lock",
+    "site/wasm/Cargo.toml",
+    "site/wasm/src/",
+    "skills/klaw/SKILL.md",
+    "src/",
+]
+run = """
+python3 .github/scripts/manifests.py
+python3 .github/scripts/test_manifests.py
+"""
 
 # Queries no live database (only crates.io for crates not yet cached); advisories runs in the nightly tier.
 [tests.deny]
@@ -68,7 +87,9 @@ paths = ["src/", "tests/", "examples/", "Cargo.toml", "Cargo.lock", "clippy.toml
 caches = ["mbx"]
 run = """
 export CARGO_BUILD_JOBS="$QUEST_WORKERS" CARGO_TARGET_DIR=.tmp/target-clippy
-cargo clippy --locked --all-targets -- -D warnings
+# Tests may lock and unwrap. `--lib` builds without them, so clippy.toml's ban holds for what ships.
+cargo clippy --locked --lib -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings -A clippy::disallowed_methods
 cargo shear
 cargo sort --check --no-format
 """
@@ -132,6 +153,7 @@ python3 bench/check.py
 # Always measure on this runner so every nightly has samples to upload.
 [tests.bench-regress]
 tier = "nightly"
+os = ["linux"]
 cache = false
 run = 'CARGO_BUILD_JOBS="$QUEST_WORKERS" python3 bench/compare/run.py --regress --skip-tlc'
 
@@ -147,6 +169,7 @@ paths = [
     "bench/compare/scaling.csv",
     "CHANGELOG.md",
     "justfile",
+    "clippy.toml",
     "examples/",
     "tests/site_graph.rs",
     "src/",
@@ -236,4 +259,5 @@ run = 'just miri'
 tier = "nightly"
 paths = ["src/", "tests/", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock"]
 cpu_features = true
+platforms = ["linux/x86_64"]
 run = 'just tsan'

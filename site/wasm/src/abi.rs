@@ -4,6 +4,11 @@
 //! The host writes a request into bytes from [`alloc`], and [`run_model`] takes them back. The
 //! host copies what [`list_models`] or [`run_model`] returns, and gives it to [`dealloc`].
 
+#![allow(
+	unsafe_code,
+	reason = "exports the WASM ABI and takes back the buffers it gave the host"
+)]
+
 use std::sync::Once;
 
 use crate::{buffer, catalog};

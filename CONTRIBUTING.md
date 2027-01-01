@@ -28,7 +28,8 @@ Passes are shared through Kixel Quest's remote task cache, which only `main` and
 | `just eval-check` | Gate | Grades `eval/cold-start/`'s reference models against this checkout |
 | `just tlc-oracle` | Gate | Compares klaw's verdicts with TLC's on random graphs (fetches a JVM) |
 | `just fix` | Local | Formatters (`quest fmt`), `cargo shear --fix`, and `cargo sort --no-format` |
-| `just fuzz-smoke` | Nightly | Replays configurable graph, History, Tasks, progress, and panic cases; run after changing search, liveness, History, or Tasks semantics |
+| `just verify` | Nightly | The checks this branch's diff calls for: affected gate tests, `fuzz-smoke`, `site-check` and `site-browser-check`, and, for concurrent or `unsafe` code, `miri` and `tsan` (`just verify <ref>` diffs against another base) |
+| `just fuzz-smoke` | Nightly | Replays configurable graph, History, Tasks, progress, and panic cases |
 | `just site-check` | Nightly | Tests and lints `site/wasm/` and builds the staged `klaw.kixel.me` assets |
 | `just site-browser-check` | Nightly | Serves the staged assets in headless Chromium, checks every playground model and the JavaScript-disabled fallback, and verifies same-origin requests |
 | `just miri` | Nightly | Checks selected engine, task, storage, HistoryWalk, refinement and WASM buffer tests under strict provenance. Sweeps preemption seeds for worker wakeups. Run after changing unsafe or lock-free code. |
