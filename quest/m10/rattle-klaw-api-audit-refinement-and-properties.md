@@ -24,7 +24,7 @@ Non-goals: 128-bit fingerprint visited tables (owned by [klaw-core-128bit-hash-a
   - Wire `rattle/klaw_core`'s `recover`, `deadline`, and `past` kernels into `Checker::properties()` (`recoverable`, `can_reach`, `recoverable_within`, `can_reach_within`, `eventually_within`, `leads_to_within`, `once`, `historically`, `since`) and `Checker::live()` (`eventually`, `settles`, `leads_to`, `steps_settle`), enforcing unique property names, vacuity detection (`Error::Vacuous`, `.allow_vacuous()`), and sealed `PropertySet` typestates so graph-only properties need no `Fair` impl.
   - Add `on_progress` hook (`Progress`, `SearchPhase`, `ControlFlow::Break(())` returning `Bound::Stopped`).
 - **4. `Refinement` & `Audit` typestates (`rattle/klaw/src/{refine,audit}.rt`):**
-  - Port `refinement(concrete, abstract_init, project)` with stutter simulation, `.allow_early_quiet()`, and non-overridable `.map_event(f)` matching the landed [tighten-history-and-refinement-typestates.md](/quest/m9/tighten-history-and-refinement-typestates.md), reusing the concrete state without extra clones.
+  - Port `refinement(concrete, abstract_init, project)` with stutter simulation, `.allow_early_quiet()`, and non-overridable `.map_event(f)` matching the landed 0.11.0 API, reusing the concrete state without extra clones.
   - Port sealed audit policy typestates (`Unreduced`, `Unaudited`, `Audited`, `Assumed`, `CanAudit`, `WeakenAudit`) plus determinism, `Eq`/`Hash`/`Clone` agreement (backed by `klaw_core::sample`), reduction bisimulation/symmetry checks, and multi-step merge audits matching the landed [deepen-reduction-and-hash-coverage-audits.md](/quest/m9/deepen-reduction-and-hash-coverage-audits.md).
 - **5. Verification:**
   - Port unit tests covering every property constructor, vacuity, `Refinement`, loud audit/misuse rejection, `on_progress`, and `Walk`, and verify `snek prove --check klaw` + `snek test klaw` (on both `aarch64` and `x86_64`) + `nix develop --command quest gate just ci`.
@@ -39,7 +39,6 @@ Non-goals: 128-bit fingerprint visited tables (owned by [klaw-core-128bit-hash-a
 ## Required
 
 - [extract-klaw-core-graph-and-liveness-mir2rs.md](/quest/m10/extract-klaw-core-graph-and-liveness-mir2rs.md) - provides the shared `klaw_core` graph, liveness, recover, deadline, past, recall, and sample kernels
-- [tighten-history-and-refinement-typestates.md](/quest/m9/tighten-history-and-refinement-typestates.md) - settles the exact `0.11.0` `Histories` audit and `Refinement::map_event` typestates before porting to Rattle
 - [deepen-reduction-and-hash-coverage-audits.md](/quest/m9/deepen-reduction-and-hash-coverage-audits.md) - settles the exact `0.11.0` multi-step merge audit and exact-prefix `Hash` guard semantics before porting to Rattle
 
 ## Related

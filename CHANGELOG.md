@@ -15,6 +15,13 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
     `x` and `/x` alike, and some collections leave out their length, as those of `im-rc` 15.1 and `bitvec` 1.1 do.
   - Delete `.fingerprint()`. Without a `.canonical(key)` or `.quotient(key)`, delete its `.assume_sound()` too.
 - **Breaking** — `klaw::builder::Exact`, the default audit policy, is now `klaw::builder::Unreduced`.
+- **Breaking** — `Histories` uses audit and key typestates like `Checker`. A full audit may come before `.key(key)`,
+  while a second audit, key, or incompatible assumption is rejected at compile time. Conditional audit branches must
+  construct each builder path separately, and explicit `Histories` types that name the audit policy must use
+  `klaw::builder::Audited` where appropriate. Explicit types for keyed searches must also end in
+  `klaw::history::Keyed`; the default final parameter is `klaw::history::Unkeyed`.
+- **Breaking** — `Refinement::map_event` can set one explicit event mapper. A second mapper is rejected at compile time
+  instead of silently replacing the first.
 
 ### Changed
 

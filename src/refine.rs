@@ -46,6 +46,16 @@ where
 	}
 }
 
+mod sealed {
+	use super::{EarlyQuiet, Existential};
+	use crate::Machine;
+
+	pub trait CanMapEvent<C: Machine, A: Machine> {}
+
+	impl<C: Machine, A: Machine> CanMapEvent<C, A> for Existential {}
+	impl<C: Machine, A: Machine, E: CanMapEvent<C, A>> CanMapEvent<C, A> for EarlyQuiet<E> {}
+}
+
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct Mapped<E, F>(F, PhantomData<E>);
@@ -149,8 +159,25 @@ where
 	///
 	/// The mapper is consulted only when the projection changes. Returning None, or returning an
 	/// event that the abstract machine does not offer, makes that step fail with RefinementStep.
+	/// A refinement accepts one explicit mapper. Calling this method again is rejected so that the
+	/// first mapper cannot be silently discarded.
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Machine, Step, Transition, refinement};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct State;
+	/// # impl Machine for State {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> Transition { cx.refuse() }
+	/// # }
+	/// let _ = refinement(State, State, |_| State)
+	///     .map_event(|_, _, _| None)
+	///     .map_event(|_, _, _| None);
+	/// ```
 	pub fn map_event<F>(self, map: F) -> Refinement<C, A, P, Mapped<E, F>>
 	where
+		E: sealed::CanMapEvent<C, A>,
 		F: Clone + Fn(&C, &C::Event, &C) -> Option<A::Event>,
 	{
 		Refinement {

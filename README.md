@@ -165,7 +165,7 @@ Point your agent at [SKILL.md](skills/klaw/SKILL.md) for the full modeling workf
 ```text
 Use klaw to check the most consequential implicit invariants in my
 production Rust code, following
-https://raw.githubusercontent.com/kixel-ai/klaw/main/skills/klaw/SKILL.md.
+https://klaw.kixel.me/SKILL.md.
 For each rule, call the shipped code from a state machine, bounded
 history, or async task-polling model, audit the model, and find a
 witness that its preconditions are reachable. Turn each counterexample

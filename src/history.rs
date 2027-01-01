@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 #[cfg(doc)]
 use crate::Bound;
-use crate::audit::policy::{AuditReady, Audited, Unaudited, Unreduced};
+use crate::audit::policy::{AuditReady, Audited, CanAudit, Unaudited, Unreduced, WeakenAudit};
 use crate::builder::Full;
 use crate::coverage::Goals;
 use crate::error::Breach;
@@ -541,6 +541,14 @@ pub struct Unset;
 #[derive(Clone, Copy, Debug)]
 pub struct DepthPolicy(Limit);
 
+/// A history search without a key reduction.
+#[derive(Clone, Copy, Debug)]
+pub struct Unkeyed;
+
+/// A history search with a key reduction configured.
+#[derive(Clone, Copy, Debug)]
+pub struct Keyed;
+
 /// The longest histories searched, and what one more event means.
 #[derive(Clone, Copy, Debug)]
 enum Limit {
@@ -558,8 +566,9 @@ impl Limit {
 }
 
 /// A bounded history search, configured by [`history`], where `D` says whether its depth is set,
-/// `S` on how many threads it runs, and `G` whether coverage goals are registered. `'a` is what the
-/// goals registered by [`cover`](Histories::cover) borrow.
+/// `S` on how many threads it runs, `G` whether coverage goals are registered, `A` which audit
+/// decision it has, and `K` whether a key reduction is configured. `'a` is what the goals
+/// registered by [`cover`](Histories::cover) borrow.
 ///
 /// ```compile_fail,E0599
 /// # use klaw::{History, HistoryStep, Transition};
@@ -574,7 +583,8 @@ impl Limit {
 /// klaw::history(Model).up_to(1).cover("one", |_, _| true).find(|_, _| true);
 /// ```
 #[must_use = "a history search runs only when checked"]
-pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::builder::NoGoals, A = Unreduced> {
+pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::builder::NoGoals, A = Unreduced, K = Unkeyed>
+{
 	goals: Goals<Goal<'a, H>>,
 	model: H,
 	audit: HistoryAudit,
@@ -585,26 +595,26 @@ pub struct Histories<'a, H: History, D = DepthPolicy, S = Full, G = crate::build
 	progress: Hook<'a>,
 	depth: D,
 	searches: S,
-	_marker: std::marker::PhantomData<(G, A)>,
+	_marker: std::marker::PhantomData<(G, A, K)>,
 }
 
-impl<'a, H: History, S, G, A> Histories<'a, H, Unset, S, G, A> {
+impl<'a, H: History, S, G, A, K> Histories<'a, H, Unset, S, G, A, K> {
 	/// Require every history to end within `d` events, so a pass covers the whole model and
 	/// checked the [quiet rule](History::quiet) at the end of every branch. If any history of `d`
 	/// events can be extended, the search ends with [`Exceeded`] once every history up to `d` is
 	/// checked without a verdict.
-	pub fn max_depth(self, d: usize) -> Histories<'a, H, DepthPolicy, S, G, A> {
+	pub fn max_depth(self, d: usize) -> Histories<'a, H, DepthPolicy, S, G, A, K> {
 		self.limit(Limit::MaxDepth(d))
 	}
 
 	/// Search only the histories of at most `d` events, leaving out longer ones. One of `d`
 	/// events is never extended, so it is never quiet, whether or not an event could extend it.
 	/// A pass proves the rules only up to `d`.
-	pub fn up_to(self, d: usize) -> Histories<'a, H, DepthPolicy, S, G, A> {
+	pub fn up_to(self, d: usize) -> Histories<'a, H, DepthPolicy, S, G, A, K> {
 		self.limit(Limit::UpTo(d))
 	}
 
-	fn limit(self, limit: Limit) -> Histories<'a, H, DepthPolicy, S, G, A> {
+	fn limit(self, limit: Limit) -> Histories<'a, H, DepthPolicy, S, G, A, K> {
 		Histories {
 			goals: self.goals,
 			model: self.model,
@@ -662,7 +672,7 @@ fn quiet<H: History>(pred: impl Fn(&H, &H::State) -> bool) -> impl Fn(&H, &H::St
 	move |model, observation, terminal| terminal && pred(model, observation)
 }
 
-impl<'a, H: History + 'a, D, S, G, A> Histories<'a, H, D, S, G, A> {
+impl<'a, H: History + 'a, D, S, G, A, K> Histories<'a, H, D, S, G, A, K> {
 	/// Admit at most `n` distinct histories, the empty one included, ending with
 	/// [`Error::Exceeded`] by [`Bound::Histories`] once one more is accepted within the depth and
 	/// every admitted one is checked. The rules are not checked on the histories left out. With `n`
@@ -724,7 +734,7 @@ impl<'a, H: History + 'a, D, S, G, A> Histories<'a, H, D, S, G, A> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&H, &H::State) -> bool + Sync + 'a,
-	) -> Histories<'a, H, D, S, crate::builder::WithGoals, A> {
+	) -> Histories<'a, H, D, S, crate::builder::WithGoals, A, K> {
 		self.goals.add(name, Box::new(any(pred)));
 		self.with_goal_state()
 	}
@@ -736,12 +746,26 @@ impl<'a, H: History + 'a, D, S, G, A> Histories<'a, H, D, S, G, A> {
 		mut self,
 		name: impl Into<Cow<'static, str>>,
 		pred: impl Fn(&H, &H::State) -> bool + Sync + 'a,
-	) -> Histories<'a, H, D, S, crate::builder::WithGoals, A> {
+	) -> Histories<'a, H, D, S, crate::builder::WithGoals, A, K> {
 		self.goals.add(name, Box::new(quiet(pred)));
 		self.with_goal_state()
 	}
 
-	fn with_goal_state(self) -> Histories<'a, H, D, S, crate::builder::WithGoals, A> {
+	fn with_goal_state(self) -> Histories<'a, H, D, S, crate::builder::WithGoals, A, K> {
+		Histories {
+			goals: self.goals,
+			model: self.model,
+			audit: self.audit,
+			key: self.key,
+			histories: self.histories,
+			progress: self.progress,
+			depth: self.depth,
+			searches: self.searches,
+			_marker: std::marker::PhantomData,
+		}
+	}
+
+	fn with_policy<B, K2>(self) -> Histories<'a, H, D, S, G, B, K2> {
 		Histories {
 			goals: self.goals,
 			model: self.model,
@@ -756,100 +780,98 @@ impl<'a, H: History + 'a, D, S, G, A> Histories<'a, H, D, S, G, A> {
 	}
 }
 
-impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Unreduced> {
+impl<'a, H: History + 'a, D, S, G, A: CanAudit, K> Histories<'a, H, D, S, G, A, K> {
 	/// Repeat initialization, steps, offers, and rule checks, comparing observable results.
 	///
 	/// # Panics
 	///
 	/// Panics when repeated callbacks disagree.
-	pub fn audit(mut self) -> Self {
+	///
+	/// A history can have one audit decision:
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{History, HistoryStep, Rules, Transition};
+	/// # struct Empty;
+	/// # impl History for Empty {
+	/// #     type Event = ();
+	/// #     type State = ();
+	/// #     fn init(&self, _: &mut Rules) {}
+	/// #     fn events(&self, _: &[()], _: &(), _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: (), _: &(), cx: HistoryStep<'_, ()>) -> Transition { cx.accept(()) }
+	/// # }
+	/// let _ = klaw::history(Empty).audit().audit();
+	/// ```
+	pub fn audit(mut self) -> Histories<'a, H, D, S, G, Audited, K> {
 		self.audit = HistoryAudit::Full;
-		self
+		self.with_policy()
 	}
+}
 
+impl<'a, H: History + 'a, D, S, G, A: WeakenAudit> Histories<'a, H, D, S, G, A, Unkeyed> {
 	/// Project each live state to a hashable abstract state and admit only the first history for
 	/// each key. Call [`audit`](Histories::audit) or [`assume_sound`](Histories::assume_sound)
 	/// before running a keyed search.
-	pub fn key<Key, F>(self, f: F) -> Histories<'a, H, D, S, G, Unaudited>
+	///
+	/// A key can be chosen only once, regardless of where its audit is placed:
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{History, HistoryStep, Rules, Transition};
+	/// # struct Empty;
+	/// # impl History for Empty {
+	/// #     type Event = ();
+	/// #     type State = ();
+	/// #     fn init(&self, _: &mut Rules) {}
+	/// #     fn events(&self, _: &[()], _: &(), _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: (), _: &(), cx: HistoryStep<'_, ()>) -> Transition { cx.accept(()) }
+	/// # }
+	/// let _ = klaw::history(Empty).audit().key(|_: &()| ()).key(|_: &()| ());
+	/// ```
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{History, HistoryStep, Rules, Transition};
+	/// # struct Empty;
+	/// # impl History for Empty {
+	/// #     type Event = ();
+	/// #     type State = ();
+	/// #     fn init(&self, _: &mut Rules) {}
+	/// #     fn events(&self, _: &[()], _: &(), _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: (), _: &(), cx: HistoryStep<'_, ()>) -> Transition { cx.accept(()) }
+	/// # }
+	/// let _ = klaw::history(Empty).key(|_: &()| ()).audit().key(|_: &()| ());
+	/// ```
+	pub fn key<Key, F>(self, f: F) -> Histories<'a, H, D, S, G, <A as WeakenAudit>::Next, Keyed>
 	where
 		Key: Clone + Eq + Hash + Send + 'static,
 		F: Fn(&H::State) -> Key + Sync + 'a,
 	{
-		Histories {
-			goals: self.goals,
-			model: self.model,
-			audit: self.audit,
-			key: Some(key::project(f)),
-			histories: self.histories,
-			progress: self.progress,
-			depth: self.depth,
-			searches: self.searches,
-			_marker: std::marker::PhantomData,
-		}
+		let mut this = self;
+		this.key = Some(key::project(f));
+		this.with_policy()
 	}
 }
 
-impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Unaudited> {
-	/// Repeat model callbacks while checking the keyed reduction against the unreduced tree.
-	///
-	/// # Panics
-	///
-	/// Panics when repeated callbacks or the behavior of two histories with the same key disagree.
-	pub fn audit(self) -> Histories<'a, H, D, S, G, Audited> {
-		let Histories {
-			goals,
-			model,
-			key,
-			histories,
-			progress,
-			depth,
-			searches,
-			..
-		} = self;
-		Histories {
-			goals,
-			model,
-			audit: HistoryAudit::Full,
-			key,
-			histories,
-			progress,
-			depth,
-			searches,
-			_marker: std::marker::PhantomData,
-		}
-	}
-
+impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Unaudited, Keyed> {
 	/// Skip the key audit after checking the same projection on a smaller instance.
 	///
-	/// # Panics
+	/// A full audit before the key already made the reduction audited, so it cannot be replaced by
+	/// an assumption:
 	///
-	/// Panics if an earlier `audit()` requested full checking before `key()`.
-	pub fn assume_sound(self) -> Histories<'a, H, D, S, G, crate::builder::Assumed> {
-		assert!(
-			self.audit == HistoryAudit::Off,
-			".audit() before .key() would be discarded by .assume_sound(): remove .audit(), or call .audit() after .key() instead"
-		);
-		let Histories {
-			goals,
-			model,
-			key,
-			histories,
-			progress,
-			depth,
-			searches,
-			..
-		} = self;
-		Histories {
-			goals,
-			model,
-			audit: HistoryAudit::Off,
-			key,
-			histories,
-			progress,
-			depth,
-			searches,
-			_marker: std::marker::PhantomData,
-		}
+	/// ```compile_fail,E0599
+	/// # use klaw::{History, HistoryStep, Rules, Transition};
+	/// # struct Empty;
+	/// # impl History for Empty {
+	/// #     type Event = ();
+	/// #     type State = ();
+	/// #     fn init(&self, _: &mut Rules) {}
+	/// #     fn events(&self, _: &[()], _: &(), _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: (), _: &(), cx: HistoryStep<'_, ()>) -> Transition { cx.accept(()) }
+	/// # }
+	/// let _ = klaw::history(Empty).audit().key(|_: &()| ()).assume_sound();
+	/// ```
+	pub fn assume_sound(self) -> Histories<'a, H, D, S, G, crate::builder::Assumed, Keyed> {
+		let mut this = self;
+		this.audit = HistoryAudit::Off;
+		this.with_policy()
 	}
 
 	/// Audit immediate behavior at one-step merges while retaining the reduced search. This misses
@@ -859,37 +881,30 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Unaudited> {
 	/// # Panics
 	///
 	/// Panics when immediate behavior, rule results, goals, quietness, or projected child keys
-	/// disagree at a merge, or if an earlier `audit()` requested full checking before `key()`.
-	pub fn audit_merges(self) -> Histories<'a, H, D, S, G, Audited> {
-		assert!(
-			self.audit == HistoryAudit::Off,
-			".audit() before .key() would be discarded by .audit_merges(): remove .audit(), or call .audit() after .key() instead"
-		);
-		let Histories {
-			goals,
-			model,
-			key,
-			histories,
-			progress,
-			depth,
-			searches,
-			..
-		} = self;
-		Histories {
-			goals,
-			model,
-			audit: HistoryAudit::Merges,
-			key,
-			histories,
-			progress,
-			depth,
-			searches,
-			_marker: std::marker::PhantomData,
-		}
+	/// disagree at a merge.
+	///
+	/// A full audit before the key already made the reduction audited, so a merge-only audit cannot
+	/// replace it:
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{History, HistoryStep, Rules, Transition};
+	/// # struct Empty;
+	/// # impl History for Empty {
+	/// #     type Event = ();
+	/// #     type State = ();
+	/// #     fn init(&self, _: &mut Rules) {}
+	/// #     fn events(&self, _: &[()], _: &(), _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: (), _: &(), cx: HistoryStep<'_, ()>) -> Transition { cx.accept(()) }
+	/// # }
+	/// let _ = klaw::history(Empty).audit().key(|_: &()| ()).audit_merges();
+	/// ```
+	pub fn audit_merges(mut self) -> Histories<'a, H, D, S, G, Audited, Keyed> {
+		self.audit = HistoryAudit::Merges;
+		self.with_policy()
 	}
 }
 
-impl<'a, H: History + 'a, G, A: AuditReady> Histories<'a, H, DepthPolicy, Full, G, A> {
+impl<'a, H: History + 'a, G, A: AuditReady, K> Histories<'a, H, DepthPolicy, Full, G, A, K> {
 	/// Check every accepted history with at most the depth's events, breadth first, and return
 	/// a shortest one breaking a rule: one its [step](History::step) names, the
 	/// [invariant](History::invariant), or the [quiet rule](History::quiet) for a terminal
@@ -919,7 +934,7 @@ impl<'a, H: History + 'a, G, A: AuditReady> Histories<'a, H, DepthPolicy, Full, 
 	}
 }
 
-impl<H: History, A: AuditReady> Histories<'_, H, DepthPolicy, Full, crate::builder::NoGoals, A> {
+impl<H: History, A: AuditReady, K> Histories<'_, H, DepthPolicy, Full, crate::builder::NoGoals, A, K> {
 	/// A shortest accepted history with at most the depth's events whose observation `goal` holds
 	/// of, or `None` once every one is checked without it.
 	pub fn find(self, goal: impl Fn(&H, &H::State) -> bool) -> Found<H::Event> {
@@ -933,7 +948,7 @@ impl<H: History, A: AuditReady> Histories<'_, H, DepthPolicy, Full, crate::build
 }
 
 /// What every check and find does, whoever else evaluates histories.
-impl<'a, H: History, S, G, A> Histories<'a, H, DepthPolicy, S, G, A> {
+impl<'a, H: History, S, G, A, K> Histories<'a, H, DepthPolicy, S, G, A, K> {
 	fn verify(mut self) -> CheckResult<H::Event>
 	where
 		S: Ahead<H, Check, Box<Goal<'a, H>>>,

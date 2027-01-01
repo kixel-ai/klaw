@@ -124,11 +124,12 @@
 //!   check without fairness, or [`Liveness`] for any [`live`](Checker::live) checks. Properties
 //!   registered on a builder are scope-neutral, so graph properties can join a live check without
 //!   an explicit conversion.
-//! - [`Histories`]`<'a, H, D, S, G, A>`: `D` is [`history::Unset`] until a depth is set, then
+//! - [`Histories`]`<'a, H, D, S, G, A, K>`: `D` is [`history::Unset`] until a depth is set, then
 //!   [`history::DepthPolicy`], `S` is [`Full`] or [`Parallel`] as above, `G` tracks coverage goals,
-//!   and `A` tracks whether a state-key reduction is audited or assumed sound. A key is configured
-//!   by [`Histories::key`] and must be followed by [`Histories::audit`] or
-//!   [`Histories::assume_sound`].
+//!   `A` tracks the audit policy, and `K` is [`history::Unkeyed`] until a state-key reduction is
+//!   configured, then [`history::Keyed`]. A key is configured by [`Histories::key`] and must have
+//!   an audit choice before or after it. Explicit types for keyed searches must name
+//!   [`history::Keyed`] as their final parameter.
 //!
 //! A passing search returns a [`Report`] that owns its [witnesses](Report::witnesses).
 //! A [`Checker`] returns `Report<Trace<M>>` and [`Histories::check`] returns `Report<Vec<E>>`.

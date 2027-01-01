@@ -13,7 +13,7 @@ Cut `klaw 0.11.0` once `moq-dev/moq#14949` merges and the `m9` breaking changes 
 - Decided 2027-01-01 (maintainer, `/quest-plan`): ✅ **Track the `0.11.0` release as its own gated quest waiting on `moq-dev/moq#14949`, while keeping `bench/compare/run.py`'s `BASE` re-pin ungated immediately after PR `#282`** — keeps breaking `0.11.0` engine and typestate work unblocked on `main` and prevents `bench-regress` from comparing a 128-bit head against an exact-matching baseline while waiting on `moq` (rejected: blocking all `m9` landings on `moq-dev/moq#14949`; holding the `BASE` re-pin until `0.11.0` releases; publishing `0.11.0` immediately without waiting for `moq-dev/moq`).
 - **Pre-release checklist:**
   - Verify `moq-dev/moq#14949` is merged (`Cargo.toml` on `moq-dev/moq` `main` depends on `klaw = "0.10"` or `#14949` closed as `COMPLETED` with a merged PR).
-  - Verify PR `#282` (`always-128-bit`) and both required `m9` quests have landed on `main`, and verify `bench/compare/run.py`'s `BASE` has already been re-pinned past PR `#282` (with `BASE_CHECKER` removed); if not yet re-pinned, update `BASE` and remove `BASE_CHECKER` before cutting `0.11.0`.
+  - Verify PR `#282` (`always-128-bit`) and the required `m9` quest have landed on `main`, and verify `bench/compare/run.py`'s `BASE` has already been re-pinned past PR `#282` (with `BASE_CHECKER` removed); if not yet re-pinned, update `BASE` and remove `BASE_CHECKER` before cutting `0.11.0`.
   - Refresh `bench/compare/results.csv`, `bench/compare/scaling.csv`, and `assets/charts/*.svg` if benchmark measurements changed materially, updating `COMMIT`/`KLAW` metadata cleanly.
 - **Version bump and release hygiene (per `CONTRIBUTING.md`):**
   - Bump `Cargo.toml` to `0.11.0`, date `## [0.11.0]` in `CHANGELOG.md` with a 1–2 sentence summary, and update `llms.txt` (`klaw@0.11`), `eval/cold-start/tasks/*/starter/Cargo.toml`, and `site/wasm/Cargo.lock` (`cargo update --manifest-path site/wasm/Cargo.toml --workspace`).
@@ -27,5 +27,4 @@ Cut `klaw 0.11.0` once `moq-dev/moq#14949` merges and the `m9` breaking changes 
 
 ## Required
 
-- [tighten-history-and-refinement-typestates.md](/quest/m9/tighten-history-and-refinement-typestates.md) - breaking typestate tightening included in `0.11.0`
 - [deepen-reduction-and-hash-coverage-audits.md](/quest/m9/deepen-reduction-and-hash-coverage-audits.md) - multi-step merge audit and exact-prefix `Hash` guard included in `0.11.0`

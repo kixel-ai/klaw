@@ -440,12 +440,23 @@ fn history_names_the_shortest_panicking_native_history() {
 		// At depth 3, `[B, B]` is extended, and quiet because nothing extends it.
 		let depth = 3;
 		for audit in [false, true] {
-			let search = || {
-				let search = native_history(Pair(fault)).up_to(depth);
-				if audit { search.audit() } else { search }
-			};
-			assert_eq!(message(|| drop(search().check())), expected);
-			assert_eq!(message(|| drop(search().threads(2).check())), expected);
+			let search = || native_history(Pair(fault)).up_to(depth);
+			assert_eq!(
+				message(|| drop(if audit {
+					search().audit().check()
+				} else {
+					search().check()
+				})),
+				expected
+			);
+			assert_eq!(
+				message(|| drop(if audit {
+					search().audit().threads(2).check()
+				} else {
+					search().threads(2).check()
+				})),
+				expected
+			);
 		}
 		let mut walk = klaw::walk_history(NativeModel(Pair(fault)));
 		walk.step(Ev::B).unwrap();

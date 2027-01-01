@@ -46,7 +46,10 @@ fn distinct_uses_equality_when_debug_differs() {
 }
 
 /// `search` on `threads` threads, which share every level of two histories or more.
-fn on<H: History>(search: Histories<H>, threads: usize) -> Histories<H, DepthPolicy, Parallel> {
+fn on<H: History, A, K>(
+	search: Histories<H, DepthPolicy, Full, crate::builder::NoGoals, A, K>,
+	threads: usize,
+) -> Histories<H, DepthPolicy, Parallel, crate::builder::NoGoals, A, K> {
 	let mut many = search.threads(threads);
 	many.searches.spread = 1;
 	many
@@ -559,13 +562,30 @@ fn play(
 			ReplayHistory::quiet(self.0, played)
 		}
 	}
-	let mut search = native_history(Lent(&script)).max_depth(max_depth);
-	if audit {
-		search = search.audit();
-	}
-	let ended = match threads {
-		None => ended(|| search.check().map(|report| report.stats)),
-		Some(threads) => ended(|| on(search, threads).check().map(|report| report.stats)),
+	let ended = match (audit, threads) {
+		(false, None) => ended(|| {
+			native_history(Lent(&script))
+				.max_depth(max_depth)
+				.check()
+				.map(|report| report.stats)
+		}),
+		(true, None) => ended(|| {
+			native_history(Lent(&script))
+				.max_depth(max_depth)
+				.audit()
+				.check()
+				.map(|report| report.stats)
+		}),
+		(false, Some(threads)) => ended(|| {
+			on(native_history(Lent(&script)).max_depth(max_depth), threads)
+				.check()
+				.map(|report| report.stats)
+		}),
+		(true, Some(threads)) => ended(|| {
+			on(native_history(Lent(&script)).max_depth(max_depth).audit(), threads)
+				.check()
+				.map(|report| report.stats)
+		}),
 	};
 	(ended, script.replays.into_inner().unwrap())
 }
@@ -2584,20 +2604,8 @@ fn history_key_merge_invariant_names_child_path() {
 }
 
 #[test]
-#[should_panic(expected = "would be discarded by .assume_sound()")]
-fn history_key_assumption_rejects_prior_audit() {
-	let _ = history(Diamond).audit().key(|s| *s).assume_sound();
-}
-
-#[test]
-#[should_panic(expected = "would be discarded by .audit_merges()")]
-fn history_key_merge_rejects_prior_audit() {
-	let _ = history(Diamond).audit().key(|s| *s).audit_merges();
-}
-
-#[test]
-fn history_key_repeated_full_audit_is_valid() {
-	history(Diamond).audit().key(|s| *s).audit().up_to(1).check().unwrap();
+fn history_key_prior_full_audit_is_valid() {
+	history(Diamond).audit().key(|s| *s).up_to(1).check().unwrap();
 }
 
 #[test]

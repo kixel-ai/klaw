@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use crate::history_common::{ReplayHistory, ReplayRules, ReplayState, native_history};
 use common::{ALPHABET, Broken, Log, Probe, Recorded, SEEDS, Tiny, bare, broken, check, draw, judge, kind, unwrap_log};
 
-use klaw::builder::{Full, WithGoals};
+use klaw::builder::{Audited, Full, WithGoals};
 use klaw::history::DepthPolicy;
 use klaw::{Bound, Disabled, Error, Exceeded, Histories, Machine, Stats, Step, Uncovered, checker};
 
@@ -1521,7 +1521,7 @@ fn error_accessors_distinguish_broken_rules_from_uncovered_goals() {
 #[test]
 fn coverage_keeps_owned_goal_names() {
 	let search = || {
-		let mut search: Histories<'_, common::NativeModel<Ends>, DepthPolicy, Full, WithGoals> =
+		let mut search: Histories<'_, common::NativeModel<Ends>, DepthPolicy, Full, WithGoals, Audited> =
 			native_history(Ends::default())
 				.up_to(3)
 				.audit()

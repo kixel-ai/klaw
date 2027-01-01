@@ -1625,13 +1625,24 @@ impl ReplayHistory for Impure {
 fn refused_histories_break_no_rule() {
 	let refused = "`replay` refused [(), ()] but broke rule \"impure\"";
 	for audit in [false, true] {
-		let run = || {
-			let run = native_history(Impure).max_depth(3);
-			if audit { run.audit() } else { run }
-		};
-		rejects(refused, || drop(run().check()));
-		rejects(refused, || drop(run().find(|_, _| false)));
-		rejects(refused, || drop(run().find_quiet(|_, _| false)));
+		let run = || native_history(Impure).max_depth(3);
+		rejects(refused, || {
+			drop(if audit { run().audit().check() } else { run().check() });
+		});
+		rejects(refused, || {
+			drop(if audit {
+				run().audit().find(|_, _| false)
+			} else {
+				run().find(|_, _| false)
+			});
+		});
+		rejects(refused, || {
+			drop(if audit {
+				run().audit().find_quiet(|_, _| false)
+			} else {
+				run().find_quiet(|_, _| false)
+			});
+		});
 	}
 }
 

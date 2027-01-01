@@ -14,7 +14,7 @@ use crate::search::Mode;
 /// The histories a level needs for each further thread.
 const SPREAD: usize = 4;
 
-impl<'a, H: History, D, S, G, A> Histories<'a, H, D, S, G, A> {
+impl<'a, H: History, D, S, G, A, K> Histories<'a, H, D, S, G, A, K> {
 	/// Run a history [check](Histories::check) or [goal search](Histories::find) on as many
 	/// threads as the host runs at once
 	/// ([`available_parallelism`](std::thread::available_parallelism), or one where that is
@@ -22,7 +22,7 @@ impl<'a, H: History, D, S, G, A> Histories<'a, H, D, S, G, A> {
 	///
 	/// Inside `cargo test`, those threads compete with the other tests it runs at once, so they
 	/// may slow those by as much as they speed up this check.
-	pub fn parallel(self) -> Histories<'a, H, D, Parallel, G, A> {
+	pub fn parallel(self) -> Histories<'a, H, D, Parallel, G, A, K> {
 		self.threads(thread::available_parallelism().map_or(1, |n| n.get()))
 	}
 
@@ -71,7 +71,7 @@ impl<'a, H: History, D, S, G, A> Histories<'a, H, D, S, G, A> {
 	///
 	/// If `n` is zero, or if `n` is more than one on WASM without the `atomics` target feature,
 	/// which has no threads.
-	pub fn threads(self, n: usize) -> Histories<'a, H, D, Parallel, G, A> {
+	pub fn threads(self, n: usize) -> Histories<'a, H, D, Parallel, G, A, K> {
 		assert!(n > 0, "`threads` must be greater than zero");
 		#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
 		assert!(
@@ -95,7 +95,7 @@ impl<'a, H: History, D, S, G, A> Histories<'a, H, D, S, G, A> {
 	}
 }
 
-impl<H, G, A: crate::audit::policy::AuditReady> Histories<'_, H, DepthPolicy, Parallel, G, A>
+impl<H, G, A: crate::audit::policy::AuditReady, K> Histories<'_, H, DepthPolicy, Parallel, G, A, K>
 where
 	H: History + Sync,
 	H::Event: Send + Sync,
@@ -117,7 +117,7 @@ where
 	}
 }
 
-impl<H, A: crate::audit::policy::AuditReady> Histories<'_, H, DepthPolicy, Parallel, crate::builder::NoGoals, A>
+impl<H, A: crate::audit::policy::AuditReady, K> Histories<'_, H, DepthPolicy, Parallel, crate::builder::NoGoals, A, K>
 where
 	H: History + Sync,
 	H::Event: Send + Sync,
