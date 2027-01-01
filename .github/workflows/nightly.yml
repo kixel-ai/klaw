@@ -63,7 +63,7 @@ jobs:
           nix develop --command quest test --all "${args[@]}" --report "$RUNNER_TEMP/quest-report"
       - name: Upload benchmark regression summary
         if: ${{ always() && matrix.suite == 'bench-regress' && steps.run.outcome != 'skipped' }}
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-regress-${{ github.sha }}
           path: |
