@@ -1,31 +1,25 @@
 # klaw
 
-> An exhaustive, breadth-first model checker for pure Rust state machines, bounded event histories, and async futures. It checks invariants, step rules, deadlocks, reachability, refinement, recoverability, and liveness under weak and strong fairness, and returns a shortest counterexample.
+> An exhaustive breadth-first model checker for Rust state machines, bounded histories, async futures, refinement, graph properties, and weak or strong fairness.
 
-Every Rust block here is compiled and run by klaw's own tests.
+- Install with `cargo add --dev klaw@0.10`.
+- There are no feature flags. Async and parallel are always available, and there is no serde support.
+- MSRV is Rust 1.88 and klaw uses edition 2024.
+- [SKILL.md](https://klaw.kixel.me/SKILL.md) has workflow, modeling judgment, and pitfalls.
+- [API reference](https://docs.rs/klaw/) has rustdoc for each published version.
+- [Examples](https://github.com/kixel-ai/klaw/tree/main/examples) are runnable models.
 
-- Install: `cargo add --dev klaw@0.10`
-- Feature flags: none. There is no `async`, `tokio`, `parallel`, or `serde` feature to enable.
-- MSRV: Rust 1.88. klaw is built with edition 2024; your crate can use any edition.
+## API at a glance
 
-## Docs
-
-- [SKILL.md](https://klaw.kixel.me/SKILL.md): the modeling workflow and every known pitfall. Read it before writing a model.
-- [llms-full.txt](https://klaw.kixel.me/llms-full.txt): this file, SKILL.md, the crate docs, and every example in one file
-- [API reference](https://docs.rs/klaw/): rustdoc for each published version
-- [Examples](https://github.com/kixel-ai/klaw/tree/main/examples): runnable models of each mode
-
-## Pick a mode
-
-| What you check | Implement | Run |
+| Need | Implement | Run |
 | :--- | :--- | :--- |
-| State that is `Clone + Eq + Hash + Debug` and decides all future behavior | `Machine` | `klaw::checker(init).check()` |
-| The same, plus "eventually" under fairness | `Machine` and `Fair` | `klaw::checker(init).property(Property::eventually(..)).live()` |
-| The same, plus recoverability, step deadlines, or what came before | `Machine` | `klaw::checker(init).property(Property::recoverable(..)).properties()`, optionally with `.canonical(key).audit()` |
-| A concrete machine stutter-simulates an abstract machine | `Machine` adapter | `klaw::refinement(concrete, abstract_init, project)` |
-| Code that cannot be cloned, compared, or hashed | `History` | `klaw::history(model).max_depth(d).check()` or `.up_to(d)` |
-| Real `Future`s: lost wakeups, stale wakers, cancel safety | `History` holding a `klaw::Tasks` | the same |
-| One fixed schedule, such as a counterexample kept as a test | `Machine` | `klaw::walk(init).run(events)` |
+| Hashable state graph | `Machine` | `klaw::checker(init).check()` |
+| Fair eventual behavior | `Machine` + `Fair` | `.property(Property::eventually(..)).live()` |
+| Recoverability, deadlines, or past-time rules | `Machine` | `.property(..).properties()` or `.live()` |
+| Concrete stutter-simulates abstract | `Machine` adapter | `klaw::refinement(concrete, abstract_init, project)` |
+| Non-`Clone` live state | `History` | `klaw::history(model).max_depth(d).check()` or `.up_to(d)` |
+| Real futures, wakeups, and cancellation | `History` + `Tasks` | the same history builder |
+| One fixed schedule | `Machine` | `klaw::walk(init).run(events)` |
 
 ## State machine
 
@@ -103,37 +97,23 @@ walk.run([Event::Acquire, Event::Release]).unwrap();
 assert_eq!(walk.state().held, 0);
 ```
 
-Register one property with `.property(p)` or `.property(&p)`, or pass a nonempty collection to `.with_properties([p1, p2])` or `.with_properties(&props)`. Names must be unique across all registrations. If you need explicit builder types, import markers such as `Parallel` from `klaw::builder`.
+Register properties with `.property(p)`, `.property(&p)`, or a nonempty `.with_properties(..)` collection. Names are unique across registrations. Import builder markers such as `Parallel` from `klaw::builder` when an explicit builder type is needed.
 
-For fairness, implement `Fair` too; [SKILL.md](https://klaw.kixel.me/SKILL.md) has a complete one. It has a `Class: Clone + Debug + Eq + Hash` type and one method that pushes promises, and returns nothing:
+For fairness, implement `Fair` with a `Class: Clone + Debug + Eq + Hash` type. Push one `Fairness::Weak` or `Fairness::Strong` promise for every action covering the step, keep one strength per class, and preserve overlapping actions:
 
 ```text
 fn fairness(&self, event: &Self::Event, next: &Self, out: &mut Vec<Fairness<Self::Class>>);
 ```
 
-## Refinement checking
+## Refinement
 
-`klaw::refinement(concrete, abstract_init, project)` returns a composable `Machine` adapter. A
-concrete step whose projection changes must match one enabled abstract event and keep its step and
-transition rules. The checker reports the broken rule, or `RefinementStep` if no abstract step reaches
-the target. Concrete and projected invariants are checked on each visited state. An unchanged projection is an abstract stutter. Matching is existential by default.
-Call `.map_event(...)` to map concrete events directly, or `.allow_early_quiet()` for a specification
-that permits stopping while optional abstract events remain enabled. The adapter stores only the
-concrete state for equality and hashing, so every checker terminal, audit, reduction, parallel search,
-property, liveness check, and `walk` can be reused. Each visited state also carries the immutable
-`Option<&'static str>` initialization marker and cloned projection and mapping values. Non-capturing
-function items are zero-sized, while function pointers and `Arc`-backed closures contribute one
-pointer each. Predicates receive the adapter and reach the concrete value with `state.concrete()`.
-The adapter does not inherit abstract fairness or prove abstract progress. Add an explicit property
-over the projected state when progress is required.
+`klaw::refinement(concrete, abstract_init, project)` returns a composable `Machine` adapter. A concrete step whose projection changes must match one enabled abstract event and keep its `Commit` and `transition` rules. The checker reports the broken rule, or `RefinementStep` if no abstract step reaches the target. Concrete and projected invariants are checked on each visited state. An unchanged projection is an abstract stutter. Matching is existential by default. Where the concrete machine stops, an abstract event still enabled breaks `RefinementQuiet` by default, and the abstract `quiet` rule must pass otherwise. `.map_event(...)` supplies a direct mapping, and `.allow_early_quiet()` allows a concrete terminal while an optional abstract event remains enabled. The projected invariant still has to pass. With early quiet, the abstract `quiet` rule applies only where no abstract event is enabled. Projection and mapper are excluded from equality, hashing, and debug output, so normal checks, audits, reductions, properties, liveness, and `walk` apply. Predicates use `state.concrete()`. Abstract fairness and progress are not inherited.
 
-## Bounded history, polling real futures
+## Bounded history and real futures
 
-One `Tasks<'_>` can poll futures with different `'static` output types. Futures may borrow for the pool lifetime. Save the `TaskHandle<T>` returned by `spawn` or `spawn_background` to read `tasks.output(handle)` or `tasks.poll_handle(handle)`. Use `handle.id()` to schedule a task.
+A `History` state may be non-`Clone`, non-`Eq`, and non-`Hash`. `init` returns the empty state, `events` filters against live state, and `step` consumes it. Use `.max_depth(d)` for a complete claim or `.up_to(d)` for a prefix. `HistoryCommit::require` checks resulting state. `quiet` runs only when no event extends history. A key reduction uses `.key(|state| snapshot)` and needs `.audit()`, `.audit_merges()`, or `.assume_sound()`.
 
-Use `tasks.offer(out)` for ready polls or `tasks.offer_with_cancels(max_cancels, out)` to also offer cancellation of each active task while the pool has fewer than `max_cancels` cancelled tasks, including background tasks. For mixed events, use `tasks.offer_into(Event::Task, out)` or `tasks.offer_cancels_into(max_cancels, Event::Task, out)`.
-
-Each poll gets a fresh waker. A parked foreground task with no surviving copy of its latest waker is orphaned. Use `tasks.stale_waker()` in an invariant only if your model forbids waking older registrations. A notify list can legally wake both old and current wakers.
+One `Tasks<'_>` pool polls futures with different `'static` output types. Futures may borrow for the pool lifetime. Save `TaskHandle<T>` from `spawn` or `spawn_background`, use `handle.id()` for scheduling, and read typed results with `tasks.output(handle)` or `tasks.poll_handle(handle)`. `tasks.offer_into` offers ready polls. Use `tasks.offer_with_cancels(max_cancels, out)` or `tasks.offer_cancels_into(max_cancels, Event::Task, out)` for ready polls plus cancellation offers. `max_cancels` counts cancelled tasks across the pool, including background tasks. Each poll gets a fresh waker. A parked foreground task with no surviving latest waker is orphaned. If no external event can wake a parked task, use `tasks.check_stuck()` in `invariant`. A waker stored in the future itself can hide this, and an always-ready background task can keep a history running forever.
 
 ```rust
 use std::cell::{Cell, RefCell};
@@ -211,48 +191,39 @@ assert!(report.witness("woken").is_some());
 
 ## Builder rules
 
-Parallel checker runs preserve the verdict, distinct reachable count on a complete search, shortest safety and witness lengths, and shortest fair lasso stems. Ties can vary, including which rule fails at the same depth. Replay the returned events to check the result. Use the serial checker for offer order. If `.max_states(n)` cuts through a level, workers use the serial admission prefix. A depth cut can also restart exploration in serial order if it suppresses a step observation from another state.
+A builder starts with `checker(init)` or `history(model)` and ends with one terminal: `check`, `find*`, `live`, or `properties`. Bounds, goals, reductions, audits, and parallelism may be placed in between, subject to this matrix.
 
-Start with `checker(init)` or `history(model)`, and end with one of `check`, `find*`, `live`, or `properties`. What goes between, such as `.parallel()` or `.threads(n)`, `.canonical(key)` or `.quotient(key)`, `.cover*()`, the bounds, and the audit, goes in any order, except as below.
+Parallel runs preserve complete-search verdicts, distinct counts, shortest witnesses, and fair-lasso stems. Ties can vary. Replay events and use serial search when offer order matters. `.max_states(n)` uses the serial admission prefix at a cut. A depth cut can also restart exploration in serial order if it suppresses a step observation from another state.
 
-Plain `checker(init).check()` works. A key or fingerprint requires an audit choice before any search, including `find*`. Pick one of `.audit()`, `.audit_limit(n)` for a positive number of concrete states, or `.audit_merges()` after setting a key. Audits check that concrete clones compare and hash like their originals even under a reduction. An audit covers later matching choices too.
-
-If you have already audited the same reduction and hash on a smaller instance, `.assume_sound()` skips the audit. Put it last among matching choices. For example, `.canonical(key).fingerprint().assume_sound().check()` compiles, but moving the assumption before `.fingerprint()` requires another choice. A bad key or collision can hide a violation.
-
-| Call | Result |
+| Call or combination | Result |
 | :--- | :--- |
-| `checker(..).parallel()` or `.threads(n)`, then `check`, `find*`, `live`, or `properties` | Works, for a `Send + Sync` machine; `find*` goals and key closures must be `Sync`, and keys and `Fair::Class` `Send` |
-| `checker(..).quotient(key).audit_merges()`, then `check`, `find*`, `live`, or `properties` | Works, on any number of threads |
-| `checker(..).canonical(key).audit()`, then `check` or `find*` | Works, on any number of threads |
-| `checker(..).canonical(key).audit()`, then `properties` | Works on any number of threads. Graph property predicates must agree across a key. |
-| `checker(..).canonical(key).audit()`, then `live` | Does not compile (`E0599`), on any number of threads |
-| `checker(..)` with a second audit choice, or `.assume_sound()` without a pending matching choice | Does not compile (`E0599`) |
-| `.audit_limit(0)` | Panics immediately |
-| `checker(..).audit_merges()` before or without `.canonical(key)` or `.quotient(key)` | Does not compile (`E0599`); set a reduced key first |
-| `.canonical(key)` and `.quotient(key)` together, or either twice | Does not compile (`E0599`) |
-| `.live()` on a machine that is not `Fair` | Does not compile (`E0599`) |
-| `.properties()` after registering `eventually`, `settles`, `leads_to`, or `steps_settle` | Does not compile (`E0599`); those need `.live()` |
-| `.threads(4)` | Works, while `.threads(0)` panics immediately (or a threadless WASM target rejects more than one) |
-| `history(..)` run without `.max_depth(d)` or `.up_to(d)` | Does not compile (`E0599`) |
-| `history(..)` with `max_states`, `fingerprint`, `canonical`, `quotient`, `audit_limit`, `live`, `properties`, `cover_step`, or `find_step` | Does not compile (`E0599`); those are for `checker`. Cap a history search with `.max_histories(n)` |
-| `history(..).key(snapshot)` before `.audit()` or `.assume_sound()` | Does not compile (`E0599`); key admission is an explicit audited reduction |
-| `history(..).key(snapshot).audit_merges()` | Works with `check` and `find*`, retaining one representative per key and checking immediate merge behavior |
-| `.cover*()`, on `checker` or `history` | Works before or after `.parallel()` or `.threads(n)`; the goal must be `Sync`, even on one thread, so it cannot capture a `Cell`, `RefCell`, or `Rc` (on one thread, the machine or model may hold one) |
-| `history(..)` with `.up_to(d)` or `.max_depth(d)` and `.parallel()` or `.threads(n)`, then `check` or `find*` | Works in any order, for a `Sync` model with `Send + Sync` events and `Sync` `find*` goals, with deterministic results matching one thread |
-| `.on_progress(f)` on `checker` or `history`, before or after `.parallel()` or `.threads(n)` | Works on any thread count. The calling thread polls `f` at level boundaries and between worker chunks. Return `ControlFlow::Break(())` to stop exploration at a deadline. Cadence and stopping point can vary with thread count. |
-| `.cover*()`, then `find*` | Does not compile (`E0599`); end with `check` |
-| `.live()` or `.properties()` before `.property(..)` or `.with_properties(..)` | Does not compile (`E0599`); register at least one property first |
-| Property predicates | Must be `Send + Sync` because live/property analysis shares them across worker threads |
-| Two `.cover*()` goals with one name | Compiles, then **panics** |
-| Calling `cx.refuse()` after `mutate`, `replace`, or `stay` | Does not compile because consuming step contexts prevent refusal after acting |
-| Returning a refusal after consuming or committing a `HistoryStep` | Does not compile because the consuming context has already been used |
+| `.parallel()` or `.threads(n)` then `check`, `find*`, `live`, or `properties` | Works for a `Send + Sync` machine. `find*` goals and key closures are `Sync`; keys and `Fair::Class` are `Send`. |
+| `history(..)` with `.parallel()` or `.threads(n)`, then `check` or `find*` | Works for a `Sync` model with `Send + Sync` events and `Sync` find goals, with deterministic results matching serial execution. |
+| `.quotient(key).audit_merges()` then any terminal | Works on any thread count. |
+| `.canonical(key).audit()` then `check`, `find*`, or `properties` | Works. Graph predicates must agree across a key. |
+| `.canonical(key).audit()` then `live` | Does not compile. Canonical symmetry can rename fairness classes. |
+| `checker(..)` with a second audit choice, or `.assume_sound()` without a pending choice | Does not compile. A key or fingerprint requires `.audit()`, positive `.audit_limit(n)`, or `.audit_merges()` after a key. `.assume_sound()` must be last among matching choices. |
+| `.audit_limit(0)` | Panics immediately. |
+| `checker(..).audit_merges()` without `.canonical(key)` or `.quotient(key)` | Does not compile. |
+| `.canonical(key)` and `.quotient(key)` together, or either twice | Does not compile. |
+| `.live()` or `.properties()` without a registered property, or `.live()` without `Fair` | Does not compile. |
+| `.properties()` after `eventually`, `settles`, `leads_to`, or `steps_settle` | Does not compile. Those properties need `.live()`. |
+| `.threads(0)` | Panics immediately. More than one thread on threadless WASM is rejected. |
+| `history(..)` without `.max_depth(d)` or `.up_to(d)` | Does not compile. |
+| History with `max_states`, `fingerprint`, `canonical`, `quotient`, `audit_limit`, `live`, `properties`, `cover_step`, or `find_step` | Does not compile. Use `.max_histories(n)` for a history cap. |
+| `history(..).key(snapshot)` before `.audit()` or `.assume_sound()` | Does not compile. |
+| `history(..).key(snapshot).audit_merges()` | Works with `check` and `find*`, retaining one representative per key. |
+| `.cover*()` then `find*` | Does not compile. End with `check`. |
+| Property predicates | Must be `Send + Sync`; coverage predicates are `Sync`, even on one thread. |
+| Two goals with one name | Compiles, then panics. |
+| `cx.refuse()` after `mutate`, `replace`, or `stay` | Does not compile because the step context was consumed. |
+| A consuming `HistoryStep` followed by refusal | Does not compile. |
 
-After `.quotient(key)` or `.canonical(key)`, `.audit_merges()` checks determinism, `Eq`, `Hash`, key consistency and immediate behavior at each distinct one-step merge from one representative per key. `History` has the same audited state-key reduction with `.key(snapshot)`. Keep replay history in the concrete state and omit it only from the key so audits see different histories. Pair `.audit_merges()` with `.audit()` on a small finite instance for differences that appear only by continuing from a merged state.
-
-Symmetric peers can use `.quotient(canonical_key).audit().property(property).live()` when rules, goals, properties, and fairness classes are invariant, including a global `WF(Next)` promise.
+Return `ControlFlow::Break(())` from `.on_progress(f)` to stop with `Bound::Stopped`; its cadence varies with thread count. A keyed history `find*` with `.audit()` that is stopped this way returns a witness it already holds and leaves the audit incomplete.
 
 ## Results
 
-- A check returns `Result<klaw::Report<P>, klaw::Error<P>>`. For `checker(..)`'s `check`, `live`, and `properties`, `P` is `klaw::Trace<M>`. For `history(..).check()`, `P` is `Vec<E>`. A report owns its shortest witnesses. `report.witness(name)` returns `Option<&P>` without running the model again, and `report.witnesses()` lists them in registration order.
-- `Error` is `Violation`, `Exceeded` (a bound was passed or `.on_progress(..)` stopped it: no verdict, and `bound` says which), `Vacuous` (a conditional property trigger was unreachable), or `Uncovered` (every rule held, but a `.cover*()` goal was never reached). Read vacuous names with `error.vacuous().unwrap().properties`. A conditional property can opt out with `.allow_vacuous()`. Read a violation with `error.rule()` and `error.violation().unwrap().trace()`; for liveness lassos, `violation.cycle()` gives the cycle events and `violation.lasso_fairness()` why fairness permits it. `violation.kind` is a `klaw::ViolationKind`, and `violation.stats` what the search covered.
-- `find*` returns `Ok(Some(witness))`, `Ok(None)` when the goal is unreachable, or `Err(exceeded)`. It checks no rules.
+- A check returns `Result<klaw::Report<P>, klaw::Error<P>>`. Machine terminals use `Trace<M>`; history checks use `Vec<E>`. `report.witness(name)` borrows a shortest witness and `report.witnesses()` keeps registration order.
+- `Error` is `Violation`, `Exceeded`, `Vacuous`, or `Uncovered`. `Exceeded` has no verdict. Conditional properties can call `.allow_vacuous()`. Read a rule with `error.rule()`, a trace with `error.violation().unwrap().trace()`, and a liveness cycle with `violation.cycle()` plus `violation.lasso_fairness()`.
+- Deadline properties use `Property::eventually_within(name, steps, target)`, `Property::leads_to_within(name, steps, from, target)`, `Property::recoverable_within(name, steps, target)`, and `Property::can_reach_within(name, steps, from, target)`. Past-time constructors are `Property::once(name, when, earlier)`, `historically(name, when, always_so_far)`, and `since(name, when, kept, since_when)`, all counting the current state. `cover_quiet(name, |state| goal)` is the checker form for terminal states, while history coverage uses `|model, state| goal`.
+- `find*` returns `Ok(Some(witness))`, `Ok(None)` for an unreachable goal, or `Err(exceeded)`. It checks no rules.
