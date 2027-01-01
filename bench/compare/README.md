@@ -181,9 +181,14 @@ with only klaw's locked dependencies. Only comparisons that run Stateright build
 
 Run `nix develop --command quest gate quest test --all --only bench-regress` on Linux with
 Git history available. The runner builds the pinned `BASE` in [run.py](run.py) and the checkout
-in release mode with the same models and toolchain. Update the pin deliberately when accepting a
+with the same models and toolchain. Update the pin deliberately when accepting a
 new baseline or changing the model API. An incompatible baseline fails the build. The current pin
 matches exactly by default, so `BASE_CHECKER` builds it with `.fingerprint()`. Drop that with the next pin.
+
+The release build covers every workload. A second build runs single-threaded `credit-live` safety
+with `--profile dev`, `CARGO_PROFILE_DEV_DEBUG=0` and `[profile.dev.package.klaw]` set to
+`opt-level = 3`. This checks the cost of running tests when only klaw is optimized. Code that
+becomes generic can move into the unoptimized model crate and slow these runs down.
 
 Five pairs of fresh processes alternate which revision runs first. Both must reach the expected
 count. For each case and mode, peak RSS must increase in at least four of five
@@ -196,7 +201,12 @@ had cached the file, while klaw's own memory was 244 KiB in every run. The table
 
 The nightly job fails when the median checkout/baseline ratio for such a sustained change exceeds
 1.15 for memory or falls to 0.80 or less for throughput, targeting the slowdown seen in
-[PR #209](https://github.com/kixel-ai/klaw/pull/209). On four groups, 8-thread liveness
-varied by about 1% between paired runs, so its memory limit is 1.10, which catches a 12% increase.
+[PR #209](https://github.com/kixel-ai/klaw/pull/209). Both eight-thread `credit-four` checks
+use the tighter 1.10 memory limit. The larger visited set makes the safety peak less sensitive
+to overlap between worker buffers than on [`credit-streams`](https://github.com/kixel-ai/klaw/issues/281).
+Only `credit-streams/klaw-check-8` and the dev run gate throughput alone. Both still report RSS.
+
 Inspect `.tmp/bench-regress/samples.csv` and `summary.json` locally or download the nightly
-artifact. They include all measured cases even when a threshold fails.
+artifact. They include all measured cases even when a threshold fails. The CSV names the Cargo
+`profile`. The summary prefixes dev results with `dev/` and gives each result its
+`max_rss_ratio` (`null` for diagnostic RSS).

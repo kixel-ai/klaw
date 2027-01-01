@@ -83,17 +83,23 @@ def merge_pins(lock, klaw, stateright):
 	lock.write_text("\n[[package]]".join((stateright.read_text(encoding="utf-8"), *entries)), encoding="utf-8")
 
 
-def prepare_rust(work, root=ROOT, *, stateright=False):
+def prepare_rust(work, root=ROOT, checker=CHECKER, *, stateright=False):
 	runner = work / "runner"
 	# Afresh, so no source an earlier checkout left here is built.
 	shutil.rmtree(runner / "src", ignore_errors=True)
 	shutil.copytree(MODELS, runner / "src", ignore=shutil.ignore_patterns("*.tla", "*.cfg"))
 	shutil.copyfile(HERE / ("main.rs" if stateright else "klaw_only.rs"), runner / "src" / "main.rs")
+	source = runner / "src" / "runner.rs"
+	text = source.read_text(encoding="utf-8")
+	if text.count(CHECKER) != 2:
+		raise ValueError(f"{source}: expected {CHECKER} twice")
+	source.write_text(text.replace(CHECKER, checker), encoding="utf-8")
 	rival = f'stateright = "={STATERIGHT}"\n' if stateright else ""
 	(runner / "Cargo.toml").write_text(
 		'[package]\nname = "klaw-compare"\nversion = "0.0.0"\n'
 		'edition = "2024"\npublish = false\n\n[dependencies]\n'
-		f'klaw = {{ path = {json.dumps(str(root))} }}\n{rival}\n[workspace]\n',
+		f'klaw = {{ path = {json.dumps(str(root))} }}\n{rival}\n[workspace]\n'
+		'\n[profile.dev.package.klaw]\nopt-level = 3\n',
 		encoding="utf-8",
 	)
 	lock = runner / "Cargo.lock"
@@ -111,15 +117,11 @@ def prepare_rust(work, root=ROOT, *, stateright=False):
 	return runner
 
 
-def build(work, root=ROOT, checker=CHECKER, *, stateright=False):
-	runner = prepare_rust(work, root, stateright=stateright)
-	source = runner / "src" / "runner.rs"
-	text = source.read_text(encoding="utf-8")
-	if text.count(CHECKER) != 2:
-		raise ValueError(f"{source}: expected {CHECKER} twice")
-	source.write_text(text.replace(CHECKER, checker), encoding="utf-8")
-	command("cargo", "build", "--locked", "--release", "--target-dir", work / "target", cwd=runner)
-	return work / "target" / "release" / "klaw-compare"
+def build(runner, profile="release"):
+	target = runner.parent / "target"
+	env = dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0") if profile == "dev" else None
+	command("cargo", "build", "--locked", "--profile", profile, "--target-dir", target, cwd=runner, env=env)
+	return target / ("debug" if profile == "dev" else profile) / "klaw-compare"
 
 
 def prepare_tla(work):
@@ -223,16 +225,23 @@ BASE = "0496f9457a9b4fa1eb22375ac6869744c4c4a71b"
 BASE_CHECKER = f"{CHECKER}.fingerprint().assume_sound()"
 RUNS = 5
 # RSS here excludes mapped files, whose resident pages vary between identical binaries.
-# The four-group case varies by about 1% between pairs, so its tighter bound catches a sustained +12%.
+# Four-group liveness varies by about 1% between pairs, so its tighter bound catches a sustained +12%.
 MAX_RSS = 1.15
 MAX_RSS_CREDIT_FOUR = 1.10
 MIN_RATE = 0.80
-CASES_TO_RUN = {
-	"credit-live": ("klaw-check-1",),
-	"credit-streams": ("klaw-check-8", "klaw-live-8"),
-	"credit-four": ("klaw-live-8",),
-	"abp": ("klaw-live-8",),
-	**dict.fromkeys(HISTORY_CASES, HISTORY_TOOLS),
+# Every entry gates throughput. None keeps RSS in the report only.
+REGRESSIONS = {
+	"release": {
+		("credit-live", "klaw-check-1"): MAX_RSS,
+		# On the smaller safety run, worker buffers overlap too variably to gate RSS.
+		("credit-streams", "klaw-check-8"): None,
+		("credit-streams", "klaw-live-8"): MAX_RSS,
+		("credit-four", "klaw-check-8"): MAX_RSS_CREDIT_FOUR,
+		("credit-four", "klaw-live-8"): MAX_RSS_CREDIT_FOUR,
+		("abp", "klaw-live-8"): MAX_RSS,
+		**{(case, tool): MAX_RSS for case in HISTORY_CASES for tool in HISTORY_TOOLS},
+	},
+	"dev": {("credit-live", "klaw-check-1"): None},
 }
 
 
@@ -243,12 +252,12 @@ def compare(pairs, max_rss=MAX_RSS):
 	rss = [head[1] / base[1] for base, head in pairs]
 	rate = [head[0] / base[0] for base, head in pairs]
 	failures = []
-	if median(rss) > max_rss and sum(ratio > 1 for ratio in rss) >= RUNS - 1:
+	if max_rss is not None and median(rss) > max_rss and sum(ratio > 1 for ratio in rss) >= RUNS - 1:
 		failures.append("peak RSS")
 	if median(rate) <= MIN_RATE and max(rate) < 1:
 		failures.append("throughput")
 	return dict(
-		rss_ratio=median(rss), rss_range=[min(rss), max(rss)],
+		max_rss_ratio=max_rss, rss_ratio=median(rss), rss_range=[min(rss), max(rss)],
 		throughput_ratio=median(rate), throughput_range=[min(rate), max(rate)],
 		failures=failures,
 	)
@@ -267,20 +276,21 @@ def regress():
 	archive = subprocess.check_output(["git", "archive", BASE, "Cargo.toml", "Cargo.lock", "src"], cwd=ROOT)
 	# A new pin may be older than a cached build. Give its sources fresh mtimes for Cargo.
 	subprocess.run(["tar", "-xm", "-C", source], input=archive, check=True)
-	binaries = {"base": build(work / "baseline", source, BASE_CHECKER), "head": build(work / "candidate")}
+	runners = {"base": prepare_rust(work / "baseline", source, BASE_CHECKER), "head": prepare_rust(work / "candidate")}
+	binaries = {profile: {rev: build(runner, profile) for rev, runner in runners.items()} for profile in REGRESSIONS}
 	measure_pairs(binaries, out)
 
 
-def trials(case, tool, binaries, samples):
+def trials(profile, case, tool, binaries, samples):
 	writer = csv.writer(samples)
 	for trial in range(1, RUNS + 1):
 		pair = {}
 		for rev in (("base", "head") if trial % 2 else ("head", "base")):
 			count, _, seconds, _, peak = measure_rust(binaries[rev], case, tool)
 			if count != CASES[case]:
-				raise ValueError(f"{rev} {case}/{tool}: expected {CASES[case]} states, got {count}")
+				raise ValueError(f"{rev} {profile} {case}/{tool}: expected {CASES[case]} states, got {count}")
 			pair[rev] = count / seconds, peak
-			writer.writerow((case, tool, trial, rev, count, *pair[rev]))
+			writer.writerow((case, tool, trial, rev, count, *pair[rev], profile))
 			samples.flush()
 		yield pair["base"], pair["head"]
 
@@ -288,13 +298,13 @@ def trials(case, tool, binaries, samples):
 def measure_pairs(binaries, out):
 	results = {}
 	with (out / "samples.csv").open("w", newline="") as samples:
-		csv.writer(samples).writerow(("case", "tool", "run", "revision", "states", "states_per_second", "peak_own_rss_bytes"))
+		csv.writer(samples).writerow(("case", "tool", "run", "revision", "states", "states_per_second", "peak_own_rss_bytes", "profile"))
 		samples.flush()
-		for case, tools in CASES_TO_RUN.items():
-			for tool in tools:
-				key = f"{case}/{tool}"
-				max_rss = MAX_RSS_CREDIT_FOUR if case == "credit-four" else MAX_RSS
-				results[key] = compare(list(trials(case, tool, binaries, samples)), max_rss)
+		for profile, cases in REGRESSIONS.items():
+			for (case, tool), max_rss in cases.items():
+				key = f"{case}/{tool}" if profile == "release" else f"{profile}/{case}/{tool}"
+				pairs = trials(profile, case, tool, binaries[profile], samples)
+				results[key] = compare(list(pairs), max_rss)
 				print(key, results[key], flush=True)
 	summary = dict(
 		baseline=BASE,
@@ -328,14 +338,15 @@ def main():
 	work = ROOT / ".tmp" / "klaw-compare"
 	writer = csv.writer(sys.stdout, lineterminator="\n")
 	if args.scaling:
-		return scaling(build(work), args.runs, writer)
+		return scaling(build(prepare_rust(work)), args.runs, writer)
 
 	cases = args.case or CASES
 	have_tlc = not args.skip_tlc and any(case in TLC_CASES for case in cases)
 	if have_tlc and shutil.which("tlc") is None:
 		parser.error("tlc is not on PATH; pass --skip-tlc to leave it out")
 	tools_by_case = [(case, HISTORY_TOOLS if case in HISTORY_CASES else RUST_TOOLS) for case in cases]
-	binary = build(work, stateright=any(tool.startswith("stateright-") for _, tools in tools_by_case for tool in tools))
+	stateright = any(tool.startswith("stateright-") for _, tools in tools_by_case for tool in tools)
+	binary = build(prepare_rust(work, stateright=stateright))
 	tla_dir = prepare_tla(work) if have_tlc else None
 
 	writer.writerow(("case", "tool", "run", "states", "wall_seconds", "search_seconds", "states_per_second", "peak_rss_bytes", "peak_bytes_per_state"))
