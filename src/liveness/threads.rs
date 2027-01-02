@@ -5,15 +5,17 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::graph::{self, StateGraph};
 use super::recall;
+use super::store::PackedBuf;
 use super::{Classes, Fairness, Property, Recorded, Scope, TOLD_APART, broken, canonical, judges};
 use crate::builder::Parallel;
 use crate::coverage::{Goal, Offer, Seen};
 use crate::matching::{GraphCanonical, Number, SHARDS};
-use crate::parallel::{Observe, Restart, lock};
+use crate::parallel::{Observe, Restart, lock, trim_vec};
 use crate::progress::Hook;
 use crate::search::{At, Check, Names, Node, Run};
 use crate::{Error, Machine, Stats, Trace};
@@ -86,16 +88,24 @@ where
 	F::Class: Send,
 	C: GraphCanonical<M> + Sync,
 {
+	let threads = workers.threads.min(SHARDS);
+	let judges = judges(properties);
+	let judge_count = judges.len();
 	let recording = Recording {
 		properties,
-		judges: judges(properties),
+		judges,
 		seen,
 		shared: Mutex::new(Shared {
 			classes: Classes::new(),
 			graph: StateGraph::new(properties.len()),
 			rows: Vec::new(),
 		}),
-		batches: (0..workers.threads.min(SHARDS)).map(|_| Mutex::default()).collect(),
+		batches: (0..threads).map(|_| Mutex::default()).collect(),
+		commit_rows: Mutex::default(),
+		commit_in: Mutex::new(None),
+		commit_out: (0..threads)
+			.map(|_| Mutex::new(CommitOut::new(properties.len(), judge_count)))
+			.collect(),
 	};
 	let mut nodes = Vec::new();
 	let search = run.pass::<Number, _>(workers, &recording, names, &mut nodes, progress);
@@ -122,6 +132,62 @@ struct Recording<'a, M: Machine, F: Scope<M>> {
 	seen: &'a Seen<'a, Goal<'a, M>>,
 	shared: Mutex<Shared<F::Class>>,
 	batches: Vec<Mutex<Batch>>,
+	/// Reusable atomic row map for parallel level commits, kept filled with `u64::MAX`.
+	commit_rows: Mutex<Vec<AtomicU64>>,
+	/// Read-only snapshot published across the crew for parallel indexing and packing.
+	commit_in: Mutex<Option<Arc<CommitInput>>>,
+	/// Per-worker packed output chunks merged in order by the leader.
+	commit_out: Vec<Mutex<CommitOut>>,
+}
+
+/// Minimum expanded states in a level before committing it in parallel across the crew.
+const PARALLEL_COMMIT_MIN: usize = if cfg!(test) { 2 } else { 4096 };
+
+struct CommitInput {
+	batches: Vec<Batch>,
+	rows: Vec<AtomicU64>,
+	first: usize,
+	level_len: usize,
+	label_width: u32,
+	mark_widths: Vec<u32>,
+	step_widths: Vec<u32>,
+}
+
+struct CommitOut {
+	rel_offsets: Vec<u32>,
+	to: Vec<u32>,
+	labels: PackedBuf,
+	marks: Vec<PackedBuf>,
+	steps: Vec<PackedBuf>,
+}
+
+impl CommitOut {
+	fn new(properties: usize, judges: usize) -> Self {
+		Self {
+			rel_offsets: Vec::new(),
+			to: Vec::new(),
+			labels: PackedBuf::default(),
+			marks: (0..properties).map(|_| PackedBuf::default()).collect(),
+			steps: (0..judges).map(|_| PackedBuf::default()).collect(),
+		}
+	}
+
+	fn clear_and_trim(&mut self, keep_states: usize, keep_edges: usize) {
+		self.rel_offsets.clear();
+		trim_vec(&mut self.rel_offsets, keep_states);
+		self.to.clear();
+		trim_vec(&mut self.to, keep_edges);
+		let keep_label_words = if keep_edges == 0 { 0 } else { self.labels.words_len() };
+		self.labels.clear_and_trim(keep_label_words);
+		for m in &mut self.marks {
+			let keep = if keep_states == 0 { 0 } else { m.words_len() };
+			m.clear_and_trim(keep);
+		}
+		for s in &mut self.steps {
+			let keep = if keep_edges == 0 { 0 } else { s.words_len() };
+			s.clear_and_trim(keep);
+		}
+	}
 }
 
 /// Only a new class or combination needs the lock during expansion.
@@ -218,6 +284,23 @@ struct Batch {
 	steps: Vec<u8>,
 }
 
+impl Batch {
+	fn clear_and_trim(&mut self, keep_last: bool) {
+		let states = if keep_last { self.states.len() } else { 0 };
+		let marks = if keep_last { self.marks.len() } else { 0 };
+		let edges = if keep_last { self.edges.len() } else { 0 };
+		let steps = if keep_last { self.steps.len() } else { 0 };
+		self.states.clear();
+		self.marks.clear();
+		self.edges.clear();
+		self.steps.clear();
+		trim_vec(&mut self.states, states);
+		trim_vec(&mut self.marks, marks);
+		trim_vec(&mut self.edges, edges);
+		trim_vec(&mut self.steps, steps);
+	}
+}
+
 impl<M: Machine, F: Scope<M> + Sync> Observe<M> for Recording<'_, M, F>
 where
 	F::Class: Send,
@@ -284,12 +367,165 @@ where
 		graph::admit(index);
 	}
 
-	fn level(&self, offsets: &[u32]) {
+	fn level_prepare(&self, active: usize, _offsets: &[u32]) -> bool {
+		let level_len: usize = self.batches[..active].iter().map(|b| lock(b).states.len()).sum();
+		if level_len < PARALLEL_COMMIT_MIN {
+			return false;
+		}
+		let batches: Vec<Batch> = self.batches[..active]
+			.iter()
+			.map(|b| std::mem::take(&mut *lock(b)))
+			.collect();
+		let (first, label_width, mark_widths, step_widths) = {
+			let shared = lock(&self.shared);
+			let graph = &shared.graph;
+			(
+				graph.begun(),
+				graph.labels.width(),
+				graph.marks.iter().map(|m| m.width()).collect(),
+				self.judges.iter().map(|&i| graph.steps[i].width()).collect(),
+			)
+		};
+		let mut rows = std::mem::take(&mut *lock(&self.commit_rows));
+		if rows.len() < level_len {
+			rows.resize_with(level_len, || AtomicU64::new(u64::MAX));
+		}
+		*lock(&self.commit_in) = Some(Arc::new(CommitInput {
+			batches,
+			rows,
+			first,
+			level_len,
+			label_width,
+			mark_widths,
+			step_widths,
+		}));
+		true
+	}
+
+	fn level_index(&self, worker: usize) {
+		let input = lock(&self.commit_in).clone().expect("commit input published");
+		let batch = &input.batches[worker];
+		let worker_hi = (worker as u64) << 32;
+		for (row, &(index, _)) in batch.states.iter().enumerate() {
+			let packed = worker_hi | (row as u64);
+			let slot = &input.rows[index as usize - input.first];
+			if cfg!(debug_assertions) {
+				let prev = slot.swap(packed, Ordering::Relaxed);
+				debug_assert_eq!(prev, u64::MAX, "a state expanded twice");
+			} else {
+				slot.store(packed, Ordering::Relaxed);
+			}
+		}
+		drop(input);
+	}
+
+	fn level_commit(&self, worker: usize, active: usize, offsets: &[u32]) {
+		let input = lock(&self.commit_in).clone().expect("commit input published");
+		let chunk = input.level_len.div_ceil(active);
+		let start = (worker * chunk).min(input.level_len);
+		let end = (start + chunk).min(input.level_len);
+		let mut out = lock(&self.commit_out[worker]);
+		out.rel_offsets.clear();
+		out.to.clear();
+		out.labels.reset(input.label_width);
+		for (buf, &w) in out.marks.iter_mut().zip(&input.mark_widths) {
+			buf.reset(w);
+		}
+		for (buf, &w) in out.steps.iter_mut().zip(&input.step_widths) {
+			buf.reset(w);
+		}
+		out.rel_offsets.reserve(end - start);
+		let props = self.properties.len();
+		let judge_count = self.judges.len();
+		for i in start..end {
+			let entry = input.rows[i].swap(u64::MAX, Ordering::Relaxed);
+			debug_assert_ne!(entry, u64::MAX, "missing state in level");
+			let bw = (entry >> 32) as usize;
+			let row = (entry as u32) as usize;
+			let batch = &input.batches[bw];
+			let rel = u32::try_from(out.to.len()).expect("level chunk fits in u32 edges");
+			out.rel_offsets.push(rel);
+			let marks = row * props;
+			for (p, buf) in out.marks.iter_mut().enumerate() {
+				buf.push(u32::from(batch.marks[marks + p]));
+			}
+			let e_start = batch.states[row].1;
+			let e_end = batch.states.get(row + 1).map_or(batch.edges.len(), |&(_, s)| s);
+			for slot in e_start..e_end {
+				let (to, label) = batch.edges[slot];
+				assert_ne!(to, PENDING, "every reserved edge must be checked");
+				if to == STUTTER {
+					continue;
+				}
+				out.to.push(to.resolve(offsets));
+				out.labels.push(label);
+				if judge_count != 0 {
+					let base = slot * judge_count;
+					for (j, buf) in out.steps.iter_mut().enumerate() {
+						buf.push(u32::from(batch.steps[base + j]));
+					}
+				}
+			}
+		}
+		drop(out);
+		drop(input);
+	}
+
+	fn level(&self, offsets: &[u32], next_len: usize) {
+		let keep_last = next_len != 0;
+		if let Some(arc) = lock(&self.commit_in).take() {
+			let mut input =
+				Arc::try_unwrap(arc).unwrap_or_else(|_| unreachable!("workers dropped commit input before finish"));
+			let active = offsets.len();
+			{
+				let mut shared = lock(&self.shared);
+				let graph = &mut shared.graph;
+				for worker in 0..active {
+					let mut out = lock(&self.commit_out[worker]);
+					let used_states = out.rel_offsets.len();
+					let used_edges = out.to.len();
+					let base_edge = graph.to.len();
+					graph.offsets.extend_relative(base_edge, &out.rel_offsets);
+					graph.to.extend_from_slice(&out.to);
+					graph.labels.extend_buf(&out.labels);
+					for (values, buf) in graph.marks.iter_mut().zip(&out.marks) {
+						values.extend_buf(buf);
+					}
+					for (&i, buf) in self.judges.iter().zip(&out.steps) {
+						graph.steps[i].extend_buf(buf);
+					}
+					out.clear_and_trim(
+						if keep_last { used_states } else { 0 },
+						if keep_last { used_edges } else { 0 },
+					);
+				}
+			}
+			for out in &self.commit_out[active..] {
+				lock(out).clear_and_trim(0, 0);
+			}
+			let mut rows = input.rows;
+			let keep_rows = if keep_last { input.level_len } else { 0 };
+			if rows.capacity().saturating_mul(size_of::<AtomicU64>()) > 64 * 1024
+				&& rows.capacity() > keep_rows.saturating_mul(4)
+			{
+				rows = Vec::new();
+			}
+			*lock(&self.commit_rows) = rows;
+			for (slot, mut batch) in self.batches.iter().zip(input.batches.drain(..)) {
+				batch.clear_and_trim(keep_last);
+				*lock(slot) = batch;
+			}
+			for slot in &self.batches[active..] {
+				lock(slot).clear_and_trim(false);
+			}
+			return;
+		}
 		let mut shared = lock(&self.shared);
 		let Shared { graph, rows, .. } = &mut *shared;
 		let mut batches: Vec<_> = self.batches[..offsets.len()].iter().map(lock).collect();
 		let first = graph.begun();
-		rows.resize(batches.iter().map(|batch| batch.states.len()).sum(), (u32::MAX, 0));
+		let level_len: usize = batches.iter().map(|batch| batch.states.len()).sum();
+		rows.resize(level_len, (u32::MAX, 0));
 		for (worker, batch) in batches.iter().enumerate() {
 			for (row, &(index, _)) in batch.states.iter().enumerate() {
 				let source = &mut rows[index as usize - first];
@@ -321,11 +557,19 @@ where
 			}
 		}
 		rows.clear();
+		trim_vec(rows, if keep_last { level_len } else { 0 });
 		for batch in &mut batches {
-			batch.states.clear();
-			batch.marks.clear();
-			batch.edges.clear();
-			batch.steps.clear();
+			batch.clear_and_trim(keep_last);
+		}
+		drop(batches);
+		if !keep_last {
+			for slot in &self.batches[offsets.len()..] {
+				lock(slot).clear_and_trim(false);
+			}
+			for out in &self.commit_out {
+				lock(out).clear_and_trim(0, 0);
+			}
+			*lock(&self.commit_rows) = Vec::new();
 		}
 	}
 }

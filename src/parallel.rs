@@ -10,7 +10,7 @@
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,19 @@ mod crew;
 
 pub(crate) use crew::{Crew, lock};
 use crew::{Halt, Padded, try_lock};
+
+/// Release an empty scratch buffer whose retained capacity far exceeds recent usage, keeping peak
+/// memory bounded once wide BFS levels narrow.
+#[inline]
+pub(crate) fn trim_vec<T>(vec: &mut Vec<T>, keep: usize) {
+	const MIN_BYTES: usize = 64 * 1024;
+	if vec.is_empty()
+		&& vec.capacity().saturating_mul(size_of::<T>()) > MIN_BYTES
+		&& vec.capacity() > keep.saturating_mul(4)
+	{
+		*vec = Vec::new();
+	}
+}
 
 type Panic = crate::panic::Payload;
 type Pass<M, H, N> = Result<(Search<M, H>, Visited<N>), Restart>;
@@ -76,7 +89,18 @@ pub(crate) trait Observe<M: Machine>: Sync {
 		u32::try_from(index).expect("more than 2^32 states");
 	}
 
-	fn level(&self, _: &[u32]) {}
+	/// Prepare to commit the completed level across `active` workers. Return `true` to run
+	/// [`level_index`](Self::level_index) during the resolve barrier and
+	/// [`level_commit`](Self::level_commit) in a second parallel turn before [`level`](Self::level).
+	fn level_prepare(&self, _: usize, _: &[u32]) -> bool {
+		false
+	}
+
+	fn level_index(&self, _: usize) {}
+
+	fn level_commit(&self, _: usize, _: usize, _: &[u32]) {}
+
+	fn level(&self, _: &[u32], _: usize) {}
 
 	/// Discard speculative observations before reconstructing serial order.
 	fn reset(&mut self) {}
@@ -412,13 +436,16 @@ where
 					}
 					debug_assert_eq!(nodes.len(), stats.distinct);
 					if N::NUMBERED {
-						if active > 1 && len != 0 {
+						let parallel_commit = active > 1 && goal.level_prepare(active, &offsets);
+						if active > 1 && (len != 0 || parallel_commit) {
 							*lock(&shared.level.offsets) = offsets.clone();
-							shared.level.resolve.store(true, Ordering::Release);
+							shared.level.resolve_visited.store(len != 0, Ordering::Relaxed);
+							shared.level.parallel_commit.store(parallel_commit, Ordering::Relaxed);
+							shared.level.phase.store(PHASE_RESOLVE, Ordering::Release);
 							shared.crew.start(active);
 							own.level();
-							shared.level.resolve.store(false, Ordering::Release);
 							if shared.crew.stopped() {
+								shared.level.phase.store(PHASE_EXPAND, Ordering::Release);
 								return Err(match lock(&shared.panic).take() {
 									Some((payload, observing)) => Restart::Panic {
 										payload,
@@ -428,16 +455,41 @@ where
 									None => Restart::Boundary,
 								});
 							}
+							if parallel_commit {
+								shared.level.phase.store(PHASE_COMMIT, Ordering::Release);
+								shared.crew.start(active);
+								own.level();
+								if shared.crew.stopped() {
+									shared.level.phase.store(PHASE_EXPAND, Ordering::Release);
+									return Err(match lock(&shared.panic).take() {
+										Some((payload, observing)) => Restart::Panic {
+											payload,
+											depth: stats.depth,
+											speculative: observing && self.mode.found().is_none(),
+										},
+										None => Restart::Boundary,
+									});
+								}
+							}
+							shared.level.phase.store(PHASE_EXPAND, Ordering::Release);
 						}
-						goal.level(&offsets);
+						goal.level(&offsets, len);
+					}
+					let keep = len.div_ceil(active);
+					for station in &shared.stations {
+						trim_vec(&mut lock(&station.frontier[stats.depth % 2]), keep);
+						trim_vec(&mut lock(&station.parents), keep);
 						if len == 0 {
-							own.shard();
-							visited = Visited::join(
-								shared.stations[..active]
-									.iter()
-									.map(|station| lock(&station.partition).visited.take()),
-							);
+							trim_vec(&mut lock(&station.frontier[(stats.depth + 1) % 2]), 0);
 						}
+					}
+					if N::NUMBERED && len == 0 {
+						own.shard();
+						visited = Visited::join(
+							shared.stations[..active]
+								.iter()
+								.map(|station| lock(&station.partition).visited.take()),
+						);
 					}
 				}
 				if len == 0 || stop.is_some() {
@@ -682,6 +734,10 @@ struct Shared<'a, M, C, N: Note, D: Mode, G> {
 	panic: Mutex<Option<(Panic, bool)>>,
 }
 
+const PHASE_EXPAND: u8 = 0;
+const PHASE_RESOLVE: u8 = 1;
+const PHASE_COMMIT: u8 = 2;
+
 /// The level being expanded, set before any thread starts it and left alone until all are done.
 #[derive(Default)]
 struct Level {
@@ -692,9 +748,13 @@ struct Level {
 	active: AtomicUsize,
 	/// Whether its steps are offered to the goal.
 	steps: AtomicBool,
-	/// Whether the crew is resolving numbered visited records at the level barrier.
-	resolve: AtomicBool,
-	/// Worker offsets used by the current numbered resolution phase.
+	/// Which phase the crew is executing (`PHASE_EXPAND`, `PHASE_RESOLVE`, or `PHASE_COMMIT`).
+	phase: AtomicU8,
+	/// Whether `PHASE_RESOLVE` resolves numbered visited records.
+	resolve_visited: AtomicBool,
+	/// Whether `PHASE_RESOLVE` indexes observer batches for `PHASE_COMMIT`.
+	parallel_commit: AtomicBool,
+	/// Worker offsets used by the current numbered resolution and commit phases.
 	offsets: Mutex<Vec<u32>>,
 }
 
@@ -967,11 +1027,16 @@ where
 	fn level(&mut self) {
 		// The pass stops once a thread panics, so no broken invariant is observed.
 		match std::panic::catch_unwind(AssertUnwindSafe(|| {
-			if self.shared.level.resolve.load(Ordering::Acquire) {
-				self.resolve();
-				Ok(())
-			} else {
-				self.expand()
+			match self.shared.level.phase.load(Ordering::Acquire) {
+				PHASE_RESOLVE => {
+					self.resolve();
+					Ok(())
+				}
+				PHASE_COMMIT => {
+					self.commit();
+					Ok(())
+				}
+				_ => self.expand(),
 			}
 		})) {
 			Ok(Ok(())) => {}
@@ -985,13 +1050,26 @@ where
 		}
 	}
 
-	/// Resolve this worker's numbered visited records during the level barrier. The existing crew
-	/// threads perform this phase, avoiding a fresh OS thread for every level.
+	/// Resolve this worker's numbered visited records and index its level batch during the
+	/// level barrier, reusing the existing crew threads.
 	fn resolve(&mut self) {
-		let before = self.shared.level.before.load(Ordering::Relaxed);
-		let offsets = lock(&self.shared.level.offsets).clone();
-		lock(&self.station().partition).visited.resolve(before, &offsets);
+		if self.shared.level.resolve_visited.load(Ordering::Relaxed) {
+			let before = self.shared.level.before.load(Ordering::Relaxed);
+			let offsets = lock(&self.shared.level.offsets).clone();
+			lock(&self.station().partition).visited.resolve(before, &offsets);
+		}
+		if self.shared.level.parallel_commit.load(Ordering::Relaxed) {
+			self.shared.goal.level_index(self.index);
+		}
 		let active = self.shared.level.active.load(Ordering::Relaxed);
+		self.shared.crew.finish(self.index, active);
+	}
+
+	/// Pack this worker's contiguous partition of the completed level into observer output.
+	fn commit(&mut self) {
+		let active = self.shared.level.active.load(Ordering::Relaxed);
+		let offsets = lock(&self.shared.level.offsets).clone();
+		self.shared.goal.level_commit(self.index, active, &offsets);
 		self.shared.crew.finish(self.index, active);
 	}
 
@@ -1430,6 +1508,7 @@ where
 		let reached = self.next.len();
 		if G::LINKS {
 			lock(&self.station().parents).append(&mut self.parents);
+			trim_vec(&mut self.parents, reached);
 		}
 		{
 			let mut next = lock(&self.station().frontier[(turn.depth + 1) % 2]);
@@ -1440,6 +1519,7 @@ where
 				next.append(&mut self.next);
 			}
 		}
+		trim_vec(&mut self.next, reached);
 		if let Some(counts) = &shared.counts {
 			lock(counts).add_steps(std::mem::replace(&mut self.stats, NONE));
 		}

@@ -880,3 +880,88 @@ fn partitioned_peel_matches_serial_peel() {
 		assert_eq!(firsts(&parallel), firsts(&serial));
 	}
 }
+
+#[test]
+fn packed_extend_buf_matches_push_across_widths_and_alignments() {
+	let mut next = random(0x6a09_e667_f3bc_c908);
+	// Exhaustive bit alignment test for every power-of-two width.
+	for width in [0u32, 1, 2, 4, 8, 16, 32] {
+		let max_val = if width == 0 {
+			7
+		} else {
+			u32::MAX >> (32 - width)
+		};
+		for prefix_len in [0usize, 1, 2, 3, 7, 15, 16, 31, 32, 63, 64, 65] {
+			let mut expected = Vec::new();
+			let mut packed = Packed::new();
+			for _ in 0..prefix_len {
+				let v = if width == 0 {
+					max_val
+				} else {
+					next(u64::from(max_val) + 1) as u32
+				};
+				expected.push(v);
+				packed.push(v);
+			}
+			for chunk_len in [0usize, 1, 2, 3, 7, 15, 16, 31, 32, 63, 64, 65, 130] {
+				let mut buf = store::PackedBuf::default();
+				buf.reset(packed.width());
+				for _ in 0..chunk_len {
+					let v = if width == 0 {
+						max_val
+					} else {
+						next(u64::from(max_val) + 1) as u32
+					};
+					expected.push(v);
+					buf.push(v);
+				}
+				packed.extend_buf(&buf);
+			}
+			for (i, &v) in expected.iter().enumerate() {
+				assert_eq!(packed.get(i), v, "width={width} prefix={prefix_len} at={i}");
+			}
+		}
+	}
+	// Mixed-width widening, uniform-to-packed, and packed-to-narrower transitions.
+	let mut expected = Vec::new();
+	let mut packed = Packed::new();
+	let chunks: &[(&[u32], u32)] = &[
+		(&[5; 70], 0),
+		(&[5; 13], 0),
+		(&[9; 65], 0),
+		(&[0, 1, 0, 1, 1], 0),
+		(&[0, 3, 2, 1, 3, 0, 2], 4),
+		(&[0x1234, 0x5678, 0, 1], 0),
+		(&[7; 129], 16),
+		(&[u32::MAX, 0, u32::MAX - 1], 0),
+		(&[1, 0, 1], 1),
+	];
+	for &(values, hint) in chunks {
+		let mut buf = store::PackedBuf::default();
+		buf.reset(hint);
+		for &v in values {
+			expected.push(v);
+			buf.push(v);
+		}
+		packed.extend_buf(&buf);
+	}
+	for (i, &v) in expected.iter().enumerate() {
+		assert_eq!(packed.get(i), v, "mixed at={i}");
+	}
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn offsets_extend_relative_handles_u32_overflow() {
+	let mut offsets = Offsets::new();
+	offsets.extend_relative(0, &[0, 3, 7]);
+	assert!(matches!(offsets, Offsets::Short(_)));
+	let near = u32::MAX as usize - 2;
+	offsets.extend_relative(near, &[0, 1, 2, 3, 10]);
+	assert!(matches!(offsets, Offsets::Long(_)));
+	let expected = [0, 3, 7, near, near + 1, near + 2, near + 3, near + 10];
+	assert_eq!(offsets.len(), expected.len());
+	for (i, &v) in expected.iter().enumerate() {
+		assert_eq!(offsets.get(i), v);
+	}
+}

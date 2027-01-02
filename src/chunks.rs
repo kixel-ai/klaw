@@ -45,6 +45,40 @@ impl<T, const BYTES: usize> Chunks<T, BYTES> {
 		self.len += 1;
 	}
 
+	pub(crate) fn extend_from_slice(&mut self, mut slice: &[T])
+	where
+		T: Copy,
+	{
+		let cap = 1usize << Self::SHIFT;
+		while !slice.is_empty() {
+			let ci = self.len >> Self::SHIFT;
+			if ci == self.chunks.len() {
+				self.begin();
+			}
+			let chunk = &mut self.chunks[ci];
+			let room = cap - chunk.len();
+			let take = slice.len().min(room);
+			chunk.extend_from_slice(&slice[..take]);
+			self.len += take;
+			slice = &slice[take..];
+		}
+	}
+
+	pub(crate) fn extend_from_iter_exact(&mut self, mut iter: impl ExactSizeIterator<Item = T>) {
+		let cap = 1usize << Self::SHIFT;
+		while iter.len() > 0 {
+			let ci = self.len >> Self::SHIFT;
+			if ci == self.chunks.len() {
+				self.begin();
+			}
+			let chunk = &mut self.chunks[ci];
+			let room = cap - chunk.len();
+			let take = iter.len().min(room);
+			chunk.extend(iter.by_ref().take(take));
+			self.len += take;
+		}
+	}
+
 	#[cold]
 	fn begin(&mut self) {
 		let room = if self.len == 0 { 0 } else { 1 << Self::SHIFT };
