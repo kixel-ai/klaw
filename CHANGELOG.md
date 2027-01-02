@@ -56,7 +56,11 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - A one-thread `History` search under `.key().assume_sound()` projects and admits each key in one step, and copies each
   state less. An exhaustive and a merging async model ran about 4% faster, recovering what 0.10.1 cost them.
 - A keyed `History` search uses a smaller table and looks up each key once per evaluation at `max_histories`.
-  A search with 2,049 keys peaked at 204 KiB of heap, down from 348 KiB. The table holds up to 2^32 entries.
+  A search with 2,049 keys peaked at 157 KiB of heap, down from 348 KiB. The table holds up to 2^32 entries.
+- Parallel `History` searches reuse workers, offers and projected key buffers across levels. They still report results
+  in serial order. On a binary tree with 16,383 histories this reduced peak heap from 3.1 MiB to about 200 KiB.
+- `Tasks` allocates a task's wakeup registration at its first poll, then reuses it while no clone of the last poll's waker
+  survives. A future whose destructor panics as it completes no longer leaks its output.
 - A parallel search that observes steps, such as `.live()`, no longer explores again in serial order when `max_depth`
   cuts it off. Only a panic still needs that second pass.
 - `Refinement` builds the next concrete state over a discarded one, as an unrefined search does, where it used to clone

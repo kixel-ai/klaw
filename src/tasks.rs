@@ -1,6 +1,7 @@
 //! Single-threaded `std`-only polling harness for checking real Rust futures with [`klaw::history`](crate::history()).
 //!
-//! Each poll hands the future a fresh coalescing [`Waker`]. [`Tasks::orphaned`] detects a missing
+//! Each poll hands the future a coalescing [`Waker`] distinct from any surviving clone of an
+//! earlier registration. An unshared waker can be reused. [`Tasks::orphaned`] detects a missing
 //! registration and [`Tasks::stale_waker`] reports wakes of older registrations.
 //! Only woken tasks can be polled, except through the opt-in [`Tasks::poll_spurious`];
 //! cancelling a task drops its future immediately so cancel-safety and lost-wakeup bugs surface
@@ -8,12 +9,12 @@
 
 use std::any::{Any, TypeId};
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::pin::Pin;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 
 use crate::Disabled;
@@ -116,23 +117,50 @@ pub enum TaskState {
 /// One coalescing wakeup flag shared with the [`Waker`] of a task's latest poll.
 struct Signal {
 	ready: AtomicBool,
-	superseded: AtomicBool,
-	// Shared across polls without keeping any previous Signal alive.
-	stale: Arc<AtomicBool>,
+	// Publishing the shared diagnostic also supersedes this registration.
+	superseded: OnceLock<Arc<AtomicBool>>,
+}
+
+struct Registration {
+	signal: Arc<Signal>,
+	waker: Waker,
+}
+
+impl Registration {
+	fn new() -> Self {
+		let signal = Arc::new(Signal {
+			ready: AtomicBool::new(false),
+			superseded: OnceLock::new(),
+		});
+		let waker = Waker::from(Arc::clone(&signal));
+		Self { signal, waker }
+	}
+
+	fn unshared(&self) -> bool {
+		if Arc::strong_count(&self.signal) != 2 {
+			return false;
+		}
+		std::sync::atomic::fence(Ordering::Acquire);
+		true
+	}
+
+	fn renew(&mut self, stale: &mut Option<Arc<AtomicBool>>) {
+		// Only poll lends out &Waker. After it returns, every outside clone,
+		// including one being cloned or woken, holds a strong reference. No
+		// Weak escapes. At two only this pair remains, and nobody can clone
+		// it again until the next poll. Acquire any last remote wake before
+		// clearing ready (strong_count itself may use a relaxed load).
+		if self.unshared() {
+			self.signal.ready.store(false, Ordering::Release);
+		} else {
+			let flag = stale.get_or_insert_with(|| Arc::new(AtomicBool::new(false)));
+			self.signal.superseded.set(Arc::clone(flag)).expect("superseded twice");
+			*self = Self::new();
+		}
+	}
 }
 
 impl Signal {
-	/// A fresh flag and the only [`Waker`] that sets it.
-	fn new(ready: bool, stale: Arc<AtomicBool>) -> (Arc<Self>, Waker) {
-		let signal = Arc::new(Self {
-			ready: AtomicBool::new(ready),
-			superseded: AtomicBool::new(false),
-			stale,
-		});
-		let waker = Waker::from(Arc::clone(&signal));
-		(signal, waker)
-	}
-
 	fn is_ready(&self) -> bool {
 		self.ready.load(Ordering::Acquire)
 	}
@@ -144,8 +172,8 @@ impl Wake for Signal {
 	}
 
 	fn wake_by_ref(self: &Arc<Self>) {
-		if self.superseded.load(Ordering::Acquire) {
-			self.stale.store(true, Ordering::Release);
+		if let Some(stale) = self.superseded.get() {
+			stale.store(true, Ordering::Release);
 		} else {
 			self.ready.store(true, Ordering::Release);
 		}
@@ -162,12 +190,16 @@ enum Role {
 
 struct Task<'a> {
 	role: Role,
-	stale: Arc<AtomicBool>,
+	stale: Option<Arc<AtomicBool>>,
 	output_type: TypeId,
 	slot: Slot<'a>,
 }
 
 impl Task<'_> {
+	fn stale(&self) -> bool {
+		self.stale.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
+	}
+
 	/// Whether this is a foreground task that [`Slot::is_orphaned`].
 	fn is_orphaned(&self) -> bool {
 		self.role == Role::Foreground && self.slot.is_orphaned()
@@ -177,17 +209,35 @@ impl Task<'_> {
 enum Slot<'a> {
 	Active {
 		future: Pin<Box<dyn Future<Output = Box<dyn Any>> + 'a>>,
-		signal: Arc<Signal>,
-		waker: Waker,
+		registration: Option<Registration>,
 	},
 	Done(Box<dyn Any>),
 	Cancelled,
 }
 
+/// Run `future` and drop it, then box its output.
+///
+/// The output outlives the scope that drops the future, so a destructor that panics still drops
+/// it. `future.await` leaks it instead.
+async fn finish<F>(future: F) -> Box<dyn Any>
+where
+	F: Future,
+	F::Output: Any,
+{
+	let output;
+	{
+		let mut future = pin!(future);
+		output = poll_fn(|cx| future.as_mut().poll(cx)).await;
+	}
+	Box::new(output)
+}
+
 impl Slot<'_> {
 	fn state(&self) -> TaskState {
 		match self {
-			Self::Active { signal, .. } if signal.is_ready() => TaskState::Ready,
+			Self::Active { registration, .. } if registration.as_ref().is_none_or(|r| r.signal.is_ready()) => {
+				TaskState::Ready
+			}
 			Self::Active { .. } => TaskState::Parked,
 			Self::Done(_) => TaskState::Done,
 			Self::Cancelled => TaskState::Cancelled,
@@ -197,7 +247,7 @@ impl Slot<'_> {
 	/// Whether this task is parked and no clone of its latest [`Waker`] survives outside the pool.
 	fn is_orphaned(&self) -> bool {
 		// The slot itself holds exactly two references: `signal` and the one inside `waker`.
-		matches!(self, Self::Active { signal, .. } if !signal.is_ready() && Arc::strong_count(signal) == 2)
+		matches!(self, Self::Active { registration: Some(r), .. } if r.unshared() && !r.signal.is_ready())
 	}
 }
 
@@ -279,14 +329,14 @@ impl<'a> Tasks<'a> {
 		F::Output: Any,
 	{
 		let id = TaskId(self.tasks.len());
-		let stale = Arc::new(AtomicBool::new(false));
-		let (signal, waker) = Signal::new(true, Arc::clone(&stale));
-		let future = Box::pin(async move { Box::new(future.await) as Box<dyn Any> });
 		self.tasks.push(Task {
 			role,
-			stale,
+			stale: None,
 			output_type: TypeId::of::<F::Output>(),
-			slot: Slot::Active { future, signal, waker },
+			slot: Slot::Active {
+				future: Box::pin(finish(future)),
+				registration: None,
+			},
 		});
 		TaskHandle {
 			id,
@@ -299,9 +349,9 @@ impl<'a> Tasks<'a> {
 	}
 
 	/// Panics on an unspawned `id`: a model bug must not pass as a refused step.
-	fn slot_mut(&mut self, id: TaskId) -> &mut Slot<'a> {
+	fn task_mut(&mut self, id: TaskId) -> &mut Task<'a> {
 		assert!(id.0 < self.tasks.len(), "{id} was not spawned in this pool");
-		&mut self.tasks[id.0].slot
+		&mut self.tasks[id.0]
 	}
 
 	fn foreground(&self) -> impl Iterator<Item = &Slot<'a>> {
@@ -311,7 +361,7 @@ impl<'a> Tasks<'a> {
 			.map(|task| &task.slot)
 	}
 
-	/// Poll a [`TaskState::Ready`] task once with a fresh [`Waker`].
+	/// Poll a [`TaskState::Ready`] task once, reusing the [`Waker`] if no clone survives.
 	///
 	/// Only this poll's waker can make the task ready again; earlier ones are dead. As the
 	/// [`Future::poll`] contract requires, a future returning [`Poll::Pending`] must register the
@@ -323,7 +373,7 @@ impl<'a> Tasks<'a> {
 	///
 	/// Panics if `id` was not spawned in this pool.
 	pub fn poll(&mut self, id: TaskId) -> Result<Poll<()>, Disabled> {
-		if self.slot_mut(id).state() != TaskState::Ready {
+		if self.task_mut(id).slot.state() != TaskState::Ready {
 			return Err(Disabled);
 		}
 		self.poll_spurious(id)
@@ -354,16 +404,21 @@ impl<'a> Tasks<'a> {
 	///
 	/// Panics if `id` was not spawned in this pool.
 	pub fn poll_spurious(&mut self, id: TaskId) -> Result<Poll<()>, Disabled> {
-		let slot = self.slot_mut(id);
-		let Slot::Active { future, signal, waker } = slot else {
+		let task = self.task_mut(id);
+		let Slot::Active { future, registration } = &mut task.slot else {
 			return Err(Disabled);
 		};
-		signal.superseded.store(true, Ordering::Release);
-		(*signal, *waker) = Signal::new(false, Arc::clone(&signal.stale));
-		match future.as_mut().poll(&mut Context::from_waker(waker)) {
+		let registration = match registration {
+			Some(current) => {
+				current.renew(&mut task.stale);
+				current
+			}
+			None => registration.insert(Registration::new()),
+		};
+		match future.as_mut().poll(&mut Context::from_waker(&registration.waker)) {
 			Poll::Pending => Ok(Poll::Pending),
 			Poll::Ready(output) => {
-				*slot = Slot::Done(output);
+				task.slot = Slot::Done(output);
 				Ok(Poll::Ready(()))
 			}
 		}
@@ -377,7 +432,7 @@ impl<'a> Tasks<'a> {
 	///
 	/// Panics if `id` was not spawned in this pool.
 	pub fn cancel(&mut self, id: TaskId) -> Result<(), Disabled> {
-		let slot = self.slot_mut(id);
+		let slot = &mut self.task_mut(id).slot;
 		if !matches!(slot, Slot::Active { .. }) {
 			return Err(Disabled);
 		}
@@ -468,17 +523,12 @@ impl<'a> Tasks<'a> {
 	/// can make the task ready. [`Tasks::check_stuck`] ignores this diagnostic. Check it in
 	/// [`History::invariant`](crate::History::invariant) to enforce a stricter registration policy.
 	pub fn stale_waker(&self) -> Option<TaskId> {
-		self.tasks
-			.iter()
-			.position(|task| task.stale.load(Ordering::Acquire))
-			.map(TaskId)
+		self.tasks.iter().position(Task::stale).map(TaskId)
 	}
 
 	/// Whether `id` has ever received a [superseded wake](Tasks::stale_waker) in this pool.
 	pub fn is_stale_waker(&self, id: TaskId) -> bool {
-		self.tasks
-			.get(id.index())
-			.is_some_and(|task| task.stale.load(Ordering::Acquire))
+		self.tasks.get(id.index()).is_some_and(Task::stale)
 	}
 
 	/// Total number of tasks spawned into this pool.

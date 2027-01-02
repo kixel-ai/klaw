@@ -3,6 +3,7 @@
 use std::ops::{ControlFlow, Range};
 use std::panic::resume_unwind;
 
+use super::batch::{Batch, End, Extended};
 use super::key::{self, Projected};
 use super::{BufferedQuiet, Evaluator, GoalPanic, History, Limit, Scratch, Settled, Verdict, Visit};
 use crate::panic::{Payload, blame, context};
@@ -73,9 +74,8 @@ impl<E, H> Kept<E, H> {
 		self.quiet.clear();
 	}
 
-	/// Add a history, emptying `offers`.
-	fn push(&mut self, offers: &mut Vec<E>, quiet: Option<BufferedQuiet<H>>) {
-		self.offers.append(offers);
+	/// Record a history after appending its offers.
+	fn finish(&mut self, quiet: Option<BufferedQuiet<H>>) {
 		let Ok(end) = u32::try_from(self.offers.len()) else {
 			panic!("more than 2^32 offers in one level");
 		};
@@ -95,77 +95,49 @@ impl<E, H> Kept<E, H> {
 }
 
 /// The parents a search is about to extend.
-pub(super) struct Level<'a, E> {
-	pub(super) nodes: &'a [Node<E>],
+pub(super) struct Level<E> {
+	pub(super) nodes: Vec<Node<E>>,
 	/// Their indices, as in [`Node`].
 	pub(super) parents: Range<usize>,
 	/// Slot of the first parent to extend, and replays left before the next poll.
 	pub(super) slot: usize,
 	pub(super) budget: usize,
-	pub(super) offers: &'a [E],
+	pub(super) offers: Vec<E>,
 	/// Where each parent's offers end.
-	pub(super) ends: &'a [u32],
+	pub(super) ends: Vec<u32>,
 	/// What to evaluate for the children at the start of this batch.
 	pub(super) visit: Visit,
 	/// How many children the search may still admit.
 	pub(super) room: usize,
 	/// Goals that were unreached before this level started.
-	pub(super) hits: &'a [Option<Vec<E>>],
+	pub(super) hits: Vec<Option<Vec<E>>>,
 	/// Which parents are already settled, up to the last that is.
-	pub(super) quiet_tags: &'a [QuietTag],
+	pub(super) quiet_tags: Vec<QuietTag>,
 }
 
-/// What extending one parent ahead of the search found, as far as one thread would extend it.
-pub(super) struct Extended<'a, E, H> {
-	/// Each distinct offer's verdict in order, with the events an accepted one offers in turn.
-	pub(super) children: Vec<Child<'a, E, H>>,
-	/// The parent's quiet rule, where every offer was refused.
-	pub(super) quiet: Option<Settled<H>>,
-	/// What panicked: the child after `children`, or the quiet rule where every offer was refused.
-	pub(super) panic: Option<Payload>,
-	/// A worker stops at the first goal panic. An earlier parent may have reached that goal.
-	pub(super) goal_panic: Option<GoalPanic>,
-}
+pub(super) type Dispatch<'s, E, H> = dyn FnMut(Level<E>, &mut Batch<E, H>) -> Level<E> + 's;
 
-/// One child evaluated ahead of the search.
-pub(super) struct Child<'a, E, H> {
-	pub(super) verdict: Verdict<H>,
-	pub(super) offers: Vec<E>,
-	pub(super) key: Option<Projected<'a>>,
-	pub(super) quiet: Option<BufferedQuiet<H>>,
-}
-
-impl<E, H> Default for Extended<'_, E, H> {
-	fn default() -> Self {
-		Self {
-			children: Vec::new(),
-			quiet: None,
-			panic: None,
-			goal_panic: None,
-		}
-	}
-}
-
-/// Who evaluates histories besides the search.
+/// Scope the workers to the whole search, including its early returns.
 pub(super) trait Ahead<H: History, D: Mode, G> {
-	/// Whether nobody does, so each is evaluated only as the search reaches it.
 	const ALONE: bool;
-
-	/// Extend a level's first parents before the search reaches them, such as on several threads. The
-	/// search takes what this found in the order one thread would find it, and evaluates each history
-	/// left out only once reached, so this decides nothing but who replays.
-	fn extend<'a>(
+	fn workers(&self) -> usize {
+		1
+	}
+	fn with_workers<R>(
 		&self,
-		evaluator: &Evaluator<'a, H, D, G>,
-		level: &Level<'_, H::Event>,
-	) -> Vec<Extended<'a, H::Event, D::Hit>>;
+		evaluator: &Evaluator<'_, H, D, G>,
+		run: impl FnOnce(&mut Dispatch<'_, H::Event, D::Hit>) -> R,
+	) -> R;
 }
 
 impl<H: History, D: Mode, G> Ahead<H, D, G> for crate::builder::Full {
 	const ALONE: bool = true;
-
-	fn extend<'a>(&self, _: &Evaluator<'a, H, D, G>, _: &Level<'_, H::Event>) -> Vec<Extended<'a, H::Event, D::Hit>> {
-		Vec::new()
+	fn with_workers<R>(
+		&self,
+		_: &Evaluator<'_, H, D, G>,
+		run: impl FnOnce(&mut Dispatch<'_, H::Event, D::Hit>) -> R,
+	) -> R {
+		run(&mut |level, _| level)
 	}
 }
 
@@ -175,12 +147,12 @@ impl<H: History, D: Mode, G> Ahead<H, D, G> for crate::builder::Full {
 ///
 /// Levels retain parent links and flat offer buffers. A single-parent, single-offer chain
 /// can move one live state forward. Otherwise only the current evaluation needs a state.
-pub(super) fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
+pub(super) fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool, A: Ahead<H, D, G>>(
 	evaluator: &Evaluator<'_, H, D, G>,
 	limit: Limit,
 	histories: Option<usize>,
 	progress: &mut Hook<'_>,
-	ahead: &impl Ahead<H, D, G>,
+	ahead: &A,
 ) -> Outcome<H::Event, D::Hit> {
 	if histories == Some(0) {
 		return Outcome::Exceeded(Box::new(Exceeded {
@@ -194,16 +166,18 @@ pub(super) fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 			trace: Vec::new(),
 		}));
 	}
-	let mut search = Search::new(evaluator, limit, histories, progress, ahead);
-	match search.run() {
-		// A find witness can be longer than one hidden at a merge. Check
-		// pending comparisons against keys admitted up to that witness.
-		ControlFlow::Break(hit @ Outcome::Hit(..)) if evaluator.mode.found().is_some() => {
-			search.audit_deferred(true).unwrap_or(hit)
+	ahead.with_workers(evaluator, |dispatch| {
+		let mut search = Search::new(evaluator, limit, histories, progress, dispatch);
+		match search.run::<A>() {
+			// A find witness can be longer than one hidden at a merge. Check
+			// pending comparisons against keys admitted up to that witness.
+			ControlFlow::Break(hit @ Outcome::Hit(..)) if evaluator.mode.found().is_some() => {
+				search.audit_deferred(true).unwrap_or(hit)
+			}
+			ControlFlow::Break(outcome) => outcome,
+			ControlFlow::Continue(()) => search.finish(),
 		}
-		ControlFlow::Break(outcome) => outcome,
-		ControlFlow::Continue(()) => search.finish(),
-	}
+	})
 }
 
 /// The level whose histories are being built.
@@ -241,10 +215,10 @@ struct Trail<E> {
 }
 
 /// A search under way.
-struct Search<'s, 'a, 'p, H: History, D: Mode, G, A> {
+struct Search<'s, 'a, 'p, H: History, D: Mode, G> {
 	evaluator: &'s Evaluator<'a, H, D, G>,
 	progress: &'s mut Hook<'p>,
-	ahead: &'s A,
+	ahead: &'s mut Dispatch<'s, H::Event, D::Hit>,
 	/// The longest histories checked.
 	depth: usize,
 	/// The longest replayed: under `max_depth`, one event more, each only to settle whether the history
@@ -277,25 +251,25 @@ struct Search<'s, 'a, 'p, H: History, D: Mode, G, A> {
 	scratch: Scratch<H::Event>,
 }
 
-impl<'s, 'a, 'p, H, D, G, A> Search<'s, 'a, 'p, H, D, G, A>
+impl<'s, 'a, 'p, H, D, G> Search<'s, 'a, 'p, H, D, G>
 where
 	H: History,
 	D: Mode,
 	G: Fn(&H, &H::State, bool) -> bool,
-	A: Ahead<H, D, G>,
 {
 	fn new(
 		evaluator: &'s Evaluator<'a, H, D, G>,
 		limit: Limit,
 		histories: Option<usize>,
 		progress: &'s mut Hook<'p>,
-		ahead: &'s A,
+		ahead: &'s mut Dispatch<'s, H::Event, D::Hit>,
 	) -> Self {
 		let (depth, last) = match limit {
 			Limit::MaxDepth(depth) => (depth, depth.saturating_add(1)),
 			Limit::UpTo(depth) => (depth, depth),
 		};
 		let keyed = evaluator.key.is_some();
+
 		Self {
 			evaluator,
 			progress,
@@ -309,7 +283,7 @@ where
 				queue: usize::from(last > 0),
 				..Stats::START
 			},
-			levels: vec![1],
+			levels: Vec::new(),
 			hits: vec![None; evaluator.goals.len()],
 			nodes: Vec::new(),
 			next: Kept::new(),
@@ -327,9 +301,11 @@ where
 		}
 	}
 
-	fn run(&mut self) -> Flow<H::Event, D::Hit> {
+	fn run<A: Ahead<H, D, G>>(&mut self) -> Flow<H::Event, D::Hit> {
+		self.levels.push(1);
 		self.root()?;
 		let mut current = Kept::new();
+		let mut batch = Batch::default();
 		// The indices of the histories one event shorter than those being built.
 		let mut parents = 0..1;
 		for length in 1..=self.last {
@@ -343,7 +319,7 @@ where
 				sole: parents.len() == 1,
 			};
 			let before = self.stats.distinct;
-			self.extend_level(turn, parents.clone(), &mut current)?;
+			self.extend_level::<A>(turn, parents.clone(), &mut current, &mut batch)?;
 			if let Some((hit, events)) = self.pending.take() {
 				return ControlFlow::Break(Outcome::Hit(hit, self.stats, events));
 			}
@@ -375,25 +351,27 @@ where
 			let (audit, merges) = (self.evaluator.audit, self.evaluator.audit_merges);
 			// Every entry starts with path zero, the empty history.
 			blame(
-				|| key.admit(token, 0, self.per_depth_keys, audit, merges),
+				|| key.admit(&mut self.scratch.keys, token, 0, self.per_depth_keys, audit, merges),
 				|| context("history key equality", &self.path, None),
 			)
 			.expect("the root fits in an empty table");
 		}
 		self.carried = state;
-		self.next.push(&mut self.scratch.offered, quiet);
+		self.next.offers.append(&mut self.scratch.offered);
+		self.next.finish(quiet);
 		ControlFlow::Continue(())
 	}
 
 	/// Extend each of `parents`, which `current` describes, by one event.
-	fn extend_level(
+	fn extend_level<A: Ahead<H, D, G>>(
 		&mut self,
 		turn: Turn,
 		parents: Range<usize>,
 		current: &mut Kept<H::Event, D::Hit>,
+		batch: &mut Batch<H::Event, D::Hit>,
 	) -> Flow<H::Event, D::Hit> {
 		let mut buffered = std::mem::take(&mut current.quiet).into_iter();
-		let mut batch = Vec::new().into_iter();
+
 		// The first parent is extended after calling `progress`.
 		self.due = self.progress.now(replayed(&self.stats));
 		for (slot, parent) in parents.clone().enumerate() {
@@ -412,15 +390,19 @@ where
 			};
 			// Poll before dispatch, then drain the whole batch in order. The budget covers
 			// all its offers and possible quiet replays, so no poll skips a completed rule.
-			if batch.len() == 0 && (slot == 0 || self.progress.is_set() && self.pending.is_none()) {
+			if !A::ALONE && batch.len() == 0 && (slot == 0 || self.progress.is_set() && self.pending.is_none()) {
 				self.poll(turn)?;
-				batch = self.dispatch(turn, parents.clone(), slot, current).into_iter();
+				self.dispatch(turn, parents.clone(), slot, current, batch);
 			}
-			let last_in_batch = batch.len() == 1;
-			let extended = batch.next().unwrap_or_default();
+			let last_in_batch = !A::ALONE && batch.len() == 1;
 			let offers = offered(&current.offers, &current.ends, slot);
-			self.extend_parent(turn, parent, offers, state, quiet, extended)?;
+			self.extend_parent::<A>(turn, parent, offers, state, quiet, batch)?;
 			if last_in_batch {
+				if let Some(store) = self.evaluator.key {
+					for arena in &mut batch.arenas {
+						store.clear(&mut arena.scratch.keys);
+					}
+				}
 				self.due = self.progress.now(replayed(&self.stats));
 			}
 		}
@@ -452,28 +434,31 @@ where
 		turn: Turn,
 		parents: Range<usize>,
 		slot: usize,
-		current: &Kept<H::Event, D::Hit>,
-	) -> Vec<Extended<'a, H::Event, D::Hit>> {
-		let batch = self.ahead.extend(
-			self.evaluator,
-			&Level {
-				nodes: &self.nodes,
-				parents,
-				slot,
-				budget: self.due - replayed(&self.stats),
-				offers: &current.offers,
-				ends: &current.ends,
-				visit: self.visit(turn).0,
-				room: self.histories.map_or(usize::MAX, |n| n - self.stats.distinct),
-				hits: &self.hits,
-				quiet_tags: &current.tags,
-			},
-		);
+		current: &mut Kept<H::Event, D::Hit>,
+		batch: &mut Batch<H::Event, D::Hit>,
+	) {
+		let level = Level {
+			nodes: std::mem::take(&mut self.nodes),
+			parents,
+			slot,
+			budget: self.due - replayed(&self.stats),
+			offers: std::mem::take(&mut current.offers),
+			ends: std::mem::take(&mut current.ends),
+			visit: self.visit(turn).0,
+			room: self.histories.map_or(usize::MAX, |n| n - self.stats.distinct),
+			hits: std::mem::take(&mut self.hits),
+			quiet_tags: std::mem::take(&mut current.tags),
+		};
+		let level = (self.ahead)(level, batch);
+		self.nodes = level.nodes;
+		self.hits = level.hits;
+		current.offers = level.offers;
+		current.ends = level.ends;
+		current.tags = level.quiet_tags;
 		// Completed worker batches are drained in parent order before polling again.
-		if !batch.is_empty() {
+		if batch.len() != 0 {
 			self.due = usize::MAX;
 		}
-		batch
 	}
 
 	/// How much of the next child matters, and whether it is known to be past a bound.
@@ -494,24 +479,29 @@ where
 	}
 
 	/// Extend the history at hand, `parent`, by each of its distinct `offers`, then settle it if it
-	/// turns out to be terminal. Its `state`, `quiet` result and `extended` children are used where
+	/// turns out to be terminal. Its `state`, `quiet` result and any buffered children are used where
 	/// they are known.
-	fn extend_parent(
+	fn extend_parent<A: Ahead<H, D, G>>(
 		&mut self,
 		turn: Turn,
 		parent: usize,
 		offers: &[H::Event],
 		mut state: Option<H::State>,
 		quiet: Option<BufferedQuiet<D::Hit>>,
-		extended: Extended<'a, H::Event, D::Hit>,
+		batch: &mut Batch<H::Event, D::Hit>,
 	) -> Flow<H::Event, D::Hit> {
-		let Extended {
-			children,
+		let (mut children, end) = if !A::ALONE
+			&& let Some(Extended { children, end }) = batch.next()
+		{
+			(Some(children), end)
+		} else {
+			(None, End::default())
+		};
+		let End {
 			quiet: settled,
 			mut panic,
 			mut goal_panic,
-		} = extended;
-		let mut children = children.into_iter();
+		} = end;
 		let mut enabled = false;
 		let mut events = distinct(offers).peekable();
 		let mut first = true;
@@ -523,8 +513,14 @@ where
 			};
 			self.path.push(event.clone());
 			let (visit, beyond) = self.visit(turn);
-			let (verdict, key, quiet, mut offers) = match children.next() {
-				Some(child) => (child.verdict, child.key, child.quiet, Some(child.offers)),
+			let (verdict, key, quiet, offers, keys) = match children.as_mut().and_then(|batch| batch.next()) {
+				Some(child) => (
+					child.verdict,
+					child.key,
+					child.quiet,
+					Some(child.offers),
+					Some(child.keys),
+				),
 				None => {
 					// Probing, one thread would only replay this child, not reach a panic in its rules
 					// or offers, so a panic ahead is not its own. In a level wholly past a bound, a
@@ -538,6 +534,11 @@ where
 					}
 					let last_offer = events.peek().is_none();
 					let state = if last_offer { state.take() } else { None };
+					if let Some(store) = self.evaluator.key
+						&& (self.evaluator.admits.is_none() || matches!(visit, Visit::Capped { .. }))
+					{
+						store.clear(&mut self.scratch.keys);
+					}
 					let (verdict, child, key, quiet) = self
 						.evaluator
 						.evaluate(&self.path, state, visit, &self.hits, &mut self.scratch)
@@ -548,7 +549,7 @@ where
 						// Its drop may panic, which leaks a block's value: rust-lang/rust#47949.
 						drop(child);
 					}
-					(verdict, key, quiet, None)
+					(verdict, key, quiet, None, None)
 				}
 			};
 			first = false;
@@ -567,14 +568,20 @@ where
 				// (audit_merge calls rebuild, which panics on a broken step rule).
 				// At Visit::Capped, distinct is already at the cap, so count as Merged.
 				debug_assert!(!matches!(key, Some(Projected::Capped(_, None))));
-				drop(key);
+				if let Some(Projected::Capped(token, _)) = key {
+					self.evaluator
+						.key
+						.expect("capped key")
+						.discard(keys.unwrap_or(&mut self.scratch.keys), token);
+				}
+
 				if matches!(visit, Visit::Capped { .. }) {
 					Place::Merged
 				} else {
 					Place::Admitted(None)
 				}
 			} else {
-				self.admit(turn, parent, event, visit, key)
+				self.admit(turn, parent, event, visit, key, keys)
 			};
 			self.count(turn, place);
 			match verdict {
@@ -589,11 +596,14 @@ where
 						&& visit != Visit::Probe
 						&& let Place::Admitted(path) = place
 					{
-						let offers = offers.as_mut().unwrap_or(&mut self.scratch.offered);
 						let Ok(parent) = u32::try_from(parent) else {
 							panic!("more than 2^32 histories kept to extend");
 						};
-						self.next.push(offers, quiet);
+						match offers {
+							Some(offers) => self.next.offers.extend(offers),
+							None => self.next.offers.append(&mut self.scratch.offered),
+						}
+						self.next.finish(quiet);
 						self.nodes.push(Node {
 							parent,
 							event: event.clone(),
@@ -646,18 +656,24 @@ where
 		parent: usize,
 		event: &H::Event,
 		visit: Visit,
-		key: Option<Projected<'a>>,
+		key: Option<Projected>,
+		keys: Option<&mut key::Candidates>,
 	) -> Place {
 		let token = match key {
 			Some(Projected::Admitted(true)) => return Place::Admitted(None),
 			Some(Projected::Admitted(false)) => return Place::Merged,
-			Some(Projected::Capped(_, Some(path))) => {
-				if self.evaluator.audit {
+			Some(Projected::Capped(token, path)) => {
+				if self.evaluator.audit
+					&& let Some(path) = path
+				{
 					self.audit_merge(turn.length, &self.path, true, path);
 				}
-				return Place::Merged;
+				self.evaluator
+					.key
+					.expect("capped key")
+					.discard(keys.unwrap_or(&mut self.scratch.keys), token);
+				return if path.is_some() { Place::Merged } else { Place::Beyond };
 			}
-			Some(Projected::Capped(_, None)) => return Place::Beyond,
 			Some(Projected::Waiting(token)) => {
 				assert!(
 					!matches!(visit, Visit::Capped { .. }),
@@ -678,7 +694,16 @@ where
 		} = *self.evaluator;
 		let key = self.evaluator.key.expect("projected key");
 		let admission = blame(
-			|| key.admit(token, turn.length, self.per_depth_keys, audit, audit_merges),
+			|| {
+				key.admit(
+					keys.unwrap_or(&mut self.scratch.keys),
+					token,
+					turn.length,
+					self.per_depth_keys,
+					audit,
+					audit_merges,
+				)
+			},
 			|| context("history key equality", &self.path, None),
 		)
 		.unwrap_or_else(|limit| panic!("{limit}"));
@@ -692,8 +717,15 @@ where
 				self.audit_merge(turn.length, &self.path, false, representative);
 			}
 		}
-		if self.reduced && admission.entry.is_none() {
-			return Place::Merged;
+		if self.reduced {
+			if admission.entry.is_none() {
+				return Place::Merged;
+			}
+			// All shards together must respect the same limit as a single table.
+			assert!(
+				u32::try_from(self.stats.distinct).is_ok(),
+				"more than 2^32 history keys"
+			);
 		}
 		Place::Admitted(self.trail.as_mut().map(|trail| {
 			let parent = if parent == 0 { 0 } else { trail.nodes[parent - 1] };

@@ -1,5 +1,6 @@
 //! Typed state-key storage for [`super::Histories`].
 
+use std::any::Any;
 use std::cell::Cell;
 use std::fmt;
 use std::hash::Hash;
@@ -14,30 +15,37 @@ use crate::hash::Engine;
 use crate::panic::{blame, context};
 use crate::parallel::lock;
 
-/// An owned projected key waiting to be admitted to the search's table.
-pub(super) struct Token<'a> {
-	slot: usize,
-	owner: Option<&'a dyn Recycle>,
-}
+/// One typed vector per worker, moved with the verdicts to the ordered search.
+/// The vector owns speculative keys until admitted or the batch is discarded.
+#[derive(Default)]
+pub(super) struct Candidates(Option<Box<dyn Any + Send>>);
 
-trait Recycle: Sync {
-	fn discard(&self, slot: usize);
-}
+impl Candidates {
+	fn entries<K: Send + 'static>(&mut self) -> &mut Vec<Candidate<K>> {
+		self.0
+			.get_or_insert_with(|| Box::new(Vec::<Candidate<K>>::new()))
+			.downcast_mut()
+			.expect("one key type per search")
+	}
 
-impl Drop for Token<'_> {
-	fn drop(&mut self) {
-		if let Some(owner) = self.owner {
-			owner.discard(self.slot);
-		}
+	fn get<K: 'static>(&self, token: &Token) -> &Candidate<K> {
+		&self
+			.0
+			.as_ref()
+			.and_then(|v| v.downcast_ref::<Vec<Candidate<K>>>())
+			.expect("projected history keys")[token.0]
 	}
 }
 
+/// An index into the batch that evaluated the child.
+pub(super) struct Token(usize);
+
 /// An accepted history's key.
-pub(super) enum Projected<'a> {
+pub(super) enum Projected {
 	/// Still to be admitted, in the order of the search.
-	Waiting(Token<'a>),
+	Waiting(Token),
 	/// At the cap the table is frozen. Keep the key for replay and the matching path, if any.
-	Capped(Token<'a>, Option<u32>),
+	Capped(Token, Option<u32>),
 	/// Admitted by [`Store::project_and_admit`], which returned this.
 	Admitted(bool),
 }
@@ -50,30 +58,31 @@ pub(super) struct Admission {
 	pub(super) entry: Option<u32>,
 }
 
-pub(super) enum StepObservation<'a> {
+pub(super) enum StepObservation {
 	Disabled,
 	Broken(ViolationKind, &'static str),
 	Accepted {
-		key: Option<Token<'a>>,
+		key: Option<Token>,
 		goals: Vec<bool>,
 		/// The history is inside both bounds and may be extended.
 		within: bool,
 	},
 }
 
-pub(super) struct BehaviorObservation<'a, E> {
+pub(super) struct BehaviorObservation<E> {
 	pub(super) offers: Vec<E>,
-	pub(super) steps: Vec<(E, StepObservation<'a>)>,
+	pub(super) steps: Vec<(E, StepObservation)>,
 	pub(super) quiet: Option<Result<(), &'static str>>,
 	pub(super) goals: Vec<bool>,
 	pub(super) terminal_goals: Vec<bool>,
 }
 
 pub(super) fn step_same<E: fmt::Debug, S>(
-	a: &StepObservation<'_>,
-	b: &StepObservation<'_>,
+	a: &StepObservation,
+	b: &StepObservation,
 	path: &[E],
 	key: Option<&dyn Store<S>>,
+	keys: &Candidates,
 ) -> bool {
 	match (a, b) {
 		(StepObservation::Disabled, StepObservation::Disabled) => true,
@@ -92,9 +101,8 @@ pub(super) fn step_same<E: fmt::Debug, S>(
 		) => {
 			let same_key = match (ak, bk) {
 				(None, None) => true,
-				(Some(a), Some(b)) => {
-					key.is_some_and(|key| blame(|| key.same(a, b), || context("history key equality", &path, None)))
-				}
+				(Some(a), Some(b)) => key
+					.is_some_and(|key| blame(|| key.same(keys, a, b), || context("history key equality", &path, None))),
 				_ => false,
 			};
 			same_key && ag == bg && a == b
@@ -104,18 +112,23 @@ pub(super) fn step_same<E: fmt::Debug, S>(
 }
 
 pub(super) trait Store<S>: Sync {
-	fn project(&self, state: &S) -> Token<'_>;
+	/// A non-audited parallel search partitions by hash before its first admission.
+	fn split(&mut self, workers: usize);
+	fn project(&self, keys: &mut Candidates, state: &S) -> Token;
+	fn clear(&self, keys: &mut Candidates);
+	fn discard(&self, keys: &mut Candidates, token: Token);
 	/// [`project`](Store::project) then [`admit`](Store::admit) without an audit, locking once, for
 	/// a search that reaches each history as it evaluates it. Returns whether the key is new, and
 	/// blames a panic on `path`.
 	fn project_and_admit(&self, state: &S, depth: usize, per_depth: bool, path: &dyn fmt::Debug) -> bool;
-	fn same(&self, first: &Token<'_>, second: &Token<'_>) -> bool;
+	fn same(&self, keys: &Candidates, first: &Token, second: &Token) -> bool;
 	/// The matching path, or zero for any match outside an audit.
-	fn seen(&self, token: &Token<'_>, depth: usize, per_depth: bool, audit: bool) -> Option<u32>;
+	fn seen(&self, keys: &Candidates, token: &Token, depth: usize, per_depth: bool, audit: bool) -> Option<u32>;
 	/// Report a table limit separately so only a callback panic is blamed on the model.
 	fn admit(
 		&self,
-		token: Token<'_>,
+		keys: &mut Candidates,
+		token: Token,
 		depth: usize,
 		per_depth: bool,
 		audit: bool,
@@ -126,14 +139,15 @@ pub(super) trait Store<S>: Sync {
 
 pub(super) fn project<'a, K, F, S>(f: F) -> Box<dyn Store<S> + 'a>
 where
-	K: Eq + Hash + Send + 'a,
+	K: Eq + Hash + Send + 'static,
 	F: Fn(&S) -> K + Sync + 'a,
 	S: 'a,
 {
 	Box::new(TypedStore {
 		project: f,
 		engine: Engine::detect(),
-		inner: Mutex::new(Inner::default()),
+		inner: Mutex::new(Table::default()),
+		shards: Vec::new(),
 		_marker: PhantomData,
 	})
 }
@@ -153,7 +167,6 @@ struct Entry<K> {
 	key: K,
 	hash: u64,
 	depth: u32,
-	path: u32,
 }
 
 impl<K: Eq> Entry<K> {
@@ -164,27 +177,20 @@ impl<K: Eq> Entry<K> {
 
 struct Table<K> {
 	entries: Vec<Entry<K>>,
+	/// Only audits need a path for each representative.
+	paths: Vec<u32>,
 	buckets: HashTable<u32>,
 	/// Catch equal keys with different hashes even when they probe different buckets.
 	sample: Sample<u32>,
 }
 
-struct Inner<K> {
-	candidates: Vec<Candidate<K>>,
-	free_candidates: Vec<usize>,
-	table: Table<K>,
-}
-
-impl<K> Default for Inner<K> {
+impl<K> Default for Table<K> {
 	fn default() -> Self {
 		Self {
-			candidates: Vec::new(),
-			free_candidates: Vec::new(),
-			table: Table {
-				entries: Vec::new(),
-				buckets: HashTable::new(),
-				sample: Sample::new(),
-			},
+			entries: Vec::new(),
+			paths: Vec::new(),
+			buckets: HashTable::new(),
+			sample: Sample::new(),
 		}
 	}
 }
@@ -192,21 +198,22 @@ impl<K> Default for Inner<K> {
 struct TypedStore<K, F, S> {
 	project: F,
 	engine: Engine,
-	inner: Mutex<Inner<K>>,
+	inner: Mutex<Table<K>>,
+	// The caller alone commits each batch. At the cap workers look up keys
+	// concurrently, and K is Send but need not be Sync. Audits keep a single
+	// sample spanning all hashes to detect Eq/Hash disagreements.
+	shards: Vec<Mutex<Table<K>>>,
 	_marker: PhantomData<fn(&S) -> K>,
 }
 
 impl<K, F, S> TypedStore<K, F, S> {
-	fn lock(&self) -> MutexGuard<'_, Inner<K>> {
-		lock(&self.inner)
-	}
-}
-
-impl<K> Inner<K> {
-	/// Return any key the table did not take, to drop after unlocking.
-	fn recycle(&mut self, slot: usize) -> Option<K> {
-		self.free_candidates.push(slot);
-		self.candidates[slot].key.take()
+	fn lock(&self, hash: u64) -> MutexGuard<'_, Table<K>> {
+		if self.shards.is_empty() {
+			return lock(&self.inner);
+		}
+		// Leave hashbrown's seven high tag bits independent within each shard.
+		let index = ((u128::from(hash << 7) * self.shards.len() as u128) >> 64) as usize;
+		lock(&self.shards[index])
 	}
 }
 
@@ -228,7 +235,7 @@ impl<K: Eq> Table<K> {
 			let entry = &self.entries[index as usize];
 			(!per_depth || entry.depth as usize == depth) && entry.matches(candidate)
 		})?;
-		Some(self.entries[*index as usize].path)
+		Some(if audit { self.paths[*index as usize] } else { 0 })
 	}
 
 	fn admit(
@@ -284,10 +291,10 @@ impl<K: Eq> Table<K> {
 					key: candidate.key.take().expect("history key token was consumed"),
 					hash,
 					depth,
-					path: 0,
 				});
 				slot.insert(index);
 				if audit {
+					self.paths.push(0);
 					self.sample.keep(&index, [0; 2], index as usize);
 				}
 				Some(index)
@@ -295,35 +302,43 @@ impl<K: Eq> Table<K> {
 		};
 		Ok(Admission {
 			entry,
-			audit_representative: representative.map(|i| self.entries[i as usize].path),
+			audit_representative: representative.map(|i| self.paths[i as usize]),
 		})
-	}
-}
-
-impl<K: Send, F: Sync, S> Recycle for TypedStore<K, F, S> {
-	fn discard(&self, slot: usize) {
-		let key = self.lock().recycle(slot);
-		drop(key);
 	}
 }
 
 impl<K, F, S> Store<S> for TypedStore<K, F, S>
 where
-	K: Eq + Hash + Send,
+	K: Eq + Hash + Send + 'static,
 	F: Fn(&S) -> K + Sync,
 {
-	fn project(&self, state: &S) -> Token<'_> {
+	fn split(&mut self, workers: usize) {
+		if workers > 1 {
+			self.shards.resize_with(workers, Mutex::default);
+		}
+	}
+
+	fn project(&self, keys: &mut Candidates, state: &S) -> Token {
 		let key = (self.project)(state);
 		let hash = self.engine.digest(&key)[0];
-		let mut inner = self.lock();
-		let token = inner.free_candidates.pop().unwrap_or_else(|| {
-			inner.candidates.push(Candidate { key: None, hash: 0 });
-			inner.candidates.len() - 1
-		});
-		inner.candidates[token] = Candidate { key: Some(key), hash };
-		Token {
-			slot: token,
-			owner: Some(self),
+		let entries = keys.entries::<K>();
+		let token = Token(entries.len());
+		entries.push(Candidate { key: Some(key), hash });
+		token
+	}
+
+	fn discard(&self, keys: &mut Candidates, token: Token) {
+		let entries = keys.entries::<K>();
+		if token.0 + 1 == entries.len() {
+			entries.pop();
+		} else {
+			entries[token.0].key.take();
+		}
+	}
+
+	fn clear(&self, keys: &mut Candidates) {
+		if keys.0.is_some() {
+			keys.entries::<K>().clear();
 		}
 	}
 
@@ -336,8 +351,8 @@ where
 				calling.set("history key equality");
 				let mut candidate = Candidate { key: Some(key), hash };
 				// Drop the guard before a duplicate key.
-				let mut inner = self.lock();
-				inner.table.admit(&mut candidate, depth, per_depth, false, false)
+				let mut inner = self.lock(hash);
+				inner.admit(&mut candidate, depth, per_depth, false, false)
 			},
 			|| context(calling.get(), path, None),
 		)
@@ -346,43 +361,41 @@ where
 		.is_some()
 	}
 
-	fn same(&self, first: &Token<'_>, second: &Token<'_>) -> bool {
-		let inner = self.lock();
-		let equal = inner.candidates[first.slot].key() == inner.candidates[second.slot].key();
+	fn same(&self, keys: &Candidates, first: &Token, second: &Token) -> bool {
+		let (a, b) = (keys.get::<K>(first), keys.get::<K>(second));
+		let equal = a.key() == b.key();
 		if equal {
-			assert_eq!(
-				inner.candidates[first.slot].hash, inner.candidates[second.slot].hash,
-				"equal history keys hash differently"
-			);
+			assert_eq!(a.hash, b.hash, "equal history keys hash differently");
 		}
 		equal
 	}
 
-	fn seen(&self, token: &Token<'_>, depth: usize, per_depth: bool, audit: bool) -> Option<u32> {
-		let inner = self.lock();
-		inner.table.seen(&inner.candidates[token.slot], depth, per_depth, audit)
+	fn seen(&self, keys: &Candidates, token: &Token, depth: usize, per_depth: bool, audit: bool) -> Option<u32> {
+		let candidate = keys.get::<K>(token);
+		self.lock(candidate.hash).seen(candidate, depth, per_depth, audit)
 	}
 
 	fn admit(
 		&self,
-		mut token: Token<'_>,
+		keys: &mut Candidates,
+		token: Token,
 		depth: usize,
 		per_depth: bool,
 		audit: bool,
 		audit_merges: bool,
 	) -> Result<Admission, &'static str> {
-		let mut inner = self.lock();
-		let Inner { table, candidates, .. } = &mut *inner;
-		let admission = table.admit(&mut candidates[token.slot], depth, per_depth, audit, audit_merges);
-		let duplicate = inner.recycle(token.slot);
-		token.owner = None;
-		drop(inner);
-		drop(duplicate);
-		admission
+		let slot = &mut keys.entries::<K>()[token.0];
+		// Take ownership before locking so unwinding also releases the guard first.
+		let mut candidate = Candidate {
+			key: slot.key.take(),
+			hash: slot.hash,
+		};
+		let mut table = self.lock(candidate.hash);
+		table.admit(&mut candidate, depth, per_depth, audit, audit_merges)
 	}
 
 	fn set_path(&self, entry: u32, path: u32) {
-		self.lock().table.entries[entry as usize].path = path;
+		self.lock(0).paths[entry as usize] = path;
 	}
 }
 

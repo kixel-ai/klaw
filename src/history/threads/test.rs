@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::super::batch::Batch;
 use super::super::search::{Node, Outcome, search};
 use super::*;
 use crate::search::{Check, Find};
@@ -77,20 +78,28 @@ fn deferred_find_finishes_the_worker_batch_and_releases_keys() {
 		&goals,
 	);
 	let level = Level {
-		nodes: &[Node { parent: 0, event: 1 }, Node { parent: 0, event: 2 }],
+		nodes: vec![Node { parent: 0, event: 1 }, Node { parent: 0, event: 2 }],
 		parents: 1..3,
 		slot: 0,
 		budget: usize::MAX,
-		offers: &[1, 2, 1, 2],
-		ends: &[2, 4],
+		offers: vec![1, 2, 1, 2],
+		ends: vec![2, 4],
 		visit: Visit::Check,
 		room: usize::MAX,
-		hits: &[None],
-		quiet_tags: &[],
+		hits: vec![None],
+		quiet_tags: vec![],
 	};
-	let batch = spread(&evaluator, &level, Parallel { threads: 2, spread: 1 });
+	let mut batch = Batch::default();
+	Parallel { threads: 2, spread: 1 }.with_workers(&evaluator, |dispatch| dispatch(level, &mut batch));
 	assert_eq!(batch.len(), 2);
-	assert!(batch.iter().all(|parent| parent.accepted() == 2));
+	for _ in 0..batch.len() {
+		let mut parent = batch.next().expect("worker result");
+		let mut accepted = 0;
+		while let Some(child) = parent.children.next() {
+			accepted += usize::from(matches!(child.verdict, Verdict::Accepted(_)));
+		}
+		assert_eq!(accepted, 2);
+	}
 	drop(batch);
 	assert_eq!(Arc::strong_count(&live), 1);
 }
@@ -121,19 +130,24 @@ fn speculative_key_panic_after_the_first_excess_is_ignored() {
 	impl<D: Mode, G: Fn(&Model, &u8, bool) -> bool> Ahead<Model, D, G> for BothClaimed {
 		const ALONE: bool = false;
 
-		fn extend<'a>(
+		fn with_workers<R>(
 			&self,
-			evaluator: &Evaluator<'a, Model, D, G>,
-			level: &Level<'_, u8>,
-		) -> Vec<Extended<'a, u8, D::Hit>> {
-			if level.parents.len() != 2 {
-				return Vec::new();
-			}
-			let batch: Vec<_> = (0..2)
-				.map(|slot| extend(evaluator, level, slot, &mut Vec::new(), &mut Scratch::default()))
-				.collect();
-			assert!(batch[1].panic.is_some());
-			batch
+			evaluator: &Evaluator<'_, Model, D, G>,
+			run: impl FnOnce(&mut Dispatch<'_, u8, D::Hit>) -> R,
+		) -> R {
+			run(&mut |level, batch| {
+				if level.parents.len() == 2 {
+					let mut arena = Arena::default();
+					arena.runs.push(0);
+					for slot in 0..2 {
+						extend(evaluator, &level, slot, &mut arena);
+					}
+					assert!(arena.last_panicked());
+					batch.arenas.push(arena);
+					batch.collect();
+				}
+				level
+			})
 		}
 	}
 	let result = search(
@@ -255,21 +269,22 @@ fn capped_merge_level_stays_parallel_across_multiple_grains() {
 	let offers = vec![0u8; usize::from(PARENTS)];
 	let ends: Vec<u32> = (1..=u32::from(PARENTS)).collect();
 	let level = Level {
-		nodes: &nodes,
+		nodes,
 		parents: 1..cap,
 		slot: 0,
 		budget: usize::MAX,
-		offers: &offers,
-		ends: &ends,
+		offers,
+		ends,
 		visit: Visit::Capped {
 			per_depth: false,
 			keep: false,
 		},
 		room: 0,
-		hits: &[],
-		quiet_tags: &[],
+		hits: vec![],
+		quiet_tags: vec![],
 	};
-	let batch = spread(&evaluator, &level, Parallel { threads: 2, spread: 1 });
+	let mut batch = Batch::default();
+	Parallel { threads: 2, spread: 1 }.with_workers(&evaluator, |dispatch| dispatch(level, &mut batch));
 	assert_eq!(
 		batch.len(),
 		usize::from(PARENTS),
@@ -348,21 +363,82 @@ fn capped_merge_level_stays_parallel_across_multiple_grains() {
 		&builder.goals.0,
 	);
 	let level = Level {
-		nodes: &[Node { parent: 0, event: 1 }, Node { parent: 0, event: 2 }],
+		nodes: vec![Node { parent: 0, event: 1 }, Node { parent: 0, event: 2 }],
 		parents: 1..3,
 		slot: 0,
 		budget: usize::MAX,
-		offers: &[10, 20, 10, 20],
-		ends: &[2, 4],
+		offers: vec![10, 20, 10, 20],
+		ends: vec![2, 4],
 		visit: Visit::Capped {
 			per_depth: false,
 			keep: false,
 		},
 		room: 0,
-		hits: &[],
-		quiet_tags: &[],
+		hits: vec![],
+		quiet_tags: vec![],
 	};
-	let batch = spread(&evaluator, &level, Parallel { threads: 2, spread: 1 });
-	assert!(!batch.is_empty());
-	assert!(batch.iter().all(|ext| ext.children.len() == 1 && ext.panic.is_none()));
+	let mut batch = Batch::default();
+	Parallel { threads: 2, spread: 1 }.with_workers(&evaluator, |dispatch| dispatch(level, &mut batch));
+	assert_ne!(batch.len(), 0);
+	for _ in 0..batch.len() {
+		let mut ext = batch.next().expect("worker result");
+		assert!(ext.children.next().is_some());
+		assert!(ext.children.next().is_none());
+		assert!(ext.end.panic.is_none());
+	}
+}
+
+#[test]
+fn a_worker_rejoins_across_a_serial_level() {
+	use std::sync::{Barrier, Mutex};
+	use std::thread;
+	struct Fork {
+		barrier: Barrier,
+		visits: Mutex<Vec<(u8, thread::ThreadId)>>,
+	}
+	impl History for &Fork {
+		type State = (u8, bool);
+		type Event = bool;
+		fn init(&self, _: &mut Rules) -> Self::State {
+			(0, false)
+		}
+		fn events(&self, _: &[bool], &(depth, right): &Self::State, out: &mut Vec<bool>) {
+			match depth {
+				0 | 3 => out.extend([false, true]),
+				2 if right => (),
+				_ => out.push(right),
+			}
+		}
+		fn step(&self, (depth, _): Self::State, event: &bool, cx: HistoryStep<'_, Self::State>) -> Transition {
+			cx.accept((depth + 1, *event))
+		}
+		fn quiet(&self, _: &Self::State) -> Result<(), &'static str> {
+			Ok(())
+		}
+		fn invariant(&self, &(depth, _): &Self::State) -> Result<(), &'static str> {
+			if matches!(depth, 2 | 5) {
+				// Exactly two one-offer parents and one per claim. Neither
+				// worker can take a second claim before the other arrives.
+				self.visits.lock().unwrap().push((depth, thread::current().id()));
+				self.barrier.wait();
+			}
+			Ok(())
+		}
+	}
+	let model = Fork {
+		barrier: Barrier::new(2),
+		visits: Mutex::new(Vec::new()),
+	};
+	let mut build = crate::history(&model).up_to(5).threads(2);
+	build.searches = Parallel { threads: 2, spread: 1 };
+	assert_eq!(build.check().unwrap().stats.distinct, 10);
+	let visits = model.visits.into_inner().unwrap();
+	assert_eq!(visits.iter().map(|v| v.0).collect::<Vec<_>>(), [2, 2, 5, 5]);
+	assert_ne!(visits[0].1, visits[1].1);
+	assert_ne!(visits[2].1, visits[3].1);
+	assert!(
+		visits[2..]
+			.iter()
+			.all(|(_, id)| visits[..2].iter().any(|(_, old)| old == id))
+	);
 }
