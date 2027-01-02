@@ -128,3 +128,36 @@ fn reuse_ends_at_an_escaped_registration_even_across_threads() {
 	assert_eq!(tasks.stale_waker(), Some(id));
 	assert_eq!(tasks.state(id), Some(TaskState::Done));
 }
+
+#[test]
+fn a_panicking_destructor_drops_the_output_during_unwind() {
+	use std::panic::{AssertUnwindSafe, catch_unwind};
+	use std::rc::Rc;
+
+	struct Panics(Rc<()>);
+
+	impl Future for Panics {
+		type Output = Rc<()>;
+
+		fn poll(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+			Poll::Ready(self.0.clone())
+		}
+	}
+
+	impl Drop for Panics {
+		fn drop(&mut self) {
+			panic!("dropping a ready future");
+		}
+	}
+
+	let output = Rc::new(());
+	let mut tasks = Tasks::new();
+	let handle = tasks.spawn(Panics(output.clone()));
+	let panic = catch_unwind(AssertUnwindSafe(|| tasks.poll(handle.id()))).unwrap_err();
+	assert_eq!(panic.downcast_ref::<&str>(), Some(&"dropping a ready future"));
+	assert_eq!(Rc::strong_count(&output), 1, "output survived the unwind");
+	assert_eq!(tasks.state(handle.id()), Some(TaskState::Parked));
+	assert!(tasks.output(handle).is_none());
+	assert!(catch_unwind(AssertUnwindSafe(|| tasks.poll_spurious(handle.id()))).is_err());
+	tasks.cancel(handle.id()).unwrap();
+}

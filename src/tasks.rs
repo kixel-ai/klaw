@@ -1,6 +1,7 @@
 //! Single-threaded `std`-only polling harness for checking real Rust futures with [`klaw::history`](crate::history()).
 //!
-//! Each poll hands the future a fresh coalescing [`Waker`]. [`Tasks::orphaned`] detects a missing
+//! Each poll hands the future a coalescing [`Waker`] distinct from any surviving clone of an
+//! earlier registration. An unshared waker can be reused. [`Tasks::orphaned`] detects a missing
 //! registration and [`Tasks::stale_waker`] reports wakes of older registrations.
 //! Only woken tasks can be polled, except through the opt-in [`Tasks::poll_spurious`];
 //! cancelling a task drops its future immediately so cancel-safety and lost-wakeup bugs surface
@@ -345,7 +346,7 @@ impl<'a> Tasks<'a> {
 			.map(|task| &task.slot)
 	}
 
-	/// Poll a [`TaskState::Ready`] task once with a fresh [`Waker`].
+	/// Poll a [`TaskState::Ready`] task once, reusing the [`Waker`] if no clone survives.
 	///
 	/// Only this poll's waker can make the task ready again; earlier ones are dead. As the
 	/// [`Future::poll`] contract requires, a future returning [`Poll::Pending`] must register the

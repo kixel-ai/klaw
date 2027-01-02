@@ -211,7 +211,8 @@ impl<K, F, S> TypedStore<K, F, S> {
 		if self.shards.is_empty() {
 			return lock(&self.inner);
 		}
-		let index = ((u128::from(hash) * self.shards.len() as u128) >> 64) as usize;
+		// Leave hashbrown's seven high tag bits independent within each shard.
+		let index = ((u128::from(hash << 7) * self.shards.len() as u128) >> 64) as usize;
 		lock(&self.shards[index])
 	}
 }
