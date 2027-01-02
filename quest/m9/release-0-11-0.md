@@ -25,7 +25,3 @@ Cut `klaw 0.11.0` once `moq-dev/moq#14949` merges and the `m9` breaking changes 
 ## Waiting
 
 - moq-dev/moq: merge `moq-dev/moq`'s upgrade to `klaw 0.10.x` ([moq-dev/moq#14949](https://github.com/moq-dev/moq/issues/14949)) before publishing `0.11.0` to crates.io; verify `Cargo.toml` on `moq-dev/moq` `main` depends on `klaw = "0.10"` or `#14949` has `stateReason == COMPLETED` with a merged PR
-
-## Required
-
-- [simplify-prefix-guard-and-fix-parallel-limits.md](/quest/m0/simplify-prefix-guard-and-fix-parallel-limits.md) - recovers PR `#308`'s `Prefix` throughput regression and fixes its deep-replay panic-blame/latency cliff while preserving `SPLIT` coverage before `0.11.0`

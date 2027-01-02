@@ -265,8 +265,17 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 				if target.known.is_some() {
 					continue;
 				}
+				let next_index = links.len() + 1;
+				agreement.remember(
+					&next,
+					hash,
+					target.key,
+					next_index,
+					group,
+					|| edge.here(),
+					Some(edge.event),
+				);
 				links.push((index, event));
-				agreement.remember(&next, hash, target.key, links.len(), group);
 				let pending = if matches!(reach, Reach::Expand) {
 					&mut queue
 				} else {
@@ -274,17 +283,116 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 				};
 				pending.push_back(Visit {
 					state: next,
-					index: links.len(),
+					index: next_index,
 					group,
 					depth: visit.depth + 1,
 					reach,
 				});
 			}
 			checks.finish(state, &|| path(&links, index, None), &mut behavior, live.as_deref());
-			if let Some(reduction) = &mut reduction {
-				reduction.compare(&visit, &links, behavior, live.as_deref(), goals);
+			if let Some(reduction) = &mut reduction
+				&& let Some((at, behavior)) = reduction.compare(&visit, behavior)
+			{
+				let witness = match visit.reach {
+					Reach::Child { target, .. } if target != at => Some(self.replay_behavior(
+						target,
+						visit.group,
+						&links,
+						engine,
+						&checks,
+						&agreement,
+						reduction,
+						&mut live,
+					)),
+					_ => None,
+				};
+				reduction.disagree(&visit, &links, at, witness.as_ref(), &behavior, live.as_deref(), goals);
 			}
 		}
+	}
+
+	/// Reconstruct a concrete merge node's behavior on the cold disagreement path so
+	/// two-step explanations name its actual witness events without retaining every merge.
+	#[expect(clippy::too_many_arguments, reason = "cold witness replay on audit failure")]
+	#[cold]
+	fn replay_behavior<Q: Fn(&Offer<'_, M>) -> bool + ?Sized>(
+		&self,
+		index: usize,
+		group: usize,
+		links: &[(usize, M::Event)],
+		engine: Engine,
+		checks: &Checks<'_, Q>,
+		agreement: &Agreement<'_, M, C>,
+		reduction: &Reduction<C::Key, M::Event>,
+		live: &mut Option<&mut dyn Temporal<M>>,
+	) -> Behavior<M::Event> {
+		let mut trail = Vec::new();
+		let mut cursor = index;
+		while cursor != 0 {
+			let (parent, event) = &links[cursor - 1];
+			trail.push((*parent, event));
+			cursor = *parent;
+		}
+		let mut state = guard(MATCHING, || "[]".to_owned(), None, || self.init.clone());
+		let mut spare = None;
+		for (parent, event) in trail.into_iter().rev() {
+			guard(
+				"`step`",
+				|| path(links, parent, None),
+				Some(event),
+				|| {
+					crate::step::advance(&mut state, event, &mut spare, None).expect("an audited step replays");
+				},
+			);
+		}
+		let here = || path(links, index, None);
+		let (mut behavior, events) = checks.begin(&state, &here);
+		let source = agreement.source(&state, &here);
+		for event in events {
+			let edge = Edge {
+				links,
+				index,
+				event: &event,
+			};
+			let Some((next, hash, verdict)) = determinism::step(engine, &state, &event, || edge.here()) else {
+				behavior.refused += usize::from(!C::BISIMILAR);
+				continue;
+			};
+			behavior.enabled.get_or_insert_with(|| event.clone());
+			let kept = !checks.rules || verdict.is_ok();
+			if !kept {
+				let answers = checks.step_goals(&state, &edge, &next, verdict, false);
+				let step = Successor {
+					key: group,
+					verdict,
+					goals: answers,
+					observed: None,
+				};
+				reduction.record(&mut behavior, &event, false, step, None);
+				continue;
+			}
+			let target = agreement.target(&source, &edge, &next, hash);
+			let target_group = guard(
+				MATCHING,
+				|| edge.reached(),
+				None,
+				|| reduction.known_key(&target.key.value),
+			);
+			let answers = checks.step_goals(&state, &edge, &next, verdict, true);
+			let observed = match live {
+				Some(live) if !target.stutter => live.step(&state, &event, &next, &|| edge.here(), &|| edge.reached()),
+				_ => None,
+			};
+			let step = Successor {
+				key: target_group,
+				verdict,
+				goals: answers,
+				observed,
+			};
+			reduction.record(&mut behavior, &event, target.stutter, step, None);
+		}
+		checks.finish(&state, &here, &mut behavior, live.as_deref());
+		behavior
 	}
 }
 

@@ -46,7 +46,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   stopping the search runs neither early.
 - After splitting, the visited set keeps 16 bytes per fingerprint instead of a clone. In the recorded benchmarks that cut
   peak memory from 859 to 412 MiB on 10.97M inline states, and from 192 to 30 MiB on 810k heap-backed ones, and both ran
-  faster. States or keys under 16 bytes can take more: 4,097 `usize` keys peaked at 252 KiB instead of 188 KiB.
+  faster. Once a search splits past `SPLIT` states, states or keys under 16 bytes can take more memory per entry because
+  each sharded entry stores a 16-byte fingerprint.
 - `.audit()` always reports unequal states that feed `Hash` the same input, and under a `.canonical(key)` or
   `.quotient(key)` unequal keys too. It used to check only what the search matched by, and only under `.fingerprint()`.
 - A `.live()` or `.properties()` search on one thread that finds a broken property searches again to build the

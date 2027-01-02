@@ -888,6 +888,88 @@ fn exact_prefix_guards_the_hit_at_split() {
 	assert_eq!(checker(Last(0, n + 1)).check().unwrap().stats.distinct, n + 1);
 }
 
+/// The state admitted at index [`matching::SPLIT`] switches the serial search to the sharded table
+/// partway through its parent's events. Widths 2, 3 and 5 make it the last, first and a middle
+/// child. Every breadth-first index, parent and count of a complete tree has a closed form.
+#[test]
+fn the_state_that_splits_the_prefix_keeps_its_verdict_trace_and_siblings() {
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct Tree<N> {
+		at: N,
+		width: usize,
+		end: usize,
+		bad: usize,
+	}
+	impl<N> Machine for Tree<N>
+	where
+		N: Clone + std::fmt::Debug + Eq + Hash + From<usize> + std::borrow::Borrow<usize>,
+	{
+		type Event = usize;
+		fn events(&self, out: &mut Vec<usize>) {
+			let first = self.at.borrow() * self.width + 1;
+			out.extend((first..first + self.width).filter(|&child| child < self.end));
+		}
+		fn step(&self, to: &usize, cx: Step<'_, Self>) -> Transition {
+			cx.update(|next| next.at = N::from(*to))
+		}
+		fn invariant(&self) -> Result<(), &'static str> {
+			if *self.at.borrow() == self.bad {
+				Err("Bad")
+			} else {
+				Ok(())
+			}
+		}
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	fn check<N>()
+	where
+		N: Clone + std::fmt::Debug + Eq + Hash + From<usize> + std::borrow::Borrow<usize>,
+	{
+		let split = matching::SPLIT;
+		let mut ranks = HashSet::new();
+		for width in [2, 3, 5] {
+			ranks.insert(match (split - 1) % width {
+				0 => "first",
+				rank if rank == width - 1 => "last",
+				_ => "middle",
+			});
+			let end = split + 2 * width;
+			let tree = |bad| {
+				checker(Tree {
+					at: N::from(0),
+					width,
+					end,
+					bad,
+				})
+			};
+			for bad in test_size(split - 1..=split + width, split - 1..=split + width, split..=split) {
+				let mut path = vec![bad];
+				while path[path.len() - 1] > width {
+					path.push((path[path.len() - 1] - 1) / width);
+				}
+				path.reverse();
+				let broken = violation(tree(bad).check());
+				assert_eq!(broken.rule, "Bad");
+				assert_eq!(broken.trace().events, path, "width {width}, state {bad}");
+				assert_eq!(broken.stats.unwrap().distinct, bad + 1, "width {width}, state {bad}");
+			}
+			let stats = tree(usize::MAX).check().unwrap().stats;
+			assert_eq!(stats.distinct, end);
+			assert_eq!(stats.generated, end - 1);
+			assert_eq!(stats.quiet, end - (end - 1).div_ceil(width));
+		}
+		assert_eq!(ranks, HashSet::from(["first", "middle", "last"]));
+	}
+
+	if !cfg!(miri) {
+		check::<usize>();
+	}
+	check::<Box<usize>>();
+}
+
 /// A width of two forces the first deal, then a singleton makes worker
 /// zero expand alone again. Neither the old nor a new key is guarded then.
 #[test]
@@ -1035,5 +1117,291 @@ fn deep_repeats_use_bounded_replay_and_global_parents() {
 		// Recent hits take no replay. The two old ones take three steps
 		// and the maximum possible replay from a checkpoint.
 		assert_eq!(steps.load(Ordering::Relaxed), report.stats.generated + 3 + GAP - 1);
+	}
+}
+
+/// Repeated back edges to the same older deep state must hit the restored-key
+/// LRU cache rather than replaying up to 511 steps on every probe.
+#[test]
+fn deep_back_edges_hit_restored_cache_without_quadratic_replay() {
+	#[derive(Clone, Debug)]
+	struct BackEdges(Box<usize>, Arc<AtomicUsize>);
+	impl Eq for BackEdges {}
+	impl PartialEq for BackEdges {
+		fn eq(&self, other: &Self) -> bool {
+			self.0 == other.0
+		}
+	}
+	impl Hash for BackEdges {
+		fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+			self.0.hash(h)
+		}
+	}
+	const GAP: usize = if cfg!(miri) { 4 } else { 512 };
+	const BACKS: usize = if cfg!(miri) { 6 } else { 40 };
+	const TARGET: usize = matching::SPLIT - 1 - GAP;
+	impl Machine for BackEdges {
+		type Event = usize;
+		fn events(&self, out: &mut Vec<usize>) {
+			let n = *self.0;
+			if n < matching::SPLIT - 1 {
+				out.push(n + 1);
+			}
+			if n + BACKS >= matching::SPLIT {
+				out.push(TARGET);
+			}
+		}
+		fn step(&self, event: &usize, cx: Step<'_, Self>) -> crate::Transition {
+			self.1.fetch_add(1, Ordering::Relaxed);
+			cx.update(|s| *s.0 = *event)
+		}
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+	for parallel in [false, true] {
+		let steps = Arc::new(AtomicUsize::new(0));
+		let run = checker(BackEdges(Box::new(0), steps.clone()));
+		let report = if parallel { spread(run, 2).check() } else { run.check() }.unwrap();
+		assert_eq!(report.stats.distinct, matching::SPLIT);
+		// Exactly one replay of `GAP - 1` steps across all `BACKS` repeated hits.
+		assert_eq!(steps.load(Ordering::Relaxed), report.stats.generated + GAP - 1);
+	}
+}
+
+/// Deep heap-backed models crossing `SPLIT` (or dealing onto multiple workers
+/// after reaching `depth >= SHALLOW`) must migrate every shallow and deep
+/// frame into `Visited<()>`, `Visited<Number>`, and `Index` intact.
+#[test]
+fn prefix_split_with_deep_frames_in_serial_and_parallel_liveness_and_properties() {
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct Deep {
+		at: Box<usize>,
+		end: usize,
+		fork_at: Option<usize>,
+	}
+	impl Machine for Deep {
+		type Event = usize;
+		fn events(&self, out: &mut Vec<usize>) {
+			let n = *self.at;
+			if n < self.end {
+				out.push(n + 1);
+				if self.fork_at == Some(n) {
+					out.push(self.end + 1);
+				}
+			} else if n == self.end + 1 {
+				// Merge back into the chain after forcing width 2 past SHALLOW.
+				out.push(self.fork_at.unwrap() + 2);
+			}
+		}
+		fn step(&self, event: &usize, cx: Step<'_, Self>) -> crate::Transition {
+			cx.update(|s| *s.at = *event)
+		}
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+	impl Fair for Deep {
+		type Class = ();
+		fn fairness(&self, _: &usize, _: &Self, out: &mut Vec<Fairness>) {
+			out.push(Fairness::Weak(()));
+		}
+	}
+
+	let shallow = matching::SPLIT.isqrt() / 2;
+	// Case 1: crosses `SPLIT` directly with non-empty `deep` frames (serial and parallel).
+	// Case 2: forks to width 2 past `SHALLOW` so `spread(..., 2)` deals and calls `own.shard()` with non-empty `deep`.
+	for (end, fork_at, expected) in [
+		(matching::SPLIT + 4, None, matching::SPLIT + 5),
+		(shallow + 12, Some(shallow + 4), shallow + 14),
+	] {
+		let init = Deep {
+			at: Box::new(0),
+			end,
+			fork_at,
+		};
+		let reaches = || Property::eventually("end", move |d: &Deep| *d.at == end);
+		let recovers = || Property::recoverable("end", move |d: &Deep| *d.at == end);
+
+		let serial_check = checker(init.clone()).check().unwrap();
+		let par_check = spread(checker(init.clone()), 2).check().unwrap();
+		assert_eq!(serial_check.stats.distinct, expected);
+		assert_eq!(par_check.stats.distinct, expected);
+
+		let serial_live = checker(init.clone()).property(reaches()).live().unwrap();
+		let par_live = spread(checker(init.clone()), 2).property(reaches()).live().unwrap();
+		assert_eq!(serial_live.stats.distinct, expected);
+		assert_eq!(par_live.stats.distinct, expected);
+
+		let serial_props = checker(init.clone()).property(recovers()).properties().unwrap();
+		let par_props = spread(checker(init.clone()), 2)
+			.property(recovers())
+			.properties()
+			.unwrap();
+		assert_eq!(serial_props.stats.distinct, expected);
+		assert_eq!(par_props.stats.distinct, expected);
+	}
+}
+
+/// Panics or non-determinism inside `events()`, `step()`, or `Hash` during
+/// `Prefix` deep replay must blame the replayed step rather than `` `Hash` or `Eq` ``
+/// on the current back-edge.
+#[test]
+fn deep_prefix_replay_blames_events_step_and_nondeterminism() {
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum Fault {
+		EventsPanic,
+		StepPanic,
+		FewerEvents,
+		RefusedStep,
+		HashChanged,
+	}
+
+	#[derive(Clone, Debug)]
+	struct ReplayFault {
+		at: Box<usize>,
+		end: usize,
+		target: usize,
+		fault_at: usize,
+		fault: Fault,
+		hits: Arc<AtomicUsize>,
+	}
+	impl PartialEq for ReplayFault {
+		fn eq(&self, other: &Self) -> bool {
+			self.at == other.at
+		}
+	}
+	impl Eq for ReplayFault {}
+	impl Hash for ReplayFault {
+		fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+			let n = *self.at;
+			if self.fault == Fault::HashChanged && n == self.target && self.hits.fetch_add(1, Ordering::Relaxed) >= 2 {
+				(n + 10_000).hash(h);
+			} else {
+				n.hash(h);
+			}
+		}
+	}
+	impl Machine for ReplayFault {
+		type Event = usize;
+		fn events(&self, out: &mut Vec<usize>) {
+			let n = *self.at;
+			if n == self.fault_at
+				&& matches!(self.fault, Fault::EventsPanic | Fault::FewerEvents)
+				&& self.hits.fetch_add(1, Ordering::Relaxed) >= 1
+			{
+				match self.fault {
+					Fault::EventsPanic => panic!("replay events boom"),
+					Fault::FewerEvents => return,
+					_ => {}
+				}
+			}
+			if n < self.end {
+				out.push(n + 1);
+			} else if n == self.end {
+				// Back edge to the evicted deep state, triggering checkpoint replay.
+				out.push(self.target);
+			}
+		}
+		fn step(&self, event: &usize, cx: Step<'_, Self>) -> crate::Transition {
+			let n = *self.at;
+			if n == self.fault_at
+				&& matches!(self.fault, Fault::StepPanic | Fault::RefusedStep)
+				&& self.hits.fetch_add(1, Ordering::Relaxed) >= 1
+			{
+				match self.fault {
+					Fault::StepPanic => panic!("replay step boom"),
+					Fault::RefusedStep => return cx.refuse(),
+					_ => {}
+				}
+			}
+			cx.update(|s| *s.at = *event)
+		}
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+	impl Fair for ReplayFault {
+		type Class = ();
+		fn fairness(&self, _: &usize, _: &Self, out: &mut Vec<Fairness>) {
+			out.push(Fairness::Weak(()));
+		}
+	}
+
+	let shallow = matching::SPLIT.isqrt() / 2;
+	// Checkpoint at `shallow`; `target` is 2 steps past it, and `end` evicts `target` from `recent`.
+	let target = shallow + 2;
+	let fault_at = shallow + 1;
+	let end = target + if cfg!(miri) { 8 } else { 24 };
+	let expected_path: Vec<usize> = (1..=fault_at).collect();
+	let path_str = format!("{expected_path:?}");
+
+	for fault in [
+		Fault::EventsPanic,
+		Fault::StepPanic,
+		Fault::FewerEvents,
+		Fault::RefusedStep,
+		Fault::HashChanged,
+	] {
+		let make = || ReplayFault {
+			at: Box::new(0),
+			end,
+			target,
+			fault_at,
+			fault,
+			hits: Arc::new(AtomicUsize::new(0)),
+		};
+		// Test cover (keeps nodes on pass 1), live, and parallel prefix check.
+		let cover_msg = message(|| {
+			let _ = checker(make()).cover("any", |_| true).check();
+		});
+		let live_msg = message(|| {
+			let _ = checker(make())
+				.property(Property::eventually("end", move |s: &ReplayFault| *s.at == end))
+				.live();
+		});
+		let parallel_msg = message(|| {
+			let _ = checker(make()).threads(2).cover("any", |_| true).check();
+		});
+		for (label, text) in [("cover", cover_msg), ("live", live_msg), ("parallel", parallel_msg)] {
+			assert!(
+				!text.contains("`Hash` or `Eq`"),
+				"{fault:?} in {label} was misattributed to Hash/Eq: {text}"
+			);
+			match fault {
+				Fault::EventsPanic => {
+					assert_eq!(
+						text,
+						format!("klaw: `events` panicked after events {path_str}: replay events boom"),
+						"{label}"
+					);
+				}
+				Fault::StepPanic => {
+					assert_eq!(
+						text,
+						format!(
+							"klaw: `step` panicked on {} after events {path_str}: replay step boom",
+							fault_at + 1
+						),
+						"{label}"
+					);
+				}
+				Fault::FewerEvents => assert!(text.contains("fewer events on prefix replay"), "{label}: {text}"),
+				Fault::RefusedStep => {
+					assert!(
+						text.contains("a recorded step did not replay on prefix replay"),
+						"{label}: {text}"
+					)
+				}
+				Fault::HashChanged => assert!(text.contains("Hash changed on prefix replay"), "{label}: {text}"),
+			}
+		}
+		// Plain check (without goals) also blames events/step accurately via its replay pass.
+		if matches!(fault, Fault::FewerEvents | Fault::RefusedStep | Fault::HashChanged) {
+			let plain = message(|| {
+				let _ = checker(make()).check();
+			});
+			assert!(!plain.contains("`Hash` or `Eq`"), "{fault:?} plain: {plain}");
+		}
 	}
 }

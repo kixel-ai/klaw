@@ -29,6 +29,7 @@ pub(crate) use crew::lock;
 use crew::{Crew, Halt, Padded, try_lock};
 
 type Panic = crate::panic::Payload;
+type Pass<M, H, N> = Result<(Search<M, H>, Visited<N>), Restart>;
 
 /// Observations of expanded states and enabled edges. A worker owns its local recorder across
 /// levels. An edge identifies its source even when a bin delays the offer until after admission.
@@ -56,6 +57,16 @@ pub(crate) trait Observe<M: Machine>: Sync {
 	/// Exchange a worker's level buffer at the start and end of a turn. A progress
 	/// callback can split one level into several turns.
 	fn exchange(&self, _: &mut Self::Local, _: usize) {}
+
+	/// Whether a state numbered `index` fits within this observer's limit.
+	fn fits(&self, index: usize) -> bool {
+		u32::try_from(index).is_ok()
+	}
+
+	/// What a search panics with when a new state exceeds [`fits`](Observe::fits).
+	fn overflow(&self) -> &'static str {
+		"more than 2^32 states"
+	}
 
 	/// # Panics
 	///
@@ -137,13 +148,14 @@ enum Stop<M, H> {
 	Past(Bound, Option<Target<M>>),
 }
 
-/// A worker panic, possibly in a speculative goal, or a cut through a level.
+/// A worker panic, possibly in a speculative goal, an observer state limit, or a cut through a level.
 pub(crate) enum Restart {
 	Panic {
 		payload: Panic,
 		depth: usize,
 		speculative: bool,
 	},
+	Overflow(&'static str),
 	Boundary,
 	Trace(usize, Option<Bound>),
 	Stopped(Stats, Vec<usize>),
@@ -171,12 +183,14 @@ impl Restart {
 				progress.restart();
 				(run, progress)
 			}
+			Restart::Overflow(..) => unreachable!("overflow is reported without replay"),
 			Restart::Stopped(..) | Restart::Trace(..) => unreachable!("reconstruction keeps links"),
 		}
 	}
 
 	pub(crate) fn completed(self) {
 		match self {
+			Restart::Overflow(..) => unreachable!("overflow is reported without replay"),
 			Restart::Trace(..) | Restart::Stopped(..) | Restart::Boundary => {
 				panic!("a second search did not reach the bound: check determinism")
 			}
@@ -204,11 +218,12 @@ where
 		nodes: &mut Vec<Node>,
 		progress: &mut Hook<'_>,
 	) -> Search<M, D::Hit> {
-		let mut visited = Visited::<()>::undealt();
 		let mut result = if goal.empty() {
-			self.pass(workers, &Bare, names, nodes, progress, &mut visited)
+			self.pass::<(), _>(workers, &Bare, names, nodes, progress)
+				.map(|(search, _)| search)
 		} else {
-			self.pass(workers, goal, names, nodes, progress, &mut visited)
+			self.pass::<(), _>(workers, goal, names, nodes, progress)
+				.map(|(search, _)| search)
 		};
 		if let Err(Restart::Stopped(stats, levels)) = result {
 			// Rebuild in parallel up to the interrupted level. Only our own hook runs
@@ -220,8 +235,8 @@ where
 					ControlFlow::Continue(())
 				}
 			});
-			let replay = self.pass(workers, goal, names, nodes, &mut stop, &mut visited);
-			let Ok(Search::Exceeded(Bound::Stopped, _, replayed, end)) = replay else {
+			let replay = self.pass::<(), _>(workers, goal, names, nodes, &mut stop);
+			let Ok((Search::Exceeded(Bound::Stopped, _, replayed, end), _)) = replay else {
 				panic!("a second search missed the interrupted level: check determinism")
 			};
 			assert_eq!(replayed, levels, "the interrupted level changed: check determinism");
@@ -232,7 +247,9 @@ where
 			// or a state limit. Only checked() announces the confirmed verdict.
 			let mut run = self;
 			run.bounds.depth = Some(self.bounds.depth.map_or(depth + 1, |d| d.min(depth + 1)));
-			result = run.pass(workers, goal, names, nodes, &mut Hook::default(), &mut visited);
+			result = run
+				.pass::<(), _>(workers, goal, names, nodes, &mut Hook::default())
+				.map(|(search, _)| search);
 			assert!(
 				match &result {
 					Ok(Search::Done(_)) => false,
@@ -246,6 +263,7 @@ where
 		}
 		let restart = match result {
 			Ok(result) => return result,
+			Err(Restart::Overflow(message)) => panic!("{message}"),
 			Err(restart) => restart,
 		};
 		// Earlier levels were unordered too. Reconstruct the prefix from the root only on
@@ -273,8 +291,7 @@ where
 		names: Names<'_>,
 		nodes: &mut Vec<Node>,
 		progress: &mut Hook<'_>,
-		visited: &mut Visited<N>,
-	) -> Result<Search<M, D::Hit>, Restart> {
+	) -> Pass<M, D::Hit, N> {
 		let start = match self.blame(nodes, names, |tree, at| {
 			if G::LINKS {
 				self.start(tree, at)
@@ -283,7 +300,7 @@ where
 			}
 		}) {
 			Ok(level) => level,
-			Err(search) => return Ok(search),
+			Err(search) => return Ok((search, Visited::undealt())),
 		};
 		let threads = workers.threads.min(SHARDS);
 		let shared = Shared {
@@ -295,12 +312,12 @@ where
 			unclaimed: Padded(AtomicUsize::new(1)),
 			admitted: Padded(AtomicUsize::new(1)),
 			reached: Padded::default(),
+			limit_overflow: Padded::default(),
 			counts: progress.is_set().then(|| Mutex::new(NONE)),
 			crew: Crew::new(threads),
 			stop: Mutex::new(None),
 			panic: Mutex::new(None),
 		};
-		lock(&shared.stations[0].partition).visited = visited.take();
 		*lock(&shared.stations[0].frontier[0]) = vec![self.init.clone()];
 
 		let mut stats = start.stats;
@@ -317,7 +334,7 @@ where
 			loop {
 				let before = stats.distinct;
 				if progress.is_set() && progress.explore(stats, &levels) {
-					return shared.interrupt(stats, levels);
+					return shared.interrupt(stats, levels).map(|s| (s, Visited::undealt()));
 				}
 				let active = spread.active(len, threads);
 				if active != parts {
@@ -342,6 +359,12 @@ where
 								depth: stats.depth,
 								speculative: observing && self.mode.found().is_none(),
 							},
+							None if shared.limit_overflow.load(Ordering::Relaxed)
+								&& !shared.overflowed()
+								&& !matches!(*lock(&shared.stop), Some(Stop::Hit(..))) =>
+							{
+								Restart::Overflow(goal.overflow())
+							}
 							None if G::LINKS || shared.overflowed() => Restart::Boundary,
 							None => Restart::Trace(stats.depth, None),
 						});
@@ -355,7 +378,7 @@ where
 					stats.distinct = before + reached;
 					stats.queue = stats.queue.max(reached);
 					if progress.explore(stats, &levels) && !matches!(*lock(&shared.stop), Some(Stop::Hit(..))) {
-						return shared.interrupt(stats, levels);
+						return shared.interrupt(stats, levels).map(|s| (s, Visited::undealt()));
 					}
 				}
 				if let Some(busy) = own.busy {
@@ -374,18 +397,20 @@ where
 					// count. A bare pass still needs global parents for replay.
 					shared.stations[0].first.store(before, Ordering::Relaxed);
 				}
+				let mut visited = Visited::undealt();
 				if G::LINKS && stop.is_none() {
+					// Check the observer's limit before truncating level offsets to u32.
+					goal.admit(stats.distinct - 1);
 					offsets.clear();
 					for station in &shared.stations[..active] {
 						// Appending this block advances nodes.len() to the next worker's base.
 						if N::NUMBERED {
-							offsets.push((nodes.len() - before) as u32);
+							offsets.push(u32::try_from(nodes.len() - before).expect("level fits in u32"));
 						}
 						station.first.store(nodes.len(), Ordering::Relaxed);
 						nodes.append(&mut lock(&station.parents));
 					}
 					debug_assert_eq!(nodes.len(), stats.distinct);
-					goal.admit(stats.distinct - 1);
 					if N::NUMBERED {
 						if active > 1 && len != 0 {
 							*lock(&shared.level.offsets) = offsets.clone();
@@ -407,7 +432,7 @@ where
 						goal.level(&offsets);
 						if len == 0 {
 							own.shard();
-							*visited = Visited::join(
+							visited = Visited::join(
 								shared.stations[..active]
 									.iter()
 									.map(|station| lock(&station.partition).visited.take()),
@@ -422,13 +447,13 @@ where
 					}
 					stats.add_steps(own.stats);
 					return match stop {
-						None => Ok(Search::Done(stats)),
-						Some(Stop::Hit(hit, target)) => Ok(Search::Hit(hit, stats, target.end(nodes))),
+						None => Ok((Search::Done(stats), visited)),
+						Some(Stop::Hit(hit, target)) => Ok((Search::Hit(hit, stats, target.end(nodes)), visited)),
 						Some(Stop::Past(bound, None)) => Err(Restart::Trace(stats.depth, Some(bound))),
 						// The whole level is done, so a violation in it won over the cut,
 						// and no edge that precedes the cut in serial order panicked.
 						Some(Stop::Past(bound, Some(target))) => {
-							Ok(Search::Exceeded(bound, stats, levels, target.end(nodes)))
+							Ok((Search::Exceeded(bound, stats, levels, target.end(nodes)), visited))
 						}
 					};
 				}
@@ -564,6 +589,14 @@ impl<M: Machine> Bin<M> {
 					continue;
 				};
 				to
+			} else if N::NUMBERED && !shared.goal.fits(next) {
+				let Some(to) = part.visited.find(print) else {
+					let pending = if steps { 1 } else { self.new.count_ones() as usize + 1 };
+					shared.admit(pending)?;
+					shared.limit_overflow.store(true, Ordering::Relaxed);
+					return Err(Stopped);
+				};
+				to
 			} else {
 				let number = N::new(worker, next);
 				match part.visited.note(print, number) {
@@ -642,6 +675,7 @@ struct Shared<'a, M, C, N: Note, D: Mode, G> {
 	unclaimed: Padded<AtomicUsize>,
 	admitted: Padded<AtomicUsize>,
 	reached: Padded<AtomicUsize>,
+	limit_overflow: Padded<AtomicBool>,
 	counts: Option<Mutex<Stats>>,
 	crew: Crew,
 	stop: Mutex<Option<Stop<M, D::Hit>>>,
@@ -753,26 +787,35 @@ impl<M: Machine, C: Canonical<M>, N: Note, D: Mode, G: Observe<M>> Shared<'_, M,
 	}
 
 	fn past(&self, bound: Bound, via: impl FnOnce() -> Node, state: &M) {
-		lock(&self.stop).get_or_insert_with(|| {
-			let target = G::LINKS.then(|| {
-				let node = via();
-				Target {
-					index: node.parent,
-					event: Some(node.event),
-					state: state.clone(),
-				}
-			});
-			Stop::Past(bound, target)
+		if lock(&self.stop).is_some() {
+			return;
+		}
+		// Clone outside `self.stop` so panicking user Clone/Drop never poisons the mutex.
+		let target = G::LINKS.then(|| {
+			let node = via();
+			Target {
+				index: node.parent,
+				event: Some(node.event),
+				state: state.clone(),
+			}
 		});
+		let mut discard = Some(Stop::Past(bound, target));
+		{
+			let mut stop = lock(&self.stop);
+			if stop.is_none() {
+				std::mem::swap(&mut *stop, &mut discard);
+			}
+		}
+		drop(discard);
 	}
 
 	fn hit(&self, hit: D::Hit, index: u32, event: Option<u32>, state: &M) {
-		let mut stop = lock(&self.stop);
-		match &*stop {
-			Some(Stop::Hit(_, old)) if old.event.is_none() || event.is_some() => return,
-			_ => {}
+		let supersedes = |stop: &Option<Stop<M, D::Hit>>| !matches!(stop, Some(Stop::Hit(_, old)) if old.event.is_none() || event.is_some());
+		if !supersedes(&lock(&self.stop)) {
+			return;
 		}
-		*stop = Some(Stop::Hit(
+		// Clone and drop outside `self.stop` so panicking user code never poisons the mutex.
+		let mut discard = Some(Stop::Hit(
 			hit,
 			Target {
 				index,
@@ -780,6 +823,13 @@ impl<M: Machine, C: Canonical<M>, N: Note, D: Mode, G: Observe<M>> Shared<'_, M,
 				state: state.clone(),
 			},
 		));
+		{
+			let mut stop = lock(&self.stop);
+			if supersedes(&stop) {
+				std::mem::swap(&mut *stop, &mut discard);
+			}
+		}
+		drop(discard);
 	}
 
 	fn keeps(&self, state: &M, via: impl FnOnce() -> Node) -> Result<bool, Stopped> {
@@ -1111,6 +1161,8 @@ where
 			// When a bound can cut the observed steps, look them up in event order.
 			// A later bin could otherwise hide an earlier edge or publish one past the cut.
 			if turn.partition.is_some() || (STEPS && turn.last.is_some()) {
+				let next_index = turn.base + self.next.len();
+				let fits = !N::NUMBERED || shared.goal.fits(next_index);
 				let print;
 				let mut exact = None;
 				if let Some(prefix) = &mut self.prefix {
@@ -1121,13 +1173,19 @@ where
 						key,
 						print,
 						shared.engine,
-						turn.last.is_none(),
+						turn.last.is_none() && fits,
+						None,
 						|| (turn.depth + 1, via(), next),
-						|start, positions| shared.run.restore(start, positions),
+						|target, cp_index, start, steps| shared.run.restore(target, cp_index, start, steps, None),
 					) {
 						Probe::Hit(i) => exact = Some(Err(N::new(0, i as usize))),
 						Probe::New => exact = Some(Ok(())),
 						Probe::Miss if turn.last.is_some() => exact = Some(Ok(())),
+						Probe::Miss if !fits => {
+							shared.admit(1)?;
+							shared.limit_overflow.store(true, Ordering::Relaxed);
+							return Err(Stopped);
+						}
 						Probe::Miss => {
 							let prefix = self.prefix.take().expect("worker zero owns the prefix");
 							let table = prefix.split(shared.engine, |_, _| {});
@@ -1150,9 +1208,17 @@ where
 						continue;
 					};
 					(to, false)
+				} else if !fits {
+					let part = turn.partition.as_mut().expect("only a single worker admits inline");
+					let Some(to) = exact.map_or_else(|| part.visited.find(print), Result::err) else {
+						shared.admit(1)?;
+						shared.limit_overflow.store(true, Ordering::Relaxed);
+						return Err(Stopped);
+					};
+					(to, false)
 				} else {
 					let part = turn.partition.as_mut().expect("only a single worker admits inline");
-					let number = N::new(self.index, turn.base + self.next.len());
+					let number = N::new(self.index, next_index);
 					match exact.unwrap_or_else(|| part.visited.note(print, number)) {
 						Ok(()) => {
 							part.validate(print, || {

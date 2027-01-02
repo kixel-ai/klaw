@@ -11,7 +11,7 @@ use crate::hash::{Engine, Fingerprint};
 
 mod dense;
 mod prefix;
-pub(crate) use prefix::{Compact, Prefix, Probe};
+pub(crate) use prefix::{Compact, Prefix, Probe, SHALLOW};
 
 use dense::Dense;
 pub(crate) use dense::Index;
@@ -34,6 +34,16 @@ pub trait Canonical<M> {
 	/// An identity key also holds the queued state during the exact prefix.
 	fn state(_key: Self::Key) -> M {
 		unreachable!("a reduced search keeps its own queue")
+	}
+
+	/// View an identity key as its concrete state without cloning.
+	fn as_state(_key: &Self::Key) -> &M {
+		unreachable!("a reduced search keeps its own queue")
+	}
+
+	/// Expose an identity state slot so the shallow prefix can move it directly without cloning.
+	fn take_state_key<'a>(&self, _spare: &'a mut Option<M>) -> Option<&'a mut Option<Self::Key>> {
+		None
 	}
 }
 
@@ -67,6 +77,16 @@ impl<M: Clone + Eq + Hash> Canonical<M> for Identity {
 
 	fn state(key: M) -> M {
 		key
+	}
+
+	#[inline(always)]
+	fn as_state(key: &M) -> &M {
+		key
+	}
+
+	#[inline(always)]
+	fn take_state_key<'a>(&self, spare: &'a mut Option<M>) -> Option<&'a mut Option<M>> {
+		Some(spare)
 	}
 }
 
@@ -136,6 +156,8 @@ pub(crate) trait Note: Copy + Default + Send {
 
 	/// [`Visited::note`].
 	fn note(tables: &mut Shards<Self::Set>, print: Fingerprint, note: Self) -> Result<(), Self>;
+	/// Insert a batch of sequential fingerprints from a prefix split, returning the colliding index.
+	fn note_batch(tables: &mut Shards<Self::Set>, prints: &[Fingerprint]) -> Result<(), usize>;
 	/// [`Visited::find`].
 	fn find(tables: &Shards<Self::Set>, print: Fingerprint) -> Option<Self>;
 }
@@ -152,6 +174,14 @@ impl Note for () {
 	#[inline(never)]
 	fn note(tables: &mut Shards<Fingerprints>, print: Fingerprint, (): ()) -> Result<(), ()> {
 		tables.note(print, ())
+	}
+
+	#[inline(never)]
+	fn note_batch(tables: &mut Shards<Fingerprints>, prints: &[Fingerprint]) -> Result<(), usize> {
+		for (i, &print) in prints.iter().enumerate() {
+			tables.note(print, ()).map_err(|()| i)?;
+		}
+		Ok(())
 	}
 
 	#[inline(never)]
@@ -180,6 +210,14 @@ impl Note for Number {
 	}
 
 	#[inline(never)]
+	fn note_batch(tables: &mut Shards<Dense>, prints: &[Fingerprint]) -> Result<(), usize> {
+		for (i, &print) in prints.iter().enumerate() {
+			tables.note(print, Self::new(0, i)).map_err(|_| i)?;
+		}
+		Ok(())
+	}
+
+	#[inline(never)]
 	fn find(tables: &Shards<Dense>, print: Fingerprint) -> Option<Self> {
 		tables.find(print)
 	}
@@ -188,6 +226,9 @@ impl Note for Number {
 /// Visited fingerprints, each with its note.
 pub(crate) trait Set: Default + Send {
 	type Note: Note;
+
+	/// A shard sized for `capacity` entries, or empty when zero.
+	fn with_capacity(capacity: usize) -> Self;
 
 	/// Mark `print` visited, keeping `note` of it if it is new, or else returning, as `Err`, what
 	/// was kept.
@@ -207,6 +248,15 @@ pub(crate) struct Fingerprints(HashTable<Fingerprint>);
 impl Set for Fingerprints {
 	type Note = ();
 
+	fn with_capacity(capacity: usize) -> Self {
+		if capacity == 0 {
+			Self::default()
+		} else {
+			Self(HashTable::with_capacity(capacity))
+		}
+	}
+
+	#[inline]
 	fn note(&mut self, print: Fingerprint, (): ()) -> Result<(), ()> {
 		match self.0.entry(print[0], |kept| *kept == print, |kept| kept[0]) {
 			Entry::Occupied(_) => Err(()),
@@ -217,6 +267,7 @@ impl Set for Fingerprints {
 		}
 	}
 
+	#[inline]
 	fn find(&self, print: Fingerprint) -> Option<()> {
 		self.0.find(print[0], |kept| *kept == print).map(|_| ())
 	}
@@ -227,12 +278,7 @@ impl Set for Fingerprints {
 impl Visited<Number> {
 	/// Free the slots, keeping only the fingerprint and final node number for replay.
 	pub(crate) fn into_chunks(self) -> Vec<Vec<(Fingerprint, Number)>> {
-		self.0
-			.tables
-			.into_iter()
-			.flatten()
-			.flat_map(Dense::into_chunks)
-			.collect()
+		self.0.tables.into_iter().flat_map(Dense::into_chunks).collect()
 	}
 }
 
@@ -252,27 +298,38 @@ fn first(i: usize, parts: usize) -> usize {
 pub(crate) struct Shards<T> {
 	/// The index of the first shard held, 0 unless this is a part.
 	first: usize,
-	/// Nothing until a state is marked, so a short search sets up and drops few.
-	tables: Vec<Option<T>>,
+	/// Empty `HashTable`s allocate nothing, so keeping shards inline avoids an `Option` branch on
+	/// every lookup.
+	tables: Vec<T>,
 }
 
 impl<T> Shards<T> {
-	fn new() -> Self {
-		Self {
-			first: 0,
-			tables: (0..SHARDS).map(|_| None).collect(),
-		}
-	}
-
-	fn get(&self, shard: usize) -> Option<&T> {
-		self.tables[shard - self.first].as_ref()
-	}
-
-	fn get_mut(&mut self, shard: usize) -> &mut T
+	#[cfg(test)]
+	fn new() -> Self
 	where
 		T: Default,
 	{
-		self.tables[shard - self.first].get_or_insert_default()
+		Self {
+			first: 0,
+			tables: (0..SHARDS).map(|_| T::default()).collect(),
+		}
+	}
+
+	fn with_each(mut make: impl FnMut() -> T) -> Self {
+		Self {
+			first: 0,
+			tables: (0..SHARDS).map(|_| make()).collect(),
+		}
+	}
+
+	#[inline]
+	fn get(&self, shard: usize) -> &T {
+		&self.tables[shard - self.first]
+	}
+
+	#[inline]
+	fn get_mut(&mut self, shard: usize) -> &mut T {
+		&mut self.tables[shard - self.first]
 	}
 }
 
@@ -308,7 +365,7 @@ impl<N: Note> Visited<N> {
 	}
 
 	pub(crate) fn resolve(&mut self, before: usize, offsets: &[u32]) {
-		for table in self.0.tables.iter_mut().flatten() {
+		for table in &mut self.0.tables {
 			table.resolve(before, offsets);
 		}
 	}
@@ -346,23 +403,41 @@ impl<N: Note> Visited<N> {
 }
 
 impl<T: Set> Shards<T> {
+	#[inline]
 	fn note(&mut self, print: Fingerprint, note: T::Note) -> Result<(), T::Note> {
 		self.get_mut(shard(print)).note(print, note)
 	}
 
+	#[inline]
 	fn find(&self, print: Fingerprint) -> Option<T::Note> {
-		self.get(shard(print))?.find(print)
+		self.get(shard(print)).find(print)
+	}
+}
+
+fn split_shard_capacity(expected: usize) -> usize {
+	if expected >= SHARDS * 4 {
+		// Splitting at `SPLIT` already fills `SPLIT / SHARDS` (16) entries per
+		// shard, which hashbrown rounds to 32 buckets (capacity 28), avoiding
+		// all four small-table resizes during split without raising peak heap.
+		expected / SHARDS
+	} else {
+		0
 	}
 }
 
 impl<N: Note> Compact for Visited<N> {
-	fn new() -> Self {
-		Self(Shards::new())
+	fn with_expected(expected: usize) -> Self {
+		let per_shard = split_shard_capacity(expected);
+		Self(Shards::with_each(|| N::Set::with_capacity(per_shard)))
 	}
 
 	fn insert(&mut self, print: Fingerprint, index: u32) -> Result<(), u32> {
 		self.note(print, N::new(0, index as usize))
 			.map_err(|note| note.number().index)
+	}
+
+	fn insert_batch(&mut self, prints: &[Fingerprint]) -> Result<(), usize> {
+		N::note_batch(&mut self.0, prints)
 	}
 
 	fn find(&self, print: Fingerprint) -> Option<u32> {
@@ -371,14 +446,21 @@ impl<N: Note> Compact for Visited<N> {
 }
 
 impl Compact for Index {
-	fn new() -> Self {
-		Self::new()
+	fn with_expected(expected: usize) -> Self {
+		// `Slots` stores 4-byte `u32` indices (344 KiB across 1,024 64-bucket
+		// shards), and rehashing it chases `self.keys` per entry; doubling the
+		// initial per-shard capacity avoids the 32->64 rehash at 1.000x peak heap.
+		Self::with_shard_capacity(split_shard_capacity(expected) * 2)
 	}
 
 	fn insert(&mut self, print: Fingerprint, index: u32) -> Result<(), u32> {
 		let new = self.insert(print)?;
 		debug_assert_eq!(new, index);
 		Ok(())
+	}
+
+	fn insert_batch(&mut self, prints: &[Fingerprint]) -> Result<(), usize> {
+		self.insert_batch(prints)
 	}
 
 	fn find(&self, print: Fingerprint) -> Option<u32> {

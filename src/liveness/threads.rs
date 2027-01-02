@@ -12,7 +12,7 @@ use super::recall;
 use super::{Classes, Fairness, Property, Recorded, Scope, TOLD_APART, broken, canonical, judges};
 use crate::builder::Parallel;
 use crate::coverage::{Goal, Offer, Seen};
-use crate::matching::{GraphCanonical, Number, SHARDS, Visited};
+use crate::matching::{GraphCanonical, Number, SHARDS};
 use crate::parallel::{Observe, Restart, lock};
 use crate::progress::Hook;
 use crate::search::{At, Check, Names, Node, Run};
@@ -34,6 +34,7 @@ where
 {
 	let recorded = match record(run, workers, properties, names, seen, &mut progress)? {
 		Ok(recorded) => recorded,
+		Err(Restart::Overflow(message)) => panic!("{message}"),
 		Err(restart) => {
 			// A partial level at a state cap, or a panic. Discard the speculative
 			// graph and witnesses together, before a serial search in offer order.
@@ -97,9 +98,8 @@ where
 		batches: (0..workers.threads.min(SHARDS)).map(|_| Mutex::default()).collect(),
 	};
 	let mut nodes = Vec::new();
-	let mut visited = Visited::<Number>::undealt();
-	let search = run.pass(workers, &recording, names, &mut nodes, progress, &mut visited);
-	let done = match search {
+	let search = run.pass::<Number, _>(workers, &recording, names, &mut nodes, progress);
+	let (done, visited) = match search {
 		Ok(done) => done,
 		Err(restart) => return Ok(Err(restart)),
 	};
@@ -270,6 +270,14 @@ where
 
 	fn exchange(&self, local: &mut Self::Local, worker: usize) {
 		std::mem::swap(&mut local.batch, &mut lock(&self.batches[worker]));
+	}
+
+	fn fits(&self, index: usize) -> bool {
+		index < graph::MOST
+	}
+
+	fn overflow(&self) -> &'static str {
+		graph::OVERFLOW
 	}
 
 	fn admit(&self, index: usize) {

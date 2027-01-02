@@ -6,10 +6,11 @@ use std::collections::VecDeque;
 use std::hash::Hash;
 
 use hashbrown::HashTable;
+use hashbrown::hash_table::{Entry, VacantEntry};
 
 use super::SPLIT;
 use crate::hash::{Digest, Engine, Fingerprint};
-use crate::search::Node;
+use crate::search::{At, Node};
 
 /// The result of probing the unsharded prefix.
 pub(crate) enum Probe {
@@ -19,44 +20,110 @@ pub(crate) enum Probe {
 	Miss,
 }
 
-/// The slot packs the insertion index and a filter on the fingerprint. A filter
-/// match alone never identifies a state. Rehash contenders to check
-/// all 128 bits, and rehash every exact key when switching to fingerprints.
-/// This avoids retaining both representations of the entire prefix.
+/// Each slot packs the insertion index in its low bits and a 50-bit fingerprint
+/// tag (58-bit under Miri) in its high bits. On a tag match, comparing `*kept == *key`
+/// directly avoids re-hashing on every hit; only an unequal contender re-hashes
+/// to distinguish a rare tag collision from a 128-bit hash collision. Every shallow
+/// key is also re-hashed once on `split` against `digest` to catch unstable `Hash`.
 #[derive(Default)]
-struct Slots(HashTable<u32>);
+struct Slots(HashTable<u64>);
 
-const MASK: u32 = SPLIT as u32 - 1;
+const MASK: u64 = SPLIT as u64 - 1;
+const SHIFT: u32 = MASK.count_ones();
 
-fn tag(print: Fingerprint) -> u32 {
-	(print[0] as u32) & !MASK
+#[inline(always)]
+fn tag(print: Fingerprint) -> u64 {
+	print[0] & !MASK
 }
 
-fn place(slot: u32) -> u64 {
-	// The same filter supplies both the high tag bits and low bucket bits.
-	u64::from(slot >> MASK.count_ones()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+#[inline(always)]
+fn place(slot: u64) -> u64 {
+	// `print[0]` is already AES/SipHash-mixed: its top 7 bits supply hashbrown's
+	// control byte and bits `SHIFT..2*SHIFT` supply an independent bucket index,
+	// avoiding a 64-bit multiply on every probe and rehash.
+	let tag = slot & !MASK;
+	tag | (tag >> SHIFT)
 }
 
 impl Slots {
+	#[cfg_attr(not(debug_assertions), inline)]
+	#[cfg_attr(debug_assertions, inline(never))]
+	fn find_tag(&self, print: Fingerprint) -> Option<u32> {
+		let tag = tag(print);
+		self.0
+			.find(place(tag), |&slot| slot & !MASK == tag)
+			.map(|&slot| (slot & MASK) as u32)
+	}
+
+	#[cfg_attr(not(debug_assertions), inline)]
+	#[cfg_attr(debug_assertions, inline(never))]
+	fn entry_or_tag(&mut self, print: Fingerprint) -> Result<VacantEntry<'_, u64>, u32> {
+		let tag = tag(print);
+		match self.0.entry(place(tag), |&slot| slot & !MASK == tag, |&s| place(s)) {
+			Entry::Occupied(entry) => Err((*entry.get() & MASK) as u32),
+			Entry::Vacant(entry) => Ok(entry),
+		}
+	}
+
+	#[cold]
 	#[inline(never)]
-	fn find(&self, print: Fingerprint, matches: &dyn Fn(usize) -> bool) -> Option<u32> {
+	fn find_collision(&self, print: Fingerprint, skip: u32, matches: &mut dyn FnMut(usize) -> bool) -> Option<u32> {
 		let tag = tag(print);
 		self.0
 			.find(place(tag), |&slot| {
-				slot & !MASK == tag && matches((slot & MASK) as usize)
+				slot & !MASK == tag && (slot & MASK) as u32 != skip && matches((slot & MASK) as usize)
 			})
-			.map(|slot| slot & MASK)
+			.map(|&slot| (slot & MASK) as u32)
 	}
 
+	#[cold]
 	#[inline(never)]
 	fn insert(&mut self, print: Fingerprint, index: usize) {
-		// Grow both arrays geometrically. Fourfold growth up through the
-		// first block keeps allocations within the short-search budget.
+		// Grow geometrically. Fourfold growth up through the first block keeps
+		// allocations within the short-search budget.
 		if index == self.0.capacity() && index < BLOCK {
 			self.0.reserve((3 * index).max(16), |&s| place(s));
 		}
-		let slot = tag(print) | index as u32;
+		let slot = tag(print) | index as u64;
 		self.0.insert_unique(place(slot), slot, |&s| place(s));
+	}
+}
+
+/// A key passed to [`Prefix::probe_inner`], either borrowed/owned or movable out of an `Option`
+/// only if admitted as a new shallow key.
+enum Key<'a, K> {
+	Borrowed(&'a K),
+	Owned(K),
+	Take(&'a mut Option<K>),
+}
+
+impl<'a, K: Clone> From<Cow<'a, K>> for Key<'a, K> {
+	#[inline(always)]
+	fn from(key: Cow<'a, K>) -> Self {
+		match key {
+			Cow::Borrowed(k) => Self::Borrowed(k),
+			Cow::Owned(k) => Self::Owned(k),
+		}
+	}
+}
+
+impl<K: Clone> Key<'_, K> {
+	#[inline(always)]
+	fn as_ref(&self) -> &K {
+		match self {
+			Self::Borrowed(k) => k,
+			Self::Owned(k) => k,
+			Self::Take(slot) => slot.as_ref().expect("key"),
+		}
+	}
+
+	#[inline(always)]
+	fn into_owned(self) -> K {
+		match self {
+			Self::Borrowed(k) => k.clone(),
+			Self::Owned(k) => k,
+			Self::Take(slot) => slot.take().expect("key"),
+		}
 	}
 }
 
@@ -68,13 +135,17 @@ const BLOCK: usize = SPLIT / 4;
 /// logs. On a chain, keeping at most 16 checkpoints per doubling of
 /// depth bounds that sum by a geometric series linear in the final length.
 /// The largest gap is 512 levels in the second half of the prefix.
-/// Keep the last 16 keys directly for short back edges.
-const SHALLOW: usize = SPLIT.isqrt() / 2;
+/// Keep the last 16 keys directly for short back edges, plus a bounded LRU
+/// of restored deep keys for repeated back edges to older states.
+pub(crate) const SHALLOW: usize = SPLIT.isqrt() / 2;
 const RECENT: usize = if cfg!(miri) { 4 } else { 16 };
+const RESTORED: usize = if cfg!(miri) { 2 } else { 16 };
 
 fn spacing(depth: usize) -> usize {
 	((1 << depth.ilog2()) / 16).max(SHALLOW)
 }
+
+const COLLISION: &str = "Hash collision for unequal states or keys: `Hash` must feed every field `Eq` compares and each collection's length";
 
 struct Frame<M> {
 	print: Fingerprint,
@@ -85,11 +156,13 @@ struct Frame<M> {
 pub(crate) struct Prefix<K, M> {
 	slots: Slots,
 	digest: Digest,
-	keys: Vec<Vec<K>>,
+	keys: [Vec<K>; 4],
 	/// Only for keys that may own allocations. Parents are global indices
 	/// even in a bare parallel check, since only worker zero owns a prefix.
 	deep: Vec<Frame<M>>,
 	recent: VecDeque<K>,
+	/// Bounded LRU cache of restored deep keys keyed by global index.
+	restored: VecDeque<(usize, K)>,
 }
 
 impl<K: Clone + Eq + Hash, M: Clone> Prefix<K, M> {
@@ -97,9 +170,10 @@ impl<K: Clone + Eq + Hash, M: Clone> Prefix<K, M> {
 		Self {
 			slots: Slots::default(),
 			digest: Digest::default(),
-			keys: Vec::new(),
+			keys: std::array::from_fn(|_| Vec::new()),
 			deep: Vec::new(),
 			recent: VecDeque::new(),
+			restored: VecDeque::new(),
 		}
 	}
 
@@ -107,133 +181,328 @@ impl<K: Clone + Eq + Hash, M: Clone> Prefix<K, M> {
 		self.slots.0.len()
 	}
 
+	pub(crate) fn is_shallow(&self) -> bool {
+		self.deep.is_empty()
+	}
+
+	#[inline]
 	pub(crate) fn key(&self, index: usize) -> &K {
 		&self.keys[index / BLOCK][index % BLOCK]
 	}
 
+	#[expect(clippy::too_many_arguments, reason = "hot-path probe with optional blame and replay")]
+	#[inline]
 	pub(crate) fn probe<'a>(
 		&mut self,
 		key: Cow<'_, K>,
 		print: Fingerprint,
 		engine: Engine,
 		admit: bool,
+		at: Option<&At>,
 		via: impl FnOnce() -> (usize, Node, &'a M),
-		replay: impl Fn(&M, &[u32]) -> K,
+		replay: impl Fn(u32, u32, &M, &[(u32, u32)]) -> K,
 	) -> Probe
 	where
 		M: 'a,
 	{
-		if let Some(i) = self.slots.find(print, &|i| {
-			let copied = self.len() - self.deep.len();
-			let restored;
-			let kept = if std::mem::needs_drop::<K>() && i >= copied {
-				if self.deep[i - copied].print != print {
-					return false;
+		self.probe_inner::<false>(Key::from(key), print, engine, admit, at, via, replay)
+	}
+
+	/// Probe while the prefix is guaranteed shallow, moving the key out of `slot`
+	/// without cloning only when admitted as a new state.
+	#[inline]
+	pub(crate) fn probe_owned(
+		&mut self,
+		slot: &mut Option<K>,
+		print: Fingerprint,
+		engine: Engine,
+		admit: bool,
+	) -> Probe {
+		debug_assert!(self.deep.is_empty(), "probe_owned called with deep frames");
+		self.probe_inner::<true>(
+			Key::Take(slot),
+			print,
+			engine,
+			admit,
+			None,
+			|| unreachable!("shallow probe never records a deep checkpoint"),
+			|_, _, _, _| unreachable!("shallow probe never replays a deep key"),
+		)
+	}
+
+	#[expect(clippy::too_many_arguments, reason = "hot-path probe with optional blame and replay")]
+	#[inline]
+	fn probe_inner<'a, const SHALLOW_ONLY: bool>(
+		&mut self,
+		key: Key<'_, K>,
+		print: Fingerprint,
+		engine: Engine,
+		admit: bool,
+		at: Option<&At>,
+		via: impl FnOnce() -> (usize, Node, &'a M),
+		replay: impl Fn(u32, u32, &M, &[(u32, u32)]) -> K,
+	) -> Probe
+	where
+		M: 'a,
+	{
+		let len = self.slots.0.len();
+		// Single-probe path: when the table already has spare capacity, a vacant
+		// entry lets us insert without probing a second time, and dropping the
+		// entry on user-code unwind leaves the table untouched.
+		let hit = if admit && len < SPLIT && len < self.slots.0.capacity() {
+			let Self {
+				slots,
+				digest,
+				keys,
+				deep,
+				recent,
+				..
+			} = self;
+			match slots.entry_or_tag(print) {
+				Ok(vacant) => {
+					store_key::<SHALLOW_ONLY, _, _>(keys, deep, recent, len, key, print, via);
+					vacant.insert(tag(print) | len as u64);
+					digest.add(print);
+					return Probe::New;
 				}
-				let start = self.len() - self.recent.len();
-				if i >= start {
-					&self.recent[i - start]
-				} else {
-					let mut positions = Vec::new();
-					let mut frame = &self.deep[i - copied];
-					while frame.checkpoint.is_none() {
-						positions.push(frame.via.event);
-						frame = &self.deep[frame.via.parent as usize - copied];
-					}
-					debug_assert!(positions.len() < spacing(SPLIT - 1));
-					restored = replay(frame.checkpoint.as_deref().expect("checkpoint"), &positions);
-					assert_eq!(engine.digest(&restored), print, "Hash changed on prefix replay");
-					&restored
-				}
-			} else {
-				let kept = self.key(i);
-				if engine.digest(kept) != print {
-					return false;
-				}
-				kept
-			};
-			assert!(
-				*kept == *key,
-				"Hash collision for unequal states or keys: `Hash` must feed every field `Eq` compares and each collection's length"
-			);
-			true
-		}) {
-			return Probe::Hit(i);
-		}
-		let i = self.len();
-		if !admit || i == SPLIT {
-			return Probe::Miss;
-		}
-		// Finish all user calls before publishing either the key or its slot.
-		if std::mem::needs_drop::<K>() {
-			let (depth, via, state) = via();
-			if depth >= SHALLOW {
-				let key = key.into_owned();
-				let checkpoint = depth.is_multiple_of(spacing(depth)).then(|| Box::new(state.clone()));
-				if self.recent.len() == RECENT {
-					// The evicted key already has a complete replay path. Even
-					// if Drop panics the remaining cache is still a valid suffix.
-					drop(self.recent.pop_front());
-				}
-				self.deep.push(Frame { print, via, checkpoint });
-				self.recent.push_back(key);
-			} else {
-				debug_assert!(self.deep.is_empty(), "levels are in breadth-first order");
-				self.push(i, key.into_owned());
+				Err(i) => Some(i),
 			}
 		} else {
-			self.push(i, key.into_owned());
+			self.slots.find_tag(print)
+		};
+		if let Some(i) = hit {
+			let idx = (i as usize) & (SPLIT - 1);
+			let key_ref = key.as_ref();
+			// Inline the shallow hit check now that `explore` and `explore_sharded`
+			// have separate frames; deep replay and tag/hash collisions stay cold.
+			if (SHALLOW_ONLY || !std::mem::needs_drop::<K>() || idx < len - self.deep.len())
+				&& self.keys[idx / BLOCK][idx % BLOCK] == *key_ref
+			{
+				return Probe::Hit(i);
+			}
+			if let Some(found) = self.resolve_hit(i, key_ref, print, engine, at, &replay) {
+				return Probe::Hit(found);
+			}
 		}
-		self.slots.insert(print, i);
-		self.digest.add(print);
+		if !admit || len == SPLIT {
+			return Probe::Miss;
+		}
+		let Self {
+			slots,
+			digest,
+			keys,
+			deep,
+			recent,
+			..
+		} = self;
+		store_key::<SHALLOW_ONLY, _, _>(keys, deep, recent, len, key, print, via);
+		slots.insert(print, len);
+		digest.add(print);
 		Probe::New
 	}
 
-	fn push(&mut self, i: usize, key: K) {
-		if i.is_multiple_of(BLOCK) {
-			self.keys.push(Vec::with_capacity(if i == 0 { 0 } else { BLOCK }));
+	/// Cold path for a tag hit that was not an immediate shallow `Eq` match:
+	/// handles deep replay, 128-bit hash collisions, and 50-bit tag collisions.
+	#[cold]
+	#[inline(never)]
+	fn resolve_hit(
+		&mut self,
+		first: u32,
+		key: &K,
+		print: Fingerprint,
+		engine: Engine,
+		at: Option<&At>,
+		replay: &impl Fn(u32, u32, &M, &[(u32, u32)]) -> K,
+	) -> Option<u32> {
+		let len = self.slots.0.len();
+		let Self {
+			slots,
+			keys,
+			deep,
+			recent,
+			restored,
+			..
+		} = self;
+		let copied = len - deep.len();
+		let idx = (first as usize) & (SPLIT - 1);
+		if std::mem::needs_drop::<K>() && idx >= copied {
+			if check_deep(len, copied, deep, recent, restored, idx, key, print, engine, at, replay) {
+				return Some(first);
+			}
+		} else {
+			assert!(engine.digest(&keys[idx / BLOCK][idx % BLOCK]) != print, "{COLLISION}");
 		}
-		let block = &mut self.keys[i / BLOCK];
-		if block.len() == block.capacity() {
-			block.reserve_exact((3 * block.len()).clamp(4, BLOCK));
-		}
-		block.push(key);
+		slots.find_collision(print, first, &mut |j| {
+			if std::mem::needs_drop::<K>() && j >= copied {
+				check_deep(len, copied, deep, recent, restored, j, key, print, engine, at, replay)
+			} else {
+				let kept = &keys[j / BLOCK][j % BLOCK];
+				if *kept == *key {
+					true
+				} else {
+					assert!(engine.digest(kept) != print, "{COLLISION}");
+					false
+				}
+			}
+		})
 	}
 
-	/// Dismantle the index before allocating its replacement, freeing key blocks
-	/// as we go. Only the serial identity search needs the unexpanded tail.
+	/// Dismantle the index and free all key blocks before allocating the sharded
+	/// replacement so key blocks and pre-sized shards never overlap at peak heap.
+	/// Only the serial identity search needs the unexpanded tail.
 	/// Hash and Drop may unwind. Nothing is shared until the move succeeds.
 	#[cold]
+	#[inline(never)]
 	pub(crate) fn split<T: Compact>(self, engine: Engine, mut take: impl FnMut(usize, K)) -> T {
-		let copied = self.len() - self.deep.len();
+		let total = self.len();
+		let copied = total - self.deep.len();
 		drop(self.slots);
 		drop(self.recent);
-		let mut table = T::new();
+		drop(self.restored);
+		let mut prints = Vec::with_capacity(total);
 		let mut digest = Digest::default();
 		for (i, key) in self.keys.into_iter().flatten().enumerate() {
 			let print = engine.digest(&key);
 			digest.add(print);
-			assert!(
-				table.insert(print, i as u32).is_ok(),
-				"Hash collision while sharding unequal keys"
-			);
+			prints.push(print);
 			take(i, key);
 		}
-		for (i, Frame { print, .. }) in self.deep.into_iter().enumerate() {
+		for Frame { print, .. } in self.deep {
 			digest.add(print);
-			assert!(
-				table.insert(print, (copied + i) as u32).is_ok(),
-				"Hash collision while sharding replay paths"
-			);
+			prints.push(print);
+		}
+		let mut table = T::with_expected(total);
+		if let Err(at) = table.insert_batch(&prints) {
+			if at < copied {
+				panic!("Hash collision while sharding unequal keys");
+			}
+			panic!("Hash collision while sharding replay paths");
 		}
 		assert_eq!(digest, self.digest, "Hash changed before sharding");
 		table
 	}
 }
 
+/// Finish all user calls before publishing either the key or its slot.
+#[inline]
+fn store_key<'a, const SHALLOW_ONLY: bool, K: Clone, M: Clone + 'a>(
+	keys: &mut [Vec<K>; 4],
+	deep: &mut Vec<Frame<M>>,
+	recent: &mut VecDeque<K>,
+	i: usize,
+	key: Key<'_, K>,
+	print: Fingerprint,
+	via: impl FnOnce() -> (usize, Node, &'a M),
+) {
+	if !SHALLOW_ONLY && std::mem::needs_drop::<K>() {
+		let (depth, via, state) = via();
+		if depth >= SHALLOW {
+			let key = key.into_owned();
+			let checkpoint = depth.is_multiple_of(spacing(depth)).then(|| Box::new(state.clone()));
+			if recent.len() == RECENT {
+				// The evicted key already has a complete replay path. Even
+				// if Drop panics the remaining cache is still a valid suffix.
+				drop(recent.pop_front());
+			}
+			deep.push(Frame { print, via, checkpoint });
+			recent.push_back(key);
+			return;
+		}
+		debug_assert!(deep.is_empty(), "levels are in breadth-first order");
+	}
+	push_shallow(keys, i, key.into_owned());
+}
+
+#[inline]
+fn push_shallow<K>(keys: &mut [Vec<K>; 4], i: usize, key: K) {
+	let block = &mut keys[i / BLOCK];
+	if block.len() == block.capacity() {
+		grow_block(block, i);
+	}
+	block.push(key);
+}
+
+#[cold]
+#[inline(never)]
+fn grow_block<K>(block: &mut Vec<K>, i: usize) {
+	block.reserve_exact(if i < BLOCK {
+		(3 * block.len()).clamp(4, BLOCK)
+	} else {
+		BLOCK
+	});
+}
+
+#[expect(clippy::too_many_arguments, reason = "deep checkpoint replay and LRU lookup")]
+#[inline(never)]
+fn check_deep<K: Clone + Eq + Hash, M>(
+	len: usize,
+	copied: usize,
+	deep: &[Frame<M>],
+	recent: &VecDeque<K>,
+	restored: &mut VecDeque<(usize, K)>,
+	i: usize,
+	key: &K,
+	print: Fingerprint,
+	engine: Engine,
+	at: Option<&At>,
+	replay: &impl Fn(u32, u32, &M, &[(u32, u32)]) -> K,
+) -> bool {
+	if deep[i - copied].print != print {
+		return false;
+	}
+	let start = len - recent.len();
+	if i >= start {
+		assert!(recent[i - start] == *key, "{COLLISION}");
+		return true;
+	}
+	if let Some(pos) = restored.iter().position(|(idx, _)| *idx == i) {
+		assert!(restored[pos].1 == *key, "{COLLISION}");
+		if pos + 1 != restored.len() {
+			let entry = restored.remove(pos).expect("cached entry");
+			restored.push_back(entry);
+		}
+		return true;
+	}
+	let mut steps = Vec::new();
+	let mut at_index = i;
+	let mut frame = &deep[at_index - copied];
+	while frame.checkpoint.is_none() {
+		steps.push((frame.via.parent, frame.via.event));
+		at_index = frame.via.parent as usize;
+		frame = &deep[at_index - copied];
+	}
+	debug_assert!(steps.len() < spacing(SPLIT - 1));
+	let checkpoint = frame.checkpoint.as_deref().expect("checkpoint");
+	let value = replay(i as u32, at_index as u32, checkpoint, &steps);
+	if let Some(at) = at {
+		let saved = at.save();
+		at.state(i as u32, None);
+		let replayed = engine.digest(&value);
+		if replayed != print {
+			at.clear_depth();
+			panic!("Hash changed on prefix replay");
+		}
+		at.restore(saved);
+	} else {
+		assert_eq!(engine.digest(&value), print, "Hash changed on prefix replay");
+	}
+	assert!(value == *key, "{COLLISION}");
+	if restored.len() == RESTORED {
+		// Evict before pushing so a panicking Drop still leaves a valid cache.
+		drop(restored.pop_front());
+	}
+	restored.push_back((i, value));
+	true
+}
+
 /// A compact visited table. Safety does not read the index on a hit.
-pub(crate) trait Compact {
-	fn new() -> Self;
+pub(crate) trait Compact: Sized {
+	fn with_expected(expected: usize) -> Self;
+	#[cfg(test)]
+	fn new() -> Self {
+		Self::with_expected(0)
+	}
 	fn insert(&mut self, print: Fingerprint, index: u32) -> Result<(), u32>;
+	fn insert_batch(&mut self, prints: &[Fingerprint]) -> Result<(), usize>;
 	fn find(&self, print: Fingerprint) -> Option<u32>;
 }

@@ -34,7 +34,7 @@ pub(crate) struct Slots(HashTable<u32>);
 /// shards each needs its own keys. Serial liveness instead shards just the slots, so a
 /// position stays the state's global number and the keys alone suffice for replay.
 pub(crate) struct Table<T, S, const BYTES: usize> {
-	pub(crate) keys: Chunks<T, BYTES>,
+	keys: Chunks<T, BYTES>,
 	slots: S,
 }
 
@@ -54,6 +54,14 @@ impl<T, S: Default, const BYTES: usize> Default for Table<T, S, BYTES> {
 }
 
 impl Slots {
+	fn with_capacity(capacity: usize) -> Self {
+		if capacity == 0 {
+			Self::default()
+		} else {
+			Self(HashTable::with_capacity(capacity))
+		}
+	}
+
 	#[inline]
 	fn find<T: Kept, const BYTES: usize>(&self, keys: &Chunks<T, BYTES>, print: Fingerprint) -> Option<u32> {
 		self.0
@@ -96,6 +104,14 @@ impl Dense {
 impl Set for Dense {
 	type Note = Number;
 
+	fn with_capacity(capacity: usize) -> Self {
+		Self {
+			keys: Chunks::new(),
+			slots: Slots::with_capacity(capacity),
+		}
+	}
+
+	#[inline]
 	fn note(&mut self, print: Fingerprint, note: Number) -> Result<(), Number> {
 		match self.slots.insert(&mut self.keys, print, || (print, note)) {
 			Ok(_) => Ok(()),
@@ -103,6 +119,7 @@ impl Set for Dense {
 		}
 	}
 
+	#[inline]
 	fn find(&self, print: Fingerprint) -> Option<Number> {
 		let i = self.slots.find(&self.keys, print)?;
 		Some(self.keys.get(i as usize).1)
@@ -122,6 +139,7 @@ impl Set for Dense {
 
 // Concrete and never inlined, so compiled as this crate is rather than as the machine's.
 impl Index {
+	#[cfg(test)]
 	pub(crate) fn new() -> Self {
 		Self {
 			keys: Chunks::new(),
@@ -129,15 +147,35 @@ impl Index {
 		}
 	}
 
+	pub(crate) fn with_shard_capacity(capacity: usize) -> Self {
+		Self {
+			keys: Chunks::new(),
+			slots: Shards::with_each(|| Slots::with_capacity(capacity)),
+		}
+	}
+
 	#[inline(never)]
 	pub(crate) fn find(&self, print: Fingerprint) -> Option<u32> {
-		self.slots.get(shard(print))?.find(&self.keys, print)
+		self.slots.get(shard(print)).find(&self.keys, print)
 	}
 
 	/// Number `print` as the next, or else return, as `Err`, its number.
 	#[inline(never)]
 	pub(crate) fn insert(&mut self, print: Fingerprint) -> Result<u32, u32> {
 		self.slots.get_mut(shard(print)).insert(&mut self.keys, print, || print)
+	}
+
+	#[inline(never)]
+	pub(crate) fn insert_batch(&mut self, prints: &[Fingerprint]) -> Result<(), usize> {
+		for (i, &print) in prints.iter().enumerate() {
+			let new = self
+				.slots
+				.get_mut(shard(print))
+				.insert(&mut self.keys, print, || print)
+				.map_err(|_| i)?;
+			debug_assert_eq!(new as usize, i);
+		}
+		Ok(())
 	}
 }
 

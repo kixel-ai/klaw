@@ -1399,16 +1399,19 @@ impl<C: fmt::Debug + Eq + Hash> Classes<C> {
 		}
 	}
 
-	/// Add `class`, not seen before, as the next of `strong`, returning its index. Every call of
-	/// `C` comes before the first change, so one that panics adds nothing: another thread may
-	/// still read both.
+	/// Add `class`, not seen before, as the next of `strong`, returning its index. Reserve
+	/// both vectors and finish every call of `C` before the first mutation, so an OOM or a
+	/// panicking user call adds nothing: another thread may still read both.
 	fn add(&mut self, class: C, promised: bool, strong: &mut Vec<bool>) -> usize
 	where
 		C: Clone,
 	{
 		let index = strong.len();
+		strong.reserve(1);
 		if index < FEW {
-			self.index.insert(class.clone(), index);
+			self.few.reserve(1);
+			let copy = class.clone();
+			self.index.insert(copy, index);
 			self.few.push(class);
 		} else {
 			self.index.insert(class, index);

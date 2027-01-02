@@ -141,7 +141,7 @@ fn root() -> (usize, crate::search::Node, &'static ()) {
 	(0, crate::search::Node { parent: 0, event: 0 }, &())
 }
 
-fn no_replay<K>(_: &(), _: &[u32]) -> K {
+fn no_replay<K>(_: u32, _: u32, _: &(), _: &[(u32, u32)]) -> K {
 	panic!("a shallow key needs no replay")
 }
 
@@ -157,7 +157,7 @@ fn exact_prefix_migrates_every_index_and_checks_every_bit() {
 			let key = Cow::Borrowed(&id);
 			let print = engine.digest(&id);
 			assert!(matches!(
-				prefix.probe(key, print, engine, true, root, no_replay),
+				prefix.probe(key, print, engine, true, None, root, no_replay),
 				Probe::New
 			));
 		}
@@ -168,7 +168,7 @@ fn exact_prefix_migrates_every_index_and_checks_every_bit() {
 	let mut print = engine.digest(&0usize);
 	print[1] ^= 1;
 	assert!(matches!(
-		prefix.probe(Cow::Owned(SPLIT), print, engine, true, root, no_replay),
+		prefix.probe(Cow::Owned(SPLIT), print, engine, true, None, root, no_replay),
 		Probe::Miss
 	));
 	let plain = full().split::<Visited>(engine, |_, _| {});
@@ -177,7 +177,7 @@ fn exact_prefix_migrates_every_index_and_checks_every_bit() {
 	for id in (0..SPLIT).rev() {
 		let print = engine.digest(&id);
 		assert!(
-			matches!(prefix.probe(Cow::Borrowed(&id), print, engine, false, root, no_replay), Probe::Hit(i) if i as usize == id)
+			matches!(prefix.probe(Cow::Borrowed(&id), print, engine, false, None, root, no_replay), Probe::Hit(i) if i as usize == id)
 		);
 		assert_eq!(plain.find(print), Some(()));
 		assert_eq!(numbered.find(print), Some(Number::new(0, id)));
@@ -232,40 +232,196 @@ fn exact_prefix_survives_unwinding_user_code() {
 	let a = engine.digest(&key);
 	let b = engine.digest(&other);
 	assert!(matches!(
-		prefix.probe(Cow::Borrowed(&key), a, engine, true, root, no_replay),
+		prefix.probe(Cow::Borrowed(&key), a, engine, true, None, root, no_replay),
 		Probe::New
 	));
 	for what in ["clone", "hash", "eq", "drop"] {
 		fault.set(what);
 		let text = message(|| match what {
 			"clone" => {
-				let _ = prefix.probe(Cow::Borrowed(&other), b, engine, true, root, no_replay);
+				let _ = prefix.probe(Cow::Borrowed(&other), b, engine, true, None, root, no_replay);
 			}
-			"hash" | "eq" => {
-				let _ = prefix.probe(Cow::Borrowed(&key), a, engine, false, root, no_replay);
+			"hash" => {
+				let _ = prefix.probe(Cow::Borrowed(&other), a, engine, false, None, root, no_replay);
+			}
+			"eq" => {
+				let _ = prefix.probe(Cow::Borrowed(&key), a, engine, false, None, root, no_replay);
 			}
 			_ => {
-				let _ = prefix.probe(Cow::Owned(key.clone()), a, engine, true, root, no_replay);
+				let _ = prefix.probe(Cow::Owned(key.clone()), a, engine, true, None, root, no_replay);
 			}
 		});
 		fault.set("");
 		assert!(text.contains(&format!("panic in {what}")), "{text}");
 		assert_eq!(prefix.len(), 1);
 		assert!(matches!(
-			prefix.probe(Cow::Borrowed(&key), a, engine, false, root, no_replay),
+			prefix.probe(Cow::Borrowed(&key), a, engine, false, None, root, no_replay),
 			Probe::Hit(0)
 		));
 		assert!(matches!(
-			prefix.probe(Cow::Borrowed(&other), b, engine, false, root, no_replay),
+			prefix.probe(Cow::Borrowed(&other), b, engine, false, None, root, no_replay),
 			Probe::Miss
 		));
 	}
 	assert!(matches!(
-		prefix.probe(Cow::Borrowed(&other), b, engine, true, root, no_replay),
+		prefix.probe(Cow::Borrowed(&other), b, engine, true, None, root, no_replay),
 		Probe::New
 	));
 	assert_eq!(
 		prefix.split::<Visited<Number>>(engine, |_, _| {}).find(b),
 		Some(Number::new(0, 1))
 	);
+}
+
+#[test]
+fn exact_prefix_handles_tag_collisions_without_false_hits() {
+	use super::{Prefix, Probe};
+	use crate::tests::message;
+	use std::borrow::Cow;
+
+	let engine = Engine::detect();
+	let mut prefix = Prefix::<usize, ()>::new();
+	// Same low word (identical 50-bit tag), distinct high word.
+	let tag = engine.digest(&0usize)[0];
+	let prints: Vec<Fingerprint> = (0..5usize).map(|i| [tag, i as u64 + 1]).collect();
+	for (id, &print) in prints.iter().enumerate() {
+		assert!(matches!(
+			prefix.probe(Cow::Borrowed(&id), print, engine, true, None, root, no_replay),
+			Probe::New
+		));
+	}
+	for (id, &print) in prints.iter().enumerate() {
+		assert!(
+			matches!(prefix.probe(Cow::Borrowed(&id), print, engine, false, None, root, no_replay), Probe::Hit(i) if i as usize == id)
+		);
+	}
+	// An unseen key sharing the tag misses without colliding.
+	assert!(matches!(
+		prefix.probe(Cow::Owned(99), [tag, 99], engine, false, None, root, no_replay),
+		Probe::Miss
+	));
+	// A key whose real 128-bit fingerprint collides with an existing unequal key panics.
+	let real = engine.digest(&0usize);
+	let mut prefix = Prefix::<usize, ()>::new();
+	assert!(matches!(
+		prefix.probe(Cow::Owned(0), real, engine, true, None, root, no_replay),
+		Probe::New
+	));
+	let text = message(|| {
+		let _ = prefix.probe(Cow::Owned(1), real, engine, false, None, root, no_replay);
+	});
+	assert!(text.contains("Hash collision"), "{text}");
+}
+
+#[test]
+fn exact_prefix_splits_with_deep_frames() {
+	use super::{Index, Prefix, Probe};
+	use crate::search::Node;
+	use std::borrow::Cow;
+
+	let engine = Engine::detect();
+	let build = || {
+		let mut prefix = Prefix::<Box<usize>, usize>::new();
+		for id in 0..SPLIT {
+			let key = Box::new(id);
+			let print = engine.digest(&key);
+			let via = Node {
+				parent: id.saturating_sub(1) as u32,
+				event: 0,
+			};
+			assert!(matches!(
+				prefix.probe(
+					Cow::Owned(key),
+					print,
+					engine,
+					true,
+					None,
+					|| (id, via, &id),
+					|_, cp, start, steps| Box::new(*start + steps.len() + usize::from(cp == u32::MAX)),
+				),
+				Probe::New
+			));
+		}
+		assert!(!prefix.is_shallow(), "expected deep frames before split");
+		prefix
+	};
+
+	let plain = build().split::<Visited>(engine, |_, _| {});
+	let numbered = build().split::<Visited<Number>>(engine, |_, _| {});
+	let dense = build().split::<Index>(engine, |_, _| {});
+	for id in 0..SPLIT {
+		let print = engine.digest(&Box::new(id));
+		assert_eq!(plain.find(print), Some(()), "plain {id}");
+		assert_eq!(numbered.find(print), Some(Number::new(0, id)), "numbered {id}");
+		assert_eq!(dense.find(print), Some(id as u32), "dense {id}");
+	}
+}
+
+#[test]
+fn exact_prefix_caches_restored_deep_keys_and_checks_hash_on_replay() {
+	use super::{Prefix, Probe};
+	use crate::search::Node;
+	use crate::tests::message;
+	use std::borrow::Cow;
+	use std::cell::Cell;
+
+	let engine = Engine::detect();
+	let mut prefix = Prefix::<Box<usize>, usize>::new();
+	for id in 0..SPLIT {
+		let key = Box::new(id);
+		let print = engine.digest(&key);
+		let via = Node {
+			parent: id.saturating_sub(1) as u32,
+			event: 0,
+		};
+		assert!(matches!(
+			prefix.probe(
+				Cow::Owned(key),
+				print,
+				engine,
+				true,
+				None,
+				|| (id, via, &id),
+				|_, _, _, _| unreachable!("unique insertions need no replay"),
+			),
+			Probe::New
+		));
+	}
+	assert!(!prefix.is_shallow());
+	// Target a deep index outside `recent`.
+	let target = SPLIT.isqrt() / 2 + 1;
+	let key = Box::new(target);
+	let print = engine.digest(&key);
+	let replays = Cell::new(0usize);
+	for _ in 0..32 {
+		assert!(matches!(
+			prefix.probe(Cow::Borrowed(&key), print, engine, false, None, || unreachable!(), |_, _, start, steps| {
+				replays.set(replays.get() + 1);
+				Box::new(*start + steps.len())
+			}),
+			Probe::Hit(i) if i as usize == target
+		));
+	}
+	assert_eq!(
+		replays.get(),
+		1,
+		"restored deep key must be cached across repeated hits"
+	);
+
+	// A replay that returns a key with a changed hash still panics.
+	let other = target + 1;
+	let other_key = Box::new(other);
+	let other_print = engine.digest(&other_key);
+	let text = message(|| {
+		let _ = prefix.probe(
+			Cow::Borrowed(&other_key),
+			other_print,
+			engine,
+			false,
+			None,
+			|| unreachable!(),
+			|_, _, _, _| Box::new(other + 999),
+		);
+	});
+	assert!(text.contains("Hash changed on prefix replay"), "{text}");
 }

@@ -2407,3 +2407,217 @@ fn two_step_history_uses_only_the_admitted_prefix() {
 		});
 	}
 }
+
+/// Every user `Eq`, `Hash`, and `Clone` call inside `Agreement::target`,
+/// `Agreement::broken`, `Agreement::remember`, and `Reduction::number` must carry
+/// full event-path panic attribution.
+#[test]
+fn audit_blames_key_and_state_panics_in_agreement_and_reduction() {
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum Where {
+		/// `Agreement::target`: `key.value == own.value`
+		TargetKeyEqOwn,
+		/// `Agreement::target`: `*prior == key.value` on colliding key hashes
+		TargetKeyEqPrior,
+		/// `Agreement::target`: `self.seen.get(next)` / `sampled.conflict`
+		TargetStateSeen,
+		/// `Agreement::broken`: `self.seen.get(next)` / `sampled.conflict`
+		BrokenStateSeen,
+		/// `Agreement::remember`: `state.clone()` / `seen.insert`
+		RememberState,
+		/// `Reduction::number`: `self.keys.entry(value.clone())` / `sampled`
+		ReductionNumberKey,
+	}
+
+	#[derive(Debug)]
+	struct FaultyState {
+		at: u8,
+		fault: Where,
+		broken: bool,
+		hits: Arc<AtomicUsize>,
+	}
+
+	impl Clone for FaultyState {
+		fn clone(&self) -> Self {
+			if self.fault == Where::RememberState && self.at == 1 {
+				// Step 1->next clones: 1st/2nd in determinism::step, 3rd in Agreement::key (reduced),
+				// 4th in Agreement::remember (`sampled.keep` / `seen.insert`).
+				let n = self.hits.fetch_add(1, Ordering::Relaxed);
+				if n == 2 {
+					panic!("remember state clone boom");
+				}
+			}
+			Self {
+				at: self.at,
+				fault: self.fault,
+				broken: self.broken,
+				hits: self.hits.clone(),
+			}
+		}
+	}
+
+	impl PartialEq for FaultyState {
+		fn eq(&self, other: &Self) -> bool {
+			if self.fault == Where::TargetStateSeen && (self.at == 1 || other.at == 1) {
+				// Panics when `self.seen.get(next)` / `sampled.conflict` compares against state 0.
+				if self.at != other.at && self.hits.fetch_add(1, Ordering::Relaxed) >= 1 {
+					panic!("target state seen eq boom");
+				}
+			}
+			if self.fault == Where::BrokenStateSeen && (self.at == 1 || other.at == 1) {
+				// Panics when `Agreement::broken` probes `self.seen.get(next)` / `sampled.conflict`.
+				if self.at != other.at && self.hits.fetch_add(1, Ordering::Relaxed) >= 1 {
+					panic!("broken state seen eq boom");
+				}
+			}
+			self.at == other.at
+		}
+	}
+
+	impl Eq for FaultyState {}
+
+	impl Hash for FaultyState {
+		fn hash<H: Hasher>(&self, h: &mut H) {
+			if matches!(self.fault, Where::TargetStateSeen | Where::BrokenStateSeen) {
+				// Force HashMap bucket collision with state 0 so `self.seen.get(next)` calls `Eq`.
+				0u8.hash(h);
+			} else {
+				self.at.hash(h);
+			}
+		}
+	}
+
+	impl Machine for FaultyState {
+		type Event = u8;
+
+		fn events(&self, out: &mut Vec<u8>) {
+			if self.at == 0 {
+				out.push(1);
+			}
+		}
+
+		fn step(&self, event: &u8, cx: Step<'_, Self>) -> klaw::Transition {
+			let (next, mut commit) = cx.mutate();
+			next.at = *event;
+			if self.broken {
+				commit.require(false, "broken");
+			}
+			commit.done()
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	#[derive(Debug)]
+	struct FaultyKey {
+		val: u8,
+		fault: Where,
+		hits: Arc<AtomicUsize>,
+	}
+
+	impl Clone for FaultyKey {
+		fn clone(&self) -> Self {
+			if self.fault == Where::ReductionNumberKey && self.val == 1 {
+				// 1st clone is inside `Agreement::key` (clone-agreement check);
+				// 2nd clone is inside `Reduction::number` (`self.keys.entry(value.clone())`).
+				if self.hits.fetch_add(1, Ordering::Relaxed) == 1 {
+					panic!("reduction number key clone boom");
+				}
+			}
+			Self {
+				val: self.val,
+				fault: self.fault,
+				hits: self.hits.clone(),
+			}
+		}
+	}
+
+	impl PartialEq for FaultyKey {
+		fn eq(&self, other: &Self) -> bool {
+			if self.fault == Where::TargetKeyEqOwn && self.val != other.val {
+				panic!("target key eq own boom");
+			}
+			if self.fault == Where::TargetKeyEqPrior && self.val != other.val {
+				// 1st unequal eq is `key.value == own.value`, 2nd is `*prior == key.value` on colliding hash!
+				if self.hits.fetch_add(1, Ordering::Relaxed) == 1 {
+					panic!("target key eq prior boom");
+				}
+			}
+			self.val == other.val
+		}
+	}
+
+	impl Eq for FaultyKey {}
+
+	impl Hash for FaultyKey {
+		fn hash<H: Hasher>(&self, h: &mut H) {
+			if self.fault == Where::TargetKeyEqPrior {
+				// Same hash for key 0 and key 1 so `self.keys.get(&key.hash)` triggers `*prior == key.value`.
+				0u8.hash(h);
+			} else {
+				self.val.hash(h);
+			}
+		}
+	}
+
+	for (fault, broken, expected) in [
+		(
+			Where::TargetKeyEqOwn,
+			false,
+			"klaw: the canonical key panicked on 1 after events []: target key eq own boom",
+		),
+		(
+			Where::TargetKeyEqPrior,
+			false,
+			"klaw: the canonical key panicked on 1 after events []: target key eq prior boom",
+		),
+		(
+			Where::TargetStateSeen,
+			false,
+			"klaw: `Hash` or `Eq` panicked on 1 after events []: target state seen eq boom",
+		),
+		(
+			Where::BrokenStateSeen,
+			true,
+			"klaw: `Hash` or `Eq` panicked on 1 after events []: broken state seen eq boom",
+		),
+		(
+			Where::RememberState,
+			false,
+			"klaw: `Hash` or `Eq` panicked on 1 after events []: remember state clone boom",
+		),
+		(
+			Where::ReductionNumberKey,
+			false,
+			"klaw: the canonical key panicked on 1 after events []: reduction number key clone boom",
+		),
+	] {
+		let state_hits = Arc::new(AtomicUsize::new(0));
+		let key_hits = Arc::new(AtomicUsize::new(0));
+		let init = FaultyState {
+			at: 0,
+			fault,
+			broken,
+			hits: state_hits,
+		};
+		let result = catch_unwind(AssertUnwindSafe(|| {
+			let _ = checker(init)
+				.canonical(move |s: &FaultyState| FaultyKey {
+					val: s.at,
+					fault,
+					hits: key_hits.clone(),
+				})
+				.audit()
+				.check();
+		}))
+		.expect_err("expected audit panic");
+		let msg = result
+			.downcast_ref::<String>()
+			.map(String::as_str)
+			.or_else(|| result.downcast_ref::<&str>().copied())
+			.unwrap();
+		assert_eq!(msg, expected, "{fault:?}");
+	}
+}

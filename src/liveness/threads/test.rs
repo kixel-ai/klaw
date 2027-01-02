@@ -66,3 +66,31 @@ fn a_worker_adds_its_own_class_unlocked() {
 	// Once a worker knows a class it needs no lock.
 	assert_eq!(label(&mut first), (1, [[0; 3], [0, 1, 0]]));
 }
+
+/// `Recording::fits` stops before `graph::MOST` (`u32::MAX - 1`), so a valid state index
+/// can never collide with `STUTTER` (`u32::MAX`) or overflow `Number::new`.
+#[test]
+fn recording_limit_excludes_stutter_and_overflow() {
+	use crate::Liveness;
+	use crate::coverage::Goals;
+	use crate::tests::Chain;
+
+	let goals = Goals::<Goal<'_, Chain>>::default();
+	let seen = Seen::new(&goals);
+	let recording = Recording::<Chain, Liveness> {
+		properties: &[],
+		judges: Vec::new(),
+		seen: &seen,
+		shared: Mutex::new(Shared {
+			classes: Classes::new(),
+			graph: StateGraph::new(0),
+			rows: Vec::new(),
+		}),
+		batches: Vec::new(),
+	};
+	assert!(recording.fits(0));
+	assert!(recording.fits(graph::MOST - 1));
+	assert!(!recording.fits(graph::MOST));
+	assert!(!recording.fits(STUTTER.index as usize));
+	assert_eq!(recording.overflow(), graph::OVERFLOW);
+}

@@ -508,3 +508,220 @@ fn a_cut_explores_once() {
 	}
 	assert!(cfg!(miri) || cuts > 300 && passes > 100, "{cuts} {passes}");
 }
+
+/// An invariant panic inside `Partition::validate` leaves `Partition::unchecked == true`
+/// across mutex poison recovery. Contending workers that recover the same partition
+/// must withhold step observations into it, while steps targeting a different partition
+/// are unaffected.
+#[test]
+fn partition_unchecked_survives_poison_and_stays_local_to_partition() {
+	use crate::hash::Engine;
+	use crate::matching::part;
+
+	let engine = Engine::detect();
+	let pick_in_part = |want: usize, skip: &[u32]| {
+		(10u32..)
+			.find(|id| !skip.contains(id) && part(engine.digest(id), 2) == want)
+			.unwrap()
+	};
+	// Root 0 expands to two level-1 nodes: 1 (worker A) and 2 (worker B).
+	// Worker A steps 1 -> panic_target (partition 0), which panics inside invariant().
+	// Worker B steps 2 -> other_part (partition 1, unaffected; also checked directly
+	// on `Partition` below) and 2 -> same_part (partition 0, withheld once poisoned).
+	let panic_target = pick_in_part(0, &[]);
+	let same_part = pick_in_part(0, &[panic_target]);
+	let other_part = pick_in_part(1, &[]);
+
+	#[derive(Debug, Default)]
+	struct SyncState {
+		in_invariant: bool,
+		worker_b_ready: bool,
+		observed_targets: Vec<u32>,
+	}
+
+	#[derive(Clone, Debug)]
+	struct PoisonMachine {
+		at: u32,
+		panic_target: u32,
+		same_part: u32,
+		other_part: u32,
+		sync: Arc<(Mutex<SyncState>, Condvar)>,
+	}
+
+	impl PartialEq for PoisonMachine {
+		fn eq(&self, other: &Self) -> bool {
+			self.at == other.at
+		}
+	}
+	impl Eq for PoisonMachine {}
+	impl Hash for PoisonMachine {
+		fn hash<H: Hasher>(&self, h: &mut H) {
+			self.at.hash(h);
+		}
+	}
+
+	impl Machine for PoisonMachine {
+		type Event = u32;
+
+		fn events(&self, out: &mut Vec<u32>) {
+			match self.at {
+				0 => out.extend([1, 2]),
+				1 => out.push(self.panic_target),
+				2 => {
+					// Wait until worker A is holding partition 0 inside `invariant()`, then
+					// signal it to panic so worker B contends on the poisoned partition 0
+					// before worker A finishes unwinding and halts the crew.
+					let (lock, cv) = &*self.sync;
+					let mut st = lock.lock().unwrap();
+					st = cv.wait_while(st, |s| !s.in_invariant).unwrap();
+					st.worker_b_ready = true;
+					cv.notify_all();
+					drop(st);
+					out.extend([self.other_part, self.same_part]);
+				}
+				_ => {}
+			}
+		}
+
+		fn step(&self, event: &u32, cx: Step<'_, Self>) -> crate::Transition {
+			cx.update(|next| next.at = *event)
+		}
+
+		fn invariant(&self) -> Result<(), &'static str> {
+			if self.at == self.panic_target {
+				let (lock, cv) = &*self.sync;
+				let mut st = lock.lock().unwrap();
+				st.in_invariant = true;
+				cv.notify_all();
+				st = cv.wait_while(st, |s| !s.worker_b_ready).unwrap();
+				drop(st);
+				// Unwind while holding partition 0's lock so `unchecked` stays `true`.
+				panic!("invariant poison boom");
+			}
+			Ok(())
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	struct Observer {
+		sync: Arc<(Mutex<SyncState>, Condvar)>,
+		same_part: u32,
+	}
+
+	impl Observe<PoisonMachine> for Observer {
+		type Local = ();
+
+		fn steps(&self) -> bool {
+			true
+		}
+
+		fn offer(&self, (): &mut (), offer: &Offer<'_, PoisonMachine>, _: usize, _: u32, _: Option<&At>) -> bool {
+			if let Offer::Step { after, .. } = offer {
+				let (lock, cv) = &*self.sync;
+				let mut st = lock.lock().unwrap();
+				st.observed_targets.push(after.at);
+				if after.at == self.same_part {
+					cv.notify_all();
+				}
+			}
+			false
+		}
+	}
+
+	// Verify both same-partition rejection and cross-partition non-rejection directly
+	// through `Run::pass` (where no serial replay hides the parallel observation behavior).
+	// Also test when the panic happens BEFORE worker B finishes its bins: worker B locks
+	// partition 1 first (unpoisoned -> observes `other_part`), then locks poisoned
+	// partition 0 (`unchecked == true` -> withholds `same_part`).
+	let sync = Arc::new((Mutex::new(SyncState::default()), Condvar::new()));
+	let init = PoisonMachine {
+		at: 0,
+		panic_target,
+		same_part,
+		other_part,
+		sync: sync.clone(),
+	};
+	let observer = Observer {
+		sync: sync.clone(),
+		same_part,
+	};
+	let run = Run {
+		init: &init,
+		bounds: Bounds::default(),
+		canonical: &Identity,
+		mode: Check,
+	};
+	let mut nodes = Vec::new();
+	let result = run.pass::<(), _>(
+		workers(2),
+		&observer,
+		Names::NONE,
+		&mut nodes,
+		&mut crate::Hook::default(),
+	);
+	assert!(
+		matches!(result, Err(crate::parallel::Restart::Panic { .. })),
+		"expected worker panic"
+	);
+	let observed = sync.0.lock().unwrap().observed_targets.clone();
+	assert!(
+		!observed.contains(&same_part),
+		"poisoned partition must withhold observations on same partition: {observed:?}"
+	);
+	assert!(
+		!observed.contains(&panic_target),
+		"panicking target must never be observed: {observed:?}"
+	);
+
+	// Direct deterministic contention test on `Partition`: worker 1 poisons partition 0
+	// inside `validate` while worker 2 is blocked on its mutex; worker 2 recovers the
+	// poisoned lock and sees `rejects` return `true` for every fingerprint in partition 0,
+	// while a separate partition 1 still returns `false`.
+	let p0 = Arc::new(Mutex::new(crate::parallel::Partition::<()>::default()));
+	let p1 = Arc::new(Mutex::new(crate::parallel::Partition::<()>::default()));
+	let barrier = Arc::new((Mutex::new((false, false)), Condvar::new()));
+	let print_a = engine.digest(&panic_target);
+	let print_b = engine.digest(&same_part);
+	let print_c = engine.digest(&other_part);
+
+	thread::scope(|s| {
+		let (p0_a, b_a) = (p0.clone(), barrier.clone());
+		let h1 = s.spawn(move || {
+			let mut guard = p0_a.lock().unwrap();
+			let _ = guard.validate(print_a, || {
+				let (m, cv) = &*b_a;
+				let mut st = m.lock().unwrap();
+				st.0 = true;
+				cv.notify_all();
+				st = cv.wait_while(st, |s| !s.1).unwrap();
+				drop(st);
+				panic!("validate poison");
+			});
+		});
+		let (p0_b, p1_b, b_b) = (p0.clone(), p1.clone(), barrier.clone());
+		let h2 = s.spawn(move || {
+			{
+				let (m, cv) = &*b_b;
+				let mut st = m.lock().unwrap();
+				st = cv.wait_while(st, |s| !s.0).unwrap();
+				st.1 = true;
+				cv.notify_all();
+			}
+			// Contends on p0's poisoned mutex and recovers it via `lock`.
+			let guard0 = lock(&p0_b);
+			assert!(guard0.rejects(print_a), "panicking entry must be rejected");
+			assert!(
+				guard0.rejects(print_b),
+				"unrelated entry in the poisoned partition must be rejected"
+			);
+			drop(guard0);
+			let guard1 = lock(&p1_b);
+			assert!(!guard1.rejects(print_c), "cross-partition entry must not be rejected");
+		});
+		assert!(h1.join().is_err());
+		h2.join().unwrap();
+	});
+}

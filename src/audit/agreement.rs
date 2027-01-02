@@ -64,11 +64,11 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 		let root = || path::<M::Event>(&[], 0, None);
 		let hash = guard(MATCHING, root, None, || engine.digest(init));
 		let initial = audit.key(init, hash, root, None);
-		let key = Key {
+		let key = guard(&audit.keying, root, None, || Key {
 			value: initial.value.clone(),
 			hash: initial.hash,
-		};
-		audit.remember(init, hash, key, 0, 0);
+		});
+		audit.remember(init, hash, key, 0, 0, root, None);
 		(audit, initial)
 	}
 
@@ -148,7 +148,7 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 			edge.here()
 		);
 		if let Some(own) = &source.own {
-			let same = key.value == own.value;
+			let same = guard(&self.keying, || edge.here(), Some(event), || key.value == own.value);
 			assert!(
 				!same || key.hash == own.hash,
 				"step for {event:?} after {} led to an equal {kind} key of unequal `Hash`: {next:?}",
@@ -161,17 +161,22 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 			);
 		}
 		if let Some((prior, at)) = self.keys.get(&key.hash) {
-			assert!(
-				*prior == key.value,
-				"{}",
-				self.collision(&format!("{} keys", self.kind), *at, edge)
-			);
+			let same = guard(&self.keying, || edge.here(), Some(event), || *prior == key.value);
+			assert!(same, "{}", self.collision(&format!("{} keys", self.kind), *at, edge));
 		}
-		let known = self.seen.get(next).copied();
-		let prior = match known {
-			Some(seen) => (seen.hash != hash).then_some(seen.index),
-			None => self.sampled.conflict(next, hash),
-		};
+		let (known, prior) = guard(
+			MATCHING,
+			|| edge.here(),
+			Some(event),
+			|| {
+				let known = self.seen.get(next).copied();
+				let prior = match known {
+					Some(seen) => (seen.hash != hash).then_some(seen.index),
+					None => self.sampled.conflict(next, hash),
+				};
+				(known, prior)
+			},
+		);
 		if let Some(at) = prior {
 			let prior = path(edge.links, at, None);
 			panic!(
@@ -220,10 +225,15 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 			"step for {event:?} after {} led back to an equal state of unequal `Hash`: {next:?}",
 			edge.here()
 		);
-		let prior = match self.seen.get(next) {
-			Some(seen) => (seen.hash != hash).then_some(seen.index),
-			None => self.sampled.conflict(next, hash),
-		};
+		let prior = guard(
+			MATCHING,
+			|| edge.here(),
+			Some(event),
+			|| match self.seen.get(next) {
+				Some(seen) => (seen.hash != hash).then_some(seen.index),
+				None => self.sampled.conflict(next, hash),
+			},
+		);
 		if let Some(at) = prior {
 			panic!(
 				"equal states of unequal `Hash` after {} and {}: {next:?}",
@@ -245,12 +255,26 @@ impl<'a, M: Machine, C: Canonical<M>> Agreement<'a, M, C> {
 		self.seen.len()
 	}
 
-	pub(super) fn remember(&mut self, state: &M, hash: Fingerprint, key: Key<C::Key>, index: usize, group: usize) {
-		self.sampled.keep(state, hash, index);
-		self.seen.insert(state.clone(), Seen { hash, index, group });
+	#[expect(clippy::too_many_arguments, reason = "state metadata plus panic-blame context")]
+	pub(super) fn remember(
+		&mut self,
+		state: &M,
+		hash: Fingerprint,
+		key: Key<C::Key>,
+		index: usize,
+		group: usize,
+		here: impl Fn() -> String,
+		event: Option<&dyn fmt::Debug>,
+	) {
+		guard(MATCHING, &here, event, || {
+			self.sampled.keep(state, hash, index);
+			self.seen.insert(state.clone(), Seen { hash, index, group });
+		});
 		self.prints.insert(hash, index);
 		if C::REDUCED {
-			self.keys.entry(key.hash).or_insert((key.value, index));
+			guard(&self.keying, here, event, || {
+				self.keys.entry(key.hash).or_insert((key.value, index));
+			});
 		}
 	}
 }

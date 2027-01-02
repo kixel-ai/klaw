@@ -22,13 +22,17 @@ pub(super) struct Reduction<K, E> {
 
 impl<K: Clone + Eq + Hash, E: Clone + fmt::Debug> Reduction<K, E> {
 	pub(super) fn new(initial: Key<K>, kind: &'static str, bisimilar: bool, merges: bool) -> Self {
-		let mut sampled = Sample::new();
-		sampled.keep(&initial.value, initial.hash, 0);
+		let root = || path::<E>(&[], 0, None);
+		let (keys, sampled) = guard(format_args!("the {kind} key"), root, None, || {
+			let mut sampled = Sample::new();
+			sampled.keep(&initial.value, initial.hash, 0);
+			(HashMap::from([(initial.value, (0, initial.hash))]), sampled)
+		});
 		Self {
 			kind,
 			bisimilar,
 			merges,
-			keys: HashMap::from([(initial.value, (0, initial.hash))]),
+			keys,
 			sampled,
 			firsts: vec![(0, None)],
 			admitted: HashSet::from([0]),
@@ -47,19 +51,26 @@ impl<K: Clone + Eq + Hash, E: Clone + fmt::Debug> Reduction<K, E> {
 		let kind = self.kind;
 		let Key { value, hash } = &target.key;
 		let count = self.keys.len();
-		let (id, conflict) = match self.keys.entry(value.clone()) {
-			Entry::Occupied(entry) => {
-				let (id, prior) = *entry.get();
-				(id, (prior != *hash).then_some(id))
-			}
-			Entry::Vacant(entry) => {
-				let conflict = self.sampled.conflict(value, *hash);
-				self.sampled.keep(value, *hash, count);
-				entry.insert((count, *hash));
-				self.firsts.push((edge.index, Some(edge.event.clone())));
-				(count, conflict)
-			}
-		};
+		let (id, conflict) = guard(
+			format_args!("the {kind} key"),
+			|| edge.here(),
+			Some(edge.event),
+			|| match self.keys.entry(value.clone()) {
+				Entry::Occupied(entry) => {
+					let (id, prior) = *entry.get();
+					(id, (prior != *hash).then_some(id))
+				}
+				Entry::Vacant(entry) => {
+					let conflict = self.sampled.conflict(value, *hash);
+					self.sampled.keep(value, *hash, count);
+					entry.insert((count, *hash));
+					(count, conflict)
+				}
+			},
+		);
+		if id == count {
+			self.firsts.push((edge.index, Some(edge.event.clone())));
+		}
 		if let Some(at) = conflict {
 			let prior = self.first(edge.links, at);
 			panic!(
@@ -136,14 +147,20 @@ impl<K: Clone + Eq + Hash, E: Clone + fmt::Debug> Reduction<K, E> {
 		example.count = if self.bisimilar { 1 } else { example.count + 1 };
 	}
 
-	pub(super) fn compare<M: Machine<Event = E>, P: ?Sized>(
+	/// Look up an already-numbered key without modifying the table.
+	#[cold]
+	pub(super) fn known_key(&self, key: &K) -> usize {
+		self.keys[key].0
+	}
+
+	/// Compare `behavior` against `visit.group`'s representative without retaining
+	/// behaviors for `Reach::Merge` nodes. Returns `Some((rep_index, behavior))`
+	/// only on disagreement so the caller can rebuild a `Reach::Child` witness if needed.
+	pub(super) fn compare<M: Machine<Event = E>>(
 		&mut self,
 		visit: &Visit<M>,
-		links: &[(usize, E)],
 		behavior: Behavior<E>,
-		live: Option<&dyn Temporal<M>>,
-		goals: &[(Cow<'static, str>, Box<P>)],
-	) {
+	) -> Option<(usize, Behavior<E>)> {
 		let group = visit.group;
 		let Some(&at) = self.representatives.get(&group) else {
 			debug_assert!(
@@ -152,35 +169,54 @@ impl<K: Clone + Eq + Hash, E: Clone + fmt::Debug> Reduction<K, E> {
 			);
 			self.representatives.insert(group, visit.index);
 			self.behaviors.insert(visit.index, behavior);
-			return;
+			return None;
 		};
-		let first = &self.behaviors[&match visit.reach {
-			Reach::Child { target, .. } => target,
-			_ => at,
-		}];
-		if *first != behavior {
-			let kind = self.kind;
-			let prior = match &visit.reach {
-				Reach::Child { source, event, .. } => path(links, *source, Some(event)),
-				_ => path(links, at, None),
-			};
-			let at = [prior, path(links, visit.index, None)];
-			let names = Names {
-				at: [&at[0], &at[1]],
-				properties: live.map_or_else(Vec::new, |live| live.names()),
-				goals: goals.iter().map(|(name, _)| name.as_ref()).collect(),
-				counts: !self.bisimilar,
-				key: &|key| self.first(links, key),
-			};
-			panic!(
-				"{kind} key {group} disagrees after {} and {}: {}",
-				at[0],
-				at[1],
-				names.explain(first, &behavior)
-			);
+		// Every `Reach::Merge` node already agreed with `self.behaviors[&at]`, so
+		// comparing `Reach::Child` against `at` decides agreement without storing
+		// per-merge behaviors.
+		if self.behaviors[&at] != behavior {
+			return Some((at, behavior));
 		}
-		if matches!(visit.reach, Reach::Merge) {
-			self.behaviors.insert(visit.index, behavior);
-		}
+		None
+	}
+
+	#[expect(clippy::too_many_arguments, reason = "cold disagreement explanation")]
+	#[cold]
+	pub(super) fn disagree<M: Machine<Event = E>, P: ?Sized>(
+		&self,
+		visit: &Visit<M>,
+		links: &[(usize, E)],
+		at: usize,
+		first: Option<&Behavior<E>>,
+		behavior: &Behavior<E>,
+		live: Option<&dyn Temporal<M>>,
+		goals: &[(Cow<'static, str>, Box<P>)],
+	) -> ! {
+		let group = visit.group;
+		let first = first.unwrap_or(&self.behaviors[&at]);
+		let kind = self.kind;
+		let prior = match &visit.reach {
+			Reach::Child { source, event, .. } => path(links, *source, Some(event)),
+			_ => path(links, at, None),
+		};
+		let at = [prior, path(links, visit.index, None)];
+		let names = Names {
+			at: [&at[0], &at[1]],
+			properties: live.map_or_else(Vec::new, |live| live.names()),
+			goals: goals.iter().map(|(name, _)| name.as_ref()).collect(),
+			counts: !self.bisimilar,
+			key: &|key| self.first(links, key),
+		};
+		panic!(
+			"{kind} key {group} disagrees after {} and {}: {}",
+			at[0],
+			at[1],
+			names.explain(first, behavior)
+		);
+	}
+
+	#[cfg(test)]
+	pub(super) fn retained_behaviors(&self) -> usize {
+		self.behaviors.len()
 	}
 }

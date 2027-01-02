@@ -318,4 +318,55 @@ fn memory_budget() {
 	budget("heap liveness", states, states * 3, 101, || {
 		heap().property(done()).live().unwrap().stats.distinct
 	});
+	// Serial `< SPLIT` heap-backed safety: shallow states stay in Prefix without
+	// duplicating the frontier queue, and deep states use checkpoint replay
+	// rather than retaining every 2 KiB buffer.
+	let small_heap = HeapLanes {
+		at: 1,
+		end: HEAP_WIDTH * 2,
+		bytes: vec![0; 32],
+	};
+	let small_heap_states = 3 * HEAP_WIDTH - 1;
+	// 28,689 allocations and 84.0 B/state on Linux x86-64: each step clones into
+	// `spare` (`#[derive(Clone)]`), shallow identity admission moves `spare`
+	// straight into `Prefix::keys` without cloning, and pops clone without
+	// duplicating the unexpanded frontier in a separate queue.
+	budget("serial heap", small_heap_states, 30_000, 92, || {
+		checker(small_heap).check().unwrap().stats.distinct
+	});
+
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct DeepHeap {
+		at: usize,
+		end: usize,
+		payload: Vec<u8>,
+	}
+	impl Machine for DeepHeap {
+		type Event = ();
+		fn events(&self, out: &mut Vec<()>) {
+			if self.at < self.end {
+				out.push(());
+			}
+		}
+		fn step(&self, (): &(), cx: Step<'_, Self>) -> Transition {
+			cx.update(|next| next.at += 1)
+		}
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+	const DEEP_STATES: usize = 2048;
+	// 4,255 allocations and 198.2 B/state on Linux x86-64: retaining all 2,048
+	// 2 KiB buffers would exceed 2,048 B/state instead of staying under 220 B/state.
+	budget("deep heap", DEEP_STATES, 4_400, 220, || {
+		checker(DeepHeap {
+			at: 0,
+			end: DEEP_STATES - 1,
+			payload: vec![0; 2048],
+		})
+		.check()
+		.unwrap()
+		.stats
+		.distinct
+	});
 }

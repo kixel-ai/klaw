@@ -10,7 +10,7 @@ use crate::Checker;
 use crate::coverage::Offer;
 use crate::error::Breach;
 use crate::hash::{Engine, Fingerprint};
-use crate::matching::{Canonical, Compact, Prefix, Probe, Visited, fingerprint};
+use crate::matching::{Canonical, Compact, Prefix, Probe, SHALLOW, Visited, fingerprint};
 use crate::progress::Hook;
 use crate::step::Taken;
 use crate::{Bound, Error, Exceeded, Machine, SearchPhase, Stats, Trace, ViolationKind, panic, step};
@@ -241,9 +241,269 @@ impl<M: Machine, C: Canonical<M>> Run<'_, M, C, Find> {
 	}
 }
 
-enum Tables<K, M, T> {
-	One(Prefix<K, M>),
-	Sharded(T),
+/// Shared breadth-first cursor carried from the exact-prefix phase into the sharded phase.
+struct Cursor<M: Machine, H> {
+	stats: Stats,
+	levels: Vec<usize>,
+	expanded: usize,
+	queued: usize,
+	level_end: usize,
+	deeper: Option<(H, End<M>)>,
+	passed: Option<(Bound, usize, End<M>)>,
+	due: usize,
+	events: Vec<M::Event>,
+	spare: Option<M>,
+}
+
+/// State and transition handed from the exact-prefix phase to the sharded phase on split.
+struct SplitState<M> {
+	state: M,
+	position: usize,
+	print: Fingerprint,
+	child: u32,
+}
+
+/// Outcome of probing a search phase's visited table.
+enum Visit {
+	Hit(u32),
+	/// Admitted directly into the shallow prefix (no clone, no queue push).
+	InPrefix {
+		print: Fingerprint,
+		child: u32,
+	},
+	/// Admitted with the concrete state still in `spare`.
+	InSpare {
+		print: Fingerprint,
+		child: u32,
+	},
+	/// Unadmitted miss (bound or record limit).
+	Miss,
+	/// Full prefix missed on an admissible state: split and continue sharded.
+	Split {
+		print: Fingerprint,
+		child: u32,
+	},
+}
+
+/// Phase-specific visited storage and queue for [`Run::explore_phase`].
+/// Monomorphizing the single search loop per phase keeps `Prefix` out of the
+/// sharded stack frame without duplicating the search engine.
+trait Frontier<M: Machine, C: Canonical<M>> {
+	fn pop(&mut self, expanded: usize) -> M;
+	fn push(&mut self, state: M, spare: &mut Option<M>);
+	fn state(&self, child: u32) -> &M;
+	#[expect(clippy::too_many_arguments, reason = "hot-path frontier probe")]
+	fn visit(
+		&mut self,
+		canonical: &C,
+		engine: Engine,
+		spare: &mut Option<M>,
+		admit: Option<u32>,
+		index: u32,
+		step: Option<u32>,
+		depth: usize,
+		expanded: usize,
+		at: &At,
+		restore: impl Fn(u32, u32, &M, &[(u32, u32)]) -> C::Key,
+	) -> Visit;
+}
+
+struct PrefixFrontier<M, C: Canonical<M>> {
+	prefix: Prefix<C::Key, M>,
+	queue: VecDeque<M>,
+	separate: bool,
+}
+
+impl<M: Machine, C: Canonical<M>> PrefixFrontier<M, C> {
+	fn new(prefix: Prefix<C::Key, M>, init: &M) -> Self {
+		// An identity search reads unexpanded states straight from the shallow
+		// prefix, avoiding a second copy until either deep replay begins or
+		// the prefix splits.
+		let separate = C::REDUCED;
+		let mut queue = VecDeque::new();
+		if separate {
+			queue.push_back(init.clone());
+		}
+		Self {
+			prefix,
+			queue,
+			separate,
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn split<T: Compact>(mut self, engine: Engine, expanded: usize) -> ShardedFrontier<M, T> {
+		if !self.separate {
+			// Match the ordinary frontier's doubling schedule. Starting from the
+			// exact length here can double its eventual peak.
+			self.queue.reserve((self.prefix.len() - expanded).next_power_of_two());
+		}
+		let separate = self.separate;
+		let queue = &mut self.queue;
+		let table = self.prefix.split::<T>(engine, |j, key| {
+			if !separate && j >= expanded {
+				queue.push_back(C::state(key));
+			}
+		});
+		ShardedFrontier {
+			table,
+			queue: self.queue,
+		}
+	}
+}
+
+impl<M: Machine, C: Canonical<M>> Frontier<M, C> for PrefixFrontier<M, C> {
+	#[inline]
+	fn pop(&mut self, expanded: usize) -> M {
+		if !self.separate {
+			C::state(self.prefix.key(expanded).clone())
+		} else {
+			self.queue.pop_front().expect("queued state")
+		}
+	}
+
+	#[inline]
+	fn push(&mut self, state: M, spare: &mut Option<M>) {
+		if self.separate {
+			self.queue.push_back(state);
+		} else {
+			*spare = Some(state);
+		}
+	}
+
+	#[inline]
+	fn state(&self, child: u32) -> &M {
+		C::as_state(self.prefix.key(child as usize))
+	}
+
+	#[inline]
+	fn visit(
+		&mut self,
+		canonical: &C,
+		engine: Engine,
+		spare: &mut Option<M>,
+		admit: Option<u32>,
+		index: u32,
+		step: Option<u32>,
+		depth: usize,
+		expanded: usize,
+		at: &At,
+		restore: impl Fn(u32, u32, &M, &[(u32, u32)]) -> C::Key,
+	) -> Visit {
+		let print;
+		let mut moved = false;
+		let take_spare = std::mem::needs_drop::<C::Key>() && !self.separate && depth + 1 < SHALLOW;
+		let probe = if take_spare && let Some(slot) = canonical.take_state_key(spare) {
+			print = engine.digest(slot.as_ref().expect("stepped"));
+			moved = true;
+			self.prefix.probe_owned(slot, print, engine, admit.is_some())
+		} else {
+			let next = spare.as_ref().expect("stepped");
+			let key = canonical.key(next);
+			print = engine.digest(&*key);
+			let was_shallow = self.prefix.is_shallow();
+			let result = self.prefix.probe(
+				key,
+				print,
+				engine,
+				admit.is_some(),
+				Some(at),
+				|| {
+					(
+						depth + 1,
+						Node {
+							parent: index,
+							event: step.unwrap_or_else(|| at.overflow("more than 2^32 events")),
+						},
+						next,
+					)
+				},
+				restore,
+			);
+			if matches!(result, Probe::New)
+				&& std::mem::needs_drop::<C::Key>()
+				&& !self.separate
+				&& was_shallow
+				&& !self.prefix.is_shallow()
+			{
+				// Deep keys are replayed rather than stored, so move the
+				// unexpanded shallow tail into the ordinary queue now.
+				self.separate = true;
+				let shallow = self.prefix.len() - 1;
+				self.queue.reserve((shallow - expanded + 1).next_power_of_two());
+				for j in expanded..shallow {
+					self.queue.push_back(C::state(self.prefix.key(j).clone()));
+				}
+			}
+			result
+		};
+		match probe {
+			Probe::Hit(to) => Visit::Hit(to),
+			Probe::New => {
+				let child = admit.expect("admitted new state");
+				if moved {
+					Visit::InPrefix { print, child }
+				} else {
+					Visit::InSpare { print, child }
+				}
+			}
+			Probe::Miss => match admit {
+				Some(child) => Visit::Split { print, child },
+				None => Visit::Miss,
+			},
+		}
+	}
+}
+
+struct ShardedFrontier<M, T> {
+	table: T,
+	queue: VecDeque<M>,
+}
+
+impl<M: Machine, C: Canonical<M>, T: Compact> Frontier<M, C> for ShardedFrontier<M, T> {
+	#[inline]
+	fn pop(&mut self, _: usize) -> M {
+		self.queue.pop_front().expect("queued state")
+	}
+
+	#[inline]
+	fn push(&mut self, state: M, _: &mut Option<M>) {
+		self.queue.push_back(state);
+	}
+
+	#[inline]
+	fn state(&self, _: u32) -> &M {
+		unreachable!("sharded frontier never stores states in prefix")
+	}
+
+	#[inline]
+	fn visit(
+		&mut self,
+		canonical: &C,
+		engine: Engine,
+		spare: &mut Option<M>,
+		admit: Option<u32>,
+		_: u32,
+		_: Option<u32>,
+		_: usize,
+		_: usize,
+		_: &At,
+		_: impl Fn(u32, u32, &M, &[(u32, u32)]) -> C::Key,
+	) -> Visit {
+		let next = spare.as_ref().expect("stepped");
+		let print = fingerprint(canonical, engine, next);
+		match admit {
+			Some(child) => match self.table.insert(print, child) {
+				Ok(()) => Visit::InSpare { print, child },
+				Err(to) => Visit::Hit(to),
+			},
+			None => match self.table.find(print) {
+				Some(to) => Visit::Hit(to),
+				None => Visit::Miss,
+			},
+		}
+	}
 }
 
 /// A level about to be expanded, every state above it checked without a verdict.
@@ -423,6 +683,20 @@ impl At {
 		self.index.set(index);
 		self.event.set(event);
 	}
+
+	pub(crate) fn save(&self) -> (What, u32, Option<u32>) {
+		(self.what.get(), self.index.get(), self.event.get())
+	}
+
+	pub(crate) fn restore(&self, (what, index, event): (What, u32, Option<u32>)) {
+		self.what.set(what);
+		self.index.set(index);
+		self.event.set(event);
+	}
+
+	pub(crate) fn clear_depth(&self) {
+		self.depth.set(None);
+	}
 }
 
 /// Resolve registration indices only when explaining a panic. These lookups stay on the
@@ -489,18 +763,59 @@ impl What {
 }
 
 impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
-	/// Recover a deep key from the original sequence of event positions.
-	pub(crate) fn restore(self, checkpoint: &M, positions: &[u32]) -> C::Key {
+	/// Recover a deep key from the original sequence of event positions, updating `at`
+	/// so any panic in `events`, `step`, or keying blames the replayed step.
+	#[cold]
+	#[inline(never)]
+	pub(crate) fn restore(
+		self,
+		target: u32,
+		checkpoint_index: u32,
+		checkpoint: &M,
+		steps: &[(u32, u32)],
+		at: Option<&At>,
+	) -> C::Key {
+		let saved = at.map(At::save);
+		if let Some(at) = at {
+			at.state(checkpoint_index, None);
+			at.what.set(What::Matching);
+		}
 		let mut state = checkpoint.clone();
 		let mut spare = None;
 		let mut offered = Vec::new();
-		for &position in positions.iter().rev() {
+		for &(parent, position) in steps.iter().rev() {
+			if let Some(at) = at {
+				at.state(parent, None);
+				at.what.set(What::Events);
+			}
 			offered.clear();
 			state.events(&mut offered);
-			let event = offered.get(position as usize).expect("fewer events on prefix replay");
-			step::advance(&mut state, event, &mut spare, None).expect("a recorded step replays");
+			let Some(event) = offered.get(position as usize) else {
+				if let Some(at) = at {
+					at.clear_depth();
+				}
+				panic!("fewer events on prefix replay: `events` is not deterministic");
+			};
+			if let Some(at) = at {
+				at.state(parent, Some(position));
+				at.what.set(What::Step);
+			}
+			if step::advance(&mut state, event, &mut spare, None).is_err() {
+				if let Some(at) = at {
+					at.clear_depth();
+				}
+				panic!("a recorded step did not replay on prefix replay: `events` or `step` is not deterministic");
+			}
 		}
-		self.canonical.key(&state).into_owned()
+		if let Some(at) = at {
+			at.state(target, None);
+			at.what.set(What::keying::<M, C>());
+		}
+		let key = self.canonical.key(&state).into_owned();
+		if let (Some(at), Some(saved)) = (at, saved) {
+			at.restore(saved);
+		}
+		key
 	}
 
 	/// Visit every reachable state until the [`Mode`] stops the search, matching states by
@@ -562,8 +877,9 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				print,
 				engine,
 				true,
+				Some(at),
 				|| (0, Node { parent: 0, event: 0 }, init),
-				|_, _| unreachable!("empty prefix")
+				|_, _, _, _| unreachable!("empty prefix")
 			),
 			Probe::New
 		));
@@ -589,6 +905,79 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 			Ok(level) => level,
 			Err(search) => return search,
 		};
+		let engine = Engine::detect();
+		record.visit(level.print, 0, at);
+		let Level {
+			prefix,
+			print: _,
+			stats,
+			levels,
+		} = level;
+		let mut prefix_frontier = PrefixFrontier::<M, C>::new(prefix, self.init);
+		let mut cursor = Cursor {
+			level_end: stats.distinct,
+			stats,
+			levels,
+			expanded: 0,
+			queued: 1,
+			deeper: None,
+			passed: None,
+			due: match self.bounds.replay {
+				Some(ReplayLimit::Stopped(index)) => index as usize,
+				_ => progress.now(0),
+			},
+			events: Vec::new(),
+			spare: None,
+		};
+		let split = match self.explore_phase::<R, _, false>(
+			&mut prefix_frontier,
+			&mut cursor,
+			None,
+			&mut goal,
+			record,
+			tree,
+			at,
+			progress,
+		) {
+			Ok(search) => return search,
+			Err(split) => split,
+		};
+		let mut sharded = prefix_frontier.split::<R::Table>(engine, cursor.expanded);
+		assert!(
+			sharded.table.insert(split.print, split.child).is_ok(),
+			"Hash changed during split"
+		);
+		match self.explore_phase::<R, _, true>(
+			&mut sharded,
+			&mut cursor,
+			Some(split),
+			&mut goal,
+			record,
+			tree,
+			at,
+			progress,
+		) {
+			Ok(search) => search,
+			Err(_) => unreachable!("sharded phase never splits"),
+		}
+	}
+
+	/// Run the serial breadth-first loop against one [`Frontier`].
+	/// Monomorphized separately for [`PrefixFrontier`] and [`ShardedFrontier`] so the sharded
+	/// phase has no `Prefix` state, branches, or register spills on its stack frame.
+	#[expect(clippy::too_many_arguments, reason = "monomorphized serial search phase")]
+	#[inline(never)]
+	fn explore_phase<R: Record<M>, F: Frontier<M, C>, const RESUME: bool>(
+		self,
+		frontier: &mut F,
+		cursor: &mut Cursor<M, D::Hit>,
+		resuming: Option<SplitState<M>>,
+		goal: &mut Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
+		record: &mut R,
+		tree: &mut impl Tree,
+		at: &At,
+		progress: &mut Hook<'_>,
+	) -> Result<Search<M, D::Hit>, SplitState<M>> {
 		let Self {
 			bounds,
 			canonical,
@@ -598,7 +987,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		let mark = |what| at.what.set(what);
 		// Whether a check offers each step once its next state is known to keep the invariant.
 		let observed = goal.is_some() && mode.found().is_none();
-		let mut ask = |offer: &Offer<'_, M>, depth, index| match &mut goal {
+		let mut ask = |offer: &Offer<'_, M>, depth, index| match goal {
 			Some(goal) => {
 				mark(What::Goal(None));
 				goal(offer, depth, index, Some(at))
@@ -607,264 +996,265 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		};
 		let keying = What::keying::<M, C>();
 		let engine = Engine::detect();
-		record.visit(level.print, 0, at);
-		let Level {
-			prefix,
-			print: _,
-			mut stats,
-			// The states admitted at each depth up to the one being expanded, each counted once its
-			// level's first state is expanded, so every state of the level above was.
-			mut levels,
-		} = level;
-		// A step out of a deeper level breaking a rule is ignored, since a
-		// state left out may break one with a shorter trace.
-		let mut passed = None;
-		let mut matching = Tables::<_, _, R::Table>::One(prefix);
-		// Only an inline identity key is always kept in the prefix. Deep
-		// heap-backed keys are replayed and need the ordinary queue.
-		let separate = C::REDUCED || std::mem::needs_drop::<C::Key>();
-		let mut queue = VecDeque::new();
-		if separate {
-			queue.push_back(self.init.clone());
-		}
-		let mut events = Vec::new();
-		// What a step builds its next state in, taken once that state is admitted.
-		let mut spare = None;
-		// The states to expand have the indices from here on: only a state that breaks an invariant
-		// is left out, and nothing is admitted after it.
-		let mut expanded = 0usize;
-		let mut queued = 1;
-		// The index of the first state a level deeper than the one being expanded.
-		let mut level_end = stats.distinct;
-		// A rule broken by a step out of this level, reported once the level's quiet states and
-		// goals, whose traces are a step shorter, are checked.
-		let mut deeper: Option<(D::Hit, End<M>)> = None;
-		// The state to call `progress` or stop before expanding, past every one if neither, so a
-		// search without a callback pays one comparison a state.
-		let mut due = match bounds.replay {
-			Some(ReplayLimit::Stopped(index)) => index as usize,
-			_ => progress.now(expanded),
-		};
-		while expanded < queued {
-			// Admitting a state checked that its index fits.
-			let index = expanded as u32;
-			if expanded == level_end {
-				if let Some((hit, end)) = deeper {
-					return Search::Hit(hit, stats, end);
-				}
-				if bounds.replay == Some(ReplayLimit::Verdict(stats.depth)) {
-					// A second search that would go deeper than the first went another way.
-					return Search::Done(stats);
-				}
-				stats.depth += 1;
-				at.depth.set(Some(stats.depth));
-				levels.push(stats.distinct - level_end);
-				level_end = stats.distinct;
-				due = progress.now(expanded).min(due);
-			}
-			at.state(index, None);
-			mark(keying);
-			let state = match &matching {
-				Tables::One(prefix) if !separate => C::state(prefix.key(expanded).clone()),
-				_ => queue.pop_front().expect("queued state"),
+		let Cursor {
+			stats,
+			levels,
+			expanded,
+			queued,
+			level_end,
+			deeper,
+			passed,
+			due,
+			events,
+			spare,
+		} = cursor;
+
+		// When resuming right after a prefix split, finish admitting the split-triggering
+		// state and then continue from the next event of that same state.
+		let mut resume = if RESUME
+			&& let Some(SplitState {
+				state,
+				position: split_pos,
+				print: split_print,
+				child: split_child,
+			}) = resuming
+		{
+			let split_index = (*expanded - 1) as u32;
+			let event = &events[split_pos];
+			let step = u32::try_from(split_pos).ok();
+			record.visit(split_print, split_child, at);
+			let next = spare.take().expect("stepped");
+			let Ok(pos32) = u32::try_from(split_pos) else {
+				at.overflow("more than 2^32 events");
 			};
-			if expanded == due {
-				at.depth.set(None);
-				let stops = bounds.replay.is_some() || progress.explore(stats, &levels);
-				at.depth.set(Some(stats.depth));
-				// A rule already broken is reported once the level is done, as if never told to stop.
-				if stops && deeper.is_none() {
-					// Cloned, as moving it would cost every state a check of whether it was.
-					let end = Offer::State {
-						state: &state,
-						quiet: false,
-					}
-					.end(index);
-					// In place of any bound passed in this level, as less is now known.
-					passed = Some((Bound::Stopped, stats.depth, end));
-					break;
+			tree.add(split_index, pos32);
+			stats.distinct += 1;
+			at.state(split_child, None);
+			mark(What::Invariant);
+			if let Some(hit) = mode.rule(ViolationKind::Invariant, || next.invariant()) {
+				*deeper = Some((
+					hit,
+					End {
+						index: split_child,
+						state: next,
+						last: None,
+					},
+				));
+			} else {
+				at.state(split_index, step);
+				mark(What::Matching);
+				if !record.stutters(&state, &next, &split_child) {
+					record.step(&state, event, &next, split_child, at);
 				}
-				due = progress.due(expanded, POLL);
+				if observed {
+					ask(&Offer::step(&state, event, &next), stats.depth + 1, split_index);
+				}
+				*queued += 1;
+				frontier.push(next, spare);
 			}
-			expanded += 1;
-			record.expand(&state, at);
-			mark(What::Events);
-			events.clear();
-			state.events(&mut events);
-			let mut quiet = true;
-			for (position, event) in events.drain(..).enumerate() {
-				// Positions past 2^32 are reported once admitted, so none is marked.
-				let step = u32::try_from(position).ok();
-				at.state(index, step);
-				mark(What::Step);
-				let Some(taken) = Taken::counted(&state, &event, &mut spare, &mut stats) else {
-					continue;
-				};
-				quiet = false;
-				if deeper.is_some() {
-					// Only whether `state` is quiet is still open, and this step answered it.
+			Some((split_index, state, split_pos + 1))
+		} else {
+			None
+		};
+
+		loop {
+			let (index, state, start, mut quiet) = if RESUME && let Some((index, state, start)) = resume.take() {
+				(index, state, start, false)
+			} else {
+				if *expanded >= *queued {
 					break;
 				}
-				let after = taken.next.unwrap_or(&state);
-				if passed.as_ref().is_none_or(|(_, depth, _)| *depth == stats.depth) {
-					mark(What::Transition);
-					if let Some(hit) = mode.rule(taken.kind(), || taken.check(&state, &event)) {
-						deeper = Some((hit, Offer::step(&state, &event, after).end(index)));
+				// Admitting a state checked that its index fits.
+				let index = *expanded as u32;
+				if *expanded == *level_end {
+					if let Some((hit, end)) = deeper.take() {
+						return Ok(Search::Hit(hit, *stats, end));
+					}
+					if bounds.replay == Some(ReplayLimit::Verdict(stats.depth)) {
+						// A second search that would go deeper than the first went another way.
+						return Ok(Search::Done(*stats));
+					}
+					stats.depth += 1;
+					at.depth.set(Some(stats.depth));
+					levels.push(stats.distinct - *level_end);
+					*level_end = stats.distinct;
+					*due = progress.now(*expanded).min(*due);
+				}
+				at.state(index, None);
+				mark(keying);
+				let state = frontier.pop(*expanded);
+				if *expanded == *due {
+					at.depth.set(None);
+					let stops = bounds.replay.is_some() || progress.explore(*stats, levels);
+					at.depth.set(Some(stats.depth));
+					// A rule already broken is reported once the level is done, as if never told to stop.
+					if stops && deeper.is_none() {
+						// Cloned, as moving it would cost every state a check of whether it was.
+						let end = Offer::State {
+							state: &state,
+							quiet: false,
+						}
+						.end(index);
+						// In place of any bound passed in this level, as less is now known.
+						*passed = Some((Bound::Stopped, stats.depth, end));
 						break;
 					}
-					// A check asks below instead, once `next` is known to keep the invariant.
-					if let Some(hit) = mode.found() {
-						let offer = Offer::step(&state, &event, after);
-						if ask(&offer, stats.depth + 1, index) {
-							return Search::Hit(hit, stats, offer.end(index));
+					*due = progress.due(*expanded, POLL);
+				}
+				*expanded += 1;
+				record.expand(&state, at);
+				mark(What::Events);
+				events.clear();
+				state.events(events);
+				(index, state, 0, true)
+			};
+			if !RESUME || deeper.is_none() || quiet {
+				for (offset, event) in events[start..].iter().enumerate() {
+					let position = start + offset;
+					// Positions past 2^32 are reported once admitted, so none is marked.
+					let step = u32::try_from(position).ok();
+					at.state(index, step);
+					mark(What::Step);
+					let Some(taken) = Taken::counted(&state, event, spare, stats) else {
+						continue;
+					};
+					quiet = false;
+					if deeper.is_some() {
+						// Only whether `state` is quiet is still open, and this step answered it.
+						break;
+					}
+					let after = taken.next.unwrap_or(&state);
+					if passed.as_ref().is_none_or(|(_, depth, _)| *depth == stats.depth) {
+						mark(What::Transition);
+						if let Some(hit) = mode.rule(taken.kind(), || taken.check(&state, event)) {
+							*deeper = Some((hit, Offer::step(&state, event, after).end(index)));
+							break;
 						}
-					}
-				}
-				if passed.is_some() {
-					// Admitting nothing more, so whether the next state is new does not matter.
-					continue;
-				}
-				let Some(next) = taken.next else {
-					// Still in `state`, which is visited, and a stutter, which `record` ignores.
-					if observed {
-						ask(&Offer::step(&state, &event, after), stats.depth + 1, index);
-					}
-					continue;
-				};
-				// `None` once `record` is full, so only a new state past its limit stops the search.
-				let child = u32::try_from(stats.distinct)
-					.ok()
-					.filter(|&child| R::LIMIT.is_none_or(|limit| child < limit));
-				mark(keying);
-				let bound = bounds.passed(stats.distinct, stats.depth);
-				let admit = child.filter(|_| bound.is_none());
-				let print;
-				let visited = match &mut matching {
-					Tables::One(prefix) => {
-						let key = canonical.key(next);
-						print = engine.digest(&*key);
-						match prefix.probe(
-							key,
-							print,
-							engine,
-							admit.is_some(),
-							|| {
-								(
-									stats.depth + 1,
-									Node {
-										parent: index,
-										event: step.unwrap_or_else(|| at.overflow("more than 2^32 events")),
-									},
-									next,
-								)
-							},
-							|start, positions| self.restore(start, positions),
-						) {
-							Probe::Hit(i) => Err(i),
-							Probe::New => Ok(admit),
-							Probe::Miss => {
-								if let Some(i) = admit {
-									let prefix = std::mem::replace(prefix, Prefix::new());
-									if !separate {
-										// Match the ordinary frontier's doubling schedule. Starting
-										// from the exact length here can double its eventual peak.
-										queue.reserve((prefix.len() - expanded).next_power_of_two());
-									}
-									let mut table = prefix.split::<R::Table>(engine, |j, key| {
-										if !separate && j >= expanded {
-											queue.push_back(C::state(key));
-										}
-									});
-									assert!(table.insert(print, i).is_ok(), "Hash changed during split");
-									matching = Tables::Sharded(table);
-								}
-								Ok(admit)
+						// A check asks below instead, once `next` is known to keep the invariant.
+						if let Some(hit) = mode.found() {
+							let offer = Offer::step(&state, event, after);
+							if ask(&offer, stats.depth + 1, index) {
+								return Ok(Search::Hit(hit, *stats, offer.end(index)));
 							}
 						}
 					}
-					Tables::Sharded(table) => {
-						print = fingerprint(canonical, engine, next);
-						match admit {
-							Some(i) => table.insert(print, i).map(|()| Some(i)),
-							None => table.find(print).map_or(Ok(None), Err),
-						}
+					if passed.is_some() {
+						// Admitting nothing more, so whether the next state is new does not matter.
+						continue;
 					}
-				};
-				let new = match visited {
-					Ok(new) => new,
-					Err(to) => {
-						mark(What::Matching);
-						if !record.stutters(&state, next, &to) {
-							record.step(&state, &event, next, to, at);
-						}
+					if taken.next.is_none() {
+						// Still in `state`, which is visited, and a stutter, which `record` ignores.
 						if observed {
-							ask(&Offer::step(&state, &event, next), stats.depth + 1, index);
+							ask(&Offer::step(&state, event, after), stats.depth + 1, index);
 						}
 						continue;
 					}
-				};
-				if let Some(bound) = bound {
-					let offer = Offer::step(&state, &event, next);
-					passed = Some((bound, stats.depth, offer.end(index)));
-					continue;
-				}
-				let (Some(child), Some(to)) = (child, new) else {
-					at.overflow(R::OVERFLOW);
-				};
-				record.visit(print, child, at);
-				let next = spare.take().expect("stepped");
-				let Ok(position) = u32::try_from(position) else {
-					at.overflow("more than 2^32 events");
-				};
-				tree.add(index, position);
-				stats.distinct += 1;
-				at.state(child, None);
-				mark(What::Invariant);
-				if let Some(hit) = mode.rule(ViolationKind::Invariant, || next.invariant()) {
-					let end = End {
-						index: child,
-						state: next,
-						last: None,
+					// `None` once `record` is full, so only a new state past its limit stops the search.
+					let child = u32::try_from(stats.distinct)
+						.ok()
+						.filter(|&child| R::LIMIT.is_none_or(|limit| child < limit));
+					mark(keying);
+					let bound = bounds.passed(stats.distinct, stats.depth);
+					let admit = child.filter(|_| bound.is_none());
+					let (print, child, in_prefix) = match frontier.visit(
+						canonical,
+						engine,
+						spare,
+						admit,
+						index,
+						step,
+						stats.depth,
+						*expanded,
+						at,
+						|target, cp_index, start, steps| self.restore(target, cp_index, start, steps, Some(at)),
+					) {
+						Visit::Hit(to) => {
+							let next = spare.as_ref().expect("stepped");
+							mark(What::Matching);
+							if !record.stutters(&state, next, &to) {
+								record.step(&state, event, next, to, at);
+							}
+							if observed {
+								ask(&Offer::step(&state, event, next), stats.depth + 1, index);
+							}
+							continue;
+						}
+						Visit::InPrefix { print, child } => (print, child, true),
+						Visit::InSpare { print, child } => (print, child, false),
+						Visit::Miss => {
+							if let Some(bound) = bound {
+								let next = spare.as_ref().expect("stepped");
+								let offer = Offer::step(&state, event, next);
+								*passed = Some((bound, stats.depth, offer.end(index)));
+								continue;
+							}
+							at.overflow(R::OVERFLOW);
+						}
+						Visit::Split { print, child } => {
+							return Err(SplitState {
+								state,
+								position,
+								print,
+								child,
+							});
+						}
 					};
-					deeper = Some((hit, end));
-					break;
-				}
-				// Recorded once the invariant holds, so a property's step predicate never sees a
-				// state that breaks it.
-				at.state(index, step);
-				mark(What::Matching);
-				if !record.stutters(&state, &next, &to) {
-					record.step(&state, &event, &next, to, at);
-				}
-				if observed {
-					ask(&Offer::step(&state, &event, &next), stats.depth + 1, index);
-				}
-				queued += 1;
-				if separate || matches!(matching, Tables::Sharded(_)) {
-					queue.push_back(next);
+					record.visit(print, child, at);
+					let Ok(position) = u32::try_from(position) else {
+						at.overflow("more than 2^32 events");
+					};
+					tree.add(index, position);
+					stats.distinct += 1;
+					at.state(child, None);
+					mark(What::Invariant);
+					let owned = (!in_prefix).then(|| spare.take().expect("stepped"));
+					let next = owned.as_ref().unwrap_or_else(|| frontier.state(child));
+					if let Some(hit) = mode.rule(ViolationKind::Invariant, || next.invariant()) {
+						let end = End {
+							index: child,
+							state: owned.unwrap_or_else(|| frontier.state(child).clone()),
+							last: None,
+						};
+						*deeper = Some((hit, end));
+						break;
+					}
+					// Recorded once the invariant holds, so a property's step predicate never sees a
+					// state that breaks it.
+					at.state(index, step);
+					mark(What::Matching);
+					if !record.stutters(&state, next, &child) {
+						record.step(&state, event, next, child, at);
+					}
+					if observed {
+						ask(&Offer::step(&state, event, next), stats.depth + 1, index);
+					}
+					*queued += 1;
+					if let Some(next) = owned {
+						frontier.push(next, spare);
+					}
 				}
 			}
-			stats.queue = stats.queue.max(queued - expanded);
+			stats.queue = stats.queue.max(*queued - *expanded);
 			stats.quiet += usize::from(quiet);
 			at.state(index, None);
 			let offer = Offer::State { state: &state, quiet };
 			if ask(&offer, stats.depth, index)
 				&& let Some(hit) = mode.found()
 			{
-				return Search::Hit(hit, stats, offer.end(index));
+				return Ok(Search::Hit(hit, *stats, offer.end(index)));
 			}
 			mark(What::Quiet);
 			if quiet && let Some(hit) = mode.rule(ViolationKind::Quiet, || state.quiet()) {
-				return Search::Hit(hit, stats, offer.end(index));
+				return Ok(Search::Hit(hit, *stats, offer.end(index)));
 			}
 		}
-		if let Some((hit, end)) = deeper {
-			return Search::Hit(hit, stats, end);
+		if let Some((hit, end)) = deeper.take() {
+			return Ok(Search::Hit(hit, *stats, end));
 		}
-		match passed {
-			Some((bound, _, end)) => Search::Exceeded(bound, stats, levels, end),
-			None => Search::Done(stats),
-		}
+		Ok(match passed.take() {
+			Some((bound, _, end)) => Search::Exceeded(bound, *stats, std::mem::take(levels), end),
+			None => Search::Done(*stats),
+		})
 	}
 }
 

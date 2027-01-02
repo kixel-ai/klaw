@@ -11,7 +11,7 @@ mod differential;
 use super::crew::Bell;
 use super::{Observe, Spread, active, lock};
 use crate::coverage::Offer;
-use crate::matching::{Canonical, Visited};
+use crate::matching::Canonical;
 use crate::search::{At, Names, Search};
 use crate::{
 	Bounds, Check, Checker, Fair, Fairness, Identity, Machine, Parallel, Property, Run, Stats, Step, Symmetry, checker,
@@ -509,9 +509,8 @@ fn an_observer_s_limit_ends_the_level_that_passes_it() {
 		};
 		let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 			let (nodes, progress) = (&mut Vec::new(), &mut crate::Hook::default());
-			let visited = &mut Visited::<()>::undealt();
-			let done = run.pass(workers(threads), &full, Names::NONE, nodes, progress, visited);
-			assert!(matches!(done, Ok(Search::Done(_))));
+			let done = run.pass::<(), _>(workers(threads), &full, Names::NONE, nodes, progress);
+			assert!(matches!(done, Ok((Search::Done(_), _))));
 		}));
 		let said = passed.err().map(|payload| *payload.downcast::<&str>().unwrap());
 		(said, full.asked.into_inner().unwrap())
@@ -523,5 +522,93 @@ fn an_observer_s_limit_ends_the_level_that_passes_it() {
 		assert_eq!((asked.len(), asked.last()), (depth + 1, Some(&(distinct - 1))));
 		let (said, stopped) = pass(distinct - 1, threads);
 		assert_eq!((said, &stopped[..]), (Some("full"), &asked[..depth]));
+	}
+
+	// Numbered passes (`Visited<Number>`) check `Observe::fits` before constructing
+	// `Number::new`, returning `Restart::Overflow` directly without worker panics.
+	struct NumberedFull {
+		most: usize,
+	}
+
+	impl Observe<Web> for NumberedFull {
+		type Local = ();
+
+		fn steps(&self) -> bool {
+			false
+		}
+
+		fn offer(&self, (): &mut (), _: &Offer<'_, Web>, _: usize, _: u32, _: Option<&At>) -> bool {
+			false
+		}
+
+		fn fits(&self, index: usize) -> bool {
+			index < self.most
+		}
+
+		fn overflow(&self) -> &'static str {
+			"numbered full"
+		}
+
+		fn admit(&self, index: usize) {
+			assert!(index < self.most, "numbered full");
+		}
+	}
+
+	let numbered_pass = |most, states_bound, threads| {
+		let full = NumberedFull { most };
+		let run = Run {
+			init: &web,
+			bounds: Bounds {
+				states: states_bound,
+				depth: None,
+				replay: None,
+			},
+			canonical: &Identity,
+			mode: Check,
+		};
+		let (nodes, progress) = (&mut Vec::new(), &mut crate::Hook::default());
+		run.pass::<crate::matching::Number, _>(workers(threads), &full, Names::NONE, nodes, progress)
+	};
+
+	for threads in [1, 4] {
+		// Exact capacity finishes cleanly.
+		assert!(matches!(
+			numbered_pass(distinct, None, threads),
+			Ok((Search::Done(stats), _)) if stats.distinct == distinct
+		));
+		// Passing the limit mid-level (both inside the prefix and after sharding) returns
+		// `Restart::Overflow` directly rather than panicking inside a worker.
+		for most in [5, distinct / 2, distinct - 1] {
+			let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| numbered_pass(most, None, threads)));
+			match result {
+				Ok(Err(super::Restart::Overflow(msg))) => assert_eq!(msg, "numbered full"),
+				// On 4 workers, each worker's local `next` may stay below `most` while their
+				// combined level crosses `most`, which `goal.admit` catches at the level barrier.
+				Err(payload) if threads > 1 && most > 5 => {
+					assert_eq!(*payload.downcast::<&str>().unwrap(), "numbered full");
+				}
+				Err(payload) => std::panic::resume_unwind(payload),
+				Ok(other) => panic!(
+					"expected overflow for most={most} on {threads} threads, got {}",
+					match other {
+						Ok(_) => "Ok",
+						Err(super::Restart::Panic { .. }) => "Restart::Panic",
+						Err(super::Restart::Boundary) => "Restart::Boundary",
+						Err(super::Restart::Trace(..)) => "Restart::Trace",
+						Err(super::Restart::Stopped(..)) => "Restart::Stopped",
+						Err(super::Restart::Overflow(..)) => unreachable!(),
+					}
+				),
+			}
+		}
+		// When `max_states` matches the limit, the bound takes precedence over overflow.
+		let bounded = numbered_pass(distinct / 2, Some(distinct / 2), threads);
+		assert!(
+			matches!(
+				bounded,
+				Err(super::Restart::Boundary) | Ok((Search::Exceeded(crate::Bound::States(_), ..), _))
+			),
+			"bound must win over overflow on {threads} threads"
+		);
 	}
 }

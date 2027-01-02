@@ -272,8 +272,77 @@ fn two_step_audit_names_the_actual_suffix_even_if_a_third_path_reached_the_key_f
 		7 => 6,
 		k => k,
 	};
-	let text = message(|| checker(init).quotient(key).audit_merges().check());
+	let text = message(|| checker(init.clone()).quotient(key).audit_merges().check());
 	for part in ["after [1, 3] and [2, 4]", "steps like 6 ", "steps like 7 "] {
 		assert!(text.contains(part), "{text}");
 	}
+	// The same two-step disagreement under `properties()` replays witness goals and properties cleanly.
+	let prop = Property::recoverable("eight", |n: &Net| n.at == 8);
+	let prop_text = message(|| {
+		checker(init)
+			.quotient(key)
+			.audit_merges()
+			.cover_step("go", |_, _, _| true)
+			.property(prop)
+			.properties()
+	});
+	for part in ["after [1, 3] and [2, 4]", "steps like 6 ", "steps like 7 "] {
+		assert!(prop_text.contains(part), "{prop_text}");
+	}
+}
+
+/// `Reduction::compare` must retain behaviors only for key representatives,
+/// never for `Reach::Merge` nodes, bounding memory to `O(representatives)`.
+#[test]
+fn audit_merges_retains_only_representative_behaviors() {
+	use super::agreement::Key;
+	use super::behavior::Behavior;
+	use super::reduction::Reduction;
+
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct Dummy(usize);
+	impl Machine for Dummy {
+		type Event = usize;
+		fn events(&self, _: &mut Vec<usize>) {}
+		fn step(&self, _: &usize, cx: Step<'_, Self>) -> crate::Transition {
+			cx.refuse()
+		}
+	}
+
+	let empty = || Behavior {
+		invariant: Ok(()),
+		quiet: Some(Ok(())),
+		enabled: None,
+		goals: Vec::new(),
+		marks: Vec::new(),
+		refused: 0,
+		successors: HashMap::new(),
+	};
+
+	let mut reduction = Reduction::<usize, usize>::new(Key { value: 0, hash: [0, 0] }, "quotient", true, true);
+	let rep = Visit {
+		state: Dummy(0),
+		index: 0,
+		group: 0,
+		depth: 0,
+		reach: Reach::Expand,
+	};
+	assert!(reduction.compare(&rep, empty()).is_none());
+	assert_eq!(reduction.retained_behaviors(), 1);
+
+	for i in 1..=64 {
+		let merge = Visit {
+			state: Dummy(i),
+			index: i,
+			group: 0,
+			depth: 1,
+			reach: Reach::Merge,
+		};
+		assert!(reduction.compare(&merge, empty()).is_none());
+	}
+	assert_eq!(
+		reduction.retained_behaviors(),
+		1,
+		"merge nodes must not accumulate retained Behavior maps"
+	);
 }
