@@ -253,7 +253,7 @@ def scaling(binary, runs, writer):
 			sys.stdout.flush()
 
 
-BASE = "38049ace34e9b7598ea9f40522a80415ff0c2531"
+BASE = "e9ea87161c48a4c9a4b59d764912b359e2d8620b"
 RUNS = 5
 # Serial and smaller workloads gate exact live heap bytes (`PeakAlloc`) in a dedicated binary so
 # throughput runs pay zero allocator overhead and small peaks avoid Linux THP and percpu_counter

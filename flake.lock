@@ -100,17 +100,17 @@
         "swole": "swole"
       },
       "locked": {
-        "lastModified": 1798842374,
-        "narHash": "sha256-P/Qq8FtpmB++WZ1cnQSonCVUQ2PkRL4o6KUQgz6yA4U=",
+        "lastModified": 1798890822,
+        "narHash": "sha256-1rezfQgvzsfEib17PWoILdUAAR1eiBMIz+q6z836cmE=",
         "owner": "kixel-ai",
         "repo": "snek",
-        "rev": "157cfe5a1630f6bee08a5e1969dc14da9aa0bf0e",
+        "rev": "7c2e4145682118e2c20650e3ec90fcf9f96e6447",
         "type": "github"
       },
       "original": {
         "owner": "kixel-ai",
         "repo": "snek",
-        "rev": "157cfe5a1630f6bee08a5e1969dc14da9aa0bf0e",
+        "rev": "7c2e4145682118e2c20650e3ec90fcf9f96e6447",
         "type": "github"
       }
     },
