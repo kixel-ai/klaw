@@ -84,19 +84,18 @@ pub(super) struct Shared(u128);
 impl Shared {
 	/// Bijectively mix `(index, print)` into 128 bits and accumulate modulo `2^128`.
 	///
-	/// Both odd multipliers and the rotation form a bijection on `u128` for any fixed `index`, so
+	/// Two 64-bit odd multiplications with a cross-half swap form a bijection on `u128` for any
+	/// fixed `index` (using native 64-bit multiplies instead of software 128x128 multiplies), so
 	/// changing any single state's fingerprint is guaranteed to change the digest, while swapping
 	/// two indices collides only with probability `2^-128`.
 	#[inline]
 	fn add(&mut self, index: u32, print: Fingerprint) {
-		const A: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
-		const B: u128 = 0xbf58_476d_1ce4_e5b9_94d0_49bb_1331_11eb;
-		let fp = u128::from(print[1]) << 64 | u128::from(print[0]);
-		let mixed = (fp ^ u128::from(index).wrapping_mul(B))
-			.wrapping_add(1)
-			.wrapping_mul(A)
-			.rotate_left(64)
-			.wrapping_mul(B);
+		const A: u64 = 0x9e37_79b9_7f4a_7c15;
+		const B: u64 = 0xbf58_476d_1ce4_e5b9;
+		let idx = u64::from(index).wrapping_mul(B);
+		let lo = (print[0] ^ idx).wrapping_add(1).wrapping_mul(A);
+		let hi = (print[1] ^ lo.rotate_left(32)).wrapping_add(1).wrapping_mul(B);
+		let mixed = u128::from(hi) << 64 | u128::from(lo ^ hi.rotate_left(32));
 		self.0 = self.0.wrapping_add(mixed);
 	}
 

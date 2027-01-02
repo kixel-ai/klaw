@@ -1,7 +1,7 @@
 //! Finding a lasso that breaks a property among a state graph's fair components.
 
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::fair::{self, Groups, SEARCHED};
@@ -274,18 +274,49 @@ impl Search<'_> {
 	/// The states a counterexample may pass, grouped as [`SEARCHED`].
 	fn reached(&self) -> Groups {
 		if spreads(self.graph, self.threads) {
-			let reached: Vec<_> = (0..self.graph.len()).map(|_| AtomicBool::new(false)).collect();
-			// Read first, as most are reached already.
-			let reach = |s: u32| !reached[s as usize].load(Relaxed) && !reached[s as usize].swap(true, Relaxed);
+			let words = self.graph.len().div_ceil(64);
+			let reached: Vec<_> = (0..words).map(|_| AtomicU64::new(0)).collect();
+			// Read first, as most edges hit states reached already.
+			let reach = |s: u32| {
+				let word = &reached[s as usize >> 6];
+				let bit = 1u64 << (s & 63);
+				word.load(Relaxed) & bit == 0 && word.fetch_or(bit, Relaxed) & bit == 0
+			};
 			let starts = self.starts().filter(|&s| reach(s)).collect();
 			flood(self.threads, starts, |s, next| {
 				let to = self.graph.out(s).map(|e| self.graph.to(e));
 				next.extend(to.filter(|&to| self.stays(to) && reach(to)));
 			});
 			let searched = Id::new(SEARCHED);
-			return (reached.into_iter())
-				.map(|reached| reached.into_inner().then_some(searched))
-				.collect();
+			let len = self.graph.len();
+			let mut groups = vec![None; len];
+			let fill_range = |slice: &mut [Option<Id>], base: usize| {
+				let start_word = base >> 6;
+				for (wi, chunk) in slice.chunks_mut(64).enumerate() {
+					let mut w = reached[start_word + wi].load(Relaxed);
+					if w == u64::MAX && chunk.len() == 64 {
+						chunk.fill(Some(searched));
+					} else {
+						while w != 0 {
+							let bit = w.trailing_zeros() as usize;
+							chunk[bit] = Some(searched);
+							w &= w - 1;
+						}
+					}
+				}
+			};
+			if len >= (1 << 20) {
+				let chunk = (len.div_ceil(self.threads.min(8)) + 63) & !63;
+				std::thread::scope(|scope| {
+					for (i, slice) in groups.chunks_mut(chunk.max(64)).enumerate() {
+						let base = i * chunk.max(64);
+						scope.spawn(move || fill_range(slice, base));
+					}
+				});
+			} else {
+				fill_range(&mut groups, 0);
+			}
+			return groups;
 		}
 		let mut groups = vec![None; self.graph.len()];
 		let mut open = Vec::new();

@@ -25,8 +25,8 @@ use crate::{Bound, Machine, Stats, ViolationKind};
 
 mod crew;
 
-pub(crate) use crew::lock;
-use crew::{Crew, Halt, Padded, try_lock};
+pub(crate) use crew::{Crew, lock};
+use crew::{Halt, Padded, try_lock};
 
 type Panic = crate::panic::Payload;
 type Pass<M, H, N> = Result<(Search<M, H>, Visited<N>), Restart>;

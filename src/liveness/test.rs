@@ -832,3 +832,51 @@ fn a_stem_reaches_the_longest_an_id_holds() {
 fn a_longer_stem_panics() {
 	lasso::farther(Id::new(u32::MAX - 1));
 }
+
+#[test]
+fn flood_resumes_worker_panic() {
+	let caller = std::thread::current().id();
+	let both = std::sync::Barrier::new(2);
+	let panic = std::panic::catch_unwind(|| {
+		flood::flood(2, vec![0, 1], |s, _| {
+			both.wait();
+			if std::thread::current().id() != caller {
+				std::panic::panic_any(s);
+			}
+		});
+	})
+	.unwrap_err();
+	assert!(panic.downcast::<u32>().is_ok());
+}
+
+#[test]
+fn partitioned_peel_matches_serial_peel() {
+	let mut next = random(0x243f_6a88_85a3_08d3);
+	for _ in 0..if cfg!(miri) { 4 } else { 200 } {
+		let n = 2 + next(32) as usize;
+		let mut graph = StateGraph::new(0);
+		graph.strong.push(false);
+		for s in 0..n {
+			graph.state();
+			for _ in 0..next(4) {
+				let to = next(n as u64) as u32;
+				if to != s as u32 {
+					let classes: &[usize] = if next(2) == 0 { &[0] } else { &[] };
+					graph.edge(to, classes);
+				}
+			}
+		}
+		graph.end();
+		let groups: fair::Groups = (0..n).map(|_| (next(4) > 0).then(|| Id::new(SEARCHED))).collect();
+		let mut serial = groups.clone();
+		let mut parallel = groups;
+		fair::split(&graph, &mut serial, 1);
+		fair::split(&graph, &mut parallel, 4);
+		let firsts = |g: &fair::Groups| -> Vec<Option<usize>> {
+			g.iter()
+				.map(|group| group.map(|_| g.iter().position(|other| other == group).unwrap()))
+				.collect()
+		};
+		assert_eq!(firsts(&parallel), firsts(&serial));
+	}
+}
