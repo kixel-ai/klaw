@@ -2,10 +2,12 @@
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import io
 import json
 import os
+import shlex
 import shutil
 import tempfile
 import tomllib
@@ -23,13 +25,17 @@ printf 'ok\\ntest grade::fixed::audit ... FAILED\\n'
 exit 1
 """
 
-# Cargo emits the path of this script as the compiled test binary unless the tree fails.
-# As libtest it reports $LISTED and $RAN, even if a test silently goes missing.
-GRADING_CARGO = """#!/bin/sh
+
+def grading_cargo(*, fail_tree="", listed=(), ran=()):
+	"""Build a fake cargo/libtest script with its fixture values baked in rather than inherited via env."""
+	return f"""#!/bin/sh
+FAIL_TREE={shlex.quote(fail_tree)}
+LISTED={shlex.quote(" ".join(listed))}
+RAN={shlex.quote(" ".join(ran))}
 case "$*" in
 test*--no-run*--message-format=json*)
-	[ "${PWD##*/}" != "$FAIL_TREE" ] || exit 1
-	printf '{"reason":"compiler-artifact","profile":{"test":true},"executable":"%s"}\\n' "$0" ;;
+	[ "${{PWD##*/}}" != "$FAIL_TREE" ] || exit 1
+	printf '{{"reason":"compiler-artifact","profile":{{"test":true}},"executable":"%s"}}\\n' "$0" ;;
 "--list grade::") printf '%s: test\\n' $LISTED ;;
 grade::) printf 'test %s ... ok\\n' $RAN ;;
 model::) exit 0 ;;
@@ -62,7 +68,7 @@ class Tests(unittest.TestCase):
 		self.assertIn("warning: unused variable", log[0])
 
 	def grade(self, *, fail_tree="", listed=GRADES, ran=GRADES):
-		with fake_cargo(GRADING_CARGO, FAIL_TREE=fail_tree, LISTED=" ".join(listed), RAN=" ".join(ran)) as temp:
+		with fake_cargo(grading_cargo(fail_tree=fail_tree, listed=listed, ran=ran)) as temp:
 			return run.Grader(temp, local=False).grade(TASK, "")[0]
 
 	def test_first_try_must_compile_in_both_trees(self):
@@ -94,7 +100,7 @@ class Tests(unittest.TestCase):
 
 	def test_a_commented_call_is_no_use(self):
 		uses = tomllib.loads((TASK / "task.toml").read_text(encoding="utf-8"))["uses"]
-		with fake_cargo(GRADING_CARGO, FAIL_TREE="", LISTED="", RAN="") as temp:
+		with fake_cargo(grading_cargo()) as temp:
 			for prefix, used in (("x", True), ("\t/// Ends with ", False), ("// ", False)):
 				with self.subTest(prefix):
 					submission = "\n".join(prefix + call for call in uses)
@@ -178,16 +184,23 @@ class Tests(unittest.TestCase):
 				run.evaluate([TASK], argparse.Namespace(mode="iterative", cargo_home=None))
 			preflight.assert_not_called()
 
-	def evaluate(self, runner, *, local=True, sandbox="", home=(), env=None):
+	def evaluate(self, runner, *, local=True, sandbox="", home=(), env=None, default_cargo_home=False):
 		"""Run `runner` as the agent, with `home`'s files in the Cargo home, returning its result and its log."""
 		with tempfile.TemporaryDirectory() as temp:
 			temp = Path(temp)
-			for name in home:
-				(temp / "home" / name).parent.mkdir(parents=True, exist_ok=True)
-				(temp / "home" / name).write_text(name, encoding="utf-8")
+			if not default_cargo_home:
+				for name in home:
+					(temp / "home" / name).parent.mkdir(parents=True, exist_ok=True)
+					(temp / "home" / name).write_text(name, encoding="utf-8")
 			args = argparse.Namespace(
-				runner=runner, sandbox=sandbox, local=local, cargo_home=temp / "home", out=temp / "out",
-				mode="one-shot", timeout=60, min_pass_rate=0,
+				runner=runner,
+				sandbox=sandbox,
+				local=local,
+				cargo_home=None if default_cargo_home else temp / "home",
+				out=temp / "out",
+				mode="one-shot",
+				timeout=60,
+				min_pass_rate=0,
 			)
 			graded = dict.fromkeys(run.SCORES, True), {}, ""
 			with (
@@ -222,11 +235,11 @@ class Tests(unittest.TestCase):
 		self.assertEqual(self.evaluate('ls "$CARGO_HOME"', local=False, home=home)[1], "")
 
 	def test_fresh_local_cargo_home_is_filled_before_building(self):
-		cargo = """#!/bin/sh
-[ "$*" = "fetch --locked" ] && [ "$PWD" = "$CHECKOUT" ] || exit 1
+		cargo = f"""#!/bin/sh
+[ "$*" = "fetch --locked" ] && [ "$PWD" = {shlex.quote(str(run.ROOT))} ] || exit 1
 mkdir -p "$CARGO_HOME/registry/cache" && echo dep >"$CARGO_HOME/registry/cache/dep.crate"
 """
-		with fake_cargo(cargo, CHECKOUT=str(run.ROOT)):
+		with fake_cargo(cargo):
 			log = self.evaluate('cat "$CARGO_HOME/registry/cache/dep.crate"', env={"CARGO_NET_OFFLINE": ""})[1]
 		self.assertEqual(log, "dep\n")
 
@@ -236,10 +249,191 @@ mkdir -p "$CARGO_HOME/registry/cache" && echo dep >"$CARGO_HOME/registry/cache/d
 		self.assertEqual(self.evaluate(f"""{prose}; echo '{{"num_turns": 3}}'""")[0]["turns"], 3)
 
 	def test_cargo_home_with_klaw_is_refused(self):
-		for source in ("registry/src/index/klaw-0.10.0", "git/db/klaw-0123", "git/checkouts/klaw-0123/abc"):
+		sources = (
+			"registry/cache/index/klaw-0.10.0.crate",
+			"registry/src/index/klaw-0.10.0/lib.rs",
+			"git/db/klaw-0123/lib.rs",
+			"git/checkouts/klaw-0123/abc/lib.rs",
+		)
+		for source in sources:
 			for prefix in ("", "01-safety-walk/"):
 				with self.subTest(prefix + source), self.assertRaisesRegex(SystemExit, "holds klaw's source"):
-					self.evaluate("true", home=[f"{prefix}{source}/lib.rs"])
+					self.evaluate("true", home=[f"{prefix}{source}"])
+
+	def test_default_cargo_home_published_starts_empty(self):
+		with tempfile.TemporaryDirectory() as host:
+			host = Path(host)
+			for rel in (
+				"registry/cache/index/dep.crate",
+				"registry/cache/index/klaw-0.10.0.crate",
+				"registry/src/index/klaw-0.10.0/src/lib.rs",
+				"config.toml",
+			):
+				path = host / rel
+				path.parent.mkdir(parents=True, exist_ok=True)
+				path.write_text(rel, encoding="utf-8")
+			log = self.evaluate(
+				'printf "%s\\n--\\n" "$CARGO_HOME"; ls -A "$CARGO_HOME"',
+				local=False,
+				default_cargo_home=True,
+				env={"CARGO_HOME": str(host)},
+			)[1]
+			cargo_home, listing = log.split("\n--\n")
+			self.assertNotEqual(Path(cargo_home).resolve(), host.resolve())
+			self.assertTrue(cargo_home.endswith(f"/{TASK.name}"))
+			self.assertEqual(listing, "")
+
+	def test_default_cargo_home_local_seeds_host_cache_without_klaw(self):
+		with tempfile.TemporaryDirectory() as host:
+			host = Path(host)
+			for rel in (
+				"registry/cache/index/hashbrown-0.16.1.crate",
+				"registry/cache/index/klaw-0.10.0.crate",
+				"registry/index/index/ha/sh/hashbrown",
+				"registry/index/index/klaw-0.10.0",
+				"registry/src/index/klaw-0.10.0/src/lib.rs",
+				"git/db/klaw-0123/HEAD",
+				"config.toml",
+				"credentials.toml",
+			):
+				path = host / rel
+				path.parent.mkdir(parents=True, exist_ok=True)
+				path.write_text(rel, encoding="utf-8")
+			log = self.evaluate(
+				'printf "%s\\n--\\n" "$CARGO_HOME"; cd "$CARGO_HOME" && find . -type f | sort',
+				local=True,
+				default_cargo_home=True,
+				env={"CARGO_HOME": str(host)},
+			)[1]
+			cargo_home, files = log.split("\n--\n")
+			self.assertNotEqual(Path(cargo_home).resolve(), host.resolve())
+			self.assertEqual(
+				files.splitlines(),
+				[
+					"./registry/cache/index/hashbrown-0.16.1.crate",
+					"./registry/index/index/ha/sh/hashbrown",
+				],
+			)
+
+	def test_seed_falls_back_to_copy_on_exdev_and_propagates_other_errors(self):
+		with tempfile.TemporaryDirectory() as temp:
+			host = Path(temp) / "host"
+			for rel in (
+				"registry/cache/index/dep-1.0.0.crate",
+				"registry/cache/index/klaw-0.10.0.crate",
+				"registry/index/index/dep",
+			):
+				path = host / rel
+				path.parent.mkdir(parents=True, exist_ok=True)
+				path.write_text(rel, encoding="utf-8")
+
+			def exdev(_src, _dst):
+				raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+			with mock.patch.object(os, "link", side_effect=exdev):
+				log = self.evaluate(
+					'cd "$CARGO_HOME" && find . -type f | sort && echo -- && cat registry/cache/index/dep-1.0.0.crate',
+					local=True,
+					default_cargo_home=True,
+					env={"CARGO_HOME": str(host)},
+				)[1]
+			files, content = log.split("--\n")
+			self.assertEqual(
+				files.splitlines(),
+				["./registry/cache/index/dep-1.0.0.crate", "./registry/index/index/dep"],
+			)
+			self.assertEqual(content, "registry/cache/index/dep-1.0.0.crate")
+
+			dest = Path(temp) / "dest"
+			dest.mkdir()
+			with (
+				mock.patch.object(os, "link", side_effect=OSError(errno.EACCES, "Permission denied")),
+				self.assertRaises(OSError) as direct,
+			):
+				run.link_or_copy(host / "registry/index/index/dep", dest / "dep")
+			self.assertEqual(direct.exception.errno, errno.EACCES)
+			with (
+				mock.patch.object(os, "link", side_effect=OSError(errno.EACCES, "Permission denied")),
+				self.assertRaises(shutil.Error) as raised,
+			):
+				run.seed(host, dest, configs=False, skip_klaw=True)
+			self.assertIn("Permission denied", str(raised.exception))
+
+	def test_sandbox_cargo_home_placeholder_is_set_when_omitted(self):
+		log = self.evaluate(
+			'printf "%s\\n%s\\n" "$SANDBOX_CARGO_HOME" "$CARGO_HOME"',
+			local=False,
+			default_cargo_home=True,
+			sandbox="env SANDBOX_CARGO_HOME={cargo_home}",
+		)[1]
+		placeholder, env_home = log.splitlines()
+		self.assertTrue(placeholder)
+		self.assertEqual(placeholder, env_home)
+
+	def test_allowlist_scrubs_secrets_in_build_and_agent_env(self):
+		# Made-up values only; never inspect or copy the real process environment.
+		fake_secrets = {
+			"APP_SECRET": "fake-app-secret",
+			"DB_PASSWORD": "fake-db-password",
+			"AWS_ACCESS_KEY_ID": "fake-aws-id",
+			"AWS_SECRET_ACCESS_KEY": "fake-aws-secret",
+			"CLOUDFLARE_API_TOKEN": "fake-cf-token",
+			"CLOUDFLARE_ACCOUNT_ID": "fake-cf-account",
+			"DISCORD_WEBHOOK": "fake-discord-hook",
+			"GH_TOKEN": "fake-gh-token",
+			"GITHUB_TOKEN": "fake-github-token",
+			"CUSTOM_API_KEY": "fake-custom-key",
+			"CUSTOM_TOKEN": "fake-custom-token",
+			"BWS_ACCESS_TOKEN": "fake-bws-token",
+			"CARGO_REGISTRY_TOKEN": "fake-crates-token",
+			"SSH_AUTH_SOCK": "/tmp/fake-ssh.sock",
+			"UNLISTED_HOST_VAR": "fake-unlisted",
+		}
+		fake_agent_creds = {name: f"fake-{name.lower()}" for name in run.AGENT_CREDENTIALS}
+		fake_target_dirs = {name: "/tmp/fake-target" for name in run.TARGET_DIRS}
+		synthetic = {
+			"PATH": f"{run.ROOT}/bin{os.pathsep}/usr/bin",
+			"HOME": "/tmp/fake-home",
+			"TMPDIR": "/tmp/fake-tmp",
+			"SSL_CERT_FILE": "/etc/ssl/fake.pem",
+			"NIX_SSL_CERT_FILE": "/nix/store/fake-ca.crt",
+			"NIX_CC_WRAPPER_TARGET_HOST_aarch64_unknown_linux_gnu": "1",
+			"CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER": "cc",
+			"RUSTC": "/usr/bin/rustc",
+			"CARGO_BUILD_JOBS": "4",
+			"CARGO_HOME": "/tmp/fake-host-cargo",
+			"XDG_CACHE_HOME": f"{run.ROOT}/cache",
+			**fake_secrets,
+			**fake_agent_creds,
+			**fake_target_dirs,
+		}
+
+		built = run.build_env(base=synthetic, CARGO_TARGET_DIR="/tmp/grade-target")
+		for secret in (*fake_secrets, *fake_agent_creds, "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+			self.assertNotIn(secret, built)
+		self.assertEqual(built["CARGO_TARGET_DIR"], "/tmp/grade-target")
+		self.assertEqual(built["CARGO_HOME"], "/tmp/fake-host-cargo")
+		self.assertEqual(built["SSL_CERT_FILE"], "/etc/ssl/fake.pem")
+		self.assertEqual(built["NIX_SSL_CERT_FILE"], "/nix/store/fake-ca.crt")
+		self.assertEqual(built["NIX_CC_WRAPPER_TARGET_HOST_aarch64_unknown_linux_gnu"], "1")
+		self.assertEqual(built["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"], "cc")
+		self.assertEqual(built["RUSTC"], "/usr/bin/rustc")
+
+		agent = run.agent_env(Path("/tmp/work"), Path("/tmp/isolated-cargo"), local=True, base=synthetic)
+		for secret in (*fake_secrets, *fake_target_dirs):
+			self.assertNotIn(secret, agent)
+		for cred, value in fake_agent_creds.items():
+			self.assertEqual(agent[cred], value)
+		self.assertEqual(agent["PATH"], "/usr/bin")
+		self.assertNotIn("XDG_CACHE_HOME", agent)
+		self.assertEqual(agent["CARGO_HOME"], "/tmp/isolated-cargo")
+		self.assertEqual(agent["PWD"], "/tmp/work")
+		self.assertEqual(agent["CARGO_NET_OFFLINE"], "true")
+
+		# Also verify the runner subprocess receives none of the made-up secrets (without printing real env).
+		probe = " ".join(f'"${name}"' for name in sorted(fake_secrets))
+		log = self.evaluate(f"printf '%s' {probe}", env=fake_secrets)[1]
+		self.assertEqual(log, "")
 
 	def test_resolver_is_read_only_for_a_sandbox(self):
 		read_bytes = Path.read_bytes

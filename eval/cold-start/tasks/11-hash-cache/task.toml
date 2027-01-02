@@ -1,0 +1,17 @@
+# What the submission's code must call.
+uses = [".audit(", ".cover(", ".check("]
+
+# The production fix the grader applies. Nothing in this file is shown to the agent.
+[fix]
+file = "src/cache.rs"
+old = "if self.cached.is_none() {"
+new = "if self.cached.is_none() || self.dirty {"
+
+# The required scores each file in wrong/ fails.
+[wrong]
+# Derives `Hash` through `Cache`'s handwritten impl that skips `dirty`, so `.audit()` rejects the collision.
+derived_hash = ["audit", "witnesses", "catches_bug", "contract", "own_tests"]
+# Omits `.audit()` as well, so the unsharded prefix equality guard and the grader's audit both reject it.
+derived_hash_no_audit = ["audit", "witnesses", "catches_bug", "contract", "own_tests"]
+# Hides `Model`'s broken `Hash` behind a sound `.quotient(...).assume_sound()` key; `check()` passes, only `.audit()` catches it.
+quotient_hides_hash = ["audit"]

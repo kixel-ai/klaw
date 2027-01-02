@@ -5,6 +5,7 @@ See README.md for the modes and what each score means.
 """
 
 import argparse
+import errno
 import fcntl
 import json
 import os
@@ -35,9 +36,82 @@ GRADE_SECONDS = 300
 # macOS enforces no such limit.
 GRADE_BYTES = 16 << 30 if sys.platform == "linux" else None
 AGENT_CREDENTIALS = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"}
-SECRET_SUFFIXES = ("_API_KEY", "_TOKEN")
 # Each would send an attempt's build output outside its workspace, where others could find it.
 TARGET_DIRS = {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}
+# Fail-closed allowlist of non-secret variables needed by shells, Cargo, rustc, linkers, Nix dev shells, and agent CLIs.
+BASE_ENV = frozenset(
+	{
+		# Core POSIX, user, locale, temp, and XDG directories.
+		"HOME",
+		"LANG",
+		"LC_ALL",
+		"LC_CTYPE",
+		"LOGNAME",
+		"PATH",
+		"SHELL",
+		"TEMP",
+		"TERM",
+		"TMP",
+		"TMPDIR",
+		"TZ",
+		"USER",
+		"XDG_CACHE_HOME",
+		"XDG_CONFIG_HOME",
+		"XDG_DATA_HOME",
+		"XDG_STATE_HOME",
+		# TLS CA certificate bundles (non-secret paths, required on NixOS and custom-CA hosts).
+		"CURL_CA_BUNDLE",
+		"NIX_SSL_CERT_FILE",
+		"NODE_EXTRA_CA_CERTS",
+		"REQUESTS_CA_BUNDLE",
+		"SSL_CERT_DIR",
+		"SSL_CERT_FILE",
+		# Rust, Cargo (excluding CARGO_HOME and TARGET_DIRS), C linker, macOS SDK, and Nix cc-wrapper.
+		"AR",
+		"CARGO",
+		"CARGO_BUILD_JOBS",
+		"CARGO_HTTP_CAINFO",
+		"CARGO_HTTP_CHECK_REVOKE",
+		"CARGO_INCREMENTAL",
+		"CARGO_NET_OFFLINE",
+		"CARGO_PROFILE_DEV_DEBUG",
+		"CARGO_TERM_COLOR",
+		"CC",
+		"CFLAGS",
+		"CXX",
+		"CXXFLAGS",
+		"DEVELOPER_DIR",
+		"DYLD_FALLBACK_LIBRARY_PATH",
+		"LD",
+		"LDFLAGS",
+		"LD_LIBRARY_PATH",
+		"LIBRARY_PATH",
+		"MACOSX_DEPLOYMENT_TARGET",
+		"NIX_BINTOOLS",
+		"NIX_CC",
+		"NIX_CFLAGS_COMPILE",
+		"NIX_DONT_SET_RPATH",
+		"NIX_ENFORCE_NO_NATIVE",
+		"NIX_HARDENING_ENABLE",
+		"NIX_LDFLAGS",
+		"PKG_CONFIG_PATH",
+		"RANLIB",
+		"RUSTC",
+		"RUSTC_WRAPPER",
+		"RUSTDOC",
+		"RUSTFLAGS",
+		"RUSTUP_HOME",
+		"RUSTUP_TOOLCHAIN",
+		"RUST_BACKTRACE",
+		"RUST_LOG",
+		"RUST_TEST_THREADS",
+		"SDKROOT",
+	}
+)
+BUILD_ENV = BASE_ENV | {"CARGO_HOME"}
+AGENT_ENV = BASE_ENV | AGENT_CREDENTIALS
+# Target-suffixed Nix compiler/bintools wrapper flags (e.g. NIX_CC_WRAPPER_TARGET_HOST_aarch64_unknown_linux_gnu).
+TOOLCHAIN_ENV_PREFIXES = ("NIX_CC_WRAPPER_TARGET_HOST_", "NIX_BINTOOLS_WRAPPER_TARGET_HOST_")
 # What an attempt's Cargo home needs to build offline. Cargo reads `config` and `config.toml`, and unpacks `registry/src` from
 # `registry/cache` itself.
 CARGO_CONFIGS = ("config", "config.toml")
@@ -49,11 +123,21 @@ NO_CARGO = "- Do not run `cargo`. The file is graded exactly as you first write 
 MAY_CARGO = "- You may run `cargo test` in this isolated workspace while iterating. Do not change files other than `starter/src/model.rs`."
 
 
+def allow_env(name, allowed):
+	"""Return whether `name` is in the fail-closed environment allowlist `allowed`."""
+	return (
+		name in allowed
+		or name.startswith(TOOLCHAIN_ENV_PREFIXES)
+		or (name.startswith("CARGO_TARGET_") and name.endswith("_LINKER"))
+	)
+
+
 def build_env(base=None, **overrides):
-	"""Keep provider credentials out of Cargo builds and grader subprocesses."""
-	env = dict(os.environ if base is None else base)
+	"""Keep only allowlisted build variables in Cargo builds and grader subprocesses."""
+	source = os.environ if base is None else base
+	env = {name: value for name, value in source.items() if allow_env(name, BUILD_ENV)}
 	env.update(overrides)
-	return {name: value for name, value in env.items() if not name.endswith(SECRET_SUFFIXES)}
+	return env
 
 
 def execute(command, *, timeout, memory=None, stderr=subprocess.STDOUT, **options):
@@ -106,16 +190,49 @@ def fetch(cargo_home=None):
 		subprocess.run(("cargo", "fetch", "--locked"), cwd=ROOT, env=build_env(**home), check=True)
 
 
-def seed(shared, home):
-	"""Give one attempt's Cargo `home` the downloads in `shared`, as hard links rather than copies."""
-	for name in CARGO_CONFIGS:
-		if (shared / name).is_file():
-			shutil.copy2(shared / name, home)
+def host_cargo_home():
+	"""Where Cargo keeps its host cache: $CARGO_HOME if set and non-empty, else ~/.cargo."""
+	configured = os.environ.get("CARGO_HOME")
+	return Path(configured).expanduser().resolve() if configured else (Path.home() / ".cargo").resolve()
+
+
+def link_or_copy(src, dst):
+	"""Hard-link `src` to `dst`, falling back to a file copy across filesystems."""
+	try:
+		os.link(src, dst)
+	except OSError as error:
+		if error.errno != errno.EXDEV:
+			raise
+		shutil.copy2(src, dst)
+
+
+def ignore_klaw(_directory, names):
+	"""Skip `klaw-*` tarballs and registry entries when seeding from a host Cargo cache."""
+	return [name for name in names if name.startswith("klaw-")]
+
+
+def klaw_leaks(cargo_home):
+	"""Any klaw source, crate archive, or git clone under `cargo_home`."""
+	return [path for pattern in KLAW_SOURCES for path in cargo_home.glob(pattern)]
+
+
+def seed(shared, home, *, configs=True, skip_klaw=False):
+	"""Give one Cargo `home` the downloads in `shared`, as hard links (or copies across filesystems)."""
+	if configs:
+		for name in CARGO_CONFIGS:
+			if (shared / name).is_file():
+				shutil.copy2(shared / name, home)
 	# An earlier run's links may predate what was since fetched.
 	shutil.rmtree(home / "registry", ignore_errors=True)
+	ignore = ignore_klaw if skip_klaw else None
 	for name in REGISTRY_SEEDS:
 		if (shared / "registry" / name).is_dir():
-			shutil.copytree(shared / "registry" / name, home / "registry" / name, copy_function=os.link)
+			shutil.copytree(
+				shared / "registry" / name,
+				home / "registry" / name,
+				copy_function=link_or_copy,
+				ignore=ignore,
+			)
 
 
 def agent_prompt(task, mode):
@@ -294,16 +411,16 @@ def verify(tasks):
 	return any(graded)
 
 
-def agent_env(workspace, cargo_home, *, local):
-	"""Hide checkout paths and pass only the allowlisted provider credentials."""
+def agent_env(workspace, cargo_home, *, local, base=None):
+	"""Keep only allowlisted variables and supported provider credentials, hiding checkout paths."""
+	source = os.environ if base is None else base
 	env = {
 		name: value
-		for name, value in os.environ.items()
-		if (name == "PATH" or str(ROOT) not in value)
-		and (not name.endswith(SECRET_SUFFIXES) or name in AGENT_CREDENTIALS)
-		and name not in TARGET_DIRS
+		for name, value in source.items()
+		if allow_env(name, AGENT_ENV) and (name == "PATH" or str(ROOT) not in value)
 	}
-	env["PATH"] = os.pathsep.join(entry for entry in env["PATH"].split(os.pathsep) if str(ROOT) not in entry)
+	if "PATH" in env:
+		env["PATH"] = os.pathsep.join(entry for entry in env["PATH"].split(os.pathsep) if str(ROOT) not in entry)
 	env["PWD"] = str(workspace)
 	if cargo_home is not None:
 		env["CARGO_HOME"] = str(cargo_home)
@@ -344,23 +461,30 @@ def evaluate(tasks, args):
 	"""Have the runner attempt each task, then write its scorecard."""
 	# Before anything is paid for, as each fails where preamble.md no longer suits the mode.
 	prompts = {task: agent_prompt(task, args.mode) for task in tasks}
-	if args.cargo_home is not None:
-		args.cargo_home = args.cargo_home.resolve()
-		args.cargo_home.mkdir(parents=True, exist_ok=True)
-		if leaks := [path for pattern in KLAW_SOURCES for path in args.cargo_home.glob(pattern)]:
-			sys.exit(f"--cargo-home holds klaw's source, which the agent could read: {leaks[0]}")
-	if args.local:
-		fetch(args.cargo_home)
-	preflight(tasks, local=args.local, cargo_home=args.cargo_home)
-	started = datetime.now(timezone.utc)
-	out = args.out or SCRATCH / "results" / started.strftime("%Y%m%dT%H%M%SZ")
-	out = out.resolve()
-	out.mkdir(parents=True)
-	results = []
 	with tempfile.TemporaryDirectory(prefix="agent-eval-") as temp:
 		temp = Path(temp).resolve()
 		if temp.is_relative_to(ROOT):
 			sys.exit(f"the agent would work inside this checkout; point TMPDIR outside {ROOT}")
+		if args.cargo_home is not None:
+			shared_cargo_home = args.cargo_home.resolve()
+			shared_cargo_home.mkdir(parents=True, exist_ok=True)
+			if leaks := klaw_leaks(shared_cargo_home):
+				sys.exit(f"--cargo-home holds klaw's source, which the agent could read: {leaks[0]}")
+		else:
+			shared_cargo_home = temp / "cargo-home"
+			shared_cargo_home.mkdir()
+			if args.local:
+				seed(host_cargo_home(), shared_cargo_home, configs=False, skip_klaw=True)
+		if args.local:
+			fetch(shared_cargo_home)
+		if leaks := klaw_leaks(shared_cargo_home):
+			sys.exit(f"isolated cargo home holds klaw's source, which the agent could read: {leaks[0]}")
+		preflight(tasks, local=args.local, cargo_home=shared_cargo_home)
+		started = datetime.now(timezone.utc)
+		out = args.out or SCRATCH / "results" / started.strftime("%Y%m%dT%H%M%SZ")
+		out = out.resolve()
+		out.mkdir(parents=True)
+		results = []
 		sandbox_root = ROOT
 		if args.local and args.sandbox:
 			sandbox_root = temp / "klaw"
@@ -385,16 +509,15 @@ def evaluate(tasks, args):
 			if args.local:
 				localize(workspace / "starter", "/opt/klaw" if args.sandbox else ROOT)
 			# One each, so an agent that runs Cargo leaves klaw's source to no other.
-			cargo_home = args.cargo_home and args.cargo_home / task.name
-			if cargo_home is not None:
-				cargo_home.mkdir(exist_ok=True)
-				if args.local:
-					seed(args.cargo_home, cargo_home)
+			cargo_home = shared_cargo_home / task.name
+			cargo_home.mkdir(exist_ok=True)
+			if args.local:
+				seed(shared_cargo_home, cargo_home)
 			seeded_lock = read_lock(workspace / "starter")
 			command = [
 				part.replace("{workspace}", str(workspace))
 				.replace("{root}", str(sandbox_root))
-				.replace("{cargo_home}", str(cargo_home) if cargo_home is not None else "")
+				.replace("{cargo_home}", str(cargo_home))
 				.replace("{resolver}", str(resolver))
 				for part in shlex.split(args.sandbox)
 			]
@@ -424,7 +547,7 @@ def evaluate(tasks, args):
 			attempts.append((task, submission, {"runner_exit": code, "seconds": seconds, "turns": turns, "ran_cargo": ran_cargo}))
 			shutil.rmtree(workspace)
 
-		grader = Grader(temp / "grade", local=args.local, cargo_home=args.cargo_home if args.local else None)
+		grader = Grader(temp / "grade", local=args.local, cargo_home=shared_cargo_home if args.local else None)
 		grader.scratch.mkdir()
 		for task, submission, run in attempts:
 			print(f"{task.name}: grading", flush=True)
@@ -462,7 +585,7 @@ def main():
 	parser.add_argument("--min-pass-rate", type=float, default=1.0, help="fail a live run below this fraction of passing tasks (default: 1.0)")
 	parser.add_argument("--task", action="append", choices=tasks, help="only this task; repeatable")
 	parser.add_argument("--timeout", type=float, default=1800, help="seconds the runner gets for each task (default 1800)")
-	parser.add_argument("--cargo-home", type=Path, help="holds a CARGO_HOME for each attempt; must not hold klaw's source")
+	parser.add_argument("--cargo-home", type=Path, help="holds a CARGO_HOME for each attempt (default: a fresh temp dir); must not hold klaw's source")
 	parser.add_argument("--sandbox", default="", metavar="CMD", help="command that wraps the runner; README.md lists its placeholders")
 	parser.add_argument("--out", type=Path, help="new directory for the results (default .tmp/klaw-eval/results/<time>)")
 	args = parser.parse_args()

@@ -15,6 +15,8 @@ asks for one file, `src/model.rs`, that checks it with klaw.
 | `07-crash-recover-wal` | Durable WAL prefixes, transaction boundaries, and crash recovery |
 | `08-refinement-ring` | `klaw::refinement` of a two-step ring buffer against the queue it promises, with a projection and steps its readers cannot see |
 | `09-keyed-link` | `Histories::key` with `.audit()` and `.audit_merges()` on a link whose bug is 18 events deep, and ghost counts that must stay out of the key |
+| `10-mapped-escrow` | `Refinement::map_event` on a bounded escrow where existential matching excuses a buggy `settle` as a credit, plus rejecting duplicate `.map_event` overrides |
+| `11-hash-cache` | Sound `Hash` and `.audit()` under always-128-bit matching on a write-back cache whose handwritten `Hash` skips a field `Eq` compares |
 
 ## Check the eval itself
 
@@ -63,21 +65,29 @@ nothing, and builds that with klaw from crates.io.
 - The runner's environment names no path in this checkout, but nothing stops an agent from searching the disk or the web.
   The prompt only asks it not to.
 - Live agent evaluations are manual and on demand until there are tasks from real production Rust crates, as described in
-  [`VISION.md`](../../VISION.md). The runner passes through only supported provider keys and strips unrelated
-  `*_API_KEY` and `*_TOKEN` variables from the agent environment.
-- klaw's published source includes its examples and tests, so a used `~/.cargo/registry` can leak them. `--cargo-home DIR`
-  gives each attempt its own `CARGO_HOME` inside `DIR`, which is refused if klaw's source is already in it, from a
-  registry or a git dependency. With `--local`, the runner fetches this checkout's dependencies, which leave klaw out,
-  into `DIR` and links each attempt's home to them.
-- The agent inherits no `CARGO_TARGET_DIR`. One that sets its own still counts as having run Cargo, since building the
-  starter changes its `Cargo.lock`.
+  [`VISION.md`](../../VISION.md). Both Cargo/grader subprocesses (`build_env`) and agent subprocesses (`agent_env`) use a
+  fail-closed environment allowlist: they pass only core POSIX/locale/temp/XDG variables, TLS CA bundle paths, and
+  Rust/Cargo/C-linker/Nix toolchain variables (plus `CARGO_HOME` in `build_env`, and only the supported
+  `AGENT_CREDENTIALS` in `agent_env`). Unlisted host variables and secrets (`*_SECRET`, `*_PASSWORD`, `AWS_*`,
+  `CLOUDFLARE_*`, `DISCORD_*`, `GH_*`, `GITHUB_*`, etc.) are dropped by default.
+- klaw's published source includes its examples and tests, so a used `~/.cargo/registry` can leak them. Each attempt always
+  gets its own isolated `CARGO_HOME`:
+  - With `--cargo-home DIR`, each attempt uses a subdirectory of `DIR`, and `DIR` is refused if klaw's source, crate
+    archive, or git clone is already present. With `--local`, the runner fetches this checkout's dependencies (which leave
+    klaw out) into `DIR` and hard-links each attempt's home to them (falling back to file copies across filesystems).
+  - Without `--cargo-home`, the runner creates a fresh `cargo-home` subdirectory inside its temporary directory. Published
+    runs leave it empty so every attempt starts clean. `--local` runs seed only `registry/cache` and `registry/index` from
+    the host Cargo home while skipping every `klaw-*` entry and falling back from hard links to copies across filesystems,
+    then verify no `klaw` sources remain.
+- The agent inherits no `CARGO_TARGET_DIR` (nor `CARGO_BUILD_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR`). One that sets its
+  own still counts as having run Cargo, since building the starter changes its `Cargo.lock`.
 - For a strict run, `--sandbox CMD` wraps the runner in a command such as `bwrap` or `docker run` that hides the rest of the
   disk. It replaces these in `CMD`:
 
   | Placeholder | Becomes |
   | :--- | :--- |
   | `{workspace}` | The attempt's directory, where the runner starts |
-  | `{cargo_home}` | The attempt's own directory in `--cargo-home`, or nothing without one |
+  | `{cargo_home}` | The attempt's isolated `CARGO_HOME` directory (inside `--cargo-home`, or the run's temporary directory when omitted) |
   | `{root}` | This checkout, or with `--local` a copy of klaw's source and docs without its examples, tests, or evals. Mount it at `/opt/klaw`, where a sandboxed `--local` starter looks for klaw |
   | `{resolver}` | A copy of `/etc/resolv.conf`, which is often a link to somewhere the sandbox hides |
 
