@@ -82,22 +82,45 @@ fn numbers_stay_with_their_states() {
 #[test]
 fn every_bit_of_a_fingerprint_counts() {
 	fn counts<N: Note>() {
-		// Exercise both shard selection and comparisons within a shard.
-		let mut seen = Visited::<N>::new();
-		let print = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
-		assert!(seen.note(print, N::default()).is_ok());
-		for bit in 0..64 {
-			for word in 0..2 {
-				let mut other = print;
-				other[word] ^= 1 << bit;
-				assert!(seen.find(other).is_none(), "bit {bit} of word {word}");
-				assert!(seen.note(other, N::default()).is_ok(), "bit {bit} of word {word}");
+		// Exercise both shard selection and comparisons within a shard, from both
+		// a non-zero base fingerprint and the out-of-band `[0, 0]` sentinel.
+		for base in [[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210], super::EMPTY] {
+			let mut seen = Visited::<N>::new();
+			assert!(seen.note(base, N::default()).is_ok());
+			assert!(seen.note(base, N::default()).is_err());
+			for bit in 0..64 {
+				for word in 0..2 {
+					let mut other = base;
+					other[word] ^= 1 << bit;
+					assert!(seen.find(other).is_none(), "base {base:?} bit {bit} of word {word}");
+					assert!(
+						seen.note(other, N::default()).is_ok(),
+						"base {base:?} bit {bit} of word {word}"
+					);
+				}
 			}
+			assert!(seen.find(base).is_some());
 		}
-		assert!(seen.find(print).is_some());
 	}
 	counts::<()>();
 	counts::<Number>();
+
+	for base in [[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210], super::EMPTY] {
+		let mut index = super::Index::new();
+		assert_eq!(index.insert(base), Ok(0));
+		assert_eq!(index.insert(base), Err(0));
+		let mut next = 1u32;
+		for bit in 0..64 {
+			for word in 0..2 {
+				let mut other = base;
+				other[word] ^= 1 << bit;
+				assert_eq!(index.find(other), None, "index bit {bit} of word {word}");
+				assert_eq!(index.insert(other), Ok(next), "index bit {bit} of word {word}");
+				next += 1;
+			}
+		}
+		assert_eq!(index.find(base), Some(0));
+	}
 }
 
 /// Split into any number of parts, whether or not it was sharded yet, each part answers for
@@ -424,4 +447,125 @@ fn exact_prefix_caches_restored_deep_keys_and_checks_hash_on_replay() {
 		);
 	});
 	assert!(text.contains("Hash changed on prefix replay"), "{text}");
+}
+
+#[test]
+fn bucket_sizing_stays_strictly_below_capacity_and_monotonic() {
+	let mut cur = 0usize;
+	for _ in 0..24 {
+		let next = super::next_buckets(cur);
+		assert!(next > cur, "growth must be monotonic: {cur} -> {next}");
+		let l3 = super::bucket_limit::<3>(next) as usize;
+		let l4 = super::bucket_limit::<4>(next) as usize;
+		assert!(l3 > 0 && l3 < next * 3, "limit<3>({next}) = {l3}");
+		assert!(l4 > 0 && l4 < next * 4, "limit<4>({next}) = {l4}");
+		cur = next;
+	}
+	for entries in [1usize, 16, 250, 4096, 10_712, 127_360] {
+		let b3 = super::buckets_for::<3>(entries);
+		let b4 = super::buckets_for::<4>(entries);
+		assert!(super::bucket_limit::<3>(b3) as usize >= entries, "3-slot {entries}");
+		assert!(super::bucket_limit::<4>(b4) as usize >= entries, "4-slot {entries}");
+	}
+}
+
+#[test]
+fn note_bin_and_serial_batch_handle_zero_duplicates_growth_and_split_parts() {
+	// Test `Visited::note_bin` across split partitions (non-zero `first`), `[0, 0]` sentinel,
+	// intra-bin duplicates, and mid-bin shard growth.
+	let parts_count = 4usize;
+	let mut plain_parts = Visited::<()>::new().split(parts_count);
+	let mut num_parts = Visited::<Number>::new().split(parts_count);
+	let mut map = HashMap::<Fingerprint, Number>::new();
+	let mut next_id = 0usize;
+
+	let mut by_part: Vec<Vec<Fingerprint>> = vec![Vec::new(); parts_count];
+	let total = if cfg!(miri) { 96u64 } else { 4_096u64 };
+	// Put `[0, 0]` twice in its partition's first bin to exercise sentinel + intra-bin duplicate.
+	by_part[part(super::EMPTY, parts_count)].push(super::EMPTY);
+	by_part[part(super::EMPTY, parts_count)].push(super::EMPTY);
+	for i in 0..total {
+		let fp = if i % 5 == 0 { colliding(i / 5) } else { hashed(i) };
+		let p = part(fp, parts_count);
+		by_part[p].push(fp);
+		if i % 7 == 0 {
+			// Intra-bin duplicate right next to the first occurrence.
+			by_part[p].push(fp);
+		}
+	}
+
+	for (p, prints) in by_part.into_iter().enumerate() {
+		for chunk in prints.chunks(64) {
+			plain_parts[p].touch_bin(chunk);
+			num_parts[p].touch_bin(chunk);
+			let plain_mask = plain_parts[p].note_bin(chunk, p, next_id, &mut []);
+			let mut edges = vec![(0usize, Number::default()); chunk.len()];
+			let num_mask = num_parts[p].note_bin(chunk, p, next_id, &mut edges);
+			assert_eq!(plain_mask, num_mask, "plain vs numbered mask in part {p}");
+			for (i, &fp) in chunk.iter().enumerate() {
+				let was_new = (num_mask >> i) & 1 != 0;
+				match map.get(&fp).copied() {
+					Some(existing) => {
+						assert!(!was_new, "duplicate {fp:?} marked new");
+						assert_eq!(edges[i].1, existing);
+					}
+					None => {
+						assert!(was_new, "new {fp:?} marked duplicate");
+						let assigned = Number::new(p, next_id);
+						assert_eq!(edges[i].1, assigned);
+						map.insert(fp, assigned);
+						next_id += 1;
+					}
+				}
+			}
+		}
+	}
+
+	let plain = Visited::join(plain_parts);
+	let num = Visited::join(num_parts);
+	for (&fp, &expected) in &map {
+		assert_eq!(plain.find(fp), Some(()));
+		assert_eq!(num.find(fp), Some(expected));
+	}
+
+	// Test `Compact::note_serial_batch` on `Visited<()>`, `Visited<Number>`, and `Index`.
+	let mut serial_plain = Visited::<()>::with_expected(0);
+	let mut serial_num = Visited::<Number>::with_expected(0);
+	let mut serial_idx = super::Index::with_expected(0);
+	let mut ref_map = HashMap::<Fingerprint, u32>::new();
+	let mut seq = 0u32;
+	let mut stream = vec![super::EMPTY, super::EMPTY];
+	for i in 0..(if cfg!(miri) { 64u64 } else { 512u64 }) {
+		stream.push(hashed(i));
+		if i % 3 == 0 {
+			stream.push(hashed(i));
+		}
+	}
+	for chunk in stream.chunks(super::SERIAL_BATCH) {
+		let mut ids_num = [u32::MAX; super::SERIAL_BATCH];
+		let mut ids_idx = [u32::MAX; super::SERIAL_BATCH];
+		let m_plain = serial_plain.note_serial_batch(chunk, seq, &mut []);
+		let m_num = serial_num.note_serial_batch(chunk, seq, &mut ids_num[..chunk.len()]);
+		let m_idx =
+			<super::Index as Compact>::note_serial_batch(&mut serial_idx, chunk, seq, &mut ids_idx[..chunk.len()]);
+		assert_eq!(m_plain, m_num);
+		assert_eq!(m_plain, m_idx);
+		for (i, &fp) in chunk.iter().enumerate() {
+			let is_new = (m_plain >> i) & 1 != 0;
+			match ref_map.get(&fp).copied() {
+				Some(existing) => {
+					assert!(!is_new);
+					assert_eq!(ids_num[i], existing);
+					assert_eq!(ids_idx[i], existing);
+				}
+				None => {
+					assert!(is_new);
+					assert_eq!(ids_num[i], seq);
+					assert_eq!(ids_idx[i], seq);
+					ref_map.insert(fp, seq);
+					seq += 1;
+				}
+			}
+		}
+	}
 }

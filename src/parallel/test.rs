@@ -612,3 +612,76 @@ fn an_observer_s_limit_ends_the_level_that_passes_it() {
 		);
 	}
 }
+
+/// Parallel liveness past `SPLIT` exercises `Visited<Number>`, `Bin::look_up` with `touch_bin`,
+/// and parallel `Dense::resolve` across all workers (`spread: 1` forces multi-worker bins).
+#[test]
+fn parallel_live_past_split_matches_serial_with_spread_one() {
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	struct Tree {
+		at: u32,
+		limit: u32,
+	}
+	impl Machine for Tree {
+		type Event = u8;
+		fn events(&self, out: &mut Vec<u8>) {
+			if self.at * 2 + 1 < self.limit {
+				out.extend([0, 1]);
+			}
+		}
+		fn step(&self, event: &u8, cx: Step<'_, Self>) -> crate::Transition {
+			let next = self.at * 2 + 1 + u32::from(*event);
+			if next < self.limit {
+				cx.update(|s| s.at = next)
+			} else {
+				cx.refuse()
+			}
+		}
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+	impl Fair for Tree {
+		type Class = ();
+		fn fairness(&self, _: &u8, _: &Self, out: &mut Vec<Fairness>) {
+			out.push(Fairness::Weak(()));
+		}
+	}
+
+	let limit = if cfg!(miri) {
+		crate::matching::SPLIT as u32 + 32
+	} else {
+		crate::matching::SPLIT as u32 + 4_096
+	};
+	let init = Tree { at: 0, limit };
+	let prop = || Property::eventually("leaf", move |t: &Tree| t.at * 2 + 1 >= limit);
+	let serial = checker(init).property(prop()).live().unwrap().stats;
+	assert!(serial.distinct > crate::matching::SPLIT);
+
+	// Full parallel liveness (`Recording` + `Visited<Number>` + `touch_bin` + `Dense::resolve`).
+	// Outside Miri, level widths reach 8,192 (>= 2 * SPREAD = 256) and > 4,096 states (`flood::BLOCK`).
+	let par = checker(init).threads(4).property(prop()).live().unwrap().stats;
+	assert_eq!(par.distinct, serial.distinct);
+	assert_eq!(par.generated, serial.generated);
+
+	// Also exercise `Parallel { threads: 4, spread: 1 }` explicitly (including under Miri).
+	let run = Run {
+		init: &init,
+		bounds: Bounds::default(),
+		canonical: &Identity,
+		mode: Check,
+	};
+	let goals = crate::coverage::Goals::<crate::coverage::Goal<'_, Tree>>::default();
+	let mut seen = crate::coverage::Seen::new(&goals);
+	let mut nodes = Vec::new();
+	let mut hook = crate::Hook::default();
+	let Ok((Search::Done(spread_one), visited)) =
+		run.pass::<crate::matching::Number, _>(workers(4), &mut seen, Names::NONE, &mut nodes, &mut hook)
+	else {
+		panic!("expected complete numbered pass");
+	};
+	assert_eq!(spread_one.distinct, serial.distinct);
+	let chunks = visited.into_chunks();
+	let total: usize = chunks.iter().map(Vec::len).sum();
+	assert_eq!(total, serial.distinct);
+}

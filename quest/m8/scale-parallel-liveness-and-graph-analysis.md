@@ -9,7 +9,7 @@
 
 Eliminate the root-cause serialization, per-level OS thread spawns, and 24 B/state memory waste across parallel liveness recording and graph analysis (`src/liveness/{threads,recall,fair,flood,recover,deadline,lasso}.rs`, `src/chunks.rs`, `src/parallel.rs`), lifting 8-thread 128-bit liveness scaling on 10.97M `SendCreditStreams` (`WF`) from `5.1×` toward `≥ 7×` (within `≤ 1.3×` of safety throughput) and 810k `abp` (`SF`) from `2.75×` toward `≥ 5×`, scaling cleanly to 16–24 cores, while cutting 8-thread peak RSS overhead from `+47%` (`60.5 → 89.2 B/state`) down to `≤ +10%` (and cutting `abp` `SF` peak RSS from `156.5 B/state` toward `≤ 95 B/state`).
 
-Non-goals: changing the 128-bit visited-table bucket layout (owned by [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md)); migrating `src/liveness/` to Rattle (owned by [extract-klaw-core-graph-and-liveness-mir2rs.md](/quest/m10/extract-klaw-core-graph-and-liveness-mir2rs.md), which will extract this already-fast, zero-`recall::Shared` engine once `snek#978` clears).
+Non-goals: changing the 128-bit visited-table bucket layout (already landed in `m8`); migrating `src/liveness/` to Rattle (owned by [extract-klaw-core-graph-and-liveness-mir2rs.md](/quest/m10/extract-klaw-core-graph-and-liveness-mir2rs.md), which will extract this already-fast, zero-`recall::Shared` engine once `snek#978` clears).
 
 ## Plan
 
@@ -37,6 +37,5 @@ Non-goals: changing the 128-bit visited-table bucket layout (owned by [cache-lin
 
 ## Related
 
-- [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md) - compacts `Dense` numbered visited storage from 24 B to 20 B and speeds up BFS visited lookups
 - [extract-klaw-core-graph-and-liveness-mir2rs.md](/quest/m10/extract-klaw-core-graph-and-liveness-mir2rs.md) - extracts these already-optimized `StateGraph` and liveness analysis algorithms into shared `rattle/klaw_core`
 - [rattle-klaw-parallel-bfs-and-liveness.md](/quest/m11/rattle-klaw-parallel-bfs-and-liveness.md) - implements parallel liveness in native-Rattle `rattle/klaw`

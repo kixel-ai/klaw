@@ -35,6 +35,11 @@ CASES = {
 	# Five tasks' histories, merged by a key into 13,096, checked 30 times over.
 	"async-sem-merged": 392_880,
 }
+# Opt-in 100M+ state scale workloads, excluded from default runs and nightly regression checks.
+SCALE_CASES = {
+	"credit-five-live": 130_416_327,
+}
+ALL_CASES = CASES | SCALE_CASES
 # Only klaw polls real futures.
 HISTORY_CASES = ("async-sem", "async-sem-keyed", "async-sem-merged")
 
@@ -266,7 +271,7 @@ MIN_RATE = 0.80
 
 def memory_metric(case, tool):
 	"""Return the gated peak-memory metric for `(case, tool)`: `'vmhwm'` or `'heap'`."""
-	if case == "credit-four" or (case == "abp" and tool.endswith("-8")):
+	if case == "credit-four" or case in SCALE_CASES or (case == "abp" and tool.endswith("-8")):
 		return "vmhwm"
 	return "heap"
 
@@ -352,8 +357,8 @@ def trials(profile, case, tool, binaries, samples=None, runs=RUNS):
 			count, _, seconds, peak_rss, _ = measure_rust(
 				binaries[rev]["time"], case, tool, expect_metric="vmhwm"
 			)
-			if count != CASES[case]:
-				raise ValueError(f"{rev} {profile} {case}/{tool}: expected {CASES[case]} states, got {count}")
+			if count != ALL_CASES[case]:
+				raise ValueError(f"{rev} {profile} {case}/{tool}: expected {ALL_CASES[case]} states, got {count}")
 			timing[rev] = (count, count / seconds, peak_rss)
 			if metric == "vmhwm" and writer:
 				writer.writerow((case, tool, trial, rev, count, count / seconds, metric, peak_rss, peak_rss, profile))
@@ -366,8 +371,8 @@ def trials(profile, case, tool, binaries, samples=None, runs=RUNS):
 			count, _, _, peak_heap, _ = measure_rust(
 				binaries[rev]["heap"], case, tool, expect_metric="heap"
 			)
-			if count != CASES[case]:
-				raise ValueError(f"{rev} {profile} {case}/{tool} (heap): expected {CASES[case]} states, got {count}")
+			if count != ALL_CASES[case]:
+				raise ValueError(f"{rev} {profile} {case}/{tool} (heap): expected {ALL_CASES[case]} states, got {count}")
 			heap[rev] = peak_heap
 			if writer:
 				states, rate, peak_rss = timing[rev]
@@ -538,23 +543,26 @@ def main(argv=None):
 	mode.add_argument("--pair", action="store_true", help="compare selected klaw cases against a local Git revision")
 	mode.add_argument("--regress", action="store_true", help="compare klaw with the pinned nightly baseline")
 	mode.add_argument("--scaling", action="store_true", help="emit scaling.csv for credit-four on 1, 2, 4 and 8 threads")
-	parser.add_argument("--case", choices=CASES, action="append")
+	mode.add_argument("--scale", action="store_true", help="measure opt-in 100M+ scale cases with klaw")
+	parser.add_argument("--case", choices=ALL_CASES, action="append")
 	parser.add_argument("--base", help="revision for --pair (default: merge base of HEAD and origin/main)")
 	parser.add_argument("--profile", choices=("release", "dev"), help="Cargo profile for --pair (default: release)")
-	parser.add_argument("--tool", choices=KLAW_TOOLS + HISTORY_TOOLS, help="restrict --pair to this tool")
+	parser.add_argument("--tool", choices=KLAW_TOOLS + HISTORY_TOOLS, help="restrict --pair or --scale to this tool")
 	parser.add_argument("--klaw-only", action="store_true", help="skip Stateright and TLC")
 	parser.add_argument("--skip-tlc", action="store_true")
 	args = parser.parse_args(argv)
 	if args.runs is None:
-		args.runs = 3 if args.pair else RUNS
+		args.runs = 1 if args.scale else (3 if args.pair else RUNS)
 	if args.runs < 1:
 		parser.error("--runs must be positive")
 	if sys.platform != "linux":
 		parser.error("this comparison harness measures Linux VmHWM and wait4 ru_maxrss")
-	if (args.regress or args.scaling) and args.case:
-		parser.error("--case cannot be used with --regress or --scaling")
-	if not args.pair and (args.base is not None or args.tool or args.profile is not None):
-		parser.error("--base, --profile and --tool require --pair")
+	if (args.regress or args.scaling or args.scale) and args.case:
+		parser.error("--case cannot be used with --regress, --scaling or --scale")
+	if not args.pair and (args.base is not None or args.profile is not None):
+		parser.error("--base and --profile require --pair")
+	if not (args.pair or args.scale) and args.tool:
+		parser.error("--tool requires --pair or --scale")
 	if args.pair and not args.case:
 		parser.error("--pair requires at least one --case")
 	if args.regress:
@@ -568,10 +576,10 @@ def main(argv=None):
 	if args.scaling:
 		return scaling(build(prepare_rust(work)), args.runs, writer)
 
-	cases = args.case or CASES
+	cases = SCALE_CASES if args.scale else (args.case or CASES)
 	tools_by_case = []
 	for case in cases:
-		tools = KLAW_TOOLS if args.klaw_only or args.pair else RUST_TOOLS
+		tools = KLAW_TOOLS if args.klaw_only or args.pair or args.scale or case in SCALE_CASES else RUST_TOOLS
 		if case in HISTORY_CASES:
 			tools = HISTORY_TOOLS
 		if args.tool and args.tool not in tools:
@@ -579,7 +587,7 @@ def main(argv=None):
 		tools_by_case.append((case, (args.tool,) if args.tool else tools))
 	if args.pair:
 		return pair(args.base, tools_by_case, args.runs, profile=args.profile or "release")
-	have_tlc = not (args.skip_tlc or args.klaw_only) and any(case in TLC_CASES for case in cases)
+	have_tlc = not (args.skip_tlc or args.klaw_only or args.scale) and any(case in TLC_CASES for case in cases)
 	if have_tlc and shutil.which("tlc") is None:
 		parser.error("tlc is not on PATH; pass --skip-tlc to leave it out")
 	stateright = any(tool.startswith("stateright-") for _, tools in tools_by_case for tool in tools)
@@ -598,8 +606,8 @@ def main(argv=None):
 					states, wall, search, peak_bytes = measure_tlc(tla_dir, case, tool)
 				else:
 					states, wall, search, peak_bytes, _ = measure_rust(binary, case, tool, expect_metric="vmhwm")
-				if states != CASES[case]:
-					raise ValueError(f"{case}/{tool}: expected {CASES[case]} states, got {states}")
+				if states != ALL_CASES[case]:
+					raise ValueError(f"{case}/{tool}: expected {ALL_CASES[case]} states, got {states}")
 				writer.writerow((case, tool, run + 1, states, f"{wall:.6f}", f"{search:.6f}", f"{states / search:.1f}", peak_bytes, f"{peak_bytes / states:.1f}"))
 				sys.stdout.flush()
 

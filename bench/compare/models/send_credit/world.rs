@@ -383,6 +383,12 @@ pub mod configs {
 	pub fn four_groups() -> World<2, 4> {
 		World::new(streams(None).session.shape, [None, None])
 	}
+
+	/// As [`streams`], with five groups a subscription and group 5 live on each, reaching
+	/// `130,416,327` distinct states for opt-in 100M+ scale benchmarking.
+	pub fn five_groups_live() -> World<2, 5> {
+		World::new(streams(None).session.shape, [Some(5), Some(5)])
+	}
 }
 
 #[cfg(test)]

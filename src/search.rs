@@ -1626,7 +1626,11 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		// is never probed again once `deeper.is_some()`, a quiet violation returns, or search unwinds.
 		let mut batch_ids = [0u32; SERIAL_BATCH];
 		let new_mask = if !batch.prints.is_empty() {
-			frontier.note_serial_batch(&batch.prints, stats.distinct as u32, &mut batch_ids[..batch.prints.len()])
+			frontier.note_serial_batch(
+				&batch.prints,
+				stats.distinct as u32,
+				&mut batch_ids[..batch.prints.len()],
+			)
 		} else {
 			0
 		};
@@ -1724,7 +1728,9 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				stats.quiet += usize::from(bs.quiet);
 				at.state(bs.index, None);
 				at.what.set(What::Quiet);
-				if bs.quiet && let Some(hit) = mode.rule(ViolationKind::Quiet, || bs.state.quiet()) {
+				if bs.quiet
+					&& let Some(hit) = mode.rule(ViolationKind::Quiet, || bs.state.quiet())
+				{
 					result = Some(Search::Hit(
 						hit,
 						*stats,

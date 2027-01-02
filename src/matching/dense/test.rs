@@ -51,7 +51,10 @@ fn dense_resolves_zero_inline_and_overflow_workers_across_growth() {
 	assert_eq!(dense.note(EMPTY, Number { index: 10, worker: 1 }), Ok(()));
 	let mut expected = HashMap::new();
 	for i in 0..10u32 {
-		expected.insert([u64::from(i) + 1, u64::from(i).wrapping_mul(3)], Number { index: i, worker: 0 });
+		expected.insert(
+			[u64::from(i) + 1, u64::from(i).wrapping_mul(3)],
+			Number { index: i, worker: 0 },
+		);
 	}
 	expected.insert(EMPTY, Number { index: 20, worker: 0 });
 	let count = if cfg!(miri) { 32u32 } else { 256u32 };

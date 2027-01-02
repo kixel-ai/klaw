@@ -44,6 +44,7 @@ class Local(unittest.TestCase):
 			"--pair", "--base HEAD", "--tool klaw-live-1", "--profile dev",
 			"--pair --case abp --profile invalid", "--pair --case abp --runs 0",
 			"--pair --scaling --case abp", "--pair --regress --skip-tlc", "--scaling --case abp",
+			"--scale --case credit-five-live", "--scale --pair", "--scale --regress", "--scale --base HEAD",
 			"--regress --case abp --skip-tlc", "--regress --skip-tlc --runs 3", "--regress --runs 3",
 			"--regress --klaw-only --skip-tlc", "--regress --profile dev",
 			"--pair --case abp --tool stateright-1", "--pair --case async-sem --tool klaw-live-1",
@@ -67,6 +68,29 @@ class Local(unittest.TestCase):
 			)
 			run.main("--pair --case abp --base HEAD~1 --tool klaw-live-8 --runs 1 --profile dev".split())
 			pair.assert_called_with("HEAD~1", [("abp", ("klaw-live-8",))], 1, profile="dev")
+			run.main("--pair --case credit-five-live --tool klaw-check-8 --runs 1".split())
+			pair.assert_called_with(None, [("credit-five-live", ("klaw-check-8",))], 1, profile="release")
+
+	def test_scale_cases_are_opt_in_klaw_only_and_vmhwm(self):
+		for case in run.SCALE_CASES:
+			self.assertNotIn(case, run.CASES)
+			self.assertNotIn(case, {name for name, _ in run.REGRESSIONS["release"]})
+			for tool in run.KLAW_TOOLS:
+				self.assertEqual(run.memory_metric(case, tool), "vmhwm")
+
+		def sample(binary, case, tool, *, expect_metric="vmhwm"):
+			self.assertEqual(expect_metric, "vmhwm")
+			return run.ALL_CASES[case], 1, 1, 200, "vmhwm"
+
+		with (
+			patch.object(run, "prepare_rust") as prepare,
+			patch.object(run, "build"),
+			patch.object(run, "measure_rust", side_effect=sample) as measure,
+			redirect_stdout(StringIO()),
+		):
+			run.main(["--scale", "--tool", "klaw-check-8"])
+			self.assertFalse(prepare.call_args.kwargs["stateright"])
+			self.assertEqual([(c.args[1], c.args[2]) for c in measure.call_args_list], [("credit-five-live", "klaw-check-8")])
 
 	def test_build_only_selected_tools(self):
 		def sample(binary, case, tool, *, expect_metric="vmhwm"):

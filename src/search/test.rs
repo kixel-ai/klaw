@@ -127,3 +127,250 @@ fn block_queue_preserves_fifo_order_push_front_and_reclaims_blocks() {
 	assert!(q.front.is_empty());
 	assert!(q.tail.is_empty());
 }
+
+/// Copy-only state space large enough to cross `SPLIT` and run `sharded_batch` in serial BFS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Grid {
+	at: u32,
+	limit: u32,
+	fanout: u8,
+	bad_inv: u32,
+	bad_trans: u32,
+	bad_quiet: u32,
+	panic_at: u32,
+	panic_kind: u8, // 0=none, 1=events, 2=step, 3=transition, 4=invariant, 5=quiet, 6=hash
+}
+
+impl std::hash::Hash for Grid {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		assert!(self.panic_kind != 6 || self.at != self.panic_at, "grid hash boom");
+		self.at.hash(state);
+	}
+}
+
+impl Grid {
+	fn new(limit: u32, fanout: u8) -> Self {
+		Self {
+			at: 0,
+			limit,
+			fanout,
+			bad_inv: u32::MAX,
+			bad_trans: u32::MAX,
+			bad_quiet: u32::MAX,
+			panic_at: u32::MAX,
+			panic_kind: 0,
+		}
+	}
+}
+
+impl Machine for Grid {
+	type Event = u8;
+
+	fn events(&self, out: &mut Vec<u8>) {
+		assert!(self.panic_kind != 1 || self.at != self.panic_at, "grid events boom");
+		if self.at == self.bad_quiet {
+			return;
+		}
+		// Offer a refused event (0), a stutter event (1) on even states, a duplicate target,
+		// and `fanout` forward transitions so every batch mixes refused/stutter/dup/new steps.
+		out.push(0);
+		if self.at % 2 == 0 {
+			out.push(1);
+		}
+		for k in 0..self.fanout {
+			out.push(2 + k);
+		}
+		// Extra event targeting the first child again to force intra-batch duplicate fingerprints.
+		out.push(2 + self.fanout);
+	}
+
+	fn step(&self, event: &u8, cx: crate::Step<'_, Self>) -> crate::Transition {
+		assert!(self.panic_kind != 2 || self.at != self.panic_at, "grid step boom");
+		if *event == 0 {
+			return cx.refuse();
+		}
+		if *event == 1 {
+			return cx.stay().done();
+		}
+		let k = if *event == 2 + self.fanout {
+			0
+		} else {
+			u32::from(*event - 2)
+		};
+		// Build a wide BFS tree covering every node `0..limit` past `SPLIT`.
+		let next = self.at.saturating_mul(u32::from(self.fanout)) + k + 1;
+		if next >= self.limit {
+			return cx.refuse();
+		}
+		cx.update(|s| s.at = next)
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		assert!(self.panic_kind != 4 || self.at != self.panic_at, "grid inv boom");
+		if self.at == self.bad_inv {
+			Err("grid inv")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn transition(&self, _: &u8, next: &Self) -> Result<(), &'static str> {
+		assert!(self.panic_kind != 3 || next.at != self.panic_at, "grid trans boom");
+		if next.at == self.bad_trans {
+			Err("grid trans")
+		} else {
+			Ok(())
+		}
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		assert!(self.panic_kind != 5 || self.at != self.panic_at, "grid quiet boom");
+		if self.at == self.bad_quiet {
+			Err("grid quiet")
+		} else {
+			Ok(())
+		}
+	}
+}
+
+impl crate::Fair for Grid {
+	type Class = ();
+
+	fn fairness(&self, _: &u8, _: &Self, out: &mut Vec<crate::Fairness>) {
+		out.push(crate::Fairness::Weak(()));
+	}
+}
+
+#[test]
+fn sharded_batch_matches_parallel_counts_bounds_verdicts_and_blame_past_split() {
+	let split = crate::matching::SPLIT as u32;
+	let limit = if cfg!(miri) { split + 48 } else { split + 2_048 };
+	let base = Grid::new(limit, 3);
+
+	// 1. Differential parity: batched serial vs parallel (which does not use `sharded_batch`).
+	let serial = crate::checker(base).check().unwrap().stats;
+	let parallel = crate::checker(base).threads(2).check().unwrap().stats;
+	assert!(serial.distinct > crate::matching::SPLIT, "must cross SPLIT");
+	assert_eq!(
+		Stats {
+			queue: parallel.queue,
+			..serial
+		},
+		parallel
+	);
+
+	// 2. Bounds across batch boundaries past `SPLIT`.
+	for cap in [
+		split as usize + 1,
+		split as usize + 31,
+		split as usize + 32,
+		split as usize + 33,
+	] {
+		let err = crate::checker(base).max_states(cap).check().unwrap_err();
+		match err {
+			crate::Error::Exceeded(b) => {
+				assert_eq!(b.bound, Bound::States(cap));
+				assert_eq!(b.stats.distinct, cap);
+			}
+			other => panic!("expected Exceeded(Bound::States({cap})), got {other:?}"),
+		}
+	}
+	let err = crate::checker(base).max_depth(serial.depth - 1).check().unwrap_err();
+	assert!(matches!(
+		err,
+		crate::Error::Exceeded(b) if b.bound == Bound::Depth(serial.depth - 1)
+	));
+
+	// 3. Invariant violation in batch beats a panicking later sibling state in the same batch.
+	let target_inv = split + 5;
+	let inv_beats_panic = Grid {
+		bad_inv: target_inv,
+		panic_at: target_inv + 3,
+		panic_kind: 6, // Hash panic on a later candidate in the same batch
+		..base
+	};
+	let err = crate::checker(inv_beats_panic).check().unwrap_err();
+	assert!(matches!(
+		err,
+		crate::Error::Violation(v) if v.rule == "grid inv" && v.kind == ViolationKind::Invariant
+	));
+
+	// 4. Transition violation in batch beats a panicking later state, while an earlier
+	// invariant violation on the same parent beats a later transition violation.
+	let trans_beats_panic = Grid {
+		bad_trans: target_inv,
+		panic_at: target_inv + 4,
+		panic_kind: 6,
+		..base
+	};
+	let err = crate::checker(trans_beats_panic).check().unwrap_err();
+	assert!(matches!(
+		err,
+		crate::Error::Violation(v) if v.rule == "grid trans" && v.kind == ViolationKind::Transition
+	));
+	let inv_beats_trans = Grid {
+		bad_inv: target_inv,
+		bad_trans: target_inv + 1,
+		..base
+	};
+	let err = crate::checker(inv_beats_trans).check().unwrap_err();
+	assert!(matches!(
+		err,
+		crate::Error::Violation(v) if v.rule == "grid inv" && v.kind == ViolationKind::Invariant
+	));
+
+	// 5. Quiet violation at depth d beats an earlier `deeper` invariant violation at depth d+1.
+	let parent = (split + 6) / 3;
+	let quiet_parent = parent + 2;
+	let quiet_beats_deeper = Grid {
+		bad_inv: parent * 3 + 1,
+		bad_quiet: quiet_parent,
+		..base
+	};
+	let err = crate::checker(quiet_beats_deeper).check().unwrap_err();
+	assert!(matches!(
+		err,
+		crate::Error::Violation(v) if v.rule == "grid quiet" && v.kind == ViolationKind::Quiet
+	));
+
+	// 6. Exact panic blame past `SPLIT` across all user callbacks (verifies Phase 1 unwind
+	// restores popped states and replays unbatched with exact `At` context).
+	for (kind, needle) in [
+		(1, "events"),
+		(2, "step"),
+		(3, "transition"),
+		(4, "invariant"),
+		(5, "quiet"),
+		(6, "`Hash` or `Eq`"),
+	] {
+		let mut panicking = Grid {
+			panic_at: split + 7,
+			panic_kind: kind,
+			..base
+		};
+		if kind == 5 {
+			panicking.bad_quiet = split + 7;
+		}
+		let msg = message(|| {
+			let _ = crate::checker(panicking).check();
+		});
+		assert!(msg.contains(needle), "kind {kind}: expected {needle} in {msg}");
+		assert!(msg.contains("after events"), "kind {kind}: missing trace in {msg}");
+	}
+
+	// 7. Serial liveness (`Index` + `R::RECORDS_STEPS == true`) past `SPLIT`, including a state
+	// with `> SERIAL_BATCH` moving transitions so `resume_at` re-populates `events`.
+	let high_fanout = Grid::new(
+		if cfg!(miri) { split + 40 } else { split + 512 },
+		(crate::matching::SERIAL_BATCH as u8) + 4,
+	);
+	let live = crate::checker(high_fanout)
+		.property(crate::Property::eventually("leaf", |g: &Grid| {
+			g.at * u32::from(g.fanout) + 1 >= g.limit
+		}))
+		.live()
+		.unwrap();
+	let safety = crate::checker(high_fanout).check().unwrap();
+	assert_eq!(live.stats.distinct, safety.stats.distinct);
+	assert!(live.stats.distinct > crate::matching::SPLIT);
+}

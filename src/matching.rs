@@ -342,7 +342,9 @@ impl Note for Number {
 			tables.touch_primary(chunk);
 			let base = chunk_idx * SERIAL_BATCH;
 			for (offset, &print) in chunk.iter().enumerate() {
-				tables.note(print, Self::new(0, base + offset)).map_err(|_| base + offset)?;
+				tables
+					.note(print, Self::new(0, base + offset))
+					.map_err(|_| base + offset)?;
 			}
 		}
 		Ok(())
@@ -354,12 +356,7 @@ impl Note for Number {
 	}
 
 	#[inline(never)]
-	fn note_serial_batch(
-		tables: &mut Shards<Dense>,
-		prints: &[Fingerprint],
-		mut next_id: u32,
-		ids: &mut [u32],
-	) -> u32 {
+	fn note_serial_batch(tables: &mut Shards<Dense>, prints: &[Fingerprint], mut next_id: u32, ids: &mut [u32]) -> u32 {
 		debug_assert!(prints.len() <= 32);
 		tables.touch_primary(prints);
 		let mut new_mask = 0u32;

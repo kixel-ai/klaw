@@ -25,7 +25,3 @@ Enable `Checker` safety searches to scale past single-machine RAM (100M–1B+ st
   - Prove exact parity (distinct count, generated steps, quiet count, violation rule, shortest trace, coverage witnesses, `max_states`/`max_depth`, and `on_progress` stop) against the in-RAM engine across randomized graphs and `SendCreditStreams` with artificially tiny RAM budgets (e.g., 64 KiB–4 MiB) forcing multi-pass spills and merges on every run.
   - Add a Linux scale measurement exercising a 100M+ state search under a tight RAM cap (e.g., 512 MiB–1 GiB), reporting sustained states/s, `VmHWM` staying under budget, and total disk footprint.
   - Verify `just fix`, `nix develop --command quest gate just ci` (including `wasm-check`), `just miri` (for any buffer/file-guard paths where supported), `just tsan`, and `just fuzz-smoke`.
-
-## Required
-
-- [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md) - establishes the 100M-state benchmark and minimizes in-RAM bytes/state before spilling

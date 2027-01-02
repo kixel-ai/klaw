@@ -3,7 +3,9 @@
 //! Each bucket packs 3 × 128-bit fingerprints (48 B), 3 × 32-bit state indices (12 B), and
 //! 3 × 10-bit worker tags (4 B) into exactly one 64-byte cache line.
 
-use super::{EMPTY, Note, Number, SERIAL_BATCH, Set, Shards, bucket_limit, buckets_for, fast_range, next_buckets, shard};
+use super::{
+	EMPTY, Note, Number, SERIAL_BATCH, Set, Shards, bucket_limit, buckets_for, fast_range, next_buckets, shard,
+};
 use crate::hash::Fingerprint;
 
 /// Three 128-bit fingerprints with their 32-bit indices and 10-bit worker tags in one cache line.

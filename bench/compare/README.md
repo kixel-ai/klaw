@@ -14,6 +14,10 @@ Matching counts alone cannot establish that two graphs have the same states and 
   property that every step raises a measure. Liveness adds `<>Quiet` under `WF_vars(System)`.
 - **SendCreditStreams, 4 groups** (`10,969,374` distinct states): extends `SendCreditStreams` from
   3 to 4 groups per subscription (56 inline bytes per state, 35.2M generated transitions).
+- **SendCreditStreams, 5 groups live** (`credit-five-live`, `130,416,327` distinct states, opt-in via
+  `--scale` or `--case credit-five-live`): extends `SendCreditStreams` to 5 groups per subscription
+  with group 5 live on each (64 inline bytes per state, 436.6M generated transitions, depth 33).
+  Excluded from default runs and nightly `bench-regress` so nightly stays fast.
 - **Alternating bit** (`810,000` distinct states): two independent links over lossy, heap-backed
   4-slot FIFO channels ([`models/abp.rs`](models/abp.rs)). Its state graph is
   cyclic, most offered events are refused, and its liveness property requires strong fairness.
@@ -174,8 +178,11 @@ The first command regenerates [results.csv](results.csv) for the comparison tabl
 Update `COMMIT` in `bench/charts.py` to name the revision measured. `KLAW` derives its label from that commit.
 Pass `--skip-tlc` to run only `klaw` and `stateright`, or `--case <name>` (repeatable: `credit-live`, `credit-streams`, `credit-four`, `abp`, `async-sem`, `async-sem-keyed`, `async-sem-merged`) to run specific workloads.
 
-Use `--klaw-only` to skip both Stateright and TLC. Scaling, history-only selections, local pairs and
-the nightly regression check already build only klaw and its locked dependencies.
+Use `--klaw-only` to skip both Stateright and TLC. Scaling, scale (`--scale`), history-only
+selections, local pairs and the nightly regression check already build only klaw and its locked
+dependencies. Scale runs (`--scale`, e.g. `python3 bench/compare/run.py --scale --tool klaw-check-8`)
+default to 1 run and measure Linux `VmHWM` directly; check free RAM before running (100M+ states
+require several GiB).
 
 ### Local pairs
 
