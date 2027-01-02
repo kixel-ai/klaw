@@ -9,7 +9,7 @@
 
 Eliminate the concurrency crutches and frontier memory waste in `src/parallel.rs` and `src/parallel/crew.rs`, scaling parallel safety BFS cleanly across all host cores (1, 2, 4, 8, 16, 24 threads on the 24-core reference host) toward DDR5 random-access bandwidth limits while eliminating the multi-thread peak-RSS penalty (`49.3 → ≤ 32–34 B/state` on `credit-four`, approaching serial RSS).
 
-Non-goals: changing the 128-bit visited-table bucket layout (owned by [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md)); parallel liveness recording and graph analysis (owned by [scale-parallel-liveness-and-graph-analysis.md](/quest/m8/scale-parallel-liveness-and-graph-analysis.md)).
+Non-goals: changing the 128-bit visited-table bucket layout (already landed in `m8`); parallel liveness recording and graph analysis (owned by [scale-parallel-liveness-and-graph-analysis.md](/quest/m8/scale-parallel-liveness-and-graph-analysis.md)).
 
 ## Plan
 
@@ -30,10 +30,6 @@ Non-goals: changing the 128-bit visited-table bucket layout (owned by [cache-lin
   - Verify exact serial-vs-parallel parity on `src/parallel/test/*` (including `Parallel { threads, spread: 1 }` unit tests and wide-level integration tests), `tests/tlc_oracle.rs`, `just fuzz-smoke`, `just miri` (including all 16 wakeup preemption seeds!), and `just tsan`.
   - Tighten `tests/memory_budget.rs` (`parallel safety`, `parallel witness`) caps to lock in the peak memory and allocation savings.
   - Run `just fix`, `nix develop --command quest gate just ci`, and paired Linux `bench/compare` + 1..24-core `--scaling` runs reporting throughput, scaling efficiency, DRAM GB/s, `VmHWM`, and `B/state`.
-
-## Required
-
-- [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md) - establishes the 1-cache-line batched visited table so 1..24-core concurrency and contention measurements target the real DRAM bottleneck rather than `hashbrown` stalls
 
 ## Related
 

@@ -92,12 +92,13 @@ fn absorb([mut prior, mut last]: [Vector; 2], blocks: &[Block]) -> [Vector; 2] {
 
 #[inline]
 #[target_feature(enable = "aes")]
-fn finish(state: [Vector; 2], blocks: &[Block], last: Block, len: u64) -> [u64; 2] {
-	let mut state = absorb(state, blocks);
-	if !len.is_multiple_of(16) {
-		state = absorb(state, &[last]);
+fn finish([mut prior, mut last]: [Vector; 2], blocks: &[Block], tail: Block, len: u64) -> [u64; 2] {
+	for &block in blocks {
+		(prior, last) = (last, xor(last, permute(prior, load(block))));
 	}
-	let [prior, last] = state;
+	if !len.is_multiple_of(16) {
+		(prior, last) = (last, xor(last, permute(prior, load(tail))));
+	}
 	store(xor(last, permute(prior, load([len, 0]))))
 }
 

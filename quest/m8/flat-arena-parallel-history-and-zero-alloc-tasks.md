@@ -33,5 +33,4 @@ Non-goals: changing the public `History` or `Tasks` trait/method signatures; wea
 
 ## Related
 
-- [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md) - removes `hashbrown` from `src/matching*` (enabling zero runtime dependencies once `src/history/key.rs` migrates too)
 - [rattle-klaw-history-and-async-tasks.md](/quest/m10/rattle-klaw-history-and-async-tasks.md) - carries clean `History` and `Tasks` designs into native-Rattle `rattle/klaw`

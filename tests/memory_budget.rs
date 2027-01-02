@@ -208,11 +208,11 @@ fn memory_budget() {
 	// identical, with peak bytes rounded up to whole bytes per state. History only
 	// allocates as its level buffers grow, never for each history.
 	let states = 3 * WIDTH - 1;
-	budget("safety", states, 30, 43, || small().check().unwrap().stats.distinct);
+	budget("safety", states, 24, 37, || small().check().unwrap().stats.distinct);
 	// All positions on a ring can stay on it or advance to the next ring.
 	let ring = |s: &Lanes| if s.at < WIDTH { s.at } else { WIDTH - 1 + s.at / WIDTH };
 	// A reduction keeps its small exact keys and queues concrete states separately.
-	budget("quotient", WIDTH + 1, 28, 64, || {
+	budget("quotient", WIDTH + 1, 28, 48, || {
 		small().quotient(ring).assume_sound().check().unwrap().stats.distinct
 	});
 	budget("history", (1 << 13) - 1, 109, 9, || {
@@ -221,26 +221,41 @@ fn memory_budget() {
 	budget("history dead ends", usize::from(DEAD_ENDS) + 1, 48, 31, || {
 		klaw::history(DeadEnds).up_to(2).check().unwrap().stats.distinct
 	});
-	// Four workers peaked at 3,565 / 3,838 allocations and 73 / 98 bytes per
-	// state (rounded up). Peaks varied by up to 10 B/state, so allow two more
-	// pointers for scheduling. Round allocations up to multiples of 1,024.
-	budget("parallel safety", states, 4_096, 90, || {
+	// Four workers peaked at ~2,460–2,490 / ~2,700–2,775 allocations and ~67 / ~101 bytes per
+	// state. Peaks vary by up to 10 B/state across scheduling, so keep slack while staying
+	// strictly below the pre-redesign 4,096 / 90 and 4,096 / 114 caps.
+	budget("parallel safety", states, 3_072, 82, || {
 		small().threads(4).check().unwrap().stats.distinct
 	});
-	budget("parallel witness", states, 4_096, 114, || {
+	budget("parallel witness", states, 3_072, 108, || {
 		let report = small().threads(4).cover("end", |s| s.at == 2 * WIDTH).check().unwrap();
 		assert_eq!(report.witness("end").unwrap().replay().finish().at, 2 * WIDTH);
 		report.stats.distinct
 	});
-	budget("canonical", WIDTH + 1, 28, 64, || {
+	budget("canonical", WIDTH + 1, 28, 48, || {
 		small().canonical(ring).assume_sound().check().unwrap().stats.distinct
 	});
 	let finished = |s: &Lanes| s.at >= s.end;
 	let done = || Property::eventually("finished", finished);
-	budget("serial liveness", states, 162, 61, || {
+	budget("serial liveness", states, 148, 60, || {
 		small().property(done()).live().unwrap().stats.distinct
 	});
-	budget("properties", states, 183, 61, || {
+	// Serial liveness past `SPLIT` (16,384) exercises the sharded 128-bit `Index`
+	// (measured 3,236 allocations and 56.14 B/state on Linux x86-64).
+	let sharded_live_states = 16 * WIDTH - 1;
+	budget("serial liveness sharded", sharded_live_states, 3_500, 60, || {
+		checker(Lanes {
+			at: 1,
+			end: WIDTH * 15,
+			strong: false,
+		})
+		.property(done())
+		.live()
+		.unwrap()
+		.stats
+		.distinct
+	});
+	budget("properties", states, 170, 60, || {
 		small()
 			.property(Property::recoverable("finish possible", finished))
 			.properties()
@@ -248,7 +263,7 @@ fn memory_budget() {
 			.stats
 			.distinct
 	});
-	budget("quotient liveness", WIDTH + 1, 132, 91, || {
+	budget("quotient liveness", WIDTH + 1, 124, 84, || {
 		small()
 			.quotient(ring)
 			.assume_sound()
@@ -258,7 +273,7 @@ fn memory_budget() {
 			.stats
 			.distinct
 	});
-	budget("refinement", states, 16_412, 45, || {
+	budget("refinement", states, 16_412, 44, || {
 		checker(refinement(lanes(), lanes(), Lanes::clone))
 			.check()
 			.unwrap()
@@ -287,8 +302,8 @@ fn memory_budget() {
 			.stats
 			.distinct
 	});
-	// Four threads used 25,383–27,163 allocations (up to 0.038/state) and
-	// 96.6 B/state. Allow half a pointer of slack for scheduling and table
+	// Four threads used ~16,452–18,247 allocations (down from ~27k) and
+	// 96.5 B/state. Allow half a pointer of slack for scheduling and table
 	// layout, so storing one more word of each state fails.
 	for strong in [false, true] {
 		let check = || {
@@ -301,7 +316,7 @@ fn memory_budget() {
 		};
 		let done = || Property::eventually("finished", |s: &Lanes| s.at >= END);
 		let states = END + WIDTH - 1;
-		budget(if strong { "SF" } else { "WF" }, states, states / 20, 101, || {
+		budget(if strong { "SF" } else { "WF" }, states, states / 30, 101, || {
 			check().property(done()).live().unwrap().stats.distinct
 		});
 	}
@@ -331,7 +346,7 @@ fn memory_budget() {
 	// `spare` (`#[derive(Clone)]`), shallow identity admission moves `spare`
 	// straight into `Prefix::keys` without cloning, and pops clone without
 	// duplicating the unexpanded frontier in a separate queue.
-	budget("serial heap", small_heap_states, 30_000, 92, || {
+	budget("serial heap", small_heap_states, 30_000, 86, || {
 		checker(small_heap).check().unwrap().stats.distinct
 	});
 
@@ -358,7 +373,7 @@ fn memory_budget() {
 	const DEEP_STATES: usize = 2048;
 	// 4,255 allocations and 198.2 B/state on Linux x86-64: retaining all 2,048
 	// 2 KiB buffers would exceed 2,048 B/state instead of staying under 220 B/state.
-	budget("deep heap", DEEP_STATES, 4_400, 220, || {
+	budget("deep heap", DEEP_STATES, 4_300, 205, || {
 		checker(DeepHeap {
 			at: 0,
 			end: DEEP_STATES - 1,

@@ -10,7 +10,7 @@ use crate::Checker;
 use crate::coverage::Offer;
 use crate::error::Breach;
 use crate::hash::{Engine, Fingerprint};
-use crate::matching::{Canonical, Compact, Prefix, Probe, SHALLOW, Visited, fingerprint};
+use crate::matching::{Canonical, Compact, Prefix, Probe, SERIAL_BATCH, SHALLOW, Visited, fingerprint};
 use crate::progress::Hook;
 use crate::step::Taken;
 use crate::{Bound, Error, Exceeded, Machine, SearchPhase, Stats, Trace, ViolationKind, panic, step};
@@ -291,7 +291,19 @@ enum Visit {
 trait Frontier<M: Machine, C: Canonical<M>> {
 	fn pop(&mut self, expanded: usize) -> M;
 	fn push(&mut self, state: M, spare: &mut Option<M>);
+	fn push_front(&mut self, _state: M) {
+		unreachable!("only sharded frontier returns unexpanded batch states")
+	}
 	fn state(&self, child: u32) -> &M;
+	fn note_serial_batch(&mut self, _prints: &[Fingerprint], _next_id: u32, _ids: &mut [u32]) -> u32 {
+		unreachable!("only sharded frontier batches probes")
+	}
+	fn wants_batch(&self) -> bool {
+		false
+	}
+	fn batch_scratch(&mut self) -> &mut BatchScratch<M> {
+		unreachable!("only sharded frontier owns batch scratch")
+	}
 	#[expect(clippy::too_many_arguments, reason = "hot-path frontier probe")]
 	fn visit(
 		&mut self,
@@ -334,13 +346,15 @@ impl<M: Machine, C: Canonical<M>> PrefixFrontier<M, C> {
 	#[cold]
 	#[inline(never)]
 	fn split<T: Compact>(mut self, engine: Engine, expanded: usize) -> ShardedFrontier<M, T> {
-		if !self.separate {
-			// Match the ordinary frontier's doubling schedule. Starting from the
-			// exact length here can double its eventual peak.
-			self.queue.reserve((self.prefix.len() - expanded).next_power_of_two());
+		let mut queue = BlockQueue::new();
+		if self.separate {
+			for state in self.queue.drain(..) {
+				queue.push_back(state);
+			}
+		} else {
+			queue.reserve_tail(self.prefix.len() - expanded);
 		}
 		let separate = self.separate;
-		let queue = &mut self.queue;
 		let table = self.prefix.split::<T>(engine, |j, key| {
 			if !separate && j >= expanded {
 				queue.push_back(C::state(key));
@@ -348,7 +362,8 @@ impl<M: Machine, C: Canonical<M>> PrefixFrontier<M, C> {
 		});
 		ShardedFrontier {
 			table,
-			queue: self.queue,
+			queue,
+			batch: BatchScratch::new(),
 		}
 	}
 }
@@ -456,9 +471,138 @@ impl<M: Machine, C: Canonical<M>> Frontier<M, C> for PrefixFrontier<M, C> {
 	}
 }
 
-struct ShardedFrontier<M, T> {
+/// Target byte size per block in [`BlockQueue`]. Frees drained blocks as the BFS frontier shrinks
+/// instead of retaining a power-of-two `VecDeque` at peak width alongside the full visited table.
+const QUEUE_BLOCK_BYTES: usize = if cfg!(miri) { 1 << 9 } else { 1 << 16 };
+
+/// A chunked FIFO queue of fixed-size `Vec` blocks.
+///
+/// The front block is stored reversed so `pop_front` is `Vec::pop` and `push_front` is `Vec::push`.
+struct BlockQueue<M> {
+	front: Vec<M>,
+	middle: VecDeque<Vec<M>>,
+	tail: Vec<M>,
+	/// One recycled block so steady-state turnover allocates nothing while shrinking releases blocks.
+	spare: Option<Vec<M>>,
+}
+
+impl<M> BlockQueue<M> {
+	const CAP: usize = {
+		let size = if size_of::<M>() == 0 { 1 } else { size_of::<M>() };
+		let count = QUEUE_BLOCK_BYTES / size;
+		if count < 16 { 16 } else { count }
+	};
+
+	fn new() -> Self {
+		Self {
+			front: Vec::new(),
+			middle: VecDeque::new(),
+			tail: Vec::new(),
+			spare: None,
+		}
+	}
+
+	fn reserve_tail(&mut self, expected: usize) {
+		let cap = expected.min(Self::CAP);
+		if cap > self.tail.capacity() {
+			self.tail.reserve_exact(cap - self.tail.len());
+		}
+	}
+
+	#[inline]
+	fn push_back(&mut self, value: M) {
+		if self.tail.len() == Self::CAP {
+			self.flush_tail();
+		}
+		self.tail.push(value);
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn flush_tail(&mut self) {
+		let next = self.spare.take().unwrap_or_else(|| Vec::with_capacity(Self::CAP));
+		let full = std::mem::replace(&mut self.tail, next);
+		self.middle.push_back(full);
+	}
+
+	#[inline]
+	fn pop_front(&mut self) -> Option<M> {
+		if let Some(value) = self.front.pop() {
+			return Some(value);
+		}
+		self.refill()
+	}
+
+	#[inline]
+	fn push_front(&mut self, value: M) {
+		self.front.push(value);
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn refill(&mut self) -> Option<M> {
+		if self.front.capacity() >= Self::CAP && self.spare.is_none() {
+			self.spare = Some(std::mem::take(&mut self.front));
+		} else {
+			self.front = Vec::new();
+		}
+		if let Some(mut block) = self.middle.pop_front() {
+			block.reverse();
+			self.front = block;
+			return self.front.pop();
+		}
+		if !self.tail.is_empty() {
+			std::mem::swap(&mut self.front, &mut self.tail);
+			self.front.reverse();
+			return self.front.pop();
+		}
+		None
+	}
+}
+
+struct BatchState<M> {
+	index: u32,
+	state: M,
+	cand_end: u16,
+	tail_generated: u32,
+	tail_refused: u32,
+	quiet: bool,
+}
+
+struct BatchCand<M: Machine> {
+	event_pos: u32,
+	delta_generated: u32,
+	delta_refused: u32,
+	next: M,
+	event: Option<M::Event>,
+}
+
+struct BatchScratch<M: Machine> {
+	states: Vec<BatchState<M>>,
+	cands: Vec<BatchCand<M>>,
+	prints: Vec<Fingerprint>,
+}
+
+impl<M: Machine> BatchScratch<M> {
+	fn new() -> Self {
+		Self {
+			states: Vec::new(),
+			cands: Vec::new(),
+			prints: Vec::new(),
+		}
+	}
+
+	fn clear(&mut self) {
+		self.states.clear();
+		self.cands.clear();
+		self.prints.clear();
+	}
+}
+
+struct ShardedFrontier<M: Machine, T> {
 	table: T,
-	queue: VecDeque<M>,
+	queue: BlockQueue<M>,
+	batch: BatchScratch<M>,
 }
 
 impl<M: Machine, C: Canonical<M>, T: Compact> Frontier<M, C> for ShardedFrontier<M, T> {
@@ -473,8 +617,28 @@ impl<M: Machine, C: Canonical<M>, T: Compact> Frontier<M, C> for ShardedFrontier
 	}
 
 	#[inline]
+	fn push_front(&mut self, state: M) {
+		self.queue.push_front(state);
+	}
+
+	#[inline]
 	fn state(&self, _: u32) -> &M {
 		unreachable!("sharded frontier never stores states in prefix")
+	}
+
+	#[inline]
+	fn note_serial_batch(&mut self, prints: &[Fingerprint], next_id: u32, ids: &mut [u32]) -> u32 {
+		self.table.note_serial_batch(prints, next_id, ids)
+	}
+
+	#[inline]
+	fn wants_batch(&self) -> bool {
+		self.table.wants_batch()
+	}
+
+	#[inline]
+	fn batch_scratch(&mut self) -> &mut BatchScratch<M> {
+		&mut self.batch
 	}
 
 	#[inline]
@@ -623,6 +787,9 @@ pub(crate) trait Record<M: Machine> {
 	const LIMIT: Option<u32> = None;
 	/// What a search panics with on reaching a new state past the limit.
 	const OVERFLOW: &'static str = "more than 2^32 states";
+	/// Whether [`step`](Record::step) records non-stutter edges and therefore needs each event
+	/// retained across a sharded lookup batch.
+	const RECORDS_STEPS: bool = true;
 
 	/// Record each discovery once, in index order.
 	fn visit(&mut self, _print: Fingerprint, _index: u32, _at: &At) {}
@@ -646,6 +813,7 @@ pub(crate) trait Record<M: Machine> {
 
 impl<M: Machine> Record<M> for () {
 	type Table = Visited;
+	const RECORDS_STEPS: bool = false;
 
 	fn expand(&mut self, _: &M, _: &At) {}
 
@@ -985,8 +1153,9 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 			..
 		} = self;
 		let mark = |what| at.what.set(what);
+		let has_goal = goal.is_some();
 		// Whether a check offers each step once its next state is known to keep the invariant.
-		let observed = goal.is_some() && mode.found().is_none();
+		let observed = has_goal && mode.found().is_none();
 		let mut ask = |offer: &Offer<'_, M>, depth, index| match goal {
 			Some(goal) => {
 				mark(What::Goal(None));
@@ -1057,7 +1226,47 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 			None
 		};
 
+		let mut skip_batch = 0usize;
+
 		loop {
+			if RESUME
+				&& !std::mem::needs_drop::<M>()
+				&& frontier.wants_batch()
+				&& resume.is_none()
+				&& skip_batch == 0
+				&& deeper.is_none()
+				&& passed.is_none()
+				&& !has_goal
+				&& bounds.replay.is_none()
+				&& bounds.deepest(stats.depth).is_none()
+				&& *expanded < *level_end
+				&& *expanded < *due
+				&& stats.distinct + SERIAL_BATCH < u32::MAX as usize
+				&& bounds.states.is_none_or(|n| stats.distinct + SERIAL_BATCH < n)
+				&& R::LIMIT.is_none_or(|l| stats.distinct + SERIAL_BATCH < l as usize)
+			{
+				match self.sharded_batch(
+					frontier,
+					stats,
+					expanded,
+					queued,
+					*level_end,
+					*due,
+					deeper,
+					events,
+					spare,
+					record,
+					tree,
+					at,
+					engine,
+					&mut resume,
+					&mut skip_batch,
+				) {
+					Some(search) => return Ok(search),
+					None => continue,
+				}
+			}
+			skip_batch = skip_batch.saturating_sub(1);
 			let (index, state, start, mut quiet) = if RESUME && let Some((index, state, start)) = resume.take() {
 				(index, state, start, false)
 			} else {
@@ -1255,6 +1464,290 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 			Some((bound, _, end)) => Search::Exceeded(bound, *stats, std::mem::take(levels), end),
 			None => Search::Done(*stats),
 		})
+	}
+
+	/// Expand a batch of states from the current sharded BFS level so up to [`SERIAL_BATCH`]
+	/// primary visited-table cache lines load concurrently in hardware Line Fill Buffers while
+	/// preserving exact serial admission order, verdict priority, counts, and panic blame.
+	#[expect(clippy::too_many_arguments, reason = "batched sharded BFS step")]
+	#[inline]
+	fn sharded_batch<R: Record<M>, F: Frontier<M, C>>(
+		self,
+		frontier: &mut F,
+		stats: &mut Stats,
+		expanded: &mut usize,
+		queued: &mut usize,
+		level_end: usize,
+		due: usize,
+		deeper: &mut Option<(D::Hit, End<M>)>,
+		events: &mut Vec<M::Event>,
+		spare: &mut Option<M>,
+		record: &mut R,
+		tree: &mut impl Tree,
+		at: &At,
+		engine: Engine,
+		resume: &mut Option<(u32, M, usize)>,
+		skip_batch: &mut usize,
+	) -> Option<Search<M, D::Hit>> {
+		let Self { canonical, mode, .. } = self;
+		let mut batch = std::mem::replace(frontier.batch_scratch(), BatchScratch::new());
+		batch.clear();
+
+		// Cap states popped per batch so wide stutter-only levels stay O(SERIAL_BATCH)
+		// in memory and preserve BlockQueue's bounded-block reclamation.
+		let max_states = (level_end.min(due) - *expanded).min(SERIAL_BATCH * 2);
+		let mut next_index = *expanded as u32;
+		let mut transition_hit: Option<(D::Hit, End<M>)> = None;
+		let mut resume_at: Option<usize> = None;
+		let mut current: Option<M> = None;
+
+		// Phase 1: generate up to `SERIAL_BATCH` moving candidate transitions without mutating
+		// `visited`, `record`, `tree`, or `stats`. A single `catch_unwind` wraps the entire batch
+		// so the hot loop pays zero per-step unwind overhead; on any panic we restore every popped
+		// state to the front of the queue and replay those states unbatched for exact verdict
+		// priority and `At` blame.
+		let phase1 = std::panic::catch_unwind(AssertUnwindSafe(|| {
+			let mut stopped = false;
+			for s_off in 0..max_states {
+				if batch.cands.len() >= SERIAL_BATCH || stopped {
+					break;
+				}
+				let state = frontier.pop(*expanded + s_off);
+				let index = next_index;
+				next_index += 1;
+				current = Some(state);
+				let state_ref = current.as_ref().expect("current state");
+				let cand_start = batch.cands.len();
+				let mut quiet = true;
+				let mut delta_gen = 0u32;
+				let mut delta_ref = 0u32;
+
+				events.clear();
+				state_ref.events(events);
+
+				let total_events = events.len();
+				for (position, event_ref) in events.iter().enumerate() {
+					let Ok(event_pos) = u32::try_from(position) else {
+						resume_at = Some(position);
+						stopped = true;
+						break;
+					};
+					let mut local_stats = Stats::START;
+					local_stats.generated = 0;
+					local_stats.refused = 0;
+
+					let Some(taken) = Taken::counted(state_ref, event_ref, spare, &mut local_stats) else {
+						delta_ref += local_stats.refused as u32;
+						continue;
+					};
+					delta_gen += local_stats.generated as u32;
+					delta_ref += local_stats.refused as u32;
+					quiet = false;
+
+					let after = taken.next.unwrap_or(state_ref);
+					if let Some(hit) = mode.rule(taken.kind(), || taken.check(state_ref, event_ref)) {
+						transition_hit = Some((hit, Offer::step(state_ref, event_ref, after).end(index)));
+						stopped = true;
+						break;
+					}
+					let Some(next) = taken.next else {
+						continue;
+					};
+					let print = fingerprint(canonical, engine, next);
+					let next = spare.take().expect("stepped");
+					batch.prints.push(print);
+					batch.cands.push(BatchCand {
+						event_pos,
+						delta_generated: delta_gen,
+						delta_refused: delta_ref,
+						next,
+						event: None,
+					});
+					delta_gen = 0;
+					delta_ref = 0;
+					if batch.cands.len() == SERIAL_BATCH {
+						if position + 1 < total_events {
+							resume_at = Some(position + 1);
+						}
+						stopped = true;
+						break;
+					}
+				}
+
+				if R::RECORDS_STEPS {
+					let cand_end = batch.cands.len();
+					if cand_end > cand_start {
+						let mut drained = events.drain(..).enumerate();
+						for cand in &mut batch.cands[cand_start..cand_end] {
+							let target = cand.event_pos as usize;
+							for (pos, ev) in drained.by_ref() {
+								if pos == target {
+									cand.event = Some(ev);
+									break;
+								}
+							}
+						}
+					}
+				}
+
+				let cand_end = batch.cands.len() as u16;
+				batch.states.push(BatchState {
+					index,
+					state: current.take().expect("current state"),
+					cand_end,
+					tail_generated: delta_gen,
+					tail_refused: delta_ref,
+					quiet,
+				});
+				if quiet {
+					// Never speculate past a quiet state whose `quiet()` rule may stop the search.
+					stopped = true;
+				}
+			}
+		}));
+
+		if phase1.is_err() {
+			let mut popped = batch.states.len();
+			if let Some(state) = current.take() {
+				frontier.push_front(state);
+				popped += 1;
+			}
+			for bs in batch.states.drain(..).rev() {
+				frontier.push_front(bs.state);
+			}
+			batch.cands.clear();
+			batch.prints.clear();
+			*skip_batch = popped.max(1);
+			*frontier.batch_scratch() = batch;
+			return None;
+		}
+
+		// Phase 1.5: touch all primary 64-byte visited buckets concurrently and insert new entries
+		// in one pass. Safe even if Phase 2 breaks early on a violation or panic because `visited`
+		// is never probed again once `deeper.is_some()`, a quiet violation returns, or search unwinds.
+		let mut batch_ids = [0u32; SERIAL_BATCH];
+		let new_mask = if !batch.prints.is_empty() {
+			frontier.note_serial_batch(
+				&batch.prints,
+				stats.distinct as u32,
+				&mut batch_ids[..batch.prints.len()],
+			)
+		} else {
+			0
+		};
+
+		// Phase 2: commit candidates and states in exact serial BFS order.
+		let mut result: Option<Search<M, D::Hit>> = None;
+		{
+			let BatchScratch { states, cands, prints } = &mut batch;
+			let total_states = states.len();
+			let mut cands_iter = cands.drain(..);
+			let mut c_idx = 0usize;
+			let mut states_iter = states.drain(..).enumerate();
+			while let Some((s_idx, bs)) = states_iter.next() {
+				let is_last = s_idx + 1 == total_states;
+				*expanded += 1;
+				at.state(bs.index, None);
+				record.expand(&bs.state, at);
+
+				let mut broke = false;
+				while c_idx < bs.cand_end as usize {
+					let cand = cands_iter.next().expect("batch candidate");
+					let print = prints[c_idx];
+					let is_new = (new_mask >> c_idx) & 1 != 0;
+					let to = batch_ids[c_idx];
+					c_idx += 1;
+
+					stats.generated += cand.delta_generated as usize;
+					stats.refused += cand.delta_refused as usize;
+					at.state(bs.index, Some(cand.event_pos));
+
+					if !is_new {
+						at.what.set(What::Matching);
+						if R::RECORDS_STEPS && !record.stutters(&bs.state, &cand.next, &to) {
+							record.step(&bs.state, cand.event.as_ref().expect("event"), &cand.next, to, at);
+						}
+						continue;
+					}
+
+					let child = stats.distinct as u32;
+					record.visit(print, child, at);
+					tree.add(bs.index, cand.event_pos);
+					stats.distinct += 1;
+					at.state(child, None);
+					at.what.set(What::Invariant);
+					if let Some(hit) = mode.rule(ViolationKind::Invariant, || cand.next.invariant()) {
+						*deeper = Some((
+							hit,
+							End {
+								index: child,
+								state: cand.next,
+								last: None,
+							},
+						));
+						broke = true;
+						break;
+					}
+					at.state(bs.index, Some(cand.event_pos));
+					at.what.set(What::Matching);
+					if R::RECORDS_STEPS && !record.stutters(&bs.state, &cand.next, &child) {
+						record.step(&bs.state, cand.event.as_ref().expect("event"), &cand.next, child, at);
+					}
+					*queued += 1;
+					frontier.push(cand.next, spare);
+				}
+
+				if broke {
+					stats.queue = stats.queue.max(*queued - *expanded);
+					for (_, rem) in states_iter.by_ref().rev() {
+						frontier.push_front(rem.state);
+					}
+					break;
+				}
+
+				stats.generated += bs.tail_generated as usize;
+				stats.refused += bs.tail_refused as usize;
+
+				if is_last && let Some(hit_end) = transition_hit.take() {
+					*deeper = Some(hit_end);
+					stats.queue = stats.queue.max(*queued - *expanded);
+					break;
+				}
+
+				if is_last && let Some(pos) = resume_at.take() {
+					if R::RECORDS_STEPS {
+						at.state(bs.index, None);
+						at.what.set(What::Events);
+						events.clear();
+						bs.state.events(events);
+					}
+					*resume = Some((bs.index, bs.state, pos));
+					break;
+				}
+
+				stats.queue = stats.queue.max(*queued - *expanded);
+				stats.quiet += usize::from(bs.quiet);
+				at.state(bs.index, None);
+				at.what.set(What::Quiet);
+				if bs.quiet
+					&& let Some(hit) = mode.rule(ViolationKind::Quiet, || bs.state.quiet())
+				{
+					result = Some(Search::Hit(
+						hit,
+						*stats,
+						Offer::State {
+							state: &bs.state,
+							quiet: true,
+						}
+						.end(bs.index),
+					));
+					break;
+				}
+			}
+		}
+
+		*frontier.batch_scratch() = batch;
+		result
 	}
 }
 

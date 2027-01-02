@@ -359,6 +359,7 @@ fn run_args(rival: &impl Rival, args: &[String], metric: Metric) {
 		"credit-live" => run(rival, tool, configs::live(None), world::quiets(), metric),
 		"credit-streams" => run(rival, tool, configs::streams(None), world::quiets(), metric),
 		"credit-four" => run(rival, tool, configs::four_groups(), world::quiets(), metric),
+		"credit-five-live" => run(rival, tool, configs::five_groups_live(), world::quiets(), metric),
 		"abp" => run(rival, tool, abp::Abp::<2, 4>::new(), abp::progress(), metric),
 		"async-sem" => measure_history(tool, 1_000, async_sem, metric),
 		"async-sem-keyed" => measure_history(tool, 1_000, async_sem_keyed::<Path>, metric),
