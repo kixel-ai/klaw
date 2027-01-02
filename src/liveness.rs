@@ -879,7 +879,7 @@ where
 	///
 	/// The threads visit the states, record the graph, and analyze it, several properties at once,
 	/// though one thread alone splits what lies on cycles. The graph grows one level
-	/// at a time. A broken property replays against the recorded fingerprints.
+	/// at a time. A broken property replays against the recorded digest.
 	/// A model panic can require a serial search to name the events.
 	///
 	/// # Panics

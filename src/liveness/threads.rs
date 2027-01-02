@@ -66,7 +66,7 @@ where
 		graph,
 		&classes,
 		workers.threads,
-		|replay| visited.recall(replay.states()),
+		|replay| visited.recall(run, &nodes, replay.states()),
 	)?;
 	Ok((stats, nodes))
 }
@@ -112,7 +112,7 @@ where
 		nodes,
 		graph,
 		classes,
-		visited: recall::Shared::keep(visited),
+		visited: recall::Shared::keep(visited, workers.threads),
 	}))
 }
 
