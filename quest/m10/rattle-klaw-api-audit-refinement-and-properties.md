@@ -33,7 +33,7 @@ Non-goals: 128-bit fingerprint visited tables (owned by [klaw-core-128bit-hash-a
 
 ## Required
 
-- [extract-klaw-core-graph-and-liveness-mir2rs.md](/quest/m10/extract-klaw-core-graph-and-liveness-mir2rs.md) - provides the shared `klaw_core` graph, liveness, recover, deadline, past, recall, and sample kernels
+- [extract-klaw-core-graph-and-liveness-mir2rs.md](/quest/m10/extract-klaw-core-graph-and-liveness-mir2rs.md) - provides the shared `klaw_core` graph, liveness, recover, deadline, past, digest, and sample kernels
 
 ## Related
 

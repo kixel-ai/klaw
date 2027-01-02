@@ -29,6 +29,10 @@ Non-goals: degrading the `klaw.kixel.me` homepage `semaphore` snippet from real 
 
 ## Waiting
 
+- Maintainer: `site/build.py:96-119` currently renders `// site:start..// site:end` from `site/wasm/src/models/{moq,ring,semaphore}.rs` directly as the public Rust code snippets on `klaw.kixel.me`; deleting `site/wasm/` and pointing `site/build.py` at `.rt` files would either display Rattle syntax as Rust on the crates.io crate's homepage or sever the displayed-code == compiled-playground link. How should `klaw.kixel.me` handle homepage snippets once `rattle#11` and `snek#950` land?
+  - Keep verified Rust snippets (compiled and checked by `cargo test` in `examples/` or `tests/`) for the crates.io homepage while running the equivalent `rattle/klaw_playground/` models via `snek js` (Recommended) - preserves valid Rust examples for crates.io users while retiring `site/wasm/` onto `snek js`
+  - Display Rattle snippets on `klaw.kixel.me` directly from `rattle/klaw_playground/` - keeps single-source-of-truth playground snippets, but changes the homepage from Rust to Rattle
+  - Keep `site/wasm/` in Rust as a consumer-side `wasm32` contract test (dropping this quest) - matches PR `#306`'s decision to keep consumer-facing Rust suites, but keeps maintaining a 12-file Rust WASM crate
 - kixel-ai/rattle: unblock 32-bit `core`/`alloc`/`std` proofs ([kixel-ai/rattle#11](https://github.com/kixel-ai/rattle/issues/11)) and adopt them in `snek` (`quest/m21/adopt-32bit-stdlib-proofs.md`); verify `gh issue view 11 --repo kixel-ai/rattle --json state` is `CLOSED` and `snek` has adopted the 32-bit stdlib bundle
 - kixel-ai/snek: lower Rattle `Coroutine` (`async fn`) MIR in `rattle-ir` and `mir2llvm` ([kixel-ai/snek#950](https://github.com/kixel-ai/snek/issues/950)) so `semaphore`'s `async fn` tasks compile under `snek js`; verify `gh issue view 950 --repo kixel-ai/snek --json state` is `CLOSED`
 

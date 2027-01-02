@@ -11,9 +11,9 @@ Keep [the release pipeline](/quest/m10/crates-io-snek-materialize-release-pipeli
 
 ## Plan
 
-Once [the import](https://github.com/kixel-ai/klaw/pull/301) lands, the coordinator posts the green `main` SHA on [Snek #946](https://github.com/kixel-ai/snek/issues/946). Snek can then switch `native_klaw_handoff` and `native_klaw_lifecycle` to `[external.klaw]` and delete its copy. This handoff is independent of the mir2rs blockers.
+The green `main` SHA after [PR #301](https://github.com/kixel-ai/klaw/pull/301) has already been posted on [Snek #946](https://github.com/kixel-ai/snek/issues/946) so Snek can switch `native_klaw_handoff` and `native_klaw_lifecycle` to `[external.klaw]` and delete its shadow copy independently of the `mir2rs` blockers.
 
-Use `nix develop .#rattle` for Snek commands. Pin an immutable Snek commit with [the lint fixes](https://github.com/kixel-ai/snek/issues/978), refresh the proof records and mirror with `snek prove --write --upload klaw_core`, and run `just rattle-prove` on both Linux architectures. Use the staged consumer at `.tmp/rattle-smoke`, which contains the exact output of `snek rs emit`. Keep the Rust engine and its build setup unchanged here.
+Use `nix develop .#rattle` for Snek commands. Pin an immutable Snek commit with [the lint fixes](https://github.com/kixel-ai/snek/issues/978), drop `inputs.quest.follows = "quest"` from `flake.nix:20` if [Snek #996](https://github.com/kixel-ai/snek/issues/996) has published cached `snek` binaries to `nix.kixel.quest` so `nix flake update quest` does not invalidate `snek`'s binary-cache hash, refresh the proof records and mirror with `snek prove --write --upload klaw_core`, and run `just rattle-prove` on both Linux architectures. Use the staged consumer at `.tmp/rattle-smoke`, which contains the exact output of `snek rs emit`. Keep the Rust engine and its build setup unchanged here.
 
 1. Check that `cargo tree --locked --edges normal` lists only the consumer. Package and test offline with the inlined runtime and SIMD files.
 2. Run `cargo clippy --locked --lib -- -D warnings`. The consumer confines its `unsafe_code` exception to the generated module and forbids suppressing `disallowed_methods`. Snek's `allow(clippy::all)` in both `api.rs` and `mir.rs` currently fails with E0453. Emitted files live outside the source scan. With `deny` instead of `forbid`, Clippy accepted an injected `Mutex::lock` there while rejecting the same call in `lib.rs`.
@@ -27,3 +27,4 @@ Use `nix develop .#rattle` for Snek commands. Pin an immutable Snek commit with 
 ## Related
 
 - [Snek #946](https://github.com/kixel-ai/snek/issues/946) retires the shadow checker after the handoff.
+- [Snek #996](https://github.com/kixel-ai/snek/issues/996) publishes cached `snek` binaries to `nix.kixel.quest` and provides a lightweight `snek-rs` package without LLVM 23.

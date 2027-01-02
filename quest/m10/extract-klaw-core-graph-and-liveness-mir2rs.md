@@ -1,4 +1,4 @@
-# [M] Extract proven rattle/klaw_core (graph, liveness, properties, recall, sample) and wire via mir2rs
+# [M] Extract proven rattle/klaw_core (graph, liveness, properties, digest, sample) and wire via mir2rs
 
 ## Hosts
 
@@ -7,9 +7,9 @@
 
 ## Goal
 
-Extract `klaw`'s non-generic graph, liveness, past-time/deadline/recoverability, recall, and reservoir-sampling algorithms (`src/liveness/{store,graph,fair,lasso,recover,deadline,past,recall}.rs` and `src/audit/sample.rs`) into the shared, `#![never_panics]`-proved native-Rattle crate (`rattle/klaw_core/`), consume it from **both** `rattle/klaw/` and the crates.io Rust crate via `snek rs` / `mir2rs`, and delete the replaced hand-written Rust algorithm implementations with zero throughput/RSS regression.
+Extract `klaw`'s non-generic graph, liveness, past-time/deadline/recoverability, digest, and reservoir-sampling algorithms (`src/liveness/{store,graph,fair,lasso,recover,deadline,past}.rs`, `Digest` in `src/hash.rs`, and `src/audit/sample.rs`) into the shared, `#![never_panics]`-proved native-Rattle crate (`rattle/klaw_core/`), consume it from **both** `rattle/klaw/` and the crates.io Rust crate via `snek rs` / `mir2rs`, and delete the replaced hand-written Rust algorithm implementations with zero throughput/RSS regression.
 
-Non-goals: moving `src/hash.rs`, `src/hash/aes.rs`, `src/matching.rs`, or `src/matching/dense.rs` (kept in Rust until [klaw-core-128bit-hash-and-visited-tables.md](/quest/m11/klaw-core-128bit-hash-and-visited-tables.md) clears its upstream `HashTable` and hardware-AES gates); re-doing release/CI wiring (already landed by [crates-io-snek-materialize-release-pipeline.md](/quest/m10/crates-io-snek-materialize-release-pipeline.md)).
+Non-goals: moving `src/hash.rs` other than `Digest`, or moving `src/hash/aes.rs`, `src/matching.rs`, or `src/matching/dense.rs` (kept in Rust until [klaw-core-128bit-hash-and-visited-tables.md](/quest/m11/klaw-core-128bit-hash-and-visited-tables.md) clears its upstream `HashTable` and hardware-AES gates); re-doing release/CI wiring (already landed by [crates-io-snek-materialize-release-pipeline.md](/quest/m10/crates-io-snek-materialize-release-pipeline.md)).
 
 ## Plan
 
@@ -23,12 +23,12 @@ Non-goals: moving `src/hash.rs`, `src/hash/aes.rs`, `src/matching.rs`, or `src/m
     - `recover.rt`: reverse CSR graph (`Reverse`) and backward BFS for `recoverable` / `can_reach` (`_within`).
     - `deadline.rt`: backward topological rank (`missed`/`rank`) for `eventually_within` / `leads_to_within`.
     - `past.rt`: forward monitor-less past-time evaluator (`once` / `historically` / `since`).
-    - `recall.rt`: `Digest(u128)` golden-ratio rolling digest.
+    - `digest.rt`: `Digest(u128)` golden-ratio rolling digest (currently in `src/hash.rs`, used by `src/liveness/recall.rs` and `Prefix::split`).
     - `sample.rt`: SplitMix64 + Algorithm R 256-slot reservoir index selector.
   - Export clean concrete handles and zero-copy `&[u32]`/`&[u64]`/`Vec<u32>` entry points under `[rs]` in `rattle/klaw_core/snek.toml`.
 - **2. Share `klaw_core` in `rattle/klaw/` and replace Rust implementations via `mir2rs`:**
   - Switch `rattle/klaw/snek.toml` (`deps = ["klaw_core"]`) to delegate `StateGraph`, `fair::split`, and `lasso` directly to `klaw_core` (deleting the duplicate `rattle/klaw/src/liveness/{graph,fair,lasso}.rt` copies).
-  - Rewrite `src/liveness/{store,graph,fair,lasso,recover,deadline,past,recall}.rs` and `src/audit/sample.rs` to thin wrappers around `mir2rs`-emitted `klaw_core` (preserving parallel `peel` via `std::thread::scope` over `Sync` `klaw_core` block slices) and delete all replaced algorithmic Rust code (~1,500+ LOC).
+  - Rewrite `src/liveness/{store,graph,fair,lasso,recover,deadline,past}.rs`, `Digest` in `src/hash.rs`, and `src/audit/sample.rs` to thin wrappers around `mir2rs`-emitted `klaw_core` (preserving parallel `peel` via `std::thread::scope` over `Sync` `klaw_core` block slices) and delete all replaced algorithmic Rust code (~1,500+ LOC).
   - Prove and upload refreshed `rattle/klaw_core/mir/{rpkg.sha256,sources.sha256,cases.txt}`.
 - **3. Differential, sanitizer, package, and benchmark verification:**
   - Prove exact verdict, shortest-stem lasso, property, and recall parity via unit tests, `tests/integration/`, `tests/tlc_oracle.rs`, `just fuzz-smoke`, `tests/memory_budget.rs`, `just miri`, `just tsan`, `cargo check --locked --target wasm32-unknown-unknown`, and `just verify-package` (offline without `snek` on `PATH`).

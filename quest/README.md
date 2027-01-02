@@ -2,7 +2,7 @@
 
 ## Goal
 
-Keep `klaw` a fast, sound, zero-config exhaustive model checker for shipped Rust — pure state machines (`Machine`, `Fair`), bounded non-`Clone` histories (`History`), std-only async futures (`Tasks`), safety/deadlock/witnesses, graph properties, refinement checking, and weak/strong fairness liveness — backed by mechanical gates, differential/concurrency oracles, Miri/TSan, and property fuzzing, while migrating its algorithmic core and native checker onto proven Rattle (`rattle/klaw_core` and `rattle/klaw`) and continuing to publish crates.io Rust crates via `snek`/`mir2rs` and `klaw.kixel.me` via `snek js`.
+Keep `klaw` a fast, sound, zero-config exhaustive model checker for shipped Rust — pure state machines (`Machine`, `Fair`), bounded non-`Clone` histories (`History`), std-only async futures (`Tasks`), safety/deadlock/witnesses, graph properties, refinement checking, and weak/strong fairness liveness — backed by mechanical gates, differential/concurrency oracles, Miri/TSan, and property fuzzing, while migrating its algorithmic core and native checker onto `#![never_panics]`-proved Rattle (`rattle/klaw_core` and `rattle/klaw`, with temporal and algorithmic semantics verified by differential, TLC, and fuzz oracles) and continuing to publish crates.io Rust crates via `snek`/`mir2rs` and `klaw.kixel.me` via `snek js`.
 
 ## Plan
 
