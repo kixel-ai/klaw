@@ -12,19 +12,35 @@ const AUDIT: bool = false;
 fn in_two<S>(store: &dyn Store<S>, state: &S, depth: usize, per_depth: bool) -> bool {
 	let token = store.project(state);
 	let seen = store.seen(&token, depth, per_depth, AUDIT);
-	let admission = store.admit(token, depth, per_depth, AUDIT, AUDIT);
-	assert_eq!(admission.first, seen.is_none());
-	admission.first
+	let admission = store.admit(token, depth, per_depth, AUDIT, AUDIT).unwrap();
+	assert_eq!(admission.entry.is_some(), seen.is_none());
+	admission.entry.is_some()
 }
 
-/// A key whose hash tells only its low bit, so unequal keys share chains.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A key whose hash tells only its low bit, so unequal keys share hashes.
+#[derive(Debug, PartialEq, Eq)]
 struct Colliding(u64);
 
 impl Hash for Colliding {
 	fn hash<H: Hasher>(&self, state: &mut H) {
 		(self.0 & 1).hash(state);
 	}
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn oversized_depth_cannot_alias_an_admitted_key() {
+	let store = project(|_: &()| ());
+	assert!(store.project_and_admit(&(), 0, true, &()));
+	let deep = u32::MAX as usize + 1;
+	let message = crate::tests::message(|| store.project_and_admit(&(), deep, true, &()));
+	assert_eq!(message, "history key depth exceeds u32");
+	assert_eq!(
+		store.admit(store.project(&()), deep, true, false, false).err(),
+		Some("history key depth exceeds u32")
+	);
+	assert!(!in_two(&*store, &(), 0, true));
+	assert!(in_two(&*store, &(), deep - 1, true));
 }
 
 #[test]
@@ -113,6 +129,23 @@ fn a_panic_admits_nothing_and_leaves_the_store_usable() {
 	assert!(store.project_and_admit(&1, 1, false, &[7]));
 	assert!(!in_two(&*store, &1, 1, false));
 	assert_eq!(Arc::strong_count(&live), 3);
+	// A worker's token must still own the candidate if equality panics.
+	let token = store.project(&2);
+	eq.store(true, Ordering::Relaxed);
+	let failed = catch_unwind(AssertUnwindSafe(|| store.admit(token, 1, false, false, false)));
+	eq.store(false, Ordering::Relaxed);
+	assert!(failed.is_err());
+	assert_eq!(Arc::strong_count(&live), 3);
+	// Admit enough colliding keys to grow the table, with any further user Hash set to panic.
+	let pending: Vec<_> = (2..32).map(|i| store.project(&i)).collect();
+	hash.store(true, Ordering::Relaxed);
+	for token in pending {
+		assert!(store.admit(token, 1, false, false, false).unwrap().entry.is_some());
+	}
+	hash.store(false, Ordering::Relaxed);
+	for i in 0..32 {
+		assert!(!in_two(&*store, &i, 1, false));
+	}
 	drop(store);
 	assert_eq!(Arc::strong_count(&live), 1);
 }
@@ -143,4 +176,32 @@ fn a_duplicate_key_drops_outside_the_lock() {
 		catch_unwind(AssertUnwindSafe(|| admit(&store))).unwrap_err();
 		assert!(!store.inner.is_poisoned(), "dropped while locked");
 	}
+}
+
+#[test]
+fn a_failed_comparison_cannot_grow_a_full_table() {
+	let (hash, eq) = (AtomicBool::new(false), AtomicBool::new(false));
+	let store = TypedStore {
+		project: |value: &u8| Panicky {
+			value: *value,
+			hash: &hash,
+			eq: &eq,
+			_live: Arc::new(()),
+		},
+		engine: Engine::detect(),
+		inner: Mutex::new(Inner::default()),
+		_marker: PhantomData,
+	};
+	assert!(store.project_and_admit(&0, 0, false, &()));
+	let capacity = store.lock().table.buckets.capacity();
+	for i in 1..capacity {
+		assert!(store.project_and_admit(&u8::try_from(i).unwrap(), 0, false, &()));
+	}
+	eq.store(true, Ordering::Relaxed);
+	let result = catch_unwind(AssertUnwindSafe(|| store.project_and_admit(&0, 0, false, &())));
+	assert!(result.is_err());
+	eq.store(false, Ordering::Relaxed);
+	assert_eq!(store.lock().table.buckets.capacity(), capacity);
+	assert!(!store.project_and_admit(&0, 0, false, &()));
+	assert!(store.project_and_admit(&u8::MAX, 0, false, &()));
 }

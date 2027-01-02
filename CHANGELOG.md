@@ -42,6 +42,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - A parallel search no longer requires its `canonical` or `quotient` keys to be `Send`.
 - A one-thread `History` search under `.key().assume_sound()` projects and admits each key in one step, and copies each
   state less. An exhaustive and a merging async model ran about 4% faster, recovering what 0.10.1 cost them.
+- A keyed `History` search uses a smaller table and looks up each key once per evaluation at `max_histories`.
+  A search with 2,049 keys peaked at 204 KiB of heap, down from 348 KiB. The table holds up to 2^32 entries.
 - A parallel search that observes steps, such as `.live()`, no longer explores again in serial order when `max_depth`
   cuts it off. Only a panic still needs that second pass.
 - `Refinement` builds the next concrete state over a discarded one, as an unrefined search does, where it used to clone

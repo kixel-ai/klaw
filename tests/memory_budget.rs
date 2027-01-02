@@ -266,7 +266,8 @@ fn memory_budget() {
 			.distinct
 	});
 	// Merge adjacent pairs of terminal histories, keeping the root separate.
-	budget("keyed history", usize::from(DEAD_ENDS) / 2 + 1, 61, 191, || {
+	// The compact index peaked at 209,120 bytes for 2,049 states on Linux x86-64.
+	budget("keyed history", usize::from(DEAD_ENDS) / 2 + 1, 61, 103, || {
 		klaw::history(DeadEnds)
 			.up_to(2)
 			.key(|id| id.div_ceil(2))

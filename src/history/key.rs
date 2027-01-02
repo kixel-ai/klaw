@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::{Mutex, MutexGuard};
 
-use hashbrown::HashTable;
+use hashbrown::{HashTable, hash_table};
 
 use crate::ViolationKind;
 use crate::audit::sample::Sample;
@@ -36,16 +36,18 @@ impl Drop for Token<'_> {
 pub(super) enum Projected<'a> {
 	/// Still to be admitted, in the order of the search.
 	Waiting(Token<'a>),
+	/// At the cap the table is frozen. Keep the key for replay and the matching path, if any.
+	Capped(Token<'a>, Option<u32>),
 	/// Admitted by [`Store::project_and_admit`], which returned this.
 	Admitted(bool),
 }
 
 /// The result of admitting one projected key.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Admission {
-	pub(super) first: bool,
-	pub(super) audit_representative: Option<usize>,
-	pub(super) entry: Option<usize>,
+	/// Path of the representative to compare in an audit, even across depths in a full audit.
+	pub(super) audit_representative: Option<u32>,
+	/// Index of the new entry, absent for a duplicate.
+	pub(super) entry: Option<u32>,
 }
 
 pub(super) enum StepObservation<'a> {
@@ -92,19 +94,23 @@ pub(super) trait Store<S>: Sync {
 	/// blames a panic on `path`.
 	fn project_and_admit(&self, state: &S, depth: usize, per_depth: bool, path: &dyn fmt::Debug) -> bool;
 	fn same(&self, first: &Token<'_>, second: &Token<'_>) -> bool;
-	fn seen(&self, token: &Token<'_>, depth: usize, per_depth: bool, audit: bool) -> Option<usize>;
-	fn admit(&self, token: Token<'_>, depth: usize, per_depth: bool, audit: bool, audit_merges: bool) -> Admission;
-	fn set_path(&self, entry: usize, path: u32);
-	fn path(&self, entry: usize) -> u32;
-}
-
-fn equal_keys<K: Eq>(first: &K, second: &K) -> bool {
-	first == second
+	/// The matching path, or zero for any match outside an audit.
+	fn seen(&self, token: &Token<'_>, depth: usize, per_depth: bool, audit: bool) -> Option<u32>;
+	/// Report a table limit separately so only a callback panic is blamed on the model.
+	fn admit(
+		&self,
+		token: Token<'_>,
+		depth: usize,
+		per_depth: bool,
+		audit: bool,
+		audit_merges: bool,
+	) -> Result<Admission, &'static str>;
+	fn set_path(&self, entry: u32, path: u32);
 }
 
 pub(super) fn project<'a, K, F, S>(f: F) -> Box<dyn Store<S> + 'a>
 where
-	K: Clone + Eq + Hash + Send + 'a,
+	K: Eq + Hash + Send + 'a,
 	F: Fn(&S) -> K + Sync + 'a,
 	S: 'a,
 {
@@ -121,27 +127,36 @@ struct Candidate<K> {
 	hash: u64,
 }
 
+impl<K> Candidate<K> {
+	fn key(&self) -> &K {
+		self.key.as_ref().expect("history key token was consumed")
+	}
+}
+
 struct Entry<K> {
 	key: K,
 	hash: u64,
-	depth: usize,
+	depth: u32,
 	path: u32,
-	next: Option<usize>,
 }
 
-struct Bucket {
-	hash: u64,
-	head: usize,
+impl<K: Eq> Entry<K> {
+	fn matches(&self, candidate: &Candidate<K>) -> bool {
+		self.hash == candidate.hash && self.key == *candidate.key()
+	}
+}
+
+struct Table<K> {
+	entries: Vec<Entry<K>>,
+	buckets: HashTable<u32>,
+	/// Catch equal keys with different hashes even when they probe different buckets.
+	sample: Sample<u32>,
 }
 
 struct Inner<K> {
 	candidates: Vec<Candidate<K>>,
 	free_candidates: Vec<usize>,
-	entries: Vec<Entry<K>>,
-	buckets: HashTable<Bucket>,
-	/// A bounded consistency sample catches equal keys that violate `Hash` even when their hashes
-	/// place them in different buckets, as the audit agreement checker does for reductions.
-	sample: Sample<usize>,
+	table: Table<K>,
 }
 
 impl<K> Default for Inner<K> {
@@ -149,9 +164,11 @@ impl<K> Default for Inner<K> {
 		Self {
 			candidates: Vec::new(),
 			free_candidates: Vec::new(),
-			entries: Vec::new(),
-			buckets: HashTable::new(),
-			sample: Sample::new(),
+			table: Table {
+				entries: Vec::new(),
+				buckets: HashTable::new(),
+				sample: Sample::new(),
+			},
 		}
 	}
 }
@@ -169,106 +186,114 @@ impl<K, F, S> TypedStore<K, F, S> {
 	}
 }
 
-/// What the table holds of one key.
-struct Found {
-	/// The latest entry with the key's hash.
-	head: Option<usize>,
-	/// The latest entry with the key, at any depth and at the depth asked for.
-	matching: Option<usize>,
-	same_depth: Option<usize>,
-}
-
-impl Found {
-	/// The entry that keeps the key from being new.
-	fn earlier(&self, per_depth: bool) -> Option<usize> {
-		if per_depth { self.same_depth } else { self.matching }
-	}
-}
-
 impl<K> Inner<K> {
-	fn take(&mut self, slot: usize) -> (K, u64) {
-		let candidate = &mut self.candidates[slot];
-		let key = candidate.key.take().expect("history key token was consumed");
+	/// Return any key the table did not take, to drop after unlocking.
+	fn recycle(&mut self, slot: usize) -> Option<K> {
 		self.free_candidates.push(slot);
-		(key, candidate.hash)
-	}
-
-	/// Add a key [`lookup`](Inner::lookup) did not find, whose hash has the latest entry `head`.
-	/// Runs no user code.
-	fn insert(&mut self, key: K, hash: u64, depth: usize, head: Option<usize>) -> usize {
-		let index = self.entries.len();
-		self.entries.push(Entry {
-			key,
-			hash,
-			depth,
-			path: 0,
-			next: head,
-		});
-		if head.is_none() {
-			self.buckets
-				.insert_unique(hash, Bucket { hash, head: index }, |bucket| bucket.hash);
-		} else {
-			let bucket = self.buckets.find_mut(hash, |bucket| bucket.hash == hash);
-			bucket.expect("the bucket of a history key's hash").head = index;
-		}
-		index
+		self.candidates[slot].key.take()
 	}
 }
 
-impl<K: Eq> Inner<K> {
-	// Equality can unwind on a worker. Leave the table and candidate intact so
-	// other workers and the token's destructor can still use the poisoned mutex.
-	fn lookup(&self, key: &K, hash: u64, depth: usize, audit: bool) -> Found {
-		let head = self
-			.buckets
-			.find(hash, |bucket| bucket.hash == hash)
-			.map(|bucket| bucket.head);
-		let mut matching = None;
-		let mut same_depth = None;
-		let mut at = head;
-		while let Some(index) = at {
-			let entry = &self.entries[index];
-			if equal_keys(&entry.key, key) {
-				assert_eq!(entry.hash, hash, "equal history keys hash differently");
-				matching.get_or_insert(index);
-				if entry.depth == depth {
-					same_depth.get_or_insert(index);
-				}
+impl<K: Eq> Table<K> {
+	fn check_sample(&self, candidate: &Candidate<K>) {
+		for &index in self.sample.values() {
+			let entry = &self.entries[index as usize];
+			if entry.key == *candidate.key() {
+				assert_eq!(entry.hash, candidate.hash, "equal history keys hash differently");
 			}
-			at = entry.next;
-		}
-		if audit {
-			for &index in self.sample.values() {
-				let entry = &self.entries[index];
-				if equal_keys(&entry.key, key) {
-					assert_eq!(entry.hash, hash, "equal history keys hash differently");
-				}
-			}
-		}
-		Found {
-			head,
-			matching,
-			same_depth,
 		}
 	}
 
-	fn lookup_candidate(&self, slot: usize, depth: usize, audit: bool) -> Found {
-		let candidate = &self.candidates[slot];
-		let key = candidate.key.as_ref().expect("history key token was consumed");
-		self.lookup(key, candidate.hash, depth, audit)
+	fn seen(&self, candidate: &Candidate<K>, depth: usize, per_depth: bool, audit: bool) -> Option<u32> {
+		if audit {
+			self.check_sample(candidate);
+		}
+		let index = self.buckets.find(candidate.hash, |&index| {
+			let entry = &self.entries[index as usize];
+			(!per_depth || entry.depth as usize == depth) && entry.matches(candidate)
+		})?;
+		Some(self.entries[*index as usize].path)
+	}
+
+	fn admit(
+		&mut self,
+		candidate: &mut Candidate<K>,
+		depth: usize,
+		per_depth: bool,
+		audit: bool,
+		audit_merges: bool,
+	) -> Result<Admission, &'static str> {
+		let depth = u32::try_from(depth).map_err(|_| "history key depth exceeds u32")?;
+		if audit {
+			self.check_sample(candidate);
+		}
+		let hash = candidate.hash;
+		let full = audit && !audit_merges;
+		let mut representative = None;
+		let matches = |&index: &u32| {
+			let entry = &self.entries[index as usize];
+			let eligible = !per_depth || entry.depth == depth;
+			if !(eligible || full) || !entry.matches(candidate) {
+				return false;
+			}
+			// A full audit compares against the latest earlier depth when there is
+			// no match at this one. Probe order can change as the table grows.
+			if !eligible {
+				representative = representative.max(Some(index));
+			}
+			eligible
+		};
+		let rehash = |&index: &u32| self.entries[index as usize].hash;
+		// HashTable::entry reserves before comparing. At capacity, check for a match
+		// first so a duplicate or panicking Eq cannot even resize the table. Only
+		// a confirmed miss needs a new slot after growth, with no more user calls.
+		let slot = if self.buckets.len() == self.buckets.capacity() {
+			match self.buckets.find_entry(hash, matches) {
+				Ok(slot) => hash_table::Entry::Occupied(slot),
+				Err(absent) => absent.into_table().entry(hash, |_| false, rehash),
+			}
+		} else {
+			self.buckets.entry(hash, matches, rehash)
+		};
+		// No user code from here until the entry and its index are both published.
+		let entry = match slot {
+			hash_table::Entry::Occupied(slot) => {
+				representative = audit.then(|| *slot.get());
+				None
+			}
+			hash_table::Entry::Vacant(slot) => {
+				let index = u32::try_from(self.entries.len()).map_err(|_| "more than 2^32 history keys")?;
+				self.entries.reserve(1);
+				self.entries.push(Entry {
+					key: candidate.key.take().expect("history key token was consumed"),
+					hash,
+					depth,
+					path: 0,
+				});
+				slot.insert(index);
+				if audit {
+					self.sample.keep(&index, [0; 2], index as usize);
+				}
+				Some(index)
+			}
+		};
+		Ok(Admission {
+			entry,
+			audit_representative: representative.map(|i| self.entries[i as usize].path),
+		})
 	}
 }
 
 impl<K: Send, F: Sync, S> Recycle for TypedStore<K, F, S> {
 	fn discard(&self, slot: usize) {
-		let key = self.lock().take(slot);
+		let key = self.lock().recycle(slot);
 		drop(key);
 	}
 }
 
 impl<K, F, S> Store<S> for TypedStore<K, F, S>
 where
-	K: Clone + Eq + Hash + Send,
+	K: Eq + Hash + Send,
 	F: Fn(&S) -> K + Sync,
 {
 	fn project(&self, state: &S) -> Token<'_> {
@@ -293,31 +318,21 @@ where
 				let key = (self.project)(state);
 				let hash = self.engine.digest(&key)[0];
 				calling.set("history key equality");
+				let mut candidate = Candidate { key: Some(key), hash };
+				// Drop the guard before a duplicate key.
 				let mut inner = self.lock();
-				let found = inner.lookup(&key, hash, depth, false);
-				// No user Eq or Hash runs after this point. Drop a duplicate key outside the lock.
-				if found.earlier(per_depth).is_some() {
-					drop(inner);
-					return false;
-				}
-				inner.insert(key, hash, depth, found.head);
-				true
+				inner.table.admit(&mut candidate, depth, per_depth, false, false)
 			},
 			|| context(calling.get(), path, None),
 		)
+		.unwrap_or_else(|limit| panic!("{limit}"))
+		.entry
+		.is_some()
 	}
 
 	fn same(&self, first: &Token<'_>, second: &Token<'_>) -> bool {
 		let inner = self.lock();
-		let first_value = inner.candidates[first.slot]
-			.key
-			.as_ref()
-			.unwrap_or_else(|| panic!("history key token was consumed"));
-		let second_value = inner.candidates[second.slot]
-			.key
-			.as_ref()
-			.unwrap_or_else(|| panic!("history key token was consumed"));
-		let equal = first_value == second_value;
+		let equal = inner.candidates[first.slot].key() == inner.candidates[second.slot].key();
 		if equal {
 			assert_eq!(
 				inner.candidates[first.slot].hash, inner.candidates[second.slot].hash,
@@ -327,52 +342,31 @@ where
 		equal
 	}
 
-	fn seen(&self, token: &Token<'_>, depth: usize, per_depth: bool, audit: bool) -> Option<usize> {
-		self.lock()
-			.lookup_candidate(token.slot, depth, audit)
-			.earlier(per_depth)
+	fn seen(&self, token: &Token<'_>, depth: usize, per_depth: bool, audit: bool) -> Option<u32> {
+		let inner = self.lock();
+		inner.table.seen(&inner.candidates[token.slot], depth, per_depth, audit)
 	}
 
-	fn admit(&self, mut token: Token<'_>, depth: usize, per_depth: bool, audit: bool, audit_merges: bool) -> Admission {
+	fn admit(
+		&self,
+		mut token: Token<'_>,
+		depth: usize,
+		per_depth: bool,
+		audit: bool,
+		audit_merges: bool,
+	) -> Result<Admission, &'static str> {
 		let mut inner = self.lock();
-		let found = inner.lookup_candidate(token.slot, depth, audit);
-		let admission = found.earlier(per_depth);
-		let audit_representative = if !audit {
-			None
-		} else if audit_merges {
-			admission
-		} else {
-			found.matching
-		};
-		// No user Eq or Hash runs after this point. Transfer ownership from the guard
-		// while holding the lock, and drop duplicate keys outside it.
-		let (key, hash) = inner.take(token.slot);
+		let Inner { table, candidates, .. } = &mut *inner;
+		let admission = table.admit(&mut candidates[token.slot], depth, per_depth, audit, audit_merges);
+		let duplicate = inner.recycle(token.slot);
 		token.owner = None;
-		if admission.is_some() {
-			drop(inner);
-			return Admission {
-				first: false,
-				audit_representative,
-				entry: None,
-			};
-		}
-		let index = inner.insert(key, hash, depth, found.head);
-		if audit {
-			inner.sample.keep(&index, [0; 2], index);
-		}
-		Admission {
-			first: true,
-			audit_representative,
-			entry: Some(index),
-		}
+		drop(inner);
+		drop(duplicate);
+		admission
 	}
 
-	fn set_path(&self, entry: usize, path: u32) {
-		self.lock().entries[entry].path = path;
-	}
-
-	fn path(&self, entry: usize) -> u32 {
-		self.lock().entries[entry].path
+	fn set_path(&self, entry: u32, path: u32) {
+		self.lock().table.entries[entry as usize].path = path;
 	}
 }
 

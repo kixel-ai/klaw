@@ -21,6 +21,48 @@ impl History for Model {
 }
 
 #[test]
+fn capped_children_probe_once_even_when_evaluated_ahead() {
+	use std::hash::{Hash, Hasher};
+
+	#[derive(Clone)]
+	struct Key(u8, Arc<AtomicUsize>);
+	impl PartialEq for Key {
+		fn eq(&self, other: &Self) -> bool {
+			let same = self.0 == other.0;
+			if same {
+				self.1.fetch_add(1, Ordering::Relaxed);
+			}
+			same
+		}
+	}
+	impl Eq for Key {}
+	impl Hash for Key {
+		fn hash<H: Hasher>(&self, hasher: &mut H) {
+			self.0.hash(hasher);
+		}
+	}
+
+	// The root and both parents fill the cap. Each parent's two children
+	// revisit keys 1 and 2, so all four lookups must hit.
+	let comparisons = Arc::new(AtomicUsize::new(0));
+	let build = || {
+		crate::history(Model)
+			.up_to(2)
+			.max_histories(3)
+			.key(|s| Key(s % 3, comparisons.clone()))
+			.assume_sound()
+	};
+	let mut parallel = build().threads(2);
+	parallel.searches = Parallel { threads: 2, spread: 1 };
+	let ahead = parallel.check().unwrap();
+	assert_eq!(ahead.stats.distinct, 3);
+	assert_eq!(ahead.stats.queue, 2);
+	assert_eq!(comparisons.swap(0, Ordering::Relaxed), 4);
+	assert_eq!(build().check().unwrap(), ahead);
+	assert_eq!(comparisons.load(Ordering::Relaxed), 4);
+}
+
+#[test]
 fn deferred_find_finishes_the_worker_batch_and_releases_keys() {
 	let live = Arc::new(());
 	let search = crate::history(Model).up_to(2).key(|s| (*s, live.clone())).audit();

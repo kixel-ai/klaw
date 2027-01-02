@@ -364,13 +364,12 @@ where
 		}
 		if let (Some(key), Some(Projected::Waiting(token))) = (self.evaluator.key, key) {
 			let (audit, merges) = (self.evaluator.audit, self.evaluator.audit_merges);
-			let admission = blame(
+			// Every entry starts with path zero, the empty history.
+			blame(
 				|| key.admit(token, 0, self.per_depth_keys, audit, merges),
 				|| context("history key equality", &self.path, None),
-			);
-			if let Some(entry) = admission.entry {
-				key.set_path(entry, 0);
-			}
+			)
+			.expect("the root fits in an empty table");
 		}
 		self.carried = state;
 		self.next.push(&mut self.scratch.offered, quiet);
@@ -627,12 +626,24 @@ where
 		visit: Visit,
 		key: Option<Projected<'a>>,
 	) -> Place {
-		let capped = matches!(visit, Visit::Capped { .. });
 		let token = match key {
 			Some(Projected::Admitted(true)) => return Place::Admitted(None),
 			Some(Projected::Admitted(false)) => return Place::Merged,
-			Some(Projected::Waiting(token)) => token,
-			None if capped => return Place::Beyond,
+			Some(Projected::Capped(_, Some(path))) => {
+				if self.evaluator.audit {
+					self.audit_merge(turn, true, path);
+				}
+				return Place::Merged;
+			}
+			Some(Projected::Capped(_, None)) => return Place::Beyond,
+			Some(Projected::Waiting(token)) => {
+				assert!(
+					!matches!(visit, Visit::Capped { .. }),
+					"worker batch crossed the history cap"
+				);
+				token
+			}
+			None if matches!(visit, Visit::Capped { .. }) => return Place::Beyond,
 			None => return Place::Admitted(None),
 		};
 		let Evaluator {
@@ -640,27 +651,14 @@ where
 		} = *self.evaluator;
 		let key = self.evaluator.key.expect("projected key");
 		let admission = blame(
-			|| {
-				if capped {
-					let seen = key.seen(&token, turn.length, self.per_depth_keys, audit);
-					key::Admission {
-						first: seen.is_none(),
-						audit_representative: seen,
-						entry: None,
-					}
-				} else {
-					key.admit(token, turn.length, self.per_depth_keys, audit, audit_merges)
-				}
-			},
+			|| key.admit(token, turn.length, self.per_depth_keys, audit, audit_merges),
 			|| context("history key equality", &self.path, None),
-		);
-		if audit && let Some(representative) = admission.audit_representative {
-			self.audit_merge(turn, capped, key.path(representative));
+		)
+		.unwrap_or_else(|limit| panic!("{limit}"));
+		if let Some(representative) = admission.audit_representative {
+			self.audit_merge(turn, false, representative);
 		}
-		if capped && admission.first {
-			return Place::Beyond;
-		}
-		if self.reduced && !admission.first {
+		if self.reduced && admission.entry.is_none() {
 			return Place::Merged;
 		}
 		Place::Admitted(self.trail.as_mut().map(|trail| {

@@ -922,7 +922,8 @@ impl<'a, H: History + 'a, G, A: AuditReady, K> Histories<'a, H, DepthPolicy, Ful
 	/// # Panics
 	///
 	/// If an accepted prefix changes acceptance or breaks a step rule while being rebuilt,
-	/// if an audit detects a difference, or past 2^32 histories kept to extend or offers in one level.
+	/// if an audit detects a difference, or past 2^32 histories kept to extend, distinct history keys,
+	/// or offers in one level.
 	///
 	/// If the model panics, such as by a production `debug_assert!`, again with a `String` naming
 	/// the history it was evaluating before the original message. A payload that is not a string
@@ -1173,20 +1174,20 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 	}
 
 	/// Check membership without admitting a projected key, including during merge lookahead.
-	fn capped_key(&self, state: &H::State, path: &[H::Event], per_depth: bool) -> (key::Token<'a>, bool) {
+	fn capped_key(&self, state: &H::State, path: &[H::Event], per_depth: bool) -> (key::Token<'a>, Option<u32>) {
 		let key = self.key.expect("reduced cap");
 		let token = self.state_key(state, path).expect("reduced cap");
 		let seen = blame(
 			|| key.seen(&token, path.len(), per_depth, self.audit),
 			|| context("history key equality", &path, None),
 		);
-		(token, seen.is_some())
+		(token, seen)
 	}
 
 	fn observe_child(&self, path: &[H::Event], state: &H::State, visit: Visit) -> StepObservation<'a> {
 		let projected = if let Visit::Capped { per_depth, .. } = visit {
 			let (token, seen) = self.capped_key(state, path, per_depth);
-			if !seen {
+			if seen.is_none() {
 				return StepObservation::Accepted {
 					key: Some(token),
 					goals: Vec::new(),
@@ -1343,12 +1344,12 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		}
 		let projected = if let Visit::Capped { per_depth, .. } = visit {
 			let (token, seen) = self.capped_key(&state, path, per_depth);
-			if !seen {
+			let projected = key::Projected::Capped(token, seen);
+			if seen.is_none() {
 				// Keep the projection for the determinism check even when the state is out of bounds.
-				let key = Some(key::Projected::Waiting(token));
-				return Ok((Verdict::Accepted(Vec::new()), None, key, None));
+				return Ok((Verdict::Accepted(Vec::new()), None, Some(projected), None));
 			}
-			Some(token)
+			Some(projected)
 		} else {
 			None
 		};
@@ -1369,9 +1370,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 				let first = key.project_and_admit(&state, path.len(), per_depth, &path);
 				Some(key::Projected::Admitted(first))
 			}
-			(projected, ..) => projected
-				.or_else(|| self.state_key(&state, path))
-				.map(key::Projected::Waiting),
+			(projected, ..) => projected.or_else(|| self.state_key(&state, path).map(key::Projected::Waiting)),
 		};
 		Ok((
 			Verdict::Accepted(holding),
@@ -1412,7 +1411,8 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 					assert!(differs.is_empty(), "replay/goal {differs:?} after {path:?}");
 					assert_eq!(offered, repeated, "events after {path:?}");
 					match (&key, &second_key) {
-						(Some(key::Projected::Waiting(first)), Some(key::Projected::Waiting(second))) => {
+						(Some(key::Projected::Waiting(first)), Some(key::Projected::Waiting(second)))
+						| (Some(key::Projected::Capped(first, _)), Some(key::Projected::Capped(second, _))) => {
 							assert!(
 								blame(
 									|| self.key.expect("key token").same(first, second),

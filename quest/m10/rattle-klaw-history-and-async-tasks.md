@@ -30,6 +30,5 @@ Non-goals: parallel `Histories::threads` speculative expansion (added alongside 
 
 ## Related
 
-- [compact-keyed-history-table-and-capped-lookup.md](/quest/m8/compact-keyed-history-table-and-capped-lookup.md) - keyed-history lookup invariants to match
 - [rewrite-site-wasm-to-snek-js.md](/quest/m12/rewrite-site-wasm-to-snek-js.md) - consumes `rattle/klaw` `History` + `Tasks` for `semaphore`
 - [kixel-ai/snek#950](https://github.com/kixel-ai/snek/issues/950) - required for running `async fn` Rattle futures via `mir2llvm`/`snek js` on `aarch64`/`wasm32` (native `x86_64` Rattle already executes `async fn`)
