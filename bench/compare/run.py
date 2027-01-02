@@ -59,10 +59,6 @@ TLC_TOOLS = (
 )
 
 
-# What `runner.rs` starts each search with.
-CHECKER = "klaw::checker(model)"
-
-
 def command(*args, cwd, **kwargs):
 	return subprocess.run(args, cwd=cwd, check=True, **kwargs)
 
@@ -84,7 +80,7 @@ def merge_pins(lock, klaw, stateright):
 	lock.write_text("\n[[package]]".join((stateright.read_text(encoding="utf-8"), *entries)), encoding="utf-8")
 
 
-def prepare_rust(work, root=ROOT, checker=CHECKER, *, stateright=False):
+def prepare_rust(work, root=ROOT, *, stateright=False):
 	# Cargo resolves relative dependencies and discovers configs from the physical working directory.
 	runner = (work / "runner").resolve()
 	root = root.resolve()
@@ -92,11 +88,6 @@ def prepare_rust(work, root=ROOT, checker=CHECKER, *, stateright=False):
 	shutil.rmtree(runner / "src", ignore_errors=True)
 	shutil.copytree(MODELS, runner / "src")
 	shutil.copyfile(HERE / ("main.rs" if stateright else "klaw_only.rs"), runner / "src" / "main.rs")
-	source = runner / "src" / "runner.rs"
-	text = source.read_text(encoding="utf-8")
-	if text.count(CHECKER) != 2:
-		raise ValueError(f"{source}: expected {CHECKER} twice")
-	source.write_text(text.replace(CHECKER, checker), encoding="utf-8")
 	rival = f'stateright = "={STATERIGHT}"\n' if stateright else ""
 	(runner / "Cargo.toml").write_text(
 		'[package]\nname = "klaw-compare"\nversion = "0.0.0"\n'
@@ -230,10 +221,7 @@ def scaling(binary, runs, writer):
 			sys.stdout.flush()
 
 
-BASE = "0496f9457a9b4fa1eb22375ac6869744c4c4a71b"
-# BASE matches states by `Eq` unless told to hash, which takes more time and memory than this checkout could
-# regress by. Use CHECKER again once BASE is a revision that always hashes.
-BASE_CHECKER = f"{CHECKER}.fingerprint().assume_sound()"
+BASE = "38049ace34e9b7598ea9f40522a80415ff0c2531"
 RUNS = 5
 # RSS here excludes mapped files, whose resident pages vary between identical binaries.
 # Four-group liveness varies by about 1% between pairs, so its tighter bound catches a sustained +12%.
@@ -296,7 +284,7 @@ def regress():
 		shutil.rmtree(source)
 	source.mkdir(parents=True)
 	extract(BASE, source)
-	runners = {"base": prepare_rust(work / "baseline", source, BASE_CHECKER), "head": prepare_rust(work / "candidate")}
+	runners = {"base": prepare_rust(work / "baseline", source), "head": prepare_rust(work / "candidate")}
 	binaries = {profile: {rev: build(runner, profile) for rev, runner in runners.items()} for profile in REGRESSIONS}
 	measure_pairs(binaries, out)
 
@@ -368,7 +356,7 @@ def cargo_configs(runner):
 
 
 def cache_key(runner, base, target, profile, rustc, cargo):
-	# Hash the exact source snapshot Cargo sees, including the chosen entry point and checker rewrite.
+	# Hash the exact source snapshot Cargo sees, including the chosen entry point.
 	files = [runner / "Cargo.toml", runner / "Cargo.lock", *(runner / "src").rglob("*")]
 	hashes = {
 		str(path.relative_to(runner)): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -425,7 +413,7 @@ def pair(ref, tools_by_case, runs):
 		(source / "src/lib.rs").touch()
 		for name in ("Cargo.toml", "Cargo.lock"):
 			(source / name).write_bytes(subprocess.check_output(["git", "show", f"{base}:{name}"], cwd=ROOT))
-		runner = prepare_rust(local, source, BASE_CHECKER if base == BASE else CHECKER)
+		runner = prepare_rust(local, source)
 		rustc = subprocess.check_output([compiler(), "-vV"], cwd=runner, text=True)
 		target = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
 		baseline = cached_baseline(work / "bins", runner, base, target, rustc)

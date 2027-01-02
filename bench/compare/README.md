@@ -197,16 +197,15 @@ Local runs cache baseline binaries in `.tmp/klaw-regress/bins/`. A hit skips sou
 compilation after resolving the runner lock. The key includes the commit, native toolchain and target,
 profile, generated manifest and lock, runner sources, Cargo configuration and build flags. Cargo
 path overrides are rejected because their edits can change the binary without changing the lock.
-Only the exact nightly pin gets its historical checker rewrite. Other revisions must build the current
-models as written. Local pairs leave the nightly artifacts alone and the nightly job bypasses this cache.
+Every baseline must build the current models as written. Local pairs leave the nightly artifacts alone
+and the nightly job bypasses this cache.
 
 ### Nightly regression check
 
 Run `nix develop --command quest gate quest test --all --only bench-regress` on Linux with
 Git history available. The runner builds the pinned `BASE` in [run.py](run.py) and the checkout
 with the same models and toolchain. Update the pin deliberately when accepting a
-new baseline or changing the model API. An incompatible baseline fails the build. The current pin
-matches exactly by default, so `BASE_CHECKER` builds it with `.fingerprint()`. Drop that with the next pin.
+new baseline or changing the model API. An incompatible baseline fails the build.
 
 The release build covers every workload. A second build runs single-threaded `credit-live` safety
 with `--profile dev`, `CARGO_PROFILE_DEV_DEBUG=0` and `[profile.dev.package.klaw]` set to

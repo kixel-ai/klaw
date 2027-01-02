@@ -118,16 +118,13 @@ class Cache(unittest.TestCase):
 		):
 			with self.subTest(name=name), patch.dict(os.environ, {name: "changed"}):
 				self.assertNotEqual(key, self.key())
-		for name in ("Cargo.toml", "Cargo.lock", "src/main.rs", "src/async_sem/keyed.rs", "src/SendCredit.tla"):
+		for name in ("Cargo.toml", "Cargo.lock", "src/main.rs", "src/runner.rs", "src/async_sem/keyed.rs", "src/SendCredit.tla"):
 			with self.subTest(name=name):
 				path = self.runner / name
 				before = path.read_bytes()
 				path.write_bytes(before + b" ")
 				self.assertNotEqual(key, self.key())
 				path.write_bytes(before)
-		source = self.runner / "src/runner.rs"
-		source.write_text(source.read_text().replace(run.CHECKER, run.BASE_CHECKER))
-		self.assertNotEqual(key, self.key())
 
 	def test_configuration(self):
 		key = self.key()
