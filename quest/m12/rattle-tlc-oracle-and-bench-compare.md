@@ -30,7 +30,3 @@ Non-goals: deleting the Rust Stateright comparison or crates.io Rust `klaw` regr
 ## Required
 
 - [rattle-klaw-parallel-bfs-and-liveness.md](/quest/m11/rattle-klaw-parallel-bfs-and-liveness.md) - provides multi-threaded native-Rattle BFS/liveness/history for 1..8 thread `bench/compare` and parallel TLC checks
-
-## Related
-
-- [make-bench-compare-targeted-and-cached.md](/quest/m8/make-bench-compare-targeted-and-cached.md) - targeted `--pair` and baseline caching in `bench/compare/run.py`

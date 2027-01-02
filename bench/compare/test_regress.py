@@ -1,10 +1,15 @@
-"""Check the nightly verdict and retained evidence without measuring wall time."""
+"""Check local comparisons and the nightly verdict without measuring wall time."""
 
-from contextlib import redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 import csv
+from io import StringIO
 import json
+import os
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -18,7 +23,169 @@ BINARIES = {
 }
 
 
+class Local(unittest.TestCase):
+	def setUp(self):
+		# Exercise argument selection on non-Linux gate hosts too. Measurements are mocked below.
+		self.enterContext(patch.object(run.sys, "platform", "linux"))
+
+	def test_arguments(self):
+		for flags in (
+			"--pair", "--base HEAD", "--tool klaw-live-1", "--pair --case abp --runs 0", "--pair --scaling --case abp",
+			"--pair --regress --skip-tlc", "--scaling --case abp", "--regress --case abp --skip-tlc",
+			"--regress --skip-tlc --runs 3", "--regress --klaw-only --skip-tlc",
+			"--pair --case abp --tool stateright-1", "--pair --case async-sem --tool klaw-live-1",
+			"--pair --case abp --case async-sem --tool klaw-check-1",
+		):
+			with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+				run.main(flags.split())
+			self.assertEqual(error.exception.code, 2)
+
+	def test_pair_selections(self):
+		with patch.object(run, "pair") as pair:
+			run.main(["--pair", "--case", "credit-live", "--case", "async-sem"])
+			base, cases, runs = pair.call_args.args
+			self.assertIsNone(base)
+			self.assertEqual(runs, 3)
+			self.assertEqual(cases, [("credit-live", run.KLAW_TOOLS), ("async-sem", run.HISTORY_TOOLS)])
+			run.main("--pair --case abp --base HEAD~1 --tool klaw-live-8 --runs 1".split())
+			pair.assert_called_with("HEAD~1", [("abp", ("klaw-live-8",))], 1)
+
+	def test_build_only_selected_tools(self):
+		def sample(binary, case, tool):
+			return run.CASES[case], 1, 1, 200, 100
+
+		for flags, rival in (
+			([arg for case in run.HISTORY_CASES for arg in ("--case", case)], False),
+			(["--klaw-only", "--case", "credit-live"], False),
+			(["--case", "abp"], True),
+		):
+			with (
+				self.subTest(flags=flags), patch.object(run, "prepare_rust") as prepare, patch.object(run, "build"),
+				patch.object(run, "measure_rust", side_effect=sample) as measure, redirect_stdout(StringIO()),
+			):
+				run.main([*flags, "--runs", "1"])
+				self.assertEqual(prepare.call_args.kwargs["stateright"], rival)
+				tools = [call.args[2] for call in measure.call_args_list]
+				self.assertTrue(tools)
+				self.assertEqual(any(tool.startswith("stateright-") for tool in tools), rival)
+
+	def test_pair_reports_paired_medians_without_a_verdict(self):
+		count = run.CASES["abp"]
+		# Ratios are 1, 2, 3 for rate and 4, 1, 2 for RSS. Ratios of medians would differ.
+		values = iter([(1, 10), (1, 40), (20, 5), (10, 5), (2, 30), (6, 60)])
+
+		def sample(binary, case, tool):
+			rate, own = next(values)
+			return count, 1, count / rate, 1000, own
+
+		with patch.object(run, "measure_rust", side_effect=sample) as measure, redirect_stdout(StringIO()) as output:
+			run.report_pairs(BINARIES["release"], [("abp", ("klaw-check-1",))], 3)
+		self.assertEqual([call.args[0] for call in measure.call_args_list], ["base", "head", "head", "base", "base", "head"])
+		self.assertEqual(output.getvalue().splitlines()[-1].split(), ["abp", "klaw-check-1", "2.000", "2.000"])
+
+
+class Cache(unittest.TestCase):
+	def setUp(self):
+		tmp = TemporaryDirectory()
+		self.addCleanup(tmp.cleanup)
+		self.root = Path(tmp.name)
+		self.home = self.root / "cargo"
+		self.home.mkdir()
+		self.enterContext(patch.dict(os.environ, {"CARGO_HOME": str(self.home)}))
+		self.runner = self.root / "runner"
+		shutil.copytree(run.MODELS, self.runner / "src")
+		shutil.copyfile(run.HERE / "klaw_only.rs", self.runner / "src/main.rs")
+		for name in ("Cargo.toml", "Cargo.lock"):
+			shutil.copyfile(run.ROOT / name, self.runner / name)
+
+	def key(self, **changes):
+		inputs = dict(base="commit", target="host", profile="release", rustc="rustc -vV", cargo="cargo -Vv")
+		return run.cache_key(self.runner, **(inputs | changes))
+
+	def test_build_inputs(self):
+		key = self.key()
+		for name in ("base", "target", "profile", "rustc", "cargo"):
+			with self.subTest(name=name):
+				self.assertNotEqual(key, self.key(**{name: "changed"}))
+		for name in (
+			"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_PROFILE_RELEASE_LTO", "CARGO_BUILD_TARGET",
+			"CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTFLAGS",
+		):
+			with self.subTest(name=name), patch.dict(os.environ, {name: "changed"}):
+				self.assertNotEqual(key, self.key())
+		for name in ("Cargo.toml", "Cargo.lock", "src/main.rs", "src/async_sem/keyed.rs", "src/SendCredit.tla"):
+			with self.subTest(name=name):
+				path = self.runner / name
+				before = path.read_bytes()
+				path.write_bytes(before + b" ")
+				self.assertNotEqual(key, self.key())
+				path.write_bytes(before)
+		source = self.runner / "src/runner.rs"
+		source.write_text(source.read_text().replace(run.CHECKER, run.BASE_CHECKER))
+		self.assertNotEqual(key, self.key())
+
+	def test_configuration(self):
+		key = self.key()
+		for path in (self.home / "config", self.root / ".cargo/config.toml", self.runner / ".cargo/config"):
+			path.parent.mkdir(exist_ok=True)
+			path.write_text('include = ["flags.toml"]\n')
+			flags = path.with_name("flags.toml")
+			flags.write_text('[build]\nrustflags = ["-Copt-level=1"]\n')
+			first = self.key()
+			self.assertNotEqual(key, first)
+			flags.write_text('[build]\nrustflags = ["-Copt-level=2"]\n')
+			self.assertNotEqual(first, self.key())
+			path.unlink()
+			self.assertEqual(key, self.key())
+
+	def test_mutable_dependency_overrides(self):
+		for config in ('paths = ["../fork"]', '[patch.crates-io]\nhashbrown = { path = "../fork" }'):
+			(self.home / "config.toml").write_text(config)
+			with self.assertRaisesRegex(ValueError, "path overrides"):
+				self.key()
+
+	def test_concurrent_misses_publish_only_complete_binaries(self):
+		cache = self.root / "bins"
+		barrier = Barrier(2, action=lambda: self.assertFalse(list(cache.rglob("klaw-compare"))))
+
+		def compile_runner(runner, *args, **kwargs):
+			binary = runner.parent / "klaw-compare"
+			binary.write_bytes(b"half")
+			barrier.wait()
+			binary.write_bytes(b"whole")
+			return binary
+
+		def get(name):
+			work = self.root / name
+			runner = work / "runner"
+			shutil.copytree(self.runner, runner)
+			(work / "base").mkdir()
+			return run.cached_baseline(cache, runner, "commit", "host", "rustc")
+
+		with (
+			patch.object(run.subprocess, "check_output", return_value="cargo version"),
+			patch.object(run, "extract") as extract, patch.object(run, "build", side_effect=compile_runner) as build,
+			ThreadPoolExecutor(2) as pool, redirect_stderr(StringIO()),
+		):
+			first, second = pool.map(get, ("one", "two"))
+			self.assertEqual(first, second)
+			self.assertEqual(first.read_bytes(), b"whole")
+			self.assertEqual(get("three"), first)
+			self.assertEqual((extract.call_count, build.call_count), (2, 2))
+
+
 class Regression(unittest.TestCase):
+	def test_runner_under_a_symlinked_tmpdir(self):
+		with TemporaryDirectory() as directory:
+			work = Path(directory)
+			physical = work / "mounted" / "scratch"
+			physical.mkdir(parents=True)
+			tmp = work / "tmp"
+			tmp.symlink_to(physical, target_is_directory=True)
+			runner = run.prepare_rust(tmp)
+			manifest = tomllib.loads((runner / "Cargo.toml").read_text())
+			self.assertEqual((runner.resolve() / manifest["dependencies"]["klaw"]["path"]).resolve(), run.ROOT)
+
 	def test_regression_runner_uses_only_klaw_pins(self):
 		with TemporaryDirectory() as directory:
 			runner = run.prepare_rust(Path(directory))

@@ -171,11 +171,34 @@ python3 bench/charts.py
 ```
 
 The first command regenerates [results.csv](results.csv) for the comparison tables (`just bench` runs `bench/compare/run.py` directly, skipping TLC if `tlc` is not on `PATH`). The second regenerates [scaling.csv](scaling.csv) for the scaling chart. Its one-thread rows use the parallel search, matching the 8-thread scaling comparison rather than the serial search in the comparison tables. `python3 bench/charts.py` draws all six charts from both files, and `site/benchmarks.py` draws the figures on `klaw.kixel.me` from them.
-Update `COMMIT`, `KLAW` and `NEWER_THAN` in `bench/charts.py` to name the revision measured.
+Update `COMMIT` in `bench/charts.py` to name the revision measured. `KLAW` derives its label from that commit.
 Pass `--skip-tlc` to run only `klaw` and `stateright`, or `--case <name>` (repeatable: `credit-live`, `credit-streams`, `credit-four`, `abp`, `async-sem`, `async-sem-keyed`, `async-sem-merged`) to run specific workloads.
 
-Scaling, history-only selections and the nightly regression check build the same models and runner
-with only klaw's locked dependencies. Only comparisons that run Stateright build its adapter.
+Use `--klaw-only` to skip both Stateright and TLC. Scaling, history-only selections, local pairs and
+the nightly regression check already build only klaw and its locked dependencies.
+
+### Local pairs
+
+Compare the working tree against the merge base of `HEAD` and `origin/main`, or name a trusted local
+Git revision with `--base`. The runner prints the full baseline commit. For example, on Linux:
+
+```sh
+nix develop --command quest gate just bench --pair --case async-sem-keyed
+nix develop --command quest gate just bench --pair --base HEAD --case credit-live --case abp --tool klaw-live-8 --runs 5
+```
+
+Select at least one `--case`. Each runs all its klaw tools unless `--tool` selects one supported by
+every case. The release binaries run in alternating order, three pairs by default. Each column is the
+median of the per-pair working tree / baseline ratios. Higher throughput and lower peak RSS
+(`VmHWM - RssFile`) are better. These are diagnostics only. In particular, small serial RSS readings
+[can vary even for identical binaries](https://github.com/kixel-ai/klaw/issues/303).
+
+Local runs cache baseline binaries in `.tmp/klaw-regress/bins/`. A hit skips source extraction and
+compilation after resolving the runner lock. The key includes the commit, native toolchain and target,
+profile, generated manifest and lock, runner sources, Cargo configuration and build flags. Cargo
+path overrides are rejected because their edits can change the binary without changing the lock.
+Only the exact nightly pin gets its historical checker rewrite. Other revisions must build the current
+models as written. Local pairs leave the nightly artifacts alone and the nightly job bypasses this cache.
 
 ### Nightly regression check
 

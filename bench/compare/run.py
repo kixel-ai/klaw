@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 from statistics import median
+from tempfile import TemporaryDirectory
 import time
 import tomllib
 
@@ -35,14 +37,13 @@ CASES = {
 # Only klaw polls real futures.
 HISTORY_CASES = ("async-sem", "async-sem-keyed", "async-sem-merged")
 
-RUST_TOOLS = (
+KLAW_TOOLS = (
 	"klaw-check-1",
 	"klaw-check-8",
 	"klaw-live-1",
 	"klaw-live-8",
-	"stateright-1",
-	"stateright-8",
 )
+RUST_TOOLS = KLAW_TOOLS + ("stateright-1", "stateright-8")
 HISTORY_TOOLS = ("klaw-history-1",)
 
 TLC_CASES = {
@@ -84,10 +85,12 @@ def merge_pins(lock, klaw, stateright):
 
 
 def prepare_rust(work, root=ROOT, checker=CHECKER, *, stateright=False):
-	runner = work / "runner"
+	# Cargo resolves relative dependencies and discovers configs from the physical working directory.
+	runner = (work / "runner").resolve()
+	root = root.resolve()
 	# Afresh, so no source an earlier checkout left here is built.
 	shutil.rmtree(runner / "src", ignore_errors=True)
-	shutil.copytree(MODELS, runner / "src", ignore=shutil.ignore_patterns("*.tla", "*.cfg"))
+	shutil.copytree(MODELS, runner / "src")
 	shutil.copyfile(HERE / ("main.rs" if stateright else "klaw_only.rs"), runner / "src" / "main.rs")
 	source = runner / "src" / "runner.rs"
 	text = source.read_text(encoding="utf-8")
@@ -98,7 +101,7 @@ def prepare_rust(work, root=ROOT, checker=CHECKER, *, stateright=False):
 	(runner / "Cargo.toml").write_text(
 		'[package]\nname = "klaw-compare"\nversion = "0.0.0"\n'
 		'edition = "2024"\npublish = false\n\n[dependencies]\n'
-		f'klaw = {{ path = {json.dumps(str(root))} }}\n{rival}\n[workspace]\n'
+		f'klaw = {{ path = {json.dumps(os.path.relpath(root, runner))} }}\n{rival}\n[workspace]\n'
 		'\n[profile.dev.package.klaw]\nopt-level = 3\n',
 		encoding="utf-8",
 	)
@@ -117,11 +120,19 @@ def prepare_rust(work, root=ROOT, checker=CHECKER, *, stateright=False):
 	return runner
 
 
-def build(runner, profile="release"):
-	target = runner.parent / "target"
-	env = dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0") if profile == "dev" else None
-	command("cargo", "build", "--locked", "--profile", profile, "--target-dir", target, cwd=runner, env=env)
-	return target / ("debug" if profile == "dev" else profile) / "klaw-compare"
+def build(runner, profile="release", *, target=None):
+	output = runner.parent / "target"
+	args = ["cargo", "build", "--locked", "--profile", profile, "--target-dir", output]
+	env = os.environ.copy()
+	if profile == "dev":
+		env["CARGO_PROFILE_DEV_DEBUG"] = "0"
+	if target:
+		# Both halves of a local pair use the native compiler and triple we probed.
+		env["RUSTC"] = compiler()
+		args.extend(["--target", target])
+		output /= target
+	command(*args, cwd=runner, env=env)
+	return output / ("debug" if profile == "dev" else profile) / "klaw-compare"
 
 
 def prepare_tla(work):
@@ -245,12 +256,17 @@ REGRESSIONS = {
 }
 
 
+def ratios(pairs):
+	rate = [head[0] / base[0] for base, head in pairs]
+	rss = [head[1] / base[1] for base, head in pairs]
+	return rate, rss
+
+
 def compare(pairs, max_rss=MAX_RSS):
 	"""Gate on paired medians, allowing one RSS reversal and no timing reversals."""
 	if len(pairs) != RUNS:
 		raise ValueError("incomplete benchmark")
-	rss = [head[1] / base[1] for base, head in pairs]
-	rate = [head[0] / base[0] for base, head in pairs]
+	rate, rss = ratios(pairs)
 	failures = []
 	if max_rss is not None and median(rss) > max_rss and sum(ratio > 1 for ratio in rss) >= RUNS - 1:
 		failures.append("peak RSS")
@@ -263,6 +279,12 @@ def compare(pairs, max_rss=MAX_RSS):
 	)
 
 
+def extract(base, source):
+	archive = subprocess.check_output(["git", "archive", base, "Cargo.toml", "Cargo.lock", "src"], cwd=ROOT)
+	# A new pin may be older than a cached build. Give its sources fresh mtimes for Cargo.
+	subprocess.run(["tar", "-xm", "-C", source], input=archive, check=True)
+
+
 def regress():
 	out = ROOT / ".tmp" / "bench-regress"
 	out.mkdir(parents=True, exist_ok=True)
@@ -273,25 +295,24 @@ def regress():
 	if source.exists():
 		shutil.rmtree(source)
 	source.mkdir(parents=True)
-	archive = subprocess.check_output(["git", "archive", BASE, "Cargo.toml", "Cargo.lock", "src"], cwd=ROOT)
-	# A new pin may be older than a cached build. Give its sources fresh mtimes for Cargo.
-	subprocess.run(["tar", "-xm", "-C", source], input=archive, check=True)
+	extract(BASE, source)
 	runners = {"base": prepare_rust(work / "baseline", source, BASE_CHECKER), "head": prepare_rust(work / "candidate")}
 	binaries = {profile: {rev: build(runner, profile) for rev, runner in runners.items()} for profile in REGRESSIONS}
 	measure_pairs(binaries, out)
 
 
-def trials(profile, case, tool, binaries, samples):
-	writer = csv.writer(samples)
-	for trial in range(1, RUNS + 1):
+def trials(profile, case, tool, binaries, samples=None, runs=RUNS):
+	writer = csv.writer(samples) if samples is not None else None
+	for trial in range(1, runs + 1):
 		pair = {}
 		for rev in (("base", "head") if trial % 2 else ("head", "base")):
 			count, _, seconds, _, peak = measure_rust(binaries[rev], case, tool)
 			if count != CASES[case]:
 				raise ValueError(f"{rev} {profile} {case}/{tool}: expected {CASES[case]} states, got {count}")
 			pair[rev] = count / seconds, peak
-			writer.writerow((case, tool, trial, rev, count, *pair[rev], profile))
-			samples.flush()
+			if writer:
+				writer.writerow((case, tool, trial, rev, count, *pair[rev], profile))
+				samples.flush()
 		yield pair["base"], pair["head"]
 
 
@@ -318,20 +339,138 @@ def measure_pairs(binaries, out):
 		sys.exit("benchmark regression (head/base ratios above)")
 
 
-def main():
+def compiler():
+	return os.environ.get("RUSTC") or os.environ.get("CARGO_BUILD_RUSTC") or "rustc"
+
+
+def cargo_configs(runner):
+	"""Cargo searches from its working directory to /, then CARGO_HOME. Includes are relative to the file."""
+	home = runner / (os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+	configs = {}
+
+	def read(path):
+		if path in configs or not path.is_file():
+			return
+		text = path.read_text(encoding="utf-8")
+		configs[path] = text
+		config = tomllib.loads(text)
+		# A lock cannot identify edits to a dependency redirected into another working tree.
+		patches = (dep for group in config.get("patch", {}).values() for dep in group.values())
+		if config.get("paths") or any("path" in dep for dep in patches):
+			raise ValueError(f"{path}: --pair cannot cache mutable Cargo path overrides")
+		for include in config.get("include", []):
+			read(path.parent / (include if isinstance(include, str) else include["path"]))
+
+	for directory in [*(path / ".cargo" for path in (runner, *runner.parents)), home]:
+		for name in ("config", "config.toml"):
+			read(directory / name)
+	return {str(path): text for path, text in configs.items()}
+
+
+def cache_key(runner, base, target, profile, rustc, cargo):
+	# Hash the exact source snapshot Cargo sees, including the chosen entry point and checker rewrite.
+	files = [runner / "Cargo.toml", runner / "Cargo.lock", *(runner / "src").rglob("*")]
+	hashes = {
+		str(path.relative_to(runner)): hashlib.sha256(path.read_bytes()).hexdigest()
+		for path in files if path.is_file()
+	}
+	env = {
+		key: value for key, value in os.environ.items()
+		if key.startswith(("CARGO_", "RUST", "NIX_CFLAGS", "NIX_LDFLAGS"))
+		or key in ("PATH", "CC", "LD", "CFLAGS", "LDFLAGS", "NIX_CC", "NIX_BINTOOLS")
+	}
+	inputs = [base, target, profile, rustc, cargo, hashes, env, cargo_configs(runner)]
+	return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def cached_baseline(cache, runner, base, target, rustc):
+	cargo = subprocess.check_output(["cargo", "-Vv"], cwd=runner, text=True)
+	profile = "release"
+	key = cache_key(runner, base, target, profile, rustc, cargo)
+	binary = cache / key / "klaw-compare"
+	if binary.is_file():
+		print(f"baseline cache hit {key}", file=sys.stderr)
+		return binary
+	print(f"baseline cache miss {key}", file=sys.stderr)
+	source = runner.parent / "base"
+	shutil.rmtree(source)
+	source.mkdir()
+	extract(base, source)
+	built = build(runner, profile, target=target)
+	if key != cache_key(runner, base, target, profile, rustc, cargo):
+		raise ValueError("baseline inputs changed during the build")
+	# Each process builds privately on this filesystem. Only a finished inode can win publication.
+	binary.parent.mkdir(parents=True, exist_ok=True)
+	try:
+		os.link(built, binary)
+	except FileExistsError:
+		pass  # Another builder published this key first.
+	return binary
+
+
+def pair(ref, tools_by_case, runs):
+	revision = ["merge-base", "HEAD", "origin/main"] if ref is None else [
+		"rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}",
+	]
+	base = subprocess.check_output(["git", *revision], cwd=ROOT, text=True).strip()
+	print(f"baseline {base} vs working tree (pairs: {runs})", file=sys.stderr)
+	work = ROOT / ".tmp" / "klaw-regress"
+	work.mkdir(parents=True, exist_ok=True)
+	with TemporaryDirectory(dir=work) as directory:
+		local = Path(directory)
+		source = local / "base"
+		# Cargo can resolve the runner lock with just the committed manifests and a library target.
+		# Extract the actual sources only on a miss, replacing this placeholder before any build.
+		(source / "src").mkdir(parents=True)
+		(source / "src/lib.rs").touch()
+		for name in ("Cargo.toml", "Cargo.lock"):
+			(source / name).write_bytes(subprocess.check_output(["git", "show", f"{base}:{name}"], cwd=ROOT))
+		runner = prepare_rust(local, source, BASE_CHECKER if base == BASE else CHECKER)
+		rustc = subprocess.check_output([compiler(), "-vV"], cwd=runner, text=True)
+		target = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
+		baseline = cached_baseline(work / "bins", runner, base, target, rustc)
+		head = build(prepare_rust(local / "head"), target=target)
+		report_pairs({"base": baseline, "head": head}, tools_by_case, runs)
+
+
+def report_pairs(binaries, tools_by_case, runs):
+	print("Median head/base ratios (diagnostic only, RSS = VmHWM - RssFile)")
+	print(f"{'case':<20} {'tool':<16} {'throughput':>12} {'peak RSS':>10}")
+	for case, tools in tools_by_case:
+		for tool in tools:
+			pairs = list(trials("release", case, tool, binaries, runs=runs))
+			rate, rss = ratios(pairs)
+			print(f"{case:<20} {tool:<16} {median(rate):12.3f} {median(rss):10.3f}", flush=True)
+
+
+def main(argv=None):
 	parser = argparse.ArgumentParser(description=__doc__)
-	parser.add_argument("--runs", type=int, default=RUNS)
+	parser.add_argument("--runs", type=int, help="samples per tool (default 5, or 3 with --pair)")
 	mode = parser.add_mutually_exclusive_group()
-	mode.add_argument("--case", choices=CASES, action="append")
+	mode.add_argument("--pair", action="store_true", help="compare selected klaw cases against a local Git revision")
 	mode.add_argument("--regress", action="store_true", help="compare klaw with the pinned nightly baseline")
 	mode.add_argument("--scaling", action="store_true", help="emit scaling.csv for credit-four on 1, 2, 4 and 8 threads")
+	parser.add_argument("--case", choices=CASES, action="append")
+	parser.add_argument("--base", help="revision for --pair (default: merge base of HEAD and origin/main)")
+	parser.add_argument("--tool", choices=KLAW_TOOLS + HISTORY_TOOLS, help="restrict --pair to this tool")
+	parser.add_argument("--klaw-only", action="store_true", help="skip Stateright and TLC")
 	parser.add_argument("--skip-tlc", action="store_true")
-	args = parser.parse_args()
+	args = parser.parse_args(argv)
+	if args.runs is None:
+		args.runs = 3 if args.pair else RUNS
 	if args.runs < 1:
 		parser.error("--runs must be positive")
 	if sys.platform != "linux":
 		parser.error("this comparison harness measures Linux VmHWM and wait4 ru_maxrss")
+	if (args.regress or args.scaling) and args.case:
+		parser.error("--case cannot be used with --regress or --scaling")
+	if not args.pair and (args.base is not None or args.tool):
+		parser.error("--base and --tool require --pair")
+	if args.pair and not args.case:
+		parser.error("--pair requires at least one --case")
 	if args.regress:
+		if args.klaw_only:
+			parser.error("--regress already runs only klaw, omit --klaw-only")
 		if not args.skip_tlc or args.runs != RUNS:
 			parser.error(f"--regress requires --skip-tlc and {RUNS} runs")
 		return regress()
@@ -341,10 +480,19 @@ def main():
 		return scaling(build(prepare_rust(work)), args.runs, writer)
 
 	cases = args.case or CASES
-	have_tlc = not args.skip_tlc and any(case in TLC_CASES for case in cases)
+	tools_by_case = []
+	for case in cases:
+		tools = KLAW_TOOLS if args.klaw_only or args.pair else RUST_TOOLS
+		if case in HISTORY_CASES:
+			tools = HISTORY_TOOLS
+		if args.tool and args.tool not in tools:
+			parser.error(f"{args.tool} cannot run {case}")
+		tools_by_case.append((case, (args.tool,) if args.tool else tools))
+	if args.pair:
+		return pair(args.base, tools_by_case, args.runs)
+	have_tlc = not (args.skip_tlc or args.klaw_only) and any(case in TLC_CASES for case in cases)
 	if have_tlc and shutil.which("tlc") is None:
 		parser.error("tlc is not on PATH; pass --skip-tlc to leave it out")
-	tools_by_case = [(case, HISTORY_TOOLS if case in HISTORY_CASES else RUST_TOOLS) for case in cases]
 	stateright = any(tool.startswith("stateright-") for _, tools in tools_by_case for tool in tools)
 	binary = build(prepare_rust(work, stateright=stateright))
 	tla_dir = prepare_tla(work) if have_tlc else None
