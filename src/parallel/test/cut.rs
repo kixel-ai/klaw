@@ -1,5 +1,5 @@
-//! Levels that `max_depth` or `max_states` cuts, each expanded by at least two workers: their
-//! observations end as one thread's do, without exploring again unless a callback panics.
+//! Levels cut by a bound or a violation. Observations end as one thread's do,
+//! without exploring again unless a callback panics.
 
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -41,6 +41,8 @@ struct Graph {
 	ask: Ask,
 	/// A node that breaks the quiet rule.
 	broken: u32,
+	/// A node that breaks the invariant.
+	invalid: u32,
 	/// The nodes of the cut level expanded only once another worker passed the bound.
 	late: Vec<u32>,
 	/// Unset for a search on one thread, which has no worker to wait for.
@@ -79,6 +81,7 @@ impl Graph {
 			watched: u32::MAX,
 			ask: Ask::Nothing,
 			broken: u32::MAX,
+			invalid: u32::MAX,
 			late: Vec::new(),
 			crewed: false,
 			crew: Mutex::default(),
@@ -176,6 +179,10 @@ impl Machine for Node {
 		cx.update(|next| next.at = to)
 	}
 
+	fn invariant(&self) -> Result<(), &'static str> {
+		(self.at != self.graph.invalid).then_some(()).ok_or("invariant")
+	}
+
 	fn quiet(&self) -> Result<(), &'static str> {
 		if self.at == self.graph.broken {
 			Err("quiet")
@@ -221,7 +228,7 @@ struct Ran {
 /// Search `graph` up to `bound` on `threads`, or on one as [`Full`](crate::Full) does if zero.
 /// `cancel` is what the callback answers once the cut level is under way.
 fn search(graph: &Graph, way: Way, keyed: bool, bound: Bound, threads: usize, cancel: bool) -> Ran {
-	let init = graph.node(threads > 0);
+	let init = graph.node(threads > 1);
 	let (mut roots, mut last) = (0, 0);
 	let holds = |before: &Node, _: &Node| {
 		before.panics(Ask::Predicate);
@@ -315,6 +322,47 @@ const WAYS: [(Way, &[Ask]); 3] = [
 		&[Ask::Nothing, Ask::Fairness, Ask::Predicate, Ask::Goal, Ask::Strength],
 	),
 ];
+
+/// With progress each worker claims one state per turn, from the back. Workers take 3 and
+/// 2 together, so 3's bin publishes the failed invariant before 1 even steps. Serial order
+/// asks about 1 → 0 first. The second edge into 4 must still be withheld. A parallel pass
+/// with one worker admits inline in reverse order.
+#[test]
+fn an_earlier_step_can_panic_before_a_broken_invariant() {
+	let edges = vec![
+		vec![Some(1), Some(2), Some(3)],
+		vec![Some(0), Some(4)],
+		vec![],
+		vec![Some(4)],
+		vec![],
+	];
+	let mut graph = Graph {
+		watched: 1,
+		invalid: 4,
+		..Graph::new(edges, 1)
+	};
+	for (way, asks) in WAYS {
+		for &ask in asks.iter().rev() {
+			graph.ask = ask;
+			let run = |threads| search(&graph, way, false, Bound::Depth(2), threads, false);
+			let one = run(0);
+			let panics = ask != Ask::Nothing;
+			assert_eq!(one.end.starts_with("klaw: "), panics, "{way:?} {ask:?}: {one:?}");
+			for threads in [2, 1] {
+				let many = run(threads);
+				let context = format!("{way:?} {ask:?}, {threads} threads");
+				assert_eq!(many.end, one.end, "{context}");
+				// Either edge into 4 is a shortest counterexample.
+				assert_eq!(many.trace.len(), one.trace.len(), "{context}");
+				assert_eq!(many.asked, 1 + usize::from(panics), "{context}");
+				assert_eq!(many.roots, 1 + usize::from(ask == Ask::Goal), "{context}");
+				if threads > 1 {
+					assert!(many.workers >= 2, "{context}");
+				}
+			}
+		}
+	}
+}
 
 /// One worker passes the bound before another is asked about a step from a second state, which
 /// comes before the cut in serial order or after it. The step is asked about either way, without

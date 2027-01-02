@@ -1098,8 +1098,9 @@ impl<'a, M: Machine + Send + Sync, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> 
 	/// one thread searches again from the initial state to recover the serial prefix. This can
 	/// cost a full serial search. Progress restarts and can still be interrupted.
 	/// A search cut by [`max_depth`](Checker::max_depth), or by `max_states` between two levels,
-	/// does not search again in serial order unless a callback panics. It can ask fairness, step
-	/// predicates and goals about more steps between admitted states than one thread does.
+	/// does not search again in serial order unless a callback panics. On a level that reaches
+	/// a bound or breaks a rule, workers can ask fairness, step predicates and goals about
+	/// more steps between admitted states than a serial search does.
 	///
 	/// A [`check`](Checker::check) without coverage goals omits parent links during its initial
 	/// pass, rebuilding them only when a failure, bound or interruption needs a trace. A check with

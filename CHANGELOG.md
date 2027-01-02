@@ -51,6 +51,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Fixed
 
+- A parallel check now reports a panic in a step goal, fairness callback or step property that a later
+  invariant violation in the same level could hide.
 - A `live` or `properties` search on one thread that reaches its limit of 2^32 - 2 states reports that limit directly,
   where it used to blame the model's `Hash`, `Eq` or key. On several threads it names that same limit however far a
   level passes it.

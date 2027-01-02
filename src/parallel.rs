@@ -304,10 +304,9 @@ where
 			counts: progress.is_set().then(|| Mutex::new(NONE)),
 			crew: Crew::new(threads),
 			stop: Mutex::new(None),
-			invalid: Padded::default(),
 			panic: Mutex::new(None),
 		};
-		*lock(&shared.stations[0].visited) = std::mem::take(visited);
+		lock(&shared.stations[0].partition).visited = std::mem::take(visited);
 		*lock(&shared.stations[0].frontier[0]) = start.queue.into();
 
 		let mut stats = start.stats;
@@ -409,7 +408,7 @@ where
 							*visited = Visited::join(
 								shared.stations[..active]
 									.iter()
-									.map(|station| std::mem::take(&mut *lock(&station.visited))),
+									.map(|station| std::mem::take(&mut lock(&station.partition).visited)),
 							);
 						}
 					}
@@ -527,6 +526,8 @@ struct Bin<M: Machine> {
 	edges: Vec<(usize, Number)>,
 	/// A bit for each state, set if it was not visited before.
 	new: u64,
+	/// Edges into rejected entries, including duplicates. Never offer them after unlocking.
+	rejected: u64,
 }
 
 impl<M: Machine> Bin<M> {
@@ -539,14 +540,15 @@ impl<M: Machine> Bin<M> {
 			from: Vec::new(),
 			edges: Vec::new(),
 			new: 0,
+			rejected: 0,
 		}
 	}
 
-	/// With an edge observer the invariant must hold before another worker can see the
-	/// entry. Otherwise check new states just outside the lock, keeping critical sections short.
+	/// With an edge observer, check each new entry before releasing the lock and withhold
+	/// edges into rejected entries. Otherwise check new states just outside the lock.
 	fn look_up<C: Canonical<M>, N: Note, D: Mode, G: Observe<M>>(
 		&mut self,
-		visited: &mut Visited<N>,
+		part: &mut Partition<N>,
 		shared: &Shared<'_, M, C, N, D, G>,
 		last: Option<Bound>,
 		worker: usize,
@@ -555,24 +557,21 @@ impl<M: Machine> Bin<M> {
 		let steps = !self.from.is_empty();
 		for (i, (&print, state)) in self.prints.iter().zip(&self.states).enumerate() {
 			let to = if let Some(bound) = last {
-				let Some(to) = visited.find(print) else {
+				let Some(to) = part.visited.find(print) else {
 					shared.past(bound, || self.parents[i], state);
 					continue;
 				};
 				to
 			} else {
 				let number = N::new(worker, next);
-				match visited.note(print, number) {
+				match part.visited.note(print, number) {
 					Err(to) => to,
 					Ok(()) => {
-						// No other thread sees the entry until we unlock. Validate it here
-						// before publishing any edge or goal observation for this state.
-						// A cut through the level or an unwind must invalidate it too.
 						if steps {
-							let pending = Unchecked(&shared.invalid);
-							shared.admit(1)?;
-							shared.keeps(state, || self.parents[i])?;
-							std::mem::forget(pending);
+							part.validate(print, || {
+								shared.admit(1)?;
+								shared.keeps(state, || self.parents[i])
+							})?;
 						}
 						self.new |= 1 << i;
 						next += 1;
@@ -580,6 +579,9 @@ impl<M: Machine> Bin<M> {
 					}
 				}
 			};
+			if steps && part.rejects(print) {
+				self.rejected |= 1 << i;
+			}
 			if N::NUMBERED {
 				self.edges[i].1 = to.number();
 			}
@@ -588,13 +590,31 @@ impl<M: Machine> Bin<M> {
 	}
 }
 
-/// Invalidate observations before releasing the bin lock if admission or invariant validation
-/// cuts this level partway through. Forgotten once the entry has been checked.
-struct Unchecked<'a>(&'a AtomicBool);
+/// Rejections need no space per visited state. They exist only in a failing level, so
+/// they never have to move when the visited set is dealt again between levels.
+#[derive(Default)]
+struct Partition<N: Note> {
+	visited: Visited<N>,
+	rejected: Option<Box<Visited>>,
+	unchecked: bool,
+}
 
-impl Drop for Unchecked<'_> {
-	fn drop(&mut self) {
-		self.0.store(true, Ordering::Relaxed);
+impl<N: Note> Partition<N> {
+	/// Under the partition lock, before any other worker can see this new entry. A cut
+	/// or unwind leaves the partition closed to observations even after poison recovery.
+	fn validate(&mut self, print: Fingerprint, check: impl FnOnce() -> Result<bool, Stopped>) -> Result<(), Stopped> {
+		let unchecked = std::mem::replace(&mut self.unchecked, true);
+		if !check()? {
+			let _ = self.rejected.get_or_insert_default().note(print, ());
+		}
+		self.unchecked = unchecked;
+		Ok(())
+	}
+
+	/// Only the broken target is off limits. An unrelated step in the same bin or
+	/// another worker's next turn can precede the violation in serial order and panic.
+	fn rejects(&self, print: Fingerprint) -> bool {
+		self.unchecked || self.rejected.as_ref().is_some_and(|bad| bad.find(print).is_some())
 	}
 }
 
@@ -613,10 +633,6 @@ struct Shared<'a, M, C, N: Note, D: Mode, G> {
 	counts: Option<Mutex<Stats>>,
 	crew: Crew,
 	stop: Mutex<Option<Stop<M, D::Hit>>>,
-	/// Stop offering steps once an entry may be unchecked. A level at a bound adds no entry,
-	/// so its steps into visited states are offered even past the cut: one may precede the cut
-	/// in serial order, and only its panic can change the verdict.
-	invalid: Padded<AtomicBool>,
 	panic: Mutex<Option<(Panic, bool)>>,
 }
 
@@ -641,7 +657,7 @@ struct Level {
 struct Station<M, N: Note> {
 	/// A part of the visited set, for any thread to use. Every fingerprint belongs to one of the parts
 	/// of the threads expanding the level, dealt again between two.
-	visited: Padded<Mutex<Visited<N>>>,
+	partition: Padded<Mutex<Partition<N>>>,
 	/// The states it reached for even levels and for odd ones, of which one is being claimed, by
 	/// any thread, as the other is filled.
 	frontier: [Mutex<Vec<M>>; 2],
@@ -653,7 +669,7 @@ struct Station<M, N: Note> {
 impl<M, N: Note> Default for Station<M, N> {
 	fn default() -> Self {
 		Self {
-			visited: Padded::default(),
+			partition: Padded::default(),
 			frontier: [Mutex::default(), Mutex::default()],
 			first: AtomicUsize::new(0),
 			parents: Mutex::default(),
@@ -667,10 +683,10 @@ impl<M: Machine, C: Canonical<M>, N: Note, D: Mode, G: Observe<M>> Shared<'_, M,
 		let whole = Visited::join(
 			self.stations[..from]
 				.iter()
-				.map(|station| std::mem::take(&mut *lock(&station.visited))),
+				.map(|station| std::mem::take(&mut lock(&station.partition).visited)),
 		);
 		for (station, part) in self.stations.iter().zip(whole.split(to)) {
-			*lock(&station.visited) = part;
+			lock(&station.partition).visited = part;
 		}
 	}
 
@@ -754,16 +770,16 @@ impl<M: Machine, C: Canonical<M>, N: Note, D: Mode, G: Observe<M>> Shared<'_, M,
 		));
 	}
 
-	fn keeps(&self, state: &M, via: impl FnOnce() -> Node) -> Result<(), Stopped> {
+	fn keeps(&self, state: &M, via: impl FnOnce() -> Node) -> Result<bool, Stopped> {
 		if let Some(hit) = self.run.mode.rule(ViolationKind::Invariant, || state.invariant()) {
 			if !G::LINKS {
 				return Err(Stopped);
 			}
-			self.invalid.store(true, Ordering::Relaxed);
 			let Node { parent, event } = via();
 			self.hit(hit, parent, Some(event), state);
+			return Ok(false);
 		}
-		Ok(())
+		Ok(true)
 	}
 }
 
@@ -828,7 +844,7 @@ struct Turn<'v, N: Note> {
 	/// Whether its steps are offered to the goal.
 	steps: bool,
 	/// The visited set, held for the whole level by a thread expanding it alone.
-	visited: Option<&'v mut Visited<N>>,
+	partition: Option<&'v mut Partition<N>>,
 }
 
 impl<'s, 'a, M, C, N, D, G> Worker<'s, 'a, M, C, N, D, G>
@@ -900,7 +916,7 @@ where
 	fn resolve(&mut self) {
 		let before = self.shared.level.before.load(Ordering::Relaxed);
 		let offsets = lock(&self.shared.level.offsets).clone();
-		lock(&self.station().visited).resolve(before, &offsets);
+		lock(&self.station().partition).visited.resolve(before, &offsets);
 		let active = self.shared.level.active.load(Ordering::Relaxed);
 		self.shared.crew.finish(self.index, active);
 	}
@@ -910,7 +926,7 @@ where
 		let station = self.station();
 		let depth = shared.level.depth.load(Ordering::Relaxed);
 		let active = shared.level.active.load(Ordering::Relaxed);
-		let mut visited = (active == 1).then(|| lock(&station.visited));
+		let mut partition = (active == 1).then(|| lock(&station.partition));
 		let turn = &mut Turn {
 			base: if N::NUMBERED {
 				shared.level.before.load(Ordering::Relaxed) + lock(&station.parents).len()
@@ -924,7 +940,7 @@ where
 				.bounds
 				.passed(shared.level.before.load(Ordering::Relaxed), depth),
 			steps: shared.level.steps.load(Ordering::Relaxed),
-			visited: visited.as_deref_mut(),
+			partition: partition.as_deref_mut(),
 		};
 		let start = self.busy.map(|_| Instant::now());
 		shared.goal.exchange(&mut self.local, self.index);
@@ -1022,7 +1038,6 @@ where
 		state.events(&mut events);
 		let mut quiet = true;
 		let mut past = false;
-		let observe = || !shared.invalid.load(Ordering::Relaxed);
 		for (position, event) in events.drain(..).enumerate() {
 			if self.spare.is_none() {
 				self.spare = self.spares.pop();
@@ -1063,7 +1078,8 @@ where
 				continue;
 			}
 			let Some(next) = taken.next else {
-				if STEPS && turn.steps && observe() {
+				// A stay targets the source, checked in an earlier level.
+				if STEPS && turn.steps {
 					offer(&mut self.local);
 				}
 				continue;
@@ -1071,11 +1087,13 @@ where
 			let print = fingerprint(shared.run.canonical, shared.engine, next);
 			// When a bound can cut the observed steps, look them up in event order.
 			// A later bin could otherwise hide an earlier edge or publish one past the cut.
-			if turn.visited.is_some() || (STEPS && turn.last.is_some()) {
+			if turn.partition.is_some() || (STEPS && turn.last.is_some()) {
 				let (to, new) = if let Some(bound) = turn.last {
-					let to = match &turn.visited {
-						Some(visited) => visited.find(print),
-						None => lock(&shared.stations[part(print, turn.active)].visited).find(print),
+					let to = match &turn.partition {
+						Some(part) => part.visited.find(print),
+						None => lock(&shared.stations[part(print, turn.active)].partition)
+							.visited
+							.find(print),
 					};
 					let Some(to) = to else {
 						shared.past(bound, via, next);
@@ -1084,18 +1102,20 @@ where
 					};
 					(to, false)
 				} else {
-					let visited = turn.visited.as_mut().expect("only a single worker admits inline");
+					let part = turn.partition.as_mut().expect("only a single worker admits inline");
 					let number = N::new(self.index, turn.base + self.next.len());
-					match visited.note(print, number) {
+					match part.visited.note(print, number) {
 						Ok(()) => {
-							shared.admit(1)?;
-							shared.keeps(next, via)?;
+							part.validate(print, || {
+								shared.admit(1)?;
+								shared.keeps(next, via)
+							})?;
 							(number, true)
 						}
 						Err(to) => (to, false),
 					}
 				};
-				if STEPS && observe() {
+				if STEPS && turn.partition.as_ref().is_none_or(|part| !part.rejects(print)) {
 					if N::NUMBERED {
 						let slot = shared.goal.reserve(&mut self.local);
 						shared.goal.edge(
@@ -1206,10 +1226,10 @@ where
 	fn look_up(&mut self, ahead: usize, turn: &Turn<'_, N>) -> Result<(), Stopped> {
 		let shared = self.shared;
 		for i in (0..self.full.len()).rev() {
-			if let Some(mut visited) = try_lock(&shared.stations[self.full[i].part].visited) {
+			if let Some(mut part) = try_lock(&shared.stations[self.full[i].part].partition) {
 				let mut bin = self.full.swap_remove(i);
-				bin.look_up(&mut visited, shared, turn.last, self.index, turn.base + self.next.len())?;
-				drop(visited);
+				bin.look_up(&mut part, shared, turn.last, self.index, turn.base + self.next.len())?;
+				drop(part);
 				self.keep(bin, turn.depth, turn.steps)?;
 			}
 		}
@@ -1219,7 +1239,7 @@ where
 			}
 			let mut bin = self.full.pop().expect("more than `ahead`");
 			bin.look_up(
-				&mut lock(&shared.stations[bin.part].visited),
+				&mut lock(&shared.stations[bin.part].partition),
 				shared,
 				turn.last,
 				self.index,
@@ -1233,6 +1253,7 @@ where
 	fn keep(&mut self, mut bin: Bin<M>, depth: usize, steps: bool) -> Result<(), Stopped> {
 		let shared = self.shared;
 		let new = std::mem::take(&mut bin.new);
+		let rejected = std::mem::take(&mut bin.rejected);
 		let checked = !bin.from.is_empty();
 		if !checked {
 			shared.admit(new.count_ones() as usize)?;
@@ -1244,7 +1265,7 @@ where
 		}
 		for (i, ((source, event), after)) in bin.from.drain(..).zip(&bin.states).enumerate() {
 			let source = source as usize;
-			if !shared.invalid.load(Ordering::Relaxed) {
+			if rejected >> i & 1 == 0 {
 				let before = self.sources[source].as_ref().expect("source arena slot");
 				if N::NUMBERED {
 					let (slot, to) = bin.edges[i];
