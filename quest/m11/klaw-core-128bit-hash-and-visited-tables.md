@@ -7,9 +7,9 @@
 
 ## Goal
 
-Implement and prove `klaw`'s 128-bit state fingerprinting (SipHash-1-3-128 + 4-round `core::simd::aes` word-packed batching) and insertion-ordered dense + 1024-shard 128-bit visited tables inside `rattle/klaw_core/`, switch both native-Rattle `rattle/klaw/` and crates.io `klaw` (via `mir2rs`) onto `klaw_core` while preserving `m9`'s exact-prefix `Eq` `Hash`-coverage guard up to `SPLIT`, migrate `src/history/key.rs` off `hashbrown::HashTable`, and delete `src/hash/aes.rs` (the last hand-written `unsafe` block in `src/`), `src/matching.rs`, `src/matching/dense.rs`, and the `hashbrown` Cargo dependency — matching or beating `bench/compare` throughput and `tests/memory_budget.rs` peak bytes/state.
+Implement and prove `klaw`'s 128-bit state fingerprinting (SipHash-1-3-128 + 4-round `core::simd::aes` word-packed batching) and `m8`'s `hashbrown`-free 1-cache-line batched lossless 128-bit visited & dense tables inside `rattle/klaw_core/`, switch both native-Rattle `rattle/klaw/` and crates.io `klaw` (via `mir2rs`) onto `klaw_core` while preserving `m9`'s exact-prefix `Eq` `Hash`-coverage guard up to `SPLIT`, ensure `src/history/key.rs` is off `hashbrown` if not already retired in `m8`, and delete `src/hash/aes.rs` (the last hand-written `unsafe` block in `src/`), `src/matching.rs`, `src/matching/dense.rs`, and any remaining `hashbrown` Cargo dependency — matching or beating `bench/compare` throughput and `tests/memory_budget.rs` peak bytes/state.
 
-Non-goals: cutting in-RAM storage below the current `hashbrown` layout (owned by [compact-128-bit-tables-for-100m-states.md](/quest/m11/compact-128-bit-tables-for-100m-states.md)); moving Rust `M::hash` trait dispatch into `mir2rs` (the Rust facade feeds pre-hashed/word-packed chunks or `[u64; 2]` fingerprints until `m12`).
+Non-goals: re-designing the 1-cache-line batched 128-bit table layout (already proved and benchmarked in [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md)); moving Rust `M::hash` trait dispatch into `mir2rs` (the Rust facade feeds pre-hashed/word-packed chunks or `[u64; 2]` fingerprints until `m12`).
 
 ## Plan
 
@@ -17,7 +17,7 @@ Non-goals: cutting in-RAM storage below the current `hashbrown` layout (owned by
   - Implement portable SipHash-1-3-128 and 4-round `core::simd::aes::enc_round` word-packed batching (matching `src/hash.rs` and `src/hash/aes.rs`), proved `#![never_panics]` on 64-bit MIR.
   - Benchmark `mir2rs` AES-NI / ARMv8 AES dispatch ([`kixel-ai/snek#947`](https://github.com/kixel-ai/snek/issues/947)) against current `src/hash/aes.rs` on `bench/compare`: if an opaque byte-slice boundary loses measurable throughput vs Rust's inlined `#[target_feature(enable = "aes")] fn digest<T: Hash>`, keep the thin word-packing `Hasher` buffer inline in the Rust facade and invoke `mir2rs`'s specialized 4-block AES permutation per batch, verifying ≥ 0.95× paired throughput before deleting `src/hash/aes.rs`.
 - **2. 128-bit visited & dense fingerprint tables (`rattle/klaw_core/src/matching.rt`, `dense.rt`) while preserving `m9`'s exact-prefix `Eq` guard:**
-  - Build `Visited`, post-`SPLIT` 1024-shard `Shards` (`SPLIT = 16_384`), and insertion-ordered `Dense` / `Index` tables over `std::collections::HashTable` / raw custom-hash entry ([`kixel-ai/rattle#246`](https://github.com/kixel-ai/rattle/issues/246)) using `fp[0]` directly as the 64-bit hash with zero re-hashing and zero key duplication.
+  - Port whatever visited-table design cleared the go/no-go gate in [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md): if `m8` replaced `hashbrown` with the flat 1-cache-line batched 128-bit table, port it directly in plain `Vec`/chunks arrays + bitwise ops (zero dependency on `kixel-ai/rattle#246`); if `m8` kept `hashbrown`, build `Visited`, 1024-shard `Shards`, and `Dense` / `Index` over `std::collections::HashTable` ([`kixel-ai/rattle#246`](https://github.com/kixel-ai/rattle/issues/246)) using `fp[0]` directly with zero re-hashing and zero key duplication.
   - **Preserve `m9`'s exact-prefix `Hash`-coverage guard:** because non-generic `klaw_core` cannot hold generic user states or call user `Eq`, keep the pre-`SPLIT` exact-state prefix check (`Tables::One` holding exact keys and comparing with user `Eq` up to `SPLIT`) in the generic layer — both in crates.io `klaw`'s Rust facade and in native-Rattle `rattle/klaw/` — and delegate post-`SPLIT` sharded/dense 128-bit storage to `klaw_core`. Verify all `m9` broken-`Hash` detection tests continue failing loudly!
   - Export concrete `Sync` sharded-table handles under `[rs]` in `rattle/klaw_core/snek.toml` so both single-threaded and multi-threaded `Checker` (and native-Rattle `rattle/klaw/`) share one proven visited table.
 - **3. Replace `src/history/key.rs`'s `hashbrown::HashTable` and retire `hashbrown` + `src/hash/aes.rs` (`Cargo.toml`, `src/hash*`, `src/matching*`, `src/history/key.rs`, `.github/scripts/manifests.py`):**
@@ -30,14 +30,14 @@ Non-goals: cutting in-RAM storage below the current `hashbrown` layout (owned by
 
 ## Waiting
 
-- kixel-ai/rattle: expose public `std::collections::HashTable` / raw custom-hash entry API ([kixel-ai/rattle#246](https://github.com/kixel-ai/rattle/issues/246)) and land `simd::aes` MIR ops (`quest/m1/crypto-simd-and-zeroize-mir-ops.md`, PR `#208`); verify both are merged on `kixel-ai/rattle` `main` and picked up by `snek`'s bundled Rattle pin
+- kixel-ai/rattle: land `simd::aes` MIR ops (`quest/m1/crypto-simd-and-zeroize-mir-ops.md`, PR `#208`) on `kixel-ai/rattle` `main` and pick it up in `snek`'s bundled Rattle pin; also keep [kixel-ai/rattle#246](https://github.com/kixel-ai/rattle/issues/246) (`std::collections::HashTable` / raw custom-hash entry API) tracked here until [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md) passes its go/no-go gate and retires `hashbrown` from `src/matching*` (that PR drops the `rattle#246` clause here)
 - kixel-ai/snek: land `quest/m21/lower-crypto-simd-and-zeroize.md` (sub-item of [kixel-ai/snek#596](https://github.com/kixel-ai/snek/issues/596), verified by `quest/m21/lower-crypto-simd-and-zeroize.md` being deleted on `kixel-ai/snek` `main`) and `mir2rs` runtime-detected hardware AES-NI / ARMv8 AES dispatch ([kixel-ai/snek#947](https://github.com/kixel-ai/snek/issues/947)); verify both are landed on `kixel-ai/snek` `main`
 
 ## Required
 
+- [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md) - settles whether `src/matching*` moves to a `hashbrown`-free flat 1-cache-line batched table (dropping `kixel-ai/rattle#246`) or keeps `hashbrown` before porting to `rattle/klaw_core`
 - [extract-klaw-core-graph-and-liveness-mir2rs.md](/quest/m10/extract-klaw-core-graph-and-liveness-mir2rs.md) - establishes `rattle/klaw_core` and `mir2rs` integration
 
 ## Related
 
-- [compact-128-bit-tables-for-100m-states.md](/quest/m11/compact-128-bit-tables-for-100m-states.md) - builds 100M-state compaction directly on top of `rattle/klaw_core`'s 128-bit tables
 - [rattle-klaw-parallel-bfs-and-liveness.md](/quest/m11/rattle-klaw-parallel-bfs-and-liveness.md) - shares `klaw_core`'s 1024-shard 128-bit tables across native-Rattle BFS workers

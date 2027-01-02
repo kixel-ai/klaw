@@ -9,7 +9,7 @@
 
 Implement multi-threaded level-synchronous parallel BFS (`Checker::parallel`/`threads`), parallel liveness graph recording & peeling, and parallel speculative history expansion (`Histories::parallel`/`threads`) in native-Rattle `rattle/klaw/`, backing every lock-free/wakeup path with an exhaustive interleaving oracle plus multi-arch stress/TSan verification, and matching Rust `klaw`'s exact serial-vs-parallel semantics and scaling across 1–8+ threads on both Rattle `-O3` and `mir2llvm`.
 
-Non-goals: scaling 8-thread parallel liveness beyond the current baseline to ≥ 6.5× / ≤ +15% RSS (owned by [scale-parallel-liveness-throughput-and-rss.md](/quest/m11/scale-parallel-liveness-throughput-and-rss.md)); running parallel `rattle/klaw` inside `mir2rs` (tracked in [`kixel-ai/snek#949`](https://github.com/kixel-ai/snek/issues/949)).
+Non-goals: Rust-engine parallel liveness optimization (already landed in [scale-parallel-liveness-and-graph-analysis.md](/quest/m8/scale-parallel-liveness-and-graph-analysis.md)); running parallel `rattle/klaw` inside `mir2rs` (tracked in [`kixel-ai/snek#949`](https://github.com/kixel-ai/snek/issues/949)).
 
 ## Plan
 
@@ -35,8 +35,9 @@ Non-goals: scaling 8-thread parallel liveness beyond the current baseline to ≥
 
 - [klaw-core-128bit-hash-and-visited-tables.md](/quest/m11/klaw-core-128bit-hash-and-visited-tables.md) - provides the shared 1024-shard 128-bit visited tables
 - [rattle-klaw-history-and-async-tasks.md](/quest/m10/rattle-klaw-history-and-async-tasks.md) - provides single-threaded `History` for `Histories::threads`
+- [scale-parallel-liveness-and-graph-analysis.md](/quest/m8/scale-parallel-liveness-and-graph-analysis.md) - establishes the optimized parallel liveness recording, zero-`recall::Shared`, persistent-`Crew`, and graph analysis design before porting to native-Rattle `rattle/klaw`
+- [scale-parallel-safety-bfs-to-host-cores.md](/quest/m8/scale-parallel-safety-bfs-to-host-cores.md) - establishes the 1..24-core parallel safety BFS and slab-frontier design before porting to native-Rattle `rattle/klaw`
 
 ## Related
 
-- [scale-parallel-liveness-throughput-and-rss.md](/quest/m11/scale-parallel-liveness-throughput-and-rss.md) - optimizes parallel liveness recording and recall across both Rattle and `mir2rs`
 - [rattle-fuzz-suite-examples-and-cold-start-evals.md](/quest/m10/rattle-fuzz-suite-examples-and-cold-start-evals.md) - gains multi-threaded fuzz seeds and parallel examples
