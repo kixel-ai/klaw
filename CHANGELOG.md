@@ -56,9 +56,14 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   cuts it off. Only a panic still needs that second pass.
 - `Refinement` builds the next concrete state over a discarded one, as an unrefined search does, where it used to clone
   a fresh one on every step.
+- `Histories::key` no longer requires `Key: Clone`.
 
 ### Fixed
 
+- Keyed `History` searches at `max_histories(n)` now report broken step rules and invariants on already-admitted keys
+  instead of returning `Error::Exceeded(Bound::Histories(n))`, keep parallel workers active across merged capped
+  levels, and skip redundant `events` calls without an audit.
+- `Histories::audit_merges` now blames child key-equality panics on the child history rather than its parent.
 - A parallel check now reports a panic in a step goal, fairness callback or step property that a later
   invariant violation in the same level could hide.
 - A `live` or `properties` search on one thread that reaches its limit of 2^32 - 2 states reports that limit directly,

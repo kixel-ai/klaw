@@ -843,7 +843,7 @@ impl<'a, H: History + 'a, D, S, G, A: WeakenAudit> Histories<'a, H, D, S, G, A, 
 	/// ```
 	pub fn key<Key, F>(self, f: F) -> Histories<'a, H, D, S, G, <A as WeakenAudit>::Next, Keyed>
 	where
-		Key: Clone + Eq + Hash + Send + 'static,
+		Key: Eq + Hash + Send + 'static,
 		F: Fn(&H::State) -> Key + Sync + 'a,
 	{
 		let mut this = self;
@@ -1320,16 +1320,17 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 				events.push(by.clone());
 				events
 			};
+			let child_path = extend(path, event);
 			assert!(
-				key::step_same(actual, expected, path, self.key),
+				key::step_same(actual, expected, &child_path, self.key),
 				"step behavior differs for histories {:?} and {:?}",
 				extend(representative, other),
-				extend(path, event),
+				child_path,
 			);
 			if let Some(visit) = child
 				&& matches!(actual, StepObservation::Accepted { within: true, .. })
 			{
-				self.audit_merge(&extend(path, event), &extend(representative, other), visit, None);
+				self.audit_merge(&child_path, &extend(representative, other), visit, None);
 			}
 		}
 		assert_eq!(
@@ -1387,9 +1388,9 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		};
 		let invariant = || blame(|| self.model.invariant(&state), || context("`invariant`", &path, None));
 		if let Some(hit) = self.mode.rule(ViolationKind::Invariant, invariant) {
-			return Ok((Verdict::Broken(hit), None, None, None));
+			return Ok((Verdict::Broken(hit), None, projected, None));
 		}
-		if matches!(visit, Visit::Extend | Visit::Capped { keep: true, .. }) {
+		if visit == Visit::Extend || self.audit && matches!(visit, Visit::Capped { keep: true, .. }) {
 			blame(
 				|| self.model.events(path, &state, offered),
 				|| context("`events`", &path, None),

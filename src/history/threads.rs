@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
+use super::key::Projected;
 use super::search::{Ahead, Child, Extended, Level, POLL, QuietTag, distinct, offered, write_path};
 use super::{DepthPolicy, Evaluator, Found, Histories, History, Scratch, Verdict, Visit, any, quiet};
 use crate::builder::Parallel;
@@ -210,11 +211,16 @@ where
 			let run: Vec<_> = (first..(first + grain).min(parents))
 				.map(|slot| {
 					let extended = extend(evaluator, level, start + slot, &mut path, &mut scratch);
-					let count = extended.accepted();
-					let children = accepted.fetch_add(count, Ordering::Relaxed) + count;
-					if extended.stops(evaluator.found().is_some())
-						|| level.visit != Visit::Probe && children > level.room
-					{
+					let exceeded = match level.visit {
+						Visit::Probe => false,
+						Visit::Capped { .. } => extended.missed_cap(),
+						Visit::Check | Visit::Extend if level.room == usize::MAX => false,
+						Visit::Check | Visit::Extend => {
+							let count = extended.accepted();
+							accepted.fetch_add(count, Ordering::Relaxed).saturating_add(count) > level.room
+						}
+					};
+					if extended.stops(evaluator.found().is_some()) || exceeded {
 						stop.store(true, Ordering::Relaxed);
 					}
 					extended
@@ -270,6 +276,7 @@ fn extend<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 			};
 			let enough = visit == Visit::Probe
 				|| matches!(verdict, Verdict::Broken(_))
+				|| matches!(key, Some(Projected::Capped(_, None)))
 				|| (evaluator.found().is_some()
 					&& matches!(&verdict, Verdict::Accepted(holding) if !holding.is_empty()));
 			let refused = verdict == Verdict::Disabled;
@@ -310,6 +317,13 @@ impl<E, H> Extended<'_, E, H> {
 			.iter()
 			.any(|child| matches!(&child.verdict, Verdict::Accepted(holding) if !holding.is_empty()))
 			|| self.quiet.as_ref().is_some_and(|(_, holding)| !holding.is_empty())
+	}
+
+	fn missed_cap(&self) -> bool {
+		matches!(
+			self.children.last(),
+			Some(child) if matches!(child.key, Some(Projected::Capped(_, None)))
+		)
 	}
 
 	/// Whether the search ends by this level, if it reaches this parent.

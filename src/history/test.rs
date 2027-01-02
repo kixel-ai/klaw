@@ -2965,3 +2965,462 @@ fn deferred_merges_can_be_cancelled() {
 		assert_eq!(stop.trace, [2, 3]);
 	}
 }
+
+#[test]
+fn history_key_cap_preserves_broken_step_and_invariant_on_merged_key() {
+	#[derive(Clone, Copy)]
+	enum FaultAt {
+		StepRule { panic_key: bool },
+		Invariant,
+		StepRuleWithShorterQuiet,
+	}
+
+	struct Model {
+		fault: FaultAt,
+		same_depth_merge: bool,
+	}
+
+	impl History for Model {
+		type State = (u8, bool);
+		type Event = u8;
+
+		fn init(&self, _: &mut Rules) -> (u8, bool) {
+			(0, false)
+		}
+
+		fn events(&self, _: &[u8], &(state, _): &(u8, bool), out: &mut Vec<u8>) {
+			match state {
+				0 => out.extend([1, 2]),
+				1 => out.push(3),
+				2 if !matches!(self.fault, FaultAt::StepRuleWithShorterQuiet) => out.push(4),
+				_ => {}
+			}
+		}
+
+		fn step(&self, (state, _): (u8, bool), event: &u8, cx: HistoryStep<'_, (u8, bool)>) -> crate::Transition {
+			if self.same_depth_merge {
+				// Root (0) -> [1] (1), [2] (2); depth 2: [1, 3] admits (3, depth 2) filling cap=4,
+				// then [2, 4] merges into (3, depth 2) at Visit::Capped and breaks the rule.
+				return match (state, *event) {
+					(0, 1) => cx.accept((1, false)),
+					(0, 2) => cx.accept((2, false)),
+					(1, 3) => cx.accept((3, false)),
+					(2, 4) => {
+						let broken_state = match self.fault {
+							FaultAt::StepRule { panic_key } => (3, panic_key),
+							FaultAt::Invariant => (3, true),
+							FaultAt::StepRuleWithShorterQuiet => unreachable!(),
+						};
+						let (_, mut commit) = cx.commit(broken_state);
+						if matches!(self.fault, FaultAt::StepRule { .. }) {
+							commit.require(false, "CappedStep");
+						}
+						commit.done()
+					}
+					_ => cx.refuse(),
+				};
+			}
+			// Cross-depth merge (`up_to(2)`): keys 0, 1, 2 fill cap=3 at depth 1;
+			// depth 2 [1, 3] merges into key 1 at Visit::Capped and breaks the rule.
+			match (state, *event) {
+				(0, 1) => cx.accept((1, false)),
+				(0, 2) => cx.accept((2, false)),
+				(1, 3) => {
+					let broken_state = match self.fault {
+						FaultAt::StepRule { panic_key } => (1, panic_key),
+						FaultAt::Invariant => (1, true),
+						FaultAt::StepRuleWithShorterQuiet => (1, false),
+					};
+					let (_, mut commit) = cx.commit(broken_state);
+					if matches!(self.fault, FaultAt::StepRule { .. } | FaultAt::StepRuleWithShorterQuiet) {
+						commit.require(false, "CappedStep");
+					}
+					commit.done()
+				}
+				(2, 4) => cx.accept((2, false)),
+				_ => cx.refuse(),
+			}
+		}
+
+		fn invariant(&self, &(_, bad): &(u8, bool)) -> Result<(), &'static str> {
+			if matches!(self.fault, FaultAt::Invariant) && bad {
+				Err("CappedInvariant")
+			} else {
+				Ok(())
+			}
+		}
+
+		fn quiet(&self, &(state, _): &(u8, bool)) -> Result<(), &'static str> {
+			if matches!(self.fault, FaultAt::StepRuleWithShorterQuiet) && state == 2 {
+				Err("ShorterQuiet")
+			} else {
+				Ok(())
+			}
+		}
+	}
+
+	// Cross-depth merge at `up_to(2)` (`per_depth = false`, cap = 3) and same-depth merge at
+	// `max_depth(2)` (`per_depth = true`, cap = 4), across serial/parallel and assume_sound/audit_merges.
+	for (exact, same_depth_merge, cap) in [(false, false, 3), (true, true, 4)] {
+		let faults: &[FaultAt] = if same_depth_merge {
+			&[
+				FaultAt::StepRule { panic_key: false },
+				FaultAt::StepRule { panic_key: true },
+				FaultAt::Invariant,
+			]
+		} else {
+			&[
+				FaultAt::StepRule { panic_key: false },
+				FaultAt::StepRule { panic_key: true },
+				FaultAt::Invariant,
+				FaultAt::StepRuleWithShorterQuiet,
+			]
+		};
+		for &fault in faults {
+			let key = move |&(state, bad): &(u8, bool)| {
+				if matches!(fault, FaultAt::StepRule { panic_key: true }) {
+					assert!(!bad, "key projected a state that broke a step rule");
+				}
+				state
+			};
+			let build = || {
+				let search = history(Model {
+					fault,
+					same_depth_merge,
+				})
+				.max_histories(cap);
+				let search = if exact { search.max_depth(2) } else { search.up_to(2) };
+				search.key(key)
+			};
+			let expected_rule = match fault {
+				FaultAt::StepRule { .. } => "CappedStep",
+				FaultAt::Invariant => "CappedInvariant",
+				FaultAt::StepRuleWithShorterQuiet => "ShorterQuiet",
+			};
+			let expected_trace: &[u8] = match fault {
+				FaultAt::StepRuleWithShorterQuiet => &[2],
+				_ if same_depth_merge => &[2, 4],
+				_ => &[1, 3],
+			};
+			let serial_assumed = build().assume_sound().check();
+			let serial_merges = build().audit_merges().check();
+			let parallel_assumed = on(build().assume_sound(), 2).check();
+			let parallel_merges = on(build().audit_merges(), 2).check();
+			for result in [&serial_assumed, &serial_merges, &parallel_assumed, &parallel_merges] {
+				let Err(Error::Violation(violation)) = result else {
+					panic!("expected violation {expected_rule}, got {result:?} (exact={exact})");
+				};
+				assert_eq!(violation.rule, expected_rule);
+				assert_eq!(violation.trace(), expected_trace);
+				assert!(violation.stats.unwrap().distinct <= cap);
+			}
+			assert_eq!(parallel_assumed, serial_assumed);
+			assert_eq!(parallel_merges, serial_merges);
+			assert_eq!(serial_merges, serial_assumed);
+		}
+	}
+
+	// Under `max_depth(2)` (`per_depth = true`), a depth-2 key matching only depth 1 is unadmitted,
+	// so `invariant` is not invoked and `Bound::Histories(3)` is reported.
+	let exceeded = history(Model {
+		fault: FaultAt::Invariant,
+		same_depth_merge: false,
+	})
+	.max_depth(2)
+	.max_histories(3)
+	.key(|&(state, _)| state)
+	.assume_sound()
+	.check()
+	.unwrap_err();
+	let exceeded = exceeded.exceeded().unwrap();
+	assert_eq!(exceeded.bound, Bound::Histories(3));
+	assert_eq!(exceeded.trace, [1, 3]);
+}
+
+#[test]
+fn history_key_cap_skips_events_on_merged_children_without_audit() {
+	struct Model {
+		depth2_events: AtomicUsize,
+	}
+
+	impl History for &Model {
+		type State = u8;
+		type Event = u8;
+
+		fn init(&self, _: &mut Rules) -> u8 {
+			0
+		}
+
+		fn events(&self, path: &[u8], &state: &u8, out: &mut Vec<u8>) {
+			if path.len() == 2 {
+				self.depth2_events.fetch_add(1, Ordering::Relaxed);
+			}
+			match state {
+				0 => out.extend([1, 2]),
+				1 | 2 => out.push(3),
+				_ => {}
+			}
+		}
+
+		fn step(&self, state: u8, event: &u8, cx: HistoryStep<'_, u8>) -> crate::Transition {
+			match (state, *event) {
+				(0, 1) => cx.accept(1),
+				(0, 2) => cx.accept(2),
+				(1 | 2, 3) => cx.accept(state),
+				_ => cx.refuse(),
+			}
+		}
+	}
+
+	// Keys 0, 1, 2 fill max_histories(3) at depth 1. Depth 2 has keep = true (up_to(3))
+	// under Visit::Capped, and both children merge into already-admitted keys 1 and 2.
+	for threads in [1, 2] {
+		let model = Model {
+			depth2_events: AtomicUsize::new(0),
+		};
+		let search = history(&model).up_to(3).max_histories(3).key(|s| *s).assume_sound();
+		let report = if threads == 1 {
+			search.check().unwrap()
+		} else {
+			on(search, threads).check().unwrap()
+		};
+		assert_eq!(report.stats.distinct, 3);
+		assert_eq!(
+			model.depth2_events.load(Ordering::Relaxed),
+			0,
+			"threads {threads}: capped merged children should not call events() without audit"
+		);
+	}
+}
+
+#[test]
+#[should_panic(expected = "history key equality panicked after events [2, 3]")]
+fn history_key_merge_key_eq_names_child_path() {
+	use std::hash::{Hash, Hasher};
+
+	#[derive(Clone)]
+	struct PanickyKey(u8);
+
+	impl PartialEq for PanickyKey {
+		fn eq(&self, other: &Self) -> bool {
+			assert!(self.0 < 3 && other.0 < 3, "child eq panic");
+			(self.0 != 0) == (other.0 != 0)
+		}
+	}
+	impl Eq for PanickyKey {}
+	impl Hash for PanickyKey {
+		fn hash<H: Hasher>(&self, state: &mut H) {
+			(self.0 != 0).hash(state);
+		}
+	}
+
+	struct Model;
+	impl History for Model {
+		type State = u8;
+		type Event = u8;
+		fn init(&self, _: &mut Rules) -> u8 {
+			0
+		}
+		fn events(&self, _: &[u8], &state: &u8, out: &mut Vec<u8>) {
+			match state {
+				0 => out.extend([1, 2]),
+				1 | 2 => out.push(3),
+				_ => {}
+			}
+		}
+		fn step(&self, _: u8, event: &u8, cx: HistoryStep<'_, u8>) -> crate::Transition {
+			cx.accept(*event)
+		}
+		fn quiet(&self, _: &u8) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let _ = history(Model).up_to(2).key(|&s| PanickyKey(s)).audit_merges().check();
+}
+
+#[test]
+fn history_key_accepts_non_clone_non_sync_keys() {
+	use std::cell::Cell;
+	use std::hash::{Hash, Hasher};
+
+	// Neither Clone nor Sync (Cell<()> is Send + !Sync).
+	struct NonCloneKey(u8, Cell<()>);
+
+	impl PartialEq for NonCloneKey {
+		fn eq(&self, other: &Self) -> bool {
+			self.0 == other.0
+		}
+	}
+	impl Eq for NonCloneKey {}
+	impl Hash for NonCloneKey {
+		fn hash<H: Hasher>(&self, state: &mut H) {
+			self.0.hash(state);
+		}
+	}
+
+	struct Model;
+	impl History for Model {
+		type State = u8;
+		type Event = u8;
+		fn init(&self, _: &mut Rules) -> u8 {
+			0
+		}
+		fn events(&self, path: &[u8], _: &u8, out: &mut Vec<u8>) {
+			if path.len() < 2 {
+				out.extend([0, 1]);
+			}
+		}
+		fn step(&self, state: u8, event: &u8, cx: HistoryStep<'_, u8>) -> crate::Transition {
+			cx.accept((state + *event) % 2)
+		}
+		fn quiet(&self, _: &u8) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let key = |state: &u8| NonCloneKey(*state, Cell::new(()));
+	let serial = history(Model).up_to(2).max_histories(2).key(key).assume_sound().check();
+	let parallel = on(history(Model).up_to(2).max_histories(2).key(key).assume_sound(), 2).check();
+	let merges = on(history(Model).up_to(2).max_histories(2).key(key).audit_merges(), 2).check();
+	let full = on(history(Model).up_to(2).key(key).audit(), 2).check();
+	assert_eq!(serial.as_ref().unwrap().stats.distinct, 2);
+	assert_eq!(parallel, serial);
+	assert_eq!(merges, serial);
+	assert_eq!(full.unwrap().stats.distinct, 7);
+}
+
+/// Randomized sound keyed models with step-rule, invariant, and quiet violations: when all
+/// reachable non-broken keys fit within `max_histories(cap)`, Visit::Capped preserves the exact
+/// uncapped verdict across serial, parallel (`Parallel { threads: 2, spread: 1 }`), `.assume_sound()`,
+/// and `.audit_merges()`.
+#[test]
+fn history_key_cap_differential_matches_uncapped_on_fitting_models() {
+	struct Graph {
+		offers: [u8; 4],
+		next: [[u8; 2]; 4],
+		step_ok: [[bool; 2]; 4],
+		inv_ok: [bool; 4],
+		quiet_ok: [bool; 4],
+	}
+
+	impl Graph {
+		fn from_seed(mut seed: u32) -> Self {
+			let mut roll = || {
+				seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+				seed >> 16
+			};
+			let mut offers = [0; 4];
+			let mut next = [[0; 2]; 4];
+			let mut step_ok = [[true; 2]; 4];
+			let mut inv_ok = [true; 4];
+			let mut quiet_ok = [true; 4];
+			for class in 0..4 {
+				offers[class] = (roll() as u8) & 3;
+				inv_ok[class] = roll() % 5 != 0;
+				quiet_ok[class] = roll() % 3 != 0;
+				for event in 0..2 {
+					next[class][event] = (roll() as u8) & 3;
+					step_ok[class][event] = roll() % 5 != 0;
+				}
+			}
+			// Keep root valid and branching so depth-2 merges reach Visit::Capped.
+			inv_ok[0] = true;
+			offers[0] = 3;
+			Self {
+				offers,
+				next,
+				step_ok,
+				inv_ok,
+				quiet_ok,
+			}
+		}
+	}
+
+	impl History for &Graph {
+		type Event = u8;
+		type State = (u8, bool);
+
+		fn init(&self, _: &mut Rules) -> (u8, bool) {
+			(0, false)
+		}
+
+		fn events(&self, _: &[u8], &(class, _): &(u8, bool), out: &mut Vec<u8>) {
+			for event in 0..2 {
+				if self.offers[class as usize] & (1 << event) != 0 {
+					out.push(event);
+				}
+			}
+		}
+
+		fn step(&self, (class, _): (u8, bool), &event: &u8, cx: HistoryStep<'_, (u8, bool)>) -> crate::Transition {
+			if event > 1 || self.offers[class as usize] & (1 << event) == 0 {
+				return cx.refuse();
+			}
+			let to = self.next[class as usize][event as usize];
+			let (_, mut commit) = cx.commit((to, false));
+			commit.require(self.step_ok[class as usize][event as usize], "Step");
+			commit.done()
+		}
+
+		fn invariant(&self, &(class, _): &(u8, bool)) -> Result<(), &'static str> {
+			self.inv_ok[class as usize].then_some(()).ok_or("Invariant")
+		}
+
+		fn quiet(&self, &(class, _): &(u8, bool)) -> Result<(), &'static str> {
+			self.quiet_ok[class as usize].then_some(()).ok_or("Quiet")
+		}
+	}
+
+	let (mut step_hits, mut inv_hits, mut quiet_hits, mut passes) = (0usize, 0usize, 0usize, 0usize);
+	let seeds = if cfg!(miri) { 8 } else { 256 };
+	for seed in 0..seeds {
+		let graph = Graph::from_seed(seed);
+		let uncapped = history(&graph).up_to(3).key(|&(c, _)| c).assume_sound().check();
+		// Cap at the number of admitted keys in the uncapped search, and at distinct - 1 when
+		// uncapped ended with a child violation (whose distinct count included the broken child).
+		let cap = match &uncapped {
+			Ok(report) => {
+				passes += 1;
+				report.stats.distinct
+			}
+			Err(Error::Violation(v)) => {
+				match v.kind {
+					ViolationKind::StepRule => step_hits += 1,
+					ViolationKind::Invariant => inv_hits += 1,
+					ViolationKind::Quiet => quiet_hits += 1,
+					_ => {}
+				}
+				let distinct = v.stats.unwrap().distinct;
+				if v.kind == ViolationKind::StepRule {
+					distinct.saturating_sub(1).max(1)
+				} else {
+					distinct
+				}
+			}
+			Err(other) => panic!("unexpected uncapped outcome: {other:?}"),
+		};
+		let run = || history(&graph).up_to(3).max_histories(cap).key(|&(c, _)| c);
+		let serial_assumed = run().assume_sound().check();
+		let serial_merges = run().audit_merges().check();
+		let parallel_assumed = on(run().assume_sound(), 2).check();
+		let parallel_merges = on(run().audit_merges(), 2).check();
+		assert_eq!(parallel_assumed, serial_assumed, "seed {seed} cap {cap}");
+		assert_eq!(parallel_merges, serial_merges, "seed {seed} cap {cap}");
+		assert_eq!(serial_merges, serial_assumed, "seed {seed} cap {cap}");
+		match (&uncapped, &serial_assumed) {
+			(Ok(want), Ok(got)) => assert_eq!(got, want, "seed {seed}"),
+			(Err(Error::Violation(want)), Err(Error::Violation(got))) => {
+				assert_eq!(got.kind, want.kind, "seed {seed}");
+				assert_eq!(got.rule, want.rule, "seed {seed}");
+				assert_eq!(got.trace(), want.trace(), "seed {seed}");
+				assert!(got.stats.unwrap().distinct <= cap, "seed {seed}");
+			}
+			_ => panic!("seed {seed} cap {cap}: uncapped {uncapped:?}, capped {serial_assumed:?}"),
+		}
+	}
+	assert!(
+		cfg!(miri) || (step_hits >= 5 && inv_hits >= 5 && quiet_hits >= 5 && passes >= 5),
+		"step={step_hits} inv={inv_hits} quiet={quiet_hits} pass={passes}"
+	);
+}

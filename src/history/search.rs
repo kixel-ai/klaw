@@ -552,20 +552,33 @@ where
 				}
 			};
 			first = false;
+			if verdict == Verdict::Disabled {
+				self.stats.refused += 1;
+				self.path.pop();
+				continue;
+			}
+			enabled = true;
 			let place = if beyond {
 				Place::Beyond
 			} else if visit == Visit::Probe {
 				Place::Admitted(None)
+			} else if matches!(verdict, Verdict::Broken(_)) {
+				// Broken children are never admitted to the key table or merge-audited
+				// (audit_merge calls rebuild, which panics on a broken step rule).
+				// At Visit::Capped, distinct is already at the cap, so count as Merged.
+				debug_assert!(!matches!(key, Some(Projected::Capped(_, None))));
+				drop(key);
+				if matches!(visit, Visit::Capped { .. }) {
+					Place::Merged
+				} else {
+					Place::Admitted(None)
+				}
 			} else {
 				self.admit(turn, parent, event, visit, key)
 			};
-			if verdict == Verdict::Disabled {
-				self.stats.refused += 1;
-			} else {
-				enabled = true;
-				self.count(turn, place);
-			}
+			self.count(turn, place);
 			match verdict {
+				Verdict::Disabled => unreachable!("handled above"),
 				Verdict::Broken(hit) if !matches!(place, Place::Beyond) => {
 					// Probing, a child extended ahead may break a rule after the first that did.
 					self.pending.get_or_insert_with(|| (hit, self.path.clone()));
@@ -590,11 +603,11 @@ where
 						}
 					}
 				}
-				// A refused child is done, and only one extended ahead was checked past a bound.
+				// Only a child extended ahead was checked past a bound.
 				_ => {}
 			}
 			self.path.pop();
-			if enabled && (self.exceeded.is_some() || self.pending.is_some()) {
+			if self.exceeded.is_some() || self.pending.is_some() {
 				break;
 			}
 		}
@@ -652,8 +665,13 @@ where
 				);
 				token
 			}
-			None if matches!(visit, Visit::Capped { .. }) => return Place::Beyond,
-			None => return Place::Admitted(None),
+			None => {
+				assert!(
+					!matches!(visit, Visit::Capped { .. }),
+					"accepted capped child must carry a projected key"
+				);
+				return Place::Admitted(None);
+			}
 		};
 		let Evaluator {
 			audit, audit_merges, ..

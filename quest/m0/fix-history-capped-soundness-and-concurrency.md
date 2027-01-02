@@ -1,32 +1,21 @@
-# [S] Fix keyed History capped soundness, parallel stall, and audit blame
-
-## Hosts
-
-- linux - runs `just verify --full` (`just tsan`) and paired Linux `bench/compare` (`async-sem-keyed` / `async-sem-merged`)
-- x86_64 - `just tsan` requires Linux x86-64
+# [XS] Decide whether cover_quiet skips broken quiet states
 
 ## Goal
 
-Fix the critical soundness bug where keyed `History` searches at `max_histories(n)` silently drop broken `StepRule` / `Invariant` violations on already-admitted keys as `Error::Exceeded(Bound::Histories(n))`, fix the parallel worker stall at `Visit::Capped`, stop invoking `cover_quiet` on broken `quiet` states, fix child-history panic blame in `audit_merges`, and drop the unused `Key: Clone` bound on `Histories::key` (leaving `TypedStore` mutex-contention redesign to [flat-arena-parallel-history-and-zero-alloc-tasks.md](/quest/m8/flat-arena-parallel-history-and-zero-alloc-tasks.md) without adding any breaking `Key: Sync` bound).
+Decide whether `cover_quiet` should be skipped on terminal states whose `quiet()` rule returns `Err` (matching `invariant()`'s short-circuit and preventing a panicking `cover_quiet` predicate from masking `ViolationKind::Quiet`), or preserve the existing contract tested by `tests/integration/history.rs:1730-1752` (`goals_are_asked_once`) and shared by `Machine` (`src/search.rs:864-873`, `src/parallel.rs:1215-1229`), and either implement the chosen change or delete this quest.
 
 ## Plan
 
-- **1. Preserve broken `StepRule` and `Invariant` verdicts on admitted keys at `Visit::Capped` (`src/history.rs`, `src/history/search.rs`):**
-  - In `Evaluator::evaluate_once`, do not drop `projected` when `invariant()` fails on a `Visit::Capped` child whose key already matched (`seen.is_some()`): return `Some(projected)` so `Search::admit` classifies the child as `Place::Merged` instead of `Place::Beyond`.
-  - When a `StepRule` breaks under `Visit::Capped` in `Evaluator::evaluate_once`, do not collapse `key = None` into `Place::Beyond` in `Search::admit`: project/check `capped_key` first (or report a `StepRule` violation from an already-admitted parent consistently with `Visit::Extend`) and return `Place::Beyond` only when a capped child genuinely misses the admitted key table (`Projected::Capped(_, None)`).
-  - Ensure a `Verdict::Broken` child classified as `Place::Merged` **skips `audit_merge`** in `Search::admit` (matching uncapped searches), since `audit_merge` calls `rebuild` which panics on any broken step rule.
-  - Add regression tests covering both broken `StepRule` and broken `Invariant` on a merged key at `max_histories(n)` across serial, parallel (`Parallel { threads, spread: 1 }`), `.assume_sound()`, and `.audit_merges()`.
-- **2. Fix parallel `Visit::Capped` premature stop and redundant `events()` calls (`src/history/threads.rs`, `src/history.rs`):**
-  - In `threads::spread` (`src/history/threads.rs`), `level.room == 0` under `Visit::Capped`, so checking `children > level.room` on every `Verdict::Accepted` child sets `stop = true` on the very first merged hit and serializes the rest of the capped level. Under `Visit::Capped`, set `stop = true` only when a child misses the cap (`matches!(child.key, Some(Projected::Capped(_, None)))`), not on merged hits (`Projected::Capped(_, Some(_))`). Add a multi-grain (> 64 parents) capped-merge test asserting parallel workers remain active and match serial verdicts.
-  - Skip `self.model.events(...)` at `Visit::Capped { keep: true, .. }` when `!self.audit` in `Evaluator::evaluate_once`, since `Place::Merged` children are never queued.
-- **3. Contract and diagnostics cleanups (`src/history.rs`, `llms.txt`):**
-  - In `Evaluator::settle` and `Evaluator::settle_early`, skip `self.ask(..., true, ...)` when `verdict.is_err()` so `cover_quiet` predicates are never called on rule-breaking terminal states (matching `invariant()`'s short-circuit). Add a regression test verifying a panicking `cover_quiet` predicate does not fire when `quiet()` fails.
-  - In `Evaluator::audit_merge`, pass `&extend(path, event)` instead of `path` to `key::step_same` so child `Key::eq` panics blame the child history.
-  - Drop the unused `Key: Clone` bound on `Histories::key` and update `llms.txt`.
-- **4. Verification:**
-  - Verify each new regression test fails before the fix and passes after.
-  - Run `just fix`, `nix develop --command quest gate just ci`, `just verify --full` (including `just miri` and `just tsan`), and a paired Linux `bench/compare` check on `async-sem-keyed` / `async-sem-merged`.
+- Remaining item deferred from the read-only audit quest after landing the capped `History` soundness, parallel `Visit::Capped` stall, redundant `events()`, `audit_merges` blame, and `Key: Clone` fixes in PR #315.
+- If the decision is to skip `cover_quiet` when `quiet()` fails:
+  - Skip `self.ask(..., true, ...)` when `verdict.is_err()` in `Evaluator::settle` (`src/history.rs:1493-1495`) and `Evaluator::settle_early` (`src/history.rs:1516-1518`), and return `Vec::new()` for `terminal_goals` when `quiet_rule.is_some()` in `Evaluator::observe_behavior` (`src/history.rs:1269-1284`).
+  - If chosen cross-engine, also move `state.quiet()` ahead of `cover_quiet` in `src/search.rs:864-873` and `src/parallel.rs:1215-1229`.
+  - Update `tests/integration/history.rs:1730-1752` (`goals_are_asked_once`) to match the new contract and add a regression test verifying a panicking `cover_quiet` predicate does not mask a `Quiet` violation across serial, parallel, watched, and eager settling.
+- If the decision is to keep the existing contract: delete this quest.
 
-## Related
+## Waiting
 
-- [flat-arena-parallel-history-and-zero-alloc-tasks.md](/quest/m8/flat-arena-parallel-history-and-zero-alloc-tasks.md) - removes `TypedStore` single-mutex contention and flat-arenas parallel `History` without requiring `Key: Sync`
+- Maintainer: Should `cover_quiet` skip terminal states whose `quiet()` rule returns `Err`, or keep the existing contract tested by `tests/integration/history.rs:1730-1752` (`goals_are_asked_once`) and shared by `Machine` (`src/search.rs:864-873`, `src/parallel.rs:1215-1229`)?
+  - Keep existing contract and delete this quest (Recommended) - preserves `tests/integration/history.rs::goals_are_asked_once`, keeps `History` consistent with serial and parallel `Machine`, and matches `src/coverage/test.rs:226` (goals assume the invariant; a failing `quiet()` still fails `check()` with `Error::Violation`, never returning a witness)
+  - Skip `cover_quiet` when `quiet()` fails across both `History` and `Machine` - prevents a panicking `cover_quiet` predicate from masking `ViolationKind::Quiet` consistently across both engines, while updating `goals_are_asked_once` for the contract change
+  - Skip `cover_quiet` when `quiet()` fails in `History` only - updates `src/history.rs` and `goals_are_asked_once` as originally proposed in the read-only audit, leaving `Machine` calling `cover_quiet` before `state.quiet()`
