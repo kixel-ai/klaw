@@ -22,6 +22,17 @@ use super::*;
 use crate::coverage::Offer;
 use crate::search::{Names, Search};
 
+/// Size a deterministic corpus for each runner. TSan still checks the ordinary coverage thresholds.
+pub(crate) fn test_size<T>(normal: T, tsan: T, miri: T) -> T {
+	if cfg!(miri) {
+		miri
+	} else if cfg!(klaw_tsan) {
+		tsan
+	} else {
+		normal
+	}
+}
+
 /// A walk from 0 to 1 or 2, then from 2 back to 0 or, if `exit`, on to 3, which breaks the
 /// invariant. 1 and 2 feed `Hash` the same input, which breaks its contract with [`Machine`].
 #[derive(Clone, Debug, PartialEq, Eq)]

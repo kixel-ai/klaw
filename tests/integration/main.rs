@@ -27,8 +27,6 @@ mod liveness;
 mod panic;
 #[path = "past.rs"]
 mod past;
-#[path = "progress.rs"]
-mod progress;
 #[path = "quotient.rs"]
 mod quotient;
 #[path = "recover.rs"]

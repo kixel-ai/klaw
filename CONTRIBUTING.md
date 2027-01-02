@@ -30,12 +30,14 @@ Passes are shared through Kixel Quest's remote task cache, which only `main` and
 | `just tlc-oracle` | Nightly and release | Compares live TLC with both klaw and the snapshot (fetches a JVM) |
 | `just fix` | Local | Formatters (`quest fmt`), `cargo shear --fix`, and `cargo sort --no-format` |
 | `just release-check` | Local | Run the reference eval, live TLC, fuzz smoke and site check, plus full Miri and TSan on Linux x86-64. Other hosts print **NOT VERIFIED** for those two suites. |
-| `just verify` | Nightly | The checks this branch's diff calls for: affected gate tests, `eval-check` for changes under `eval/cold-start/` or to the root `Cargo.toml`, `fuzz-smoke`, `site-check` and `site-browser-check`, and, for concurrent or `unsafe` code, `miri` and `tsan` (`just verify <ref>` diffs against another base) |
+| `just verify [<ref>]` | Nightly | Runs affected gate tests, fuzz and site checks, plus `eval-check` for changes under `eval/cold-start/` or to the root `Cargo.toml`. Concurrent or `unsafe` changes also select the cached `miri-smoke` task. Pass a ref to change the diff base. |
+| `just verify --full [<ref>]` | Nightly | Runs the same affected checks plus full Miri and, on Linux x86-64, TSan regardless of the diff. Nightly requires both Miri slices and TSan. Run the full sweeps before release. |
+| `just miri-smoke` | Nightly | Checks worker wakeups with four preemption seeds, chunks, task wakers, panic recovery, portable hashing and the playground buffer under strict provenance. Pass `--no-cache` to force a fresh run. |
 | `just fuzz-smoke` | Nightly and release | Replays configurable graph, property, `Refinement`, History, Tasks, progress, and panic cases |
 | `just site-check` | Nightly | Tests and lints `site/wasm/` and builds the staged `klaw.kixel.me` assets |
 | `just site-browser-check` | Nightly | Serves the staged assets in headless Chromium, checks every playground model and the JavaScript-disabled fallback, and verifies same-origin requests |
 | `just miri` | Nightly | Runs every unit test of klaw and `site/wasm/` not ignored with a reason, and a few refinement integration tests, under Miri. Sweeps preemption seeds for worker wakeups. Run after changing unsafe or lock-free code. Size a slow test with `cfg!(miri)`, and exclude one only with `#[cfg_attr(miri, ignore = "reason")]`. |
-| `just tsan` | Nightly | Runs every unit test, and the progress integration tests, under ThreadSanitizer on Linux x86-64. |
+| `just tsan` | Nightly | Runs every unit test and the progress integration tests under ThreadSanitizer on Linux x86-64. Some randomized tests use smaller samples under `cfg!(klaw_tsan)` with the same coverage assertions. |
 
 The gate's `test` task runs all integration targets except the nightly `fuzz` target. On every source change,
 `tests/tlc_oracle.rs` checks all 1,292 generated TLA+ module/config digests and compares klaw's answers with the

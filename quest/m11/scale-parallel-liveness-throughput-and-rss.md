@@ -23,7 +23,7 @@ Eliminate the single-thread `Recording::level` copy/memory bottleneck and profil
 - **4. Verification:**
   - Verify exact verdict, shortest-stem lasso, and `LassoFairness` parity against brute-force, `tests/tlc_oracle.rs`, `src/liveness/test/threads.rs`, and `just fuzz-smoke`.
   - Tighten `tests/memory_budget.rs` (`WF`, `SF`, `WF fp`, `SF fp`) ceilings to lock in the peak memory savings.
-  - Run `just fix`, `nix develop --command quest gate just ci`, `just verify` (triggers `just miri` and `just tsan`), and paired Linux `bench/compare` runs on `credit-streams`, `credit-four`, and `abp` (1 and 8 threads) reporting throughput, scaling ratio, `VmHWM`, and `B/state`.
+  - Run `just fix`, `nix develop --command quest gate just ci`, `just verify --full` (triggers `just miri` and `just tsan`), and paired Linux `bench/compare` runs on `credit-streams`, `credit-four`, and `abp` (1 and 8 threads) reporting throughput, scaling ratio, `VmHWM`, and `B/state`.
 
 ## Required
 

@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
-use crate::tests::{SHARDS, shards, spread};
+use crate::tests::{SHARDS, shards, spread, test_size};
 use crate::{Checker, Error, Exceeded, Machine, Report, Step, Trace, checker};
 
 /// A walk along a random graph, told apart by node alone.
@@ -266,7 +266,8 @@ fn maze(next: &mut impl FnMut(u64) -> u64, nodes: u64, degree: u64, faults: u64)
 /// random bounds: on 1 to 8 threads every search ends as on one, by the same verdict, bound,
 /// counts, shortest paths, or panic.
 fn every_end_is_one_threads(shard: usize) {
-	let rounds = if cfg!(miri) { 4 } else { 1_500 };
+	// Keep the complete group through round 895, where a goal panic competes with a violation (#304).
+	let rounds = test_size(1_500, 896, 4);
 	let mut seen = HashMap::<String, usize>::new();
 	let mut next = random(0x9e37_79b9_7f4a_7c15);
 	for round in 0..rounds {
@@ -387,6 +388,9 @@ fn wide_levels(shard: usize, bounded: bool) {
 	} else {
 		&[(3_000, 6), (20_000, 12)]
 	};
+	// Miri interprets every worker on one host thread. Keep a full four-way turn:
+	// the root below offers six distinct successors, and spread sets the threshold to one.
+	let workers: &[usize] = if cfg!(miri) { &[1, 2, 4] } else { &[1, 2, 7, 8] };
 	for &(nodes, degree) in cases {
 		let mut init = maze(&mut next, nodes, degree, 0);
 		// The first edges keep most of the graph in reach.
@@ -416,7 +420,7 @@ fn wide_levels(shard: usize, bounded: bool) {
 				one
 			};
 			let expected = searches!(one(), goal);
-			for threads in [1, 2, 7, 8] {
+			for &threads in workers {
 				let got = searches!(spread(one(), threads), goal);
 				assert!(
 					got == expected,

@@ -3,6 +3,7 @@
 ## Hosts
 
 - linux - verifies offline `snek rs verify-package`, `cargo package`, `just eval-check`, `just bench-check`, and `release.yml` packaging flow
+- x86_64 - `just verify --full` runs TSan only on Linux x86-64
 
 ## Goal
 
@@ -25,8 +26,8 @@ Non-goals: adopting `snek release publish` (which currently hardcodes `<name>-v<
   - In the privileged `publish` job (`environment: crates-io`, `id-token: write`), install **neither Nix nor `snek`** and run **no build scripts**: download the `package` artifact, verify every materialized file's SHA-256 matches `manifest.sha256` and the expected `package` digest and that `git status --porcelain --ignored` lists only those exact `src/generated/` files, then run only `cargo package --locked --no-verify --allow-dirty` (checking its SHA-256 matches `package`) and `cargo publish --locked --no-verify --allow-dirty` — preserving `CONTRIBUTING.md:46`, `CHANGELOG.md` GitHub Releases, and `klaw.kixel.me` deploy verification.
   - Update `.github/scripts/verify-crate.sh:50-54` so `attest` accepts `"dirty": true` in `.cargo_vcs_info.json` **only** when every file in the downloaded `.crate` outside `src/generated/` matches the release commit verbatim and every file under `src/generated/` matches `src/generated/manifest.sha256` (whose `rpkg.sha256` equals the release commit's `rattle/klaw_core/mir/rpkg.sha256`), continuing to fail closed on any other dirty file or commit mismatch.
 - **3. Close CI cache, sanitizer, benchmark, and eval blind spots (`quest.toml`, `justfile`, `.github/scripts/manifests.py`, `bench/compare/run.py`, `eval/cold-start/run.py`):**
-  - In `quest.toml`, extend `paths` of **every** task that compiles `klaw` (`lint`, `manifest-check`, `clippy`, `wasm-check`, `x86-check`, `test`, `doc`, `doctest`, `bench-check`, `site`, `tlc-oracle`, `fuzz-smoke`, `eval-check`, `miri`, `miri-2`, `miri-smoke` if landed, `tsan`) to include `"rattle/klaw_core/"`, `"build.rs"`, and `"snek.toml"` so no edit to `rattle/klaw_core/` can ever reuse stale Rust passes.
-  - In `justfile`, extend `just verify`'s diff trigger to include `rattle/klaw_core/` (`.rt` and `mir/*`) and `build.rs` so concurrent/unsafe Rattle-core edits always trigger Miri/TSan/fuzz verification.
+  - In `quest.toml`, extend `paths` of **every** task that compiles `klaw` (`lint`, `manifest-check`, `clippy`, `wasm-check`, `x86-check`, `test`, `doc`, `doctest`, `bench-check`, `site`, `tlc-oracle`, `fuzz-smoke`, `eval-check`, `miri`, `miri-2`, `miri-smoke`, `tsan`) to include `"rattle/klaw_core/"`, `"build.rs"`, and `"snek.toml"` so no edit to `rattle/klaw_core/` can ever reuse stale Rust passes.
+  - In `justfile`, extend `just verify`'s diff trigger to include `rattle/klaw_core/` (`.rt` and `mir/*`) and `build.rs` so concurrent or unsafe Rattle-core edits select `miri-smoke` alongside `fuzz-smoke`. Run `just verify --full` on Linux x86-64 to verify those edits under full Miri and TSan.
   - Update `bench/compare/run.py:263` (filtering the `git archive BASE ...` path list via `git ls-tree` so `build.rs`, `snek.toml`, and `rattle/klaw_core/` are archived only when they exist at `BASE`, avoiding failures on older pinned baselines) and `eval/cold-start/run.py:352-356` (sandbox copy list) to include `build.rs`, `snek.toml`, and `rattle/klaw_core/` (or pre-materialized `src/generated/` for sandboxes without `snek` on `PATH`) so `just eval-check` and `bench-regress` never fail to build `klaw`.
   - Extend `.github/scripts/manifests.py` (and `test_manifests.py`) to check `mir/rpkg.sha256` / `mir/sources.sha256` freshness for `[rs]` Rattle crates, allowlist only the generated `mir2rs` module path alongside `src/hash/aes.rs` for `unsafe_code`, and assert zero extra runtime crates leak into `Cargo.toml`.
 - **4. Verification:**

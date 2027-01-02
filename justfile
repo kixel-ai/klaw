@@ -11,8 +11,9 @@ ci *args:
 
 # Diffs against the merge base of HEAD and `base`, or else the ref `quest changed` picks. Leaves out advisories and
 # bench-regress, which no diff selects.
-# Run what this branch's diff calls for: affected gate tests, fuzz smoke, the site, Miri, and ThreadSanitizer.
-verify base='':
+# Run affected checks, including Miri smoke for concurrent or unsafe changes. --full adds both sanitizer sweeps.
+[arg("full", long, value="true")]
+verify base='' full='false':
     #!/usr/bin/env bash
     set -euo pipefail
     base={{ quote(base) }}
@@ -26,8 +27,7 @@ verify base='':
         printf '\n==================== NOT VERIFIED: %s ====================\n%s\n\n' "$1" "$2" >&2
     }
 
-    # Full Miri and TSan sweeps are slow, so only these paths and files that share state between threads or hold
-    # `unsafe`, before or after the change, call for them.
+    # Look for shared state and unsafe code both before and after the change.
     sanitize=false
     paths='^(src/(audit|chunks|coverage|hash|history/(key|threads)|liveness/(flood|scc|threads)|matching|parallel|progress|tasks)(\.rs$|/)|site/wasm/src/)'
     shared='Atomic|Mutex|RwLock|UnsafeCell|Barrier|Condvar|OnceLock|mpsc|std::ptr::|thread::|use std::thread;|\bunsafe\b'
@@ -42,18 +42,21 @@ verify base='':
     skip=(--skip tlc-oracle)
     if ! grep -qE '^eval/cold-start/|^Cargo\.toml$' <<<"$changed"; then skip+=(--skip eval-check); fi
     quest test --tier nightly --base "$base" "${skip[@]}" \
-        --skip advisories --skip bench-regress --skip miri --skip miri-2 --skip tsan --skip site
+        --skip advisories --skip bench-regress --skip miri --skip miri-2 --skip miri-smoke --skip tsan --skip site
     if picks site; then just site-check; fi
-    if [[ $sanitize == true ]]; then
+    if [[ {{ quote(full) }} == true ]]; then
         just miri
         if [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]]; then
             just tsan
         else
-            unverified tsan "This diff changes concurrent or unsafe code. Run \`just tsan\` on Linux x86-64 before landing it."
+            unverified tsan "Run \`just tsan\` on Linux x86-64 before landing it."
         fi
+    elif [[ $sanitize == true ]]; then
+        quest test --only miri-smoke
+        echo "Sanitizers: miri-smoke only. Full Miri and TSan did not run. Use \`just verify --full\` locally. Nightly and \`just release-check\` run both on Linux x86-64." >&2
     elif picks miri; then
         echo "Skipped Miri and ThreadSanitizer: this diff changes files they read, but no concurrent or unsafe code." >&2
-        echo "Run \`just miri\` and \`just tsan\` if it changes their recipes, toolchain, or dependencies." >&2
+        echo "Run \`just verify --full\` if it changes their recipes, toolchain, or dependencies." >&2
     fi
     # Last, as only the Linux dev shell brings Chromium. There, its absence fails.
     if picks site; then
@@ -87,26 +90,53 @@ check *args:
 test *args:
     quest test --all --only test --only doctest {{ args }}
 
+# Check wakeups, unwind safety and buffer ownership under Miri. Pass --no-cache to force a fresh run.
+miri-smoke *args:
+    quest test --only miri-smoke {{ args }}
+
 # Every test must pass, so a new one is covered unless it opts out with `#[cfg_attr(miri, ignore = "reason")]`. Prefer
 # sizing a slow test with `cfg!(miri)`. All but the playground's ABI runs with strict provenance. The seed sweep drives
 # Bell/Crew through parked and unparked interleavings.
 # The nightly runs klaw's unit tests in the slices quest.toml lists, and the first slice runs the rest too.
 # Run every unit test of klaw and the playground, and the refinement integration tests, under Miri.
-miri slice='1/1':
+miri slice='1/1': (_miri 'full' slice)
+
+_miri mode slice='':
     #!/usr/bin/env bash
     set -euo pipefail
-    slice={{ quote(slice) }} nix develop .#miri --command bash -euo pipefail <<'BASH'
+    mode={{ quote(mode) }} slice={{ quote(slice) }} nix develop .#miri --command bash -euo pipefail <<'BASH'
         export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-.tmp/target-miri}"
-        export MIRI_SYSROOT="${MIRI_SYSROOT:-$PWD/.tmp/miri-sysroot}"
+        # The Nix store name includes both the nightly date and the exact toolchain build.
+        toolchain=$(rustc --print sysroot)
+        export MIRI_SYSROOT="${MIRI_SYSROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/klaw/miri-sysroot/${toolchain##*/}}"
         # Four CPUs for a direct gate.
         workers="${QUEST_WORKERS:-4}"
         mkdir -p "$MIRI_SYSROOT"
         cargo miri setup --print-sysroot </dev/null >/dev/null
         export base_flags="-Zmiri-strict-provenance"
+        # Amortize interpreter startup, but require a pass for each filter in the batch.
         run_miri() {
-            MIRIFLAGS="$1" cargo miri test --locked "${@:3}" -- --test-threads 1 "$2" </dev/null |
-                awk -v filter="$2" -f tests/require-pass.awk
+            local -a filters
+            read -ra filters <<<"$2"
+            MIRIFLAGS="$1" cargo miri test --locked "${@:3}" -- --test-threads 1 "${filters[@]}" </dev/null |
+                awk -v filter="$2" -v check_names=1 -f tests/require-pass.awk
         }
+        export wakeups="parallel::crew::test:: parallel::test::a_ring_is_never_lost"
+        sweep_seeds() {
+            export -f run_miri
+            seq 0 "$1" | xargs -n 1 -P "$workers" bash -euo pipefail -c \
+                'run_miri "$base_flags -Zmiri-preemption-rate=0.2 -Zmiri-seed=$1" "$wakeups" --lib' _
+        }
+        if [[ "$mode" == smoke ]]; then
+            # src/hash/aes.rs is gated on not(miri), so this exercises Engine::Portable.
+            smoke=("$wakeups" chunks::test:: tasks::test:: history::test::walk_restores_
+                liveness::test::threads::a_class_that_panics_is_never_half_added hash::test::splitting_writes_changes_nothing)
+            run_miri "$base_flags" "${smoke[*]}" --lib
+            # The ABI needs 32-bit pointers. Check its leak/reclaim core natively and its exports on i686 below.
+            run_miri "$base_flags" buffer::test:: --lib --manifest-path site/wasm/Cargo.toml
+            sweep_seeds 3
+            exit
+        fi
         # Nextest runs each test in an interpreter of its own, and fails if it finds none.
         sweep() {
             MIRIFLAGS="$1" cargo miri nextest run --locked --config-file .config/nextest.toml --profile miri \
@@ -129,13 +159,7 @@ miri slice='1/1':
             cargo miri setup --target i686-unknown-linux-gnu </dev/null
             sweep "" --manifest-path site/wasm/Cargo.toml --target i686-unknown-linux-gnu -E "test(/^abi::/)"
         )
-        sweep_seed() {
-            flags="$base_flags -Zmiri-preemption-rate=0.2 -Zmiri-seed=$1"
-            run_miri "$flags" parallel::test::a_ring_is_never_lost --lib
-            run_miri "$flags" parallel::crew::test:: --lib
-        }
-        export -f run_miri sweep_seed
-        seq 0 15 | xargs -n 1 -P "$workers" bash -euo pipefail -c 'sweep_seed "$1"' _
+        sweep_seeds 15
     BASH
 
 # TSan observes instrumented concurrent accesses, but it does not model the standalone SeqCst fences in
@@ -151,15 +175,21 @@ tsan:
     fi
     nix develop .#miri --command bash -euo pipefail -c '
         export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-.tmp/target-tsan}"
-        export RUSTFLAGS="-Zsanitizer=thread"
+        export RUSTFLAGS="-Zsanitizer=thread --cfg klaw_tsan"
         export TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}halt_on_error=1:exitcode=1"
         export RUST_TEST_THREADS="${QUEST_WORKERS:-4}"
+        export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$RUST_TEST_THREADS}"
+        # Reduce instrumented execution time while keeping the test profile assertions and overflow checks.
+        export CARGO_PROFILE_TEST_OPT_LEVEL=1
+        # The nested nightly shell puts its Cargo ahead of the mbx shim.
+        cargo=cargo
+        if command -v mbx >/dev/null; then cargo=mbx; fi
         run_tsan() {
-            cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu "$@" |
+            "$cargo" test --locked -Zbuild-std --target x86_64-unknown-linux-gnu "$@" |
                 awk -v filter="$*" -f tests/require-pass.awk
         }
         run_tsan --lib
-        run_tsan --test integration -- progress::
+        run_tsan --test progress
     '
 
 # Run the comparison benchmarks documented in bench/compare/README.md. TLC is used when it is installed.
@@ -188,7 +218,7 @@ _tlc test:
 # Run the deterministic graph and history smoke fuzzer. Set KLAW_FUZZ_SEEDS to replay a smaller
 # batch locally or to increase the nightly batch without changing the generated cases.
 fuzz-smoke:
-    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" cargo test --locked --test fuzz -- --ignored --nocapture
+    env ${QUEST_WORKERS:+CARGO_BUILD_JOBS="$QUEST_WORKERS"} cargo test --locked --test fuzz -- --ignored --nocapture
 
 # Check the cold-start agent eval's reference solutions against this checkout; see eval/cold-start/README.md.
 eval-check:

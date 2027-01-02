@@ -328,10 +328,18 @@ tier = "nightly"
 paths = ["src/", "tests/", ".config/nextest.toml", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
 run = 'just miri 2/2'
 
+# The PR check reuses a passing task. Miri does not support compiler wrappers such as mbx.
+[tests.miri-smoke]
+tier = "nightly"
+cache = true
+paths = ["site/wasm/", "src/", "tests/", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
+run = 'just _miri smoke'
+
 # ThreadSanitizer is Linux x86-64-only and instruments std with the same pinned nightly shell.
 [tests.tsan]
 tier = "nightly"
 paths = ["src/", "tests/", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
 cpu_features = true
 platforms = ["linux/x86_64"]
+caches = ["mbx"]
 run = 'just tsan'

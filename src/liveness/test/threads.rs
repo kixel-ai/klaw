@@ -12,7 +12,7 @@ use super::*;
 use crate::builder::{Full, Identity, Quotient};
 use crate::matching::GraphCanonical;
 use crate::search::Names;
-use crate::tests::{SHARDS, shards, spread};
+use crate::tests::{SHARDS, shards, spread, test_size};
 use crate::{Bounds, Checker, Report};
 
 /// A walk along a random graph, told apart by node alone.
@@ -371,7 +371,8 @@ shards!(every_end_by_a_quotient_key_is_one_threads);
 /// `properties` agree on verdict, lengths and complete counts for both the state
 /// and a quotient key. A key may only merge representatives that agree.
 fn every_end(quotient: bool, shard: usize) {
-	let rounds = if cfg!(miri) { 4 } else { 4_000 };
+	// Each shard needs four hits even for rare verdicts. The last reaches that count at round 2429.
+	let rounds = test_size(4_000, 2_464, 4);
 	let mut seen = HashMap::<String, usize>::new();
 	let mut next = random(0x9e37_79b9_7f4a_7c15);
 	for round in 0..rounds {
@@ -1000,7 +1001,8 @@ shards!(analyzes_as_one_thread_does);
 /// chunks and blocks of each array.
 #[test]
 fn a_large_graph_is_one_threads() {
-	let nodes = if cfg!(miri) { 40 } else { 90_000 };
+	// This seed reaches 318,649 edges and 8,241 sets at 64,000 nodes.
+	let nodes = test_size(90_000, 64_000, 40);
 	let init = maze(&mut random(0xbb67_ae85_84ca_a73b), nodes, 12, 300, 40, Vec::new());
 	let (edges, sets) = same_graph(&init, &Identity, &properties(0), &[2, 8]);
 	assert!(cfg!(miri) || edges > 1 << 18, "{edges} edges fill no chunk");

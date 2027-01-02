@@ -39,6 +39,7 @@ hashbrown = { version = "0.17.2", default-features = false, features = ["inline-
 debug = 0
 
 [lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(klaw_tsan)"] }
 unsafe_code = "deny"
 
 [lints.clippy]

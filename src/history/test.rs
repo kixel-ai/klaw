@@ -19,7 +19,7 @@ use common::{
 
 use super::*;
 use crate::builder::Parallel;
-use crate::tests::{SHARDS, shards};
+use crate::tests::{SHARDS, shards, test_size};
 use crate::{Bound, Disabled, SearchPhase};
 
 #[test]
@@ -317,7 +317,8 @@ fn history_threads_reject_zero() {
 /// exactly what one thread does and, where that is a pass, evaluates exactly the same.
 fn threads_match_the_serial_search(shard: usize) {
 	let mut seen = BTreeMap::<String, usize>::new();
-	let seeds = if cfg!(miri) { 8 } else { SEEDS };
+	// Keep the verdict counts below on every shard. The last reaches its quota at seed 670.
+	let seeds = test_size(SEEDS, 704, 8);
 	for seed in (0..seeds).skip(shard).step_by(SHARDS) {
 		for depth in 0..=4 {
 			let (one, one_log) = check(Tiny { seed }, depth);
@@ -837,7 +838,8 @@ fn listed(model: &Tiny, limit: Limit, histories: usize) -> (Result<(), Unpassed>
 /// says, on one thread and on several, which agree on every count.
 fn max_histories_match_a_listing(shard: usize) {
 	let mut seen = BTreeMap::<&str, usize>::new();
-	let seeds = if cfg!(miri) { 2 } else { 600 };
+	// All shards cover all four outcomes by seed 33.
+	let seeds = test_size(600, 40, 2);
 	for seed in (0..seeds).skip(shard).step_by(SHARDS) {
 		for limit in [Limit::UpTo(2), Limit::UpTo(3), Limit::MaxDepth(1), Limit::MaxDepth(3)] {
 			for n in 1..=12 {
@@ -2111,7 +2113,8 @@ fn said<T: fmt::Debug>(search: impl FnOnce() -> T) -> Result<(String, T), String
 /// settling each history on its turn, as a watched search does.
 fn threads_settling_early_match_settling_in_turn(shard: usize) {
 	let mut seen = BTreeMap::<String, usize>::new();
-	let seeds = if cfg!(miri) { 8 } else { 1600 };
+	// Eight full cycles through the four failure rates on each shard cover all outcomes (last at 117).
+	let seeds = test_size(1_600, 128, 8);
 	for seed in (0..seeds).skip(shard).step_by(SHARDS) {
 		// From none failing to one in eight. Half fan out at once, so a level has later parents.
 		let rarity = [u64::MAX, 60, 20, 8][(seed / SHARDS as u64 % 4) as usize];

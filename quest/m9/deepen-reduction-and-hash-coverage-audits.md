@@ -26,7 +26,7 @@ Close two soundness blind spots in `klaw`'s auditing and 128-bit matching path: 
 - **3. Verification & Docs:**
   - Add negative tests with a broken handwritten `Hash` (skipping an `Eq`-compared field) proving an unaudited `Checker` search panics loudly instead of silently passing within `SPLIT` states.
   - Update `README.md`, `llms.txt`, `skills/klaw/SKILL.md`, `src/lib.rs` crate docs (which currently describe `audit_merges` as 1-step only), and `CHANGELOG.md` (`## [Unreleased]`) to match the new multi-step merge audit and exact-prefix `Hash` guard semantics.
-  - Run `just fix`, `nix develop --command quest gate just ci`, `just verify` (triggers `just miri`, `just tsan`, `just fuzz-smoke`), and paired Linux `bench/compare` throughput + `VmHWM` checks.
+  - Run `just fix`, `nix develop --command quest gate just ci`, `just verify --full` (triggers `just miri`, `just tsan`, `just fuzz-smoke`), and paired Linux `bench/compare` throughput + `VmHWM` checks.
 
 ## Related
 

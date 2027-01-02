@@ -1,5 +1,10 @@
 # [S] Add multi-initial-state checking and inductive-invariant prover workflow
 
+## Hosts
+
+- linux - `just verify --full` runs TSan only on Linux x86-64
+- x86_64 - `just tsan` requires Linux x86-64
+
 ## Goal
 
 Add a multi-initial-state checker entry point (`klaw::checker_all`) so users and coding agents can check safety, properties, liveness, and inductive invariants (`I(s) ∧ step(s, e) ⇒ I(s')`) across a set of initial states without synthetic wrapper states, and ship a runnable example and agent-skill workflow demonstrating how `klaw` falsifies candidate invariants and locks witnesses alongside unbounded provers (Lean, Verus, Kani).
@@ -20,7 +25,7 @@ Add a multi-initial-state checker entry point (`klaw::checker_all`) so users and
   - Add a concise section in `skills/klaw/SKILL.md` and `llms.txt` covering `checker_all` and inductive-invariant falsification (including the `Violation`-before-`Exceeded` semantics of `max_depth(1)` on non-closed candidate sets).
 - **3. Verification:**
   - Add unit, integration, differential serial-vs-parallel, and fuzz tests for multi-root safety, coverage, properties, liveness, reductions, audits, bounds (`max_states` cutting inside depth 0!), and panics in depth-0 invariants.
-  - Run `just fix`, `nix develop --command quest gate just ci`, and `just verify` (including `just miri` and `just tsan` since `src/parallel.rs` / `src/liveness/threads.rs` touch multi-root seeding).
+  - Run `just fix`, `nix develop --command quest gate just ci`, and `just verify --full` (including `just miri` and `just tsan` since `src/parallel.rs` / `src/liveness/threads.rs` touch multi-root seeding).
 
 ## Related
 
