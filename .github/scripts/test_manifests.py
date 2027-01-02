@@ -1,10 +1,30 @@
 """Break each rule in a small tree that meets them all, and check that manifests.py fails on it."""
 
+import json
+import os
+import shutil
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from manifests import check, code
+from manifests import REPO_ROOT, check, code
+
+for extra in (REPO_ROOT / "site", REPO_ROOT / "bench"):
+	if str(extra) not in sys.path:
+		sys.path.insert(0, str(extra))
+
+import charts
+import metadata
+
+SITE_PATHS_TOML = "\n".join(f'    "{path}",' for path in metadata.site_inputs())
+SITE_TEST_TOML = (
+	f"[tests.site]\npaths = [\n{SITE_PATHS_TOML}\n]\nrun = 'just site'\n"
+	"[tests.manifest-check]\n"
+	'paths = [".github/scripts/manifests.py", "site/metadata.py", "bench/charts.py", "quest.toml"]\n'
+	"run = 'python3 .github/scripts/manifests.py'\n"
+)
 
 LINTS = """
 [lints.rust]
@@ -49,7 +69,7 @@ hashbrown = {{ version = "0.17.2", default-features = false }}
 """,
 	"eval/cold-start/tasks/01-walk/starter/Cargo.toml": '[dev-dependencies]\nklaw = "0.10"\n',
 	"llms.txt": "# klaw\n",
-	"quest.toml": "[tests.miri]\nrun = 'just miri 1/2'\n[tests.miri-2]\nrun = 'just miri 2/2'\n",
+	"quest.toml": f"[tests.miri]\nrun = 'just miri 1/2'\n[tests.miri-2]\nrun = 'just miri 2/2'\n{SITE_TEST_TOML}",
 	"site/wasm/Cargo.lock": '[[package]]\nname = "klaw"\nversion = "0.10.1"\n',
 	"site/wasm/Cargo.toml": f'[package]\nname = "klaw-playground"\n{LINTS}',
 	"site/wasm/src/abi.rs": ALLOW_UNSAFE,
@@ -161,8 +181,30 @@ class Guards(unittest.TestCase):
 		self.replaces("quest.toml", "2/2", "1/2", every)
 		self.replaces("quest.toml", "2/2", "2/3", every)
 		self.replaces("quest.toml", "1/2", "1/3", every)
-		self.rejects("quest.toml", "[tests.tsan]\nrun = 'just tsan'\n", every)
-		self.accepts("quest.toml", "[tests.miri]\nrun = 'just miri 1/1'\n")
+		self.rejects("quest.toml", f"[tests.tsan]\nrun = 'just tsan'\n{SITE_TEST_TOML}", every)
+		self.accepts("quest.toml", f"[tests.miri]\nrun = 'just miri 1/1'\n{SITE_TEST_TOML}")
+
+	def test_site_paths_source_of_truth(self):
+		self.rejects("quest.toml", "[tests.miri]\nrun = 'just miri 1/1'\n", "must declare [tests.site]")
+		self.rejects(
+			"quest.toml",
+			"[tests.miri]\nrun = 'just miri 1/1'\n[tests.site]\nrun = 'just site'\n",
+			"non-empty paths list",
+		)
+		self.rejects(
+			"quest.toml",
+			"[tests.miri]\nrun = 'just miri 1/1'\n[tests.site]\npaths = []\nrun = 'just site'\n",
+			"non-empty paths list",
+		)
+		for bad in ("*", "**", "**/*", "."):
+			with self.subTest(catch_all=bad):
+				self.replaces("quest.toml", '    "site/",\n', f'    "{bad}",\n    "site/",\n', "catch-all paths")
+		for required in metadata.site_inputs():
+			with self.subTest(missing=required):
+				self.replaces("quest.toml", f'    "{required}",\n', "", required)
+		for needed in ("site/metadata.py", "bench/charts.py"):
+			with self.subTest(missing_manifest=needed):
+				self.replaces("quest.toml", f'"{needed}", ', "", needed)
 
 	def test_lint_suppressions_stay_in_their_files(self):
 		for attribute in (
@@ -265,6 +307,94 @@ class Guards(unittest.TestCase):
 			"Fits in 0.25 GB, in 0.5 minutes, in 0.5–0.8 seconds, in 0.5-0.8% of runs. `for rate in [0.1, 0.5]`\n"
 			"Breaks in 0.5 of runs, in 0.25, in 0.9× the time, `in 0.1..0.5`, since 0.1 + 0.2 != 0.3.\n",
 		)
+
+
+class SitePathSelection(unittest.TestCase):
+	"""Verify real `quest test --tier nightly --base ... --json` path selection against quest.toml."""
+
+	def setUp(self):
+		directory = TemporaryDirectory()
+		self.addCleanup(directory.cleanup)
+		self.root = Path(directory.name)
+		self.git("init", "-q")
+		self.git("config", "user.name", "test")
+		self.git("config", "user.email", "test@example.org")
+		shutil.copyfile(REPO_ROOT / "quest.toml", self.root / "quest.toml")
+		self.site_files = (*charts.OUTPUTS, metadata.MANIFESTS_SCRIPT, metadata.RELEASE_NOTES_SCRIPT)
+		self.unrelated_files = ("VISION.md", "AGENTS.md", "CONTRIBUTING.md", "quest/dummy.md")
+		for rel in (*self.site_files, *self.unrelated_files):
+			path = self.root / rel
+			path.parent.mkdir(parents=True, exist_ok=True)
+			path.write_text("base\n")
+		self.git("add", "-A")
+		self.git("commit", "-q", "-m", "base")
+		self.base = self.git("rev-parse", "HEAD")
+
+	def git(self, *args):
+		env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+		return subprocess.check_output(["git", *args], cwd=self.root, env=env, text=True).strip()
+
+	def reset(self):
+		self.git("reset", "--hard", "-q", self.base)
+		self.git("clean", "-fdq")
+
+	def selected_nightly(self):
+		result = subprocess.run(
+			["quest", "--root", str(self.root), "test", "--tier", "nightly", "--base", self.base, "--json"],
+			capture_output=True,
+			text=True,
+		)
+		if result.returncode != 0:
+			self.fail(f"quest test --json failed ({result.returncode}): {result.stderr}")
+		return {entry["task"] for entry in json.loads(result.stdout)["include"]}
+
+	def test_isolated_chart_and_changelog_modifications_select_site(self):
+		for rel in self.site_files:
+			with self.subTest(modified=rel):
+				self.reset()
+				(self.root / rel).write_text("updated\n")
+				self.git("add", rel)
+				self.git("commit", "-q", "-m", f"modify {rel}")
+				self.assertIn("site", self.selected_nightly())
+
+	def test_chart_and_changelog_deletions_and_renames_select_site(self):
+		targets = (charts.OUTPUTS[0], metadata.MANIFESTS_SCRIPT, metadata.RELEASE_NOTES_SCRIPT)
+		for rel in targets:
+			with self.subTest(deleted=rel):
+				self.reset()
+				self.git("rm", "-q", rel)
+				self.git("commit", "-q", "-m", f"delete {rel}")
+				self.assertIn("site", self.selected_nightly())
+			with self.subTest(renamed_out=rel):
+				self.reset()
+				self.git("mv", rel, "quest/moved-input")
+				self.git("commit", "-q", "-m", f"rename {rel}")
+				self.assertIn("site", self.selected_nightly())
+		with self.subTest(renamed_into_charts=True):
+			self.reset()
+			self.git("mv", "quest/dummy.md", f"{charts.OUTPUT_DIR}renamed.svg")
+			self.git("commit", "-q", "-m", "rename into charts")
+			self.assertIn("site", self.selected_nightly())
+
+	def test_unrelated_diffs_do_not_select_site(self):
+		self.assertNotIn("site", self.selected_nightly())
+		for rel in self.unrelated_files:
+			with self.subTest(modified=rel):
+				self.reset()
+				(self.root / rel).write_text("updated\n")
+				self.git("add", rel)
+				self.git("commit", "-q", "-m", f"modify {rel}")
+				self.assertNotIn("site", self.selected_nightly())
+		with self.subTest(renamed_unrelated=True):
+			self.reset()
+			self.git("mv", "quest/dummy.md", "quest/other.md")
+			self.git("commit", "-q", "-m", "rename unrelated")
+			self.assertNotIn("site", self.selected_nightly())
+		with self.subTest(deleted_unrelated=True):
+			self.reset()
+			self.git("rm", "-q", "quest/dummy.md")
+			self.git("commit", "-q", "-m", "delete unrelated")
+			self.assertNotIn("site", self.selected_nightly())
 
 
 if __name__ == "__main__":

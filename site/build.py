@@ -2,47 +2,88 @@
 examples/job_cancel.rs, which tests/site_graph.rs exports, the live models of site/wasm, the benchmark figures
 site/benchmarks.py draws, the releases in CHANGELOG.md, and the plain-text docs agents read."""
 
+import contextlib
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import tomllib
 from html import escape
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import benchmarks
-from metadata import deployment_commit, releases
+import metadata
 
 site = Path(__file__).resolve().parent
 root = site.parent
-out = root / ".tmp/klaw-site"
-if out.exists():
-	shutil.rmtree(out)
-out.mkdir(parents=True)
+OUT = root / ".tmp/klaw-site"
 
-# Keep the deployed asset self-describing. The release workflow checks this readback against
-# the commit and package version it just published, while local checks can diagnose stale output.
-version = tomllib.loads((root / "Cargo.toml").read_text())["package"]["version"]
-commit = deployment_commit()
-(out / "deploy.json").write_text(json.dumps({"commit": commit, "version": version}, sort_keys=True) + "\n")
 
-# Only publish the assets we ship, even when the checkout has local files.
-for name in ("site.js", "worker.js", "style.css", "night.png", "og.png", "robots.txt", "sitemap.xml"):
-	shutil.copyfile(site / name, out / name)
-(out / "fonts").mkdir()
-for family in ("JetBrainsMono", "SpaceGrotesk"):
-	for suffix in (".woff2", "-OFL.txt"):
-		name = Path("fonts") / (family + suffix)
-		shutil.copyfile(site / name, out / name)
+@contextlib.contextmanager
+def locked(path):
+	"""Serialize access to a shared target or publish path across concurrent builds."""
+	path.parent.mkdir(parents=True, exist_ok=True)
+	with path.open("a+") as handle:
+		fcntl.flock(handle, fcntl.LOCK_EX)
+		try:
+			yield
+		finally:
+			fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def sysroot_link(local, sysroot):
+	"""Keep `local/lib` pointing at `sysroot/lib` at a stable path so Cargo and mbx caches stay warm."""
+	target_lib = Path(sysroot) / "lib"
+	lib = local / "lib"
+	lock = local.parent / f".{local.name}.lock"
+	lock.parent.mkdir(parents=True, exist_ok=True)
+	with lock.open("a+") as handle:
+		fcntl.flock(handle, fcntl.LOCK_SH)
+		try:
+			if not (lib.is_symlink() and Path(os.readlink(lib)) == target_lib):
+				fcntl.flock(handle, fcntl.LOCK_UN)
+				fcntl.flock(handle, fcntl.LOCK_EX)
+				local.mkdir(parents=True, exist_ok=True)
+				if not (lib.is_symlink() and Path(os.readlink(lib)) == target_lib):
+					temp = local / f".lib-{os.getpid()}-{threading.get_ident()}"
+					temp.unlink(missing_ok=True)
+					temp.symlink_to(target_lib, target_is_directory=True)
+					try:
+						os.replace(temp, lib)
+					except BaseException:
+						temp.unlink(missing_ok=True)
+						raise
+			yield local
+		finally:
+			fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def publish(stage, out, scratch):
+	"""Atomically swap `stage` into `out`, leaving any previous tree to be cleaned up outside the lock."""
+	old = scratch / "old"
+	with locked(out.parent / f".{out.name}.lock"):
+		moved = False
+		if out.exists() or out.is_symlink():
+			os.rename(out, old)
+			moved = True
+		try:
+			os.rename(stage, out)
+		except BaseException:
+			if moved and not (out.exists() or out.is_symlink()):
+				os.rename(old, out)
+			raise
 
 
 def crate_docs():
 	"""The crate's root docs as Markdown, showing the example lines rustdoc hides."""
 	docs, fenced = [], False
-	for line in (root / "src/lib.rs").read_text().splitlines():
+	for line in (root / metadata.CRATE_LIB).read_text().splitlines():
 		if not line.startswith("//!"):
 			break
 		line = line.removeprefix("//!").removeprefix(" ")
@@ -54,36 +95,52 @@ def crate_docs():
 			line = line[2:]
 		docs.append(line)
 	if not docs or fenced:
-		raise ValueError("Expected src/lib.rs to start with the crate's docs")
+		raise ValueError(f"Expected {metadata.CRATE_LIB} to start with the crate's docs")
 	return "\n".join(docs)
 
 
-# Agents read these as they are. The full text joins only sources that `just ci` compiles.
-llms, skill = root / "llms.txt", root / "skills/klaw/SKILL.md"
-shutil.copyfile(llms, out / "llms.txt")
-shutil.copyfile(skill, out / "SKILL.md")
-full = [llms.read_text(), skill.read_text(), f"# Crate documentation\n\n{crate_docs()}"]
-for path in sorted((root / "examples").glob("*.rs")):
-	full.append(f"# examples/{path.name}\n\n```rust\n{path.read_text().strip()}\n```")
-(out / "llms-full.txt").write_text("\n\n---\n\n".join(part.strip() for part in full) + "\n")
+def stage_assets(stage, version):
+	"""Copy static files, plain-text docs, fonts, and the vector logo into `stage`."""
+	# Keep the deployed asset self-describing. The release workflow checks this readback against
+	# the commit and package version it just published, while local checks can diagnose stale output.
+	commit = metadata.deployment_commit()
+	(stage / "deploy.json").write_text(json.dumps({"commit": commit, "version": version}, sort_keys=True) + "\n")
 
-logo = root / "assets/klaw.svg"
-shutil.copyfile(logo, out / "klaw.svg")
+	# Only publish the assets we ship, even when the checkout has local files.
+	for name in metadata.STATIC_ASSETS:
+		shutil.copyfile(site / name, stage / name)
+	(stage / "fonts").mkdir()
+	for family in metadata.FONT_FAMILIES:
+		for suffix in metadata.FONT_SUFFIXES:
+			name = Path("fonts") / (family + suffix)
+			shutil.copyfile(site / name, stage / name)
 
-# Draw only the crab from the lockup. The sticker outline stays on the wordmark.
-svg = "http://www.w3.org/2000/svg"
-xlink = "http://www.w3.org/1999/xlink"
-ET.register_namespace("", svg)
-ET.register_namespace("xlink", xlink)
-defs = ET.parse(logo).find(f"{{{svg}}}defs")
-if defs is None or defs.find(".//*[@id='crab']") is None:
-	raise ValueError(f"Missing #crab in {logo}")
-icon = ET.Element(f"{{{svg}}}svg", width="258", height="220", viewBox="-5 -7 258 220")
-icon.append(defs)
-ET.SubElement(icon, f"{{{svg}}}use", {f"{{{xlink}}}href": "#crab"})
-ET.ElementTree(icon).write(out / "crab.svg", encoding="utf-8")
+	# Agents read these as they are. The full text joins only sources that `just ci` compiles.
+	llms, skill = root / metadata.LLMS, root / metadata.SKILL
+	shutil.copyfile(llms, stage / "llms.txt")
+	shutil.copyfile(skill, stage / "SKILL.md")
+	full = [llms.read_text(), skill.read_text(), f"# Crate documentation\n\n{crate_docs()}"]
+	for path in sorted((root / metadata.EXAMPLES_DIR).glob("*.rs")):
+		full.append(f"# examples/{path.name}\n\n```rust\n{path.read_text().strip()}\n```")
+	(stage / "llms-full.txt").write_text("\n\n---\n\n".join(part.strip() for part in full) + "\n")
 
-example = root / "examples/job_cancel.rs"
+	logo = root / metadata.LOGO
+	shutil.copyfile(logo, stage / "klaw.svg")
+
+	# Draw only the crab from the lockup. The sticker outline stays on the wordmark.
+	svg = "http://www.w3.org/2000/svg"
+	xlink = "http://www.w3.org/1999/xlink"
+	ET.register_namespace("", svg)
+	ET.register_namespace("xlink", xlink)
+	defs = ET.parse(logo).find(f"{{{svg}}}defs")
+	if defs is None or defs.find(".//*[@id='crab']") is None:
+		raise ValueError(f"Missing #crab in {logo}")
+	icon = ET.Element(f"{{{svg}}}svg", width="258", height="220", viewBox="-5 -7 258 220")
+	icon.append(defs)
+	ET.SubElement(icon, f"{{{svg}}}use", {f"{{{xlink}}}href": "#crab"})
+	ET.ElementTree(icon).write(stage / "crab.svg", encoding="utf-8")
+
+
 TOKEN = re.compile(
 	r"""(?P<comment>//.*)|(?P<string>"[^"]*")|(?P<type>\b[A-Z]\w*)"""
 	r"""|(?P<keyword>\b(?:as|async|await|bool|const|else|enum|false|fn|for|if|impl|in|let|loop|match|move|mut|pub"""
@@ -197,10 +254,12 @@ def graph(run, title, hidden):
 
 def runs():
 	"""Both searches: each graph and its verdict. The page's script reveals the fixed graph."""
-	command = ["cargo", "test", "--locked", "--quiet", "--test", "site_graph"]
+	command = ["cargo", "test", "--locked", "--quiet", "--test", Path(metadata.SITE_GRAPH_TEST).stem]
 	command += ["--", "export_json", "--ignored", "--exact"]
+	tmp = root / ".tmp"
+	tmp.mkdir(parents=True, exist_ok=True)
 	# A fresh directory, so a run that writes nothing fails here instead of reading an old graph.
-	with tempfile.TemporaryDirectory(dir=root / ".tmp") as scratch:
+	with tempfile.TemporaryDirectory(dir=tmp, prefix="klaw-graph-") as scratch:
 		file = Path(scratch) / "graph.json"
 		subprocess.run(command, cwd=root, check=True, env={**os.environ, "KLAW_SITE_GRAPH_OUT": str(file)})
 		results = json.loads(file.read_text())
@@ -241,7 +300,7 @@ MAX_WASM = 500 * 1024
 WASM_FEATURES = "bulk-memory multivalue mutable-globals nontrapping-float-to-int reference-types sign-ext".split()
 
 
-def playground():
+def playground(stage, scratch):
 	"""Build site/wasm for the browser into the staged site."""
 	target = Path(os.environ.get("CARGO_TARGET_DIR", root / ".tmp/target-site")).resolve()
 	# Panic messages name source files, so keep this host's paths out of what we publish.
@@ -250,28 +309,32 @@ def playground():
 	# rustc expands some standard-library panic locations through rust-src. Give it a
 	# sysroot inside the checkout: mbx resolves a symlink before mapping a flag, so
 	# link only lib, keeping the directory named in both flags local to the project.
-	local = root / ".tmp/klaw-sysroot"
-	local.mkdir(exist_ok=True)
-	lib = local / "lib"
-	lib.unlink(missing_ok=True)
-	lib.symlink_to(Path(sysroot) / "lib", target_is_directory=True)
+	tmp = root / ".tmp"
+	tmp.mkdir(parents=True, exist_ok=True)
+	raw = scratch / "klaw_playground.raw.wasm"
+	local = tmp / "klaw-sysroot"
 	paths = {home: "/cargo", root: "/klaw", local: "/rust"}
 	flags = [f"--sysroot={local}", *(f"--remap-path-prefix={path}={name}" for path, name in paths.items())]
 	command = ["cargo", "rustc", "--locked", "--release", "--manifest-path", str(site / "wasm/Cargo.toml")]
 	# Only the cdylib: with the rlib beside it, Cargo skips link-time optimization.
 	command += ["--lib", "--crate-type", "cdylib", "--target", "wasm32-unknown-unknown", "--target-dir", str(target)]
-	subprocess.run(command, cwd=root, check=True, env={**os.environ, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)})
-	built, staged = target / "wasm32-unknown-unknown/release/klaw_playground.wasm", out / "klaw_playground.wasm"
+	built = target / "wasm32-unknown-unknown/release/klaw_playground.wasm"
+	# Acquire the target lock before the sysroot lock (fixed order) and hold it until the unoptimized
+	# wasm is copied into this build's scratch dir so a concurrent build cannot overwrite `built`.
+	with locked(target / ".klaw-playground.lock"), sysroot_link(local, sysroot):
+		subprocess.run(command, cwd=root, check=True, env={**os.environ, "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)})
+		shutil.copyfile(built, raw)
+	staged = stage / "klaw_playground.wasm"
 	if shutil.which("wasm-opt"):
 		features = [f"--enable-{feature}" for feature in WASM_FEATURES]
-		subprocess.run(["wasm-opt", "-Oz", "--converge", *features, str(built), "-o", str(staged)], check=True)
+		subprocess.run(["wasm-opt", "-Oz", "--converge", *features, str(raw), "-o", str(staged)], check=True)
 	else:
 		print("wasm-opt is not on PATH, so the module is larger than it need be: `nix develop` has it")
-		shutil.copyfile(built, staged)
+		shutil.copyfile(raw, staged)
 	wasm = staged.read_bytes()
 	if len(wasm) >= MAX_WASM:
 		raise ValueError(f"{staged.name} is {len(wasm):,} bytes, not under {MAX_WASM:,}")
-	for path in (root, Path.home(), home, sysroot, "/nix/store"):
+	for path in (root, Path.home(), home, sysroot, local, "/nix/store"):
 		if str(path).encode() in wasm:
 			raise ValueError(f"{staged.name} names {path}, a path of this host")
 	print(f"{staged.name}: {len(wasm):,} bytes")
@@ -286,22 +349,37 @@ def models():
 	)
 
 
-playground()
-page = (site / "index.html").read_text()
-values = {"version": version, **benchmarks.values()}
-if unused := values.keys() - set(re.findall(r"\{\{ (\S+) \}\}", page)):
-	raise ValueError(f"site/index.html does not use {sorted(unused)}")
-page = re.sub(r"\{\{ (\S+) \}\}", lambda match: escape(values[match[1]]), page)
-blocks = {
-	"code": snippet(example),
-	"runs": runs(),
-	"models": models(),
-	"releases": releases((root / "CHANGELOG.md").read_text(), version),
-	**benchmarks.blocks(),
-}
-for name, html in blocks.items():
-	placeholder = f"<!-- build:{name} -->"
-	if page.count(placeholder) != 1:
-		raise ValueError(f"Expected one {placeholder} in site/index.html")
-	page = page.replace(placeholder, html)
-(out / "index.html").write_text(page)
+def build():
+	"""Stage the site in a private directory and publish it into `.tmp/klaw-site`."""
+	out = OUT.resolve()
+	out.parent.mkdir(parents=True, exist_ok=True)
+	version = tomllib.loads((root / metadata.CARGO_MANIFEST).read_text())["package"]["version"]
+	with tempfile.TemporaryDirectory(dir=out.parent, prefix=f".{out.name}-") as scratch_dir:
+		scratch = Path(scratch_dir)
+		stage = scratch / "site"
+		stage.mkdir()
+		stage_assets(stage, version)
+		playground(stage, scratch)
+		page = (site / "index.html").read_text()
+		values = {"version": version, **benchmarks.values()}
+		if unused := values.keys() - set(re.findall(r"\{\{ (\S+) \}\}", page)):
+			raise ValueError(f"site/index.html does not use {sorted(unused)}")
+		page = re.sub(r"\{\{ (\S+) \}\}", lambda match: escape(values[match[1]]), page)
+		blocks = {
+			"code": snippet(root / metadata.EXAMPLE),
+			"runs": runs(),
+			"models": models(),
+			"releases": metadata.releases((root / metadata.CHANGELOG).read_text(), version),
+			**benchmarks.blocks(),
+		}
+		for name, html in blocks.items():
+			placeholder = f"<!-- build:{name} -->"
+			if page.count(placeholder) != 1:
+				raise ValueError(f"Expected one {placeholder} in site/index.html")
+			page = page.replace(placeholder, html)
+		(stage / "index.html").write_text(page)
+		publish(stage, out, scratch)
+
+
+if __name__ == "__main__":
+	build()

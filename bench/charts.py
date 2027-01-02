@@ -8,6 +8,8 @@ from collections import defaultdict
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "assets" / "charts"
+COMPARE_CSV = "compare/results.csv"
+SCALING_CSV = "compare/scaling.csv"
 COMMIT = "0496f9457a9b4fa1eb22375ac6869744c4c4a71b"
 KLAW = f"klaw @ {COMMIT[:7]}"
 RUNS = 5
@@ -338,15 +340,30 @@ def make_scaling(scaling, t):
 	return svg_wrap(w, h, t, "\n".join(parts))
 
 
+CHARTS = (
+	("vs-tlc", make_vs_tlc, COMPARE_CSV),
+	("vs-stateright", make_vs_stateright, COMPARE_CSV),
+	("scaling", make_scaling, SCALING_CSV),
+)
+INPUTS = (
+	Path(__file__).resolve().relative_to(ROOT).as_posix(),
+	f"bench/{COMPARE_CSV}",
+	f"bench/{SCALING_CSV}",
+)
+OUTPUT_DIR = f"{OUT.relative_to(ROOT).as_posix()}/"
+OUTPUTS = tuple(f"{OUTPUT_DIR}{chart}-{name}.svg" for name in THEMES for chart, _, _ in CHARTS)
+
+
 def main():
 	OUT.mkdir(parents=True, exist_ok=True)
-	compare = medians("compare/results.csv", ("case", "tool"))
-	scaling = medians("compare/scaling.csv", ("checker",))
+	data = {
+		COMPARE_CSV: medians(COMPARE_CSV, ("case", "tool")),
+		SCALING_CSV: medians(SCALING_CSV, ("checker",)),
+	}
 	for name, theme in THEMES.items():
-		(OUT / f"vs-tlc-{name}.svg").write_text(make_vs_tlc(compare, theme), encoding="utf-8")
-		(OUT / f"vs-stateright-{name}.svg").write_text(make_vs_stateright(compare, theme), encoding="utf-8")
-		(OUT / f"scaling-{name}.svg").write_text(make_scaling(scaling, theme), encoding="utf-8")
-	print(f"Wrote 6 SVG charts to {OUT}")
+		for chart, render, source in CHARTS:
+			(OUT / f"{chart}-{name}.svg").write_text(render(data[source], theme), encoding="utf-8")
+	print(f"Wrote {len(OUTPUTS)} SVG charts to {OUT}")
 
 
 if __name__ == "__main__":

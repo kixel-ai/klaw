@@ -2,9 +2,13 @@
 rules no compiler lint can hold alone. test_manifests.py breaks each rule and expects `check` to fail."""
 
 import re
+import sys
 import tomllib
 from datetime import date
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BROAD_PATTERNS = {"", ".", "./", "/", "*", "**", "**/*"}
 
 # A Rust comment, string or character. Block comments nest, so `code` finds their ends itself.
 LITERAL = re.compile(
@@ -81,10 +85,12 @@ def check(root):
 		raise SystemExit(f"{lock}: expected one klaw {version}, found {versions}")
 
 	# The nightly splits Miri's sweep between runners, and a slice nobody runs would go unnoticed.
-	runs = " ".join(test["run"] for test in read(root / "quest.toml")["tests"].values())
+	quest = read(root / "quest.toml")
+	runs = " ".join(test["run"] for test in quest["tests"].values())
 	slices = sorted((int(of), int(at)) for at, of in re.findall(r"\bjust miri (\d+)/(\d+)", runs))
 	if not slices or slices != [(len(slices), at + 1) for at in range(len(slices))]:
 		raise SystemExit(f"quest.toml must run every slice of `just miri` once, found {slices}")
+	site_paths(quest)
 
 	smoke = read(root / "rattle/smoke/Cargo.toml")
 	for table in (smoke, *smoke.get("target", {}).values()):
@@ -99,6 +105,49 @@ def check(root):
 	}
 	attributes(sources)
 	archaeology(sources | {path: (root / path).read_text() for path in DOCS}, version)
+
+
+def _site_metadata():
+	site_dir = str(REPO_ROOT / "site")
+	if site_dir not in sys.path:
+		sys.path.insert(0, site_dir)
+	import metadata
+
+	return metadata
+
+
+def path_covered(patterns, target):
+	"""Whether `patterns` from quest.toml covers repository path or directory `target`."""
+	return any(pattern == target or (pattern.endswith("/") and target.startswith(pattern)) for pattern in patterns)
+
+
+def site_paths(quest):
+	"""`tests.site.paths` must cover every input site/build.py and the chart/changelog checks read."""
+	tests = quest.get("tests", {})
+	site = tests.get("site")
+	if not isinstance(site, dict):
+		raise SystemExit("quest.toml must declare [tests.site]")
+	paths = site.get("paths")
+	if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
+		raise SystemExit("quest.toml [tests.site] must declare a non-empty paths list")
+	broad = sorted(set(paths) & BROAD_PATTERNS)
+	if broad:
+		raise SystemExit(f"quest.toml [tests.site] must not use catch-all paths {broad}")
+	meta = _site_metadata()
+	required = (*meta.site_inputs(), *meta.site_input_files())
+	missing = [item for item in required if not path_covered(paths, item)]
+	if missing:
+		raise SystemExit(f"quest.toml [tests.site].paths is missing required site inputs: {', '.join(missing)}")
+
+	manifest_test = tests.get("manifest-check")
+	if isinstance(manifest_test, dict) and "paths" in manifest_test:
+		manifest_paths = manifest_test["paths"]
+		needed = ("site/metadata.py", "bench/charts.py")
+		missing_manifest = [item for item in needed if not path_covered(manifest_paths, item)]
+		if missing_manifest:
+			raise SystemExit(
+				f"quest.toml [tests.manifest-check].paths is missing site manifest inputs: {', '.join(missing_manifest)}"
+			)
 
 
 def changelog(root, version):

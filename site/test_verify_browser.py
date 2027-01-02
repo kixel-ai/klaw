@@ -18,11 +18,12 @@ from unittest import mock
 from xml.etree import ElementTree as ET
 
 import benchmarks
+import build
 import metadata
 import verify_browser
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / ".github/scripts"))
+ROOT = metadata.ROOT
+sys.path.insert(0, str((ROOT / metadata.MANIFESTS_SCRIPT).parent))
 
 import charts
 import manifests
@@ -49,7 +50,7 @@ Earlier.
 			path = Path(directory) / "CHANGELOG.md"
 			path.write_text(log)
 			manifests.changelog(path.parent, "1.2.3")
-			command = [ROOT / ".github/scripts/release-notes.sh", "1.2.3", path]
+			command = [ROOT / metadata.RELEASE_NOTES_SCRIPT, "1.2.3", path]
 			self.assertEqual(subprocess.check_output(command, text=True).strip(), notes)
 			articles = metadata.releases(log, "1.2.3")
 			self.assertEqual(re.findall(r"<h3>(.*?)</h3>", articles), ["1.2.3", "1.2.2"])
@@ -87,14 +88,11 @@ Earlier.
 
 	def test_readme_and_site_draw_the_same_linear_scale_from_recorded_runs(self):
 		plots = [benchmarks.scale()]
+		datasets = {charts.COMPARE_CSV: benchmarks.compare, charts.SCALING_CSV: benchmarks.scaling}
 		for name, theme in charts.THEMES.items():
-			for chart, render, runs in (
-				("vs-tlc", charts.make_vs_tlc, benchmarks.compare),
-				("vs-stateright", charts.make_vs_stateright, benchmarks.compare),
-				("scaling", charts.make_scaling, benchmarks.scaling),
-			):
+			for chart, render, source in charts.CHARTS:
 				svg = (charts.OUT / f"{chart}-{name}.svg").read_text()
-				self.assertEqual(svg, render(runs, theme))
+				self.assertEqual(svg, render(datasets[source], theme))
 				self.assertIn(benchmarks.values()["bench.klaw"], svg)
 				self.assertIn(charts.COMMIT[:7], svg)
 			plots.append(charts.make_scaling(benchmarks.scaling, theme))
@@ -104,6 +102,91 @@ Earlier.
 			for x, n in zip(xs, (1, 2, 4, 8)):
 				# Coordinates are serialized to a tenth of a pixel.
 				self.assertAlmostEqual(x, xs[0] + (n - 1) * (xs[-1] - xs[0]) / 7, delta=0.1)
+
+	def test_read_staged_requires_all_static_media_and_font_artifacts(self):
+		expected_static = ("og.png", "night.png", "klaw.svg", "crab.svg", "fonts/JetBrainsMono.woff2", "fonts/SpaceGrotesk.woff2")
+		for name in expected_static:
+			self.assertIn(name, verify_browser.ARTIFACTS)
+		with TemporaryDirectory() as directory:
+			staged = Path(directory)
+			for name in verify_browser.ARTIFACTS:
+				path = staged / name
+				path.parent.mkdir(parents=True, exist_ok=True)
+				if name == "deploy.json":
+					path.write_text('{"commit":"abc","version":"0.10.1"}\n')
+				elif name in verify_browser.MARKERS:
+					path.write_text("\n".join(verify_browser.MARKERS[name]) + "\n")
+				else:
+					path.write_bytes(b"ok")
+			files = verify_browser.read_staged(staged)
+			self.assertEqual(set(files), set(verify_browser.ARTIFACTS))
+			for name in expected_static:
+				path = staged / name
+				saved = path.read_bytes()
+				path.unlink()
+				with self.subTest(missing=name), self.assertRaisesRegex(RuntimeError, "missing staged artifact"):
+					verify_browser.read_staged(staged)
+				path.write_bytes(b"")
+				with self.subTest(empty=name), self.assertRaisesRegex(RuntimeError, "empty staged artifact"):
+					verify_browser.read_staged(staged)
+				path.write_bytes(saved)
+
+	def test_publish_isolates_concurrent_swaps_and_rolls_back_on_error(self):
+		with TemporaryDirectory() as directory:
+			out = Path(directory) / "klaw-site"
+			errors = []
+
+			def worker(tag):
+				try:
+					for step in range(25):
+						with TemporaryDirectory(dir=directory, prefix=".klaw-site-") as scratch_dir:
+							scratch = Path(scratch_dir)
+							stage = scratch / "site"
+							stage.mkdir()
+							(stage / "deploy.json").write_text(f"{tag}-{step}")
+							build.publish(stage, out, scratch)
+				except BaseException as error:
+					errors.append(error)
+
+			threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+			for thread in threads:
+				thread.start()
+			for thread in threads:
+				thread.join()
+			self.assertEqual(errors, [])
+			self.assertTrue((out / "deploy.json").is_file())
+			before = (out / "deploy.json").read_text()
+			with TemporaryDirectory(dir=directory, prefix=".klaw-site-") as scratch_dir:
+				scratch = Path(scratch_dir)
+				with self.assertRaises(FileNotFoundError):
+					build.publish(scratch / "missing-stage", out, scratch)
+			self.assertEqual((out / "deploy.json").read_text(), before)
+
+	def test_sysroot_link_stays_stable_and_concurrent_safe(self):
+		with TemporaryDirectory() as directory:
+			base = Path(directory)
+			local = base / "klaw-sysroot"
+			sysroot_a, sysroot_b = base / "rust-a", base / "rust-b"
+			(sysroot_a / "lib").mkdir(parents=True)
+			(sysroot_b / "lib").mkdir(parents=True)
+			errors = []
+
+			def worker(sysroot):
+				try:
+					for _ in range(25):
+						with build.sysroot_link(local, sysroot) as linked:
+							self.assertEqual(linked, local)
+							self.assertEqual(Path(os.readlink(linked / "lib")), sysroot / "lib")
+				except BaseException as error:
+					errors.append(error)
+
+			threads = [threading.Thread(target=worker, args=(sysroot_a if i % 2 == 0 else sysroot_b,)) for i in range(4)]
+			for thread in threads:
+				thread.start()
+			for thread in threads:
+				thread.join()
+			self.assertEqual(errors, [])
+			self.assertEqual([p.name for p in local.iterdir()], ["lib"])
 
 
 class Edge:

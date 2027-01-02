@@ -78,12 +78,14 @@ paths = [
     "Cargo.toml",
     "README.md",
     "VISION.md",
+    "bench/charts.py",
     "**/clippy.toml",
     "**/.clippy.toml",
     "eval/cold-start/tasks/",
     "llms.txt",
     "quest.toml",
     "rattle/smoke/",
+    "site/metadata.py",
     "site/wasm/Cargo.lock",
     "site/wasm/Cargo.toml",
     "site/wasm/src/",
@@ -208,6 +210,7 @@ cpu_features = true
 paths = [
     "site/",
     "assets/klaw.svg",
+    "assets/charts/",
     "bench/charts.py",
     "bench/compare/results.csv",
     "bench/compare/scaling.csv",
@@ -223,6 +226,8 @@ paths = [
     "README.md",
     "skills/klaw/SKILL.md",
     "llms.txt",
+    ".github/scripts/manifests.py",
+    ".github/scripts/release-notes.sh",
 ]
 caches = ["mbx"]
 run = """

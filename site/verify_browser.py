@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Iterator, Self
 from urllib.parse import urlencode, urljoin, urlparse
 
-from metadata import deployment_commit
+from metadata import FONT_ARTIFACTS, MEDIA_ARTIFACTS, deployment_commit
 from playwright.sync_api import (
 	Browser,
 	Error as PlaywrightError,
@@ -47,7 +47,7 @@ MARKERS = {
 	"deploy.json": ('"commit"', '"version"'),
 }
 PLAYGROUND = ("site.js", "worker.js", "klaw_playground.wasm")
-ARTIFACTS = (*MARKERS, "index.html", "style.css", *PLAYGROUND)
+ARTIFACTS = (*MARKERS, "index.html", "style.css", *PLAYGROUND, *MEDIA_ARTIFACTS, *FONT_ARTIFACTS)
 # How often, and how many seconds apart, a live readback looks for the new deployment.
 READBACK_ATTEMPTS = 5
 READBACK_INTERVAL = 5.0
@@ -92,7 +92,10 @@ def read_staged(site: Path) -> dict[str, bytes]:
 		path = site / name
 		if not path.is_file():
 			fail(f"missing staged artifact {path}")
-		files[name] = path.read_bytes()
+		data = path.read_bytes()
+		if not data:
+			fail(f"empty staged artifact {path}")
+		files[name] = data
 	for name, markers in MARKERS.items():
 		text = files[name].decode("utf-8")
 		for marker in markers:

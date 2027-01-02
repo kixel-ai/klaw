@@ -6,10 +6,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench"))
 
-from charts import COMMIT, SERIES, THREADS, fmt_bytes, medians, rate_ticks, thread_x
+from charts import COMMIT, COMPARE_CSV, SCALING_CSV, SERIES, THREADS, fmt_bytes, medians, rate_ticks, thread_x
 
-compare = medians("compare/results.csv", ("case", "tool"))
-scaling = medians("compare/scaling.csv", ("checker",))
+compare = medians(COMPARE_CSV, ("case", "tool"))
+scaling = medians(SCALING_CSV, ("checker",))
 
 CASES = {
 	"credit-streams": "SendCreditStreams",
