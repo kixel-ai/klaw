@@ -179,7 +179,7 @@ cpu_features = true
 paths = [
     "bench/check.py",
     "bench/compare/*.py",
-    "bench/compare/klaw_only.rs",
+    "bench/compare/*.rs",
     "bench/compare/Cargo.lock",
     "bench/compare/models/",
     "src/",

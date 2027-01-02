@@ -1,13 +1,7 @@
-mod abp;
-mod async_sem;
-mod runner;
-#[expect(dead_code, reason = "configs and regressions only its tests check")]
-mod send_credit;
-
 use std::fmt::Debug;
 use std::hash::Hash;
 
-use runner::{Next, Rival};
+use klaw_compare::runner::{self, Next, Rival};
 use stateright::{Checker as _, Model};
 
 /// Adapts a machine to `stateright::Model` with identical states, transitions, invariant checks,

@@ -29,7 +29,3 @@ Cut `klaw 0.11.0` once `moq-dev/moq#14949` merges and the `m9` breaking changes 
 ## Required
 
 - [simplify-prefix-guard-and-fix-parallel-limits.md](/quest/m0/simplify-prefix-guard-and-fix-parallel-limits.md) - recovers PR `#308`'s `Prefix` throughput regression and fixes its deep-replay panic-blame/latency cliff while preserving `SPLIT` coverage before `0.11.0`
-
-## Related
-
-- [fix-bench-regress-rss-measurement-noise.md](/quest/m8/fix-bench-regress-rss-measurement-noise.md) - fixes `#303` and bench harness defects

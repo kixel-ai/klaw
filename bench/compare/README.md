@@ -180,32 +180,40 @@ the nightly regression check already build only klaw and its locked dependencies
 ### Local pairs
 
 Compare the working tree against the merge base of `HEAD` and `origin/main`, or name a trusted local
-Git revision with `--base`. The runner prints the full baseline commit. For example, on Linux:
+Git revision with `--base`. Pass `--profile dev` to match the nightly `dev` build (`CARGO_PROFILE_DEV_DEBUG=0`
+with `[profile.dev.package.klaw]` at `opt-level = 3`). The runner prints the full baseline commit. For example, on Linux:
 
 ```sh
 nix develop --command quest gate just bench --pair --case async-sem-keyed
 nix develop --command quest gate just bench --pair --base HEAD --case credit-live --case abp --tool klaw-live-8 --runs 5
+nix develop --command quest gate just bench --pair --profile dev --case credit-live --tool klaw-check-1
 ```
 
 Select at least one `--case`. Each runs all its klaw tools unless `--tool` selects one supported by
-every case. The release binaries run in alternating order, three pairs by default. Each column is the
-median of the per-pair working tree / baseline ratios. Higher throughput and lower peak RSS
-(`VmHWM - RssFile`) are better. These are diagnostics only. In particular, small serial RSS readings
-[can vary even for identical binaries](https://github.com/kixel-ai/klaw/issues/303).
+every case. Each pair builds two binaries from the current checkout's models: an uninstrumented
+`klaw-compare` binary for throughput and OS `VmHWM`, and a dedicated `klaw-compare-heap` binary with
+a `GlobalAlloc` high-water mark (`PeakAlloc`) for peak live heap bytes on serial and smaller
+workloads (`credit-live`, `credit-streams`, `async-sem*`, single-thread `abp`). Three pairs run in
+alternating order by default. The output prints median working tree / baseline ratios for throughput,
+Linux `VmHWM`, and `PeakAlloc` peak heap (`-` on `credit-four` and eight-thread `abp`, which stay on
+uninstrumented `VmHWM`). Higher throughput and lower peak memory are better. These are diagnostics only.
 
 Local runs cache baseline binaries in `.tmp/klaw-regress/bins/`. A hit skips source extraction and
 compilation after resolving the runner lock. The key includes the commit, native toolchain and target,
-profile, generated manifest and lock, runner sources, Cargo configuration and build flags. Cargo
-path overrides are rejected because their edits can change the binary without changing the lock.
-Every baseline must build the current models as written. Local pairs leave the nightly artifacts alone
-and the nightly job bypasses this cache.
+profile, generated manifest and lock, runner sources, Cargo configuration and build-affecting flags
+(ignoring non-codegen variables such as `CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS`, `CARGO_TERM_COLOR`,
+`RUST_BACKTRACE`, and `RUST_LOG`). Mutable Cargo path overrides (`paths`, `[patch.*].path`,
+`[source.*].directory`, `[source.*].local-registry`, and their environment equivalents) are rejected
+because their edits can change the binary without changing the lock. Every baseline must build the
+current models as written. Local pairs leave the nightly artifacts alone and the nightly job bypasses
+this cache.
 
 ### Nightly regression check
 
-Run `nix develop --command quest gate quest test --all --only bench-regress` on Linux with
-Git history available. The runner builds the pinned `BASE` in [run.py](run.py) and the checkout
-with the same models and toolchain. Update the pin deliberately when accepting a
-new baseline or changing the model API. An incompatible baseline fails the build.
+Run `nix develop --command quest gate quest test --all --only bench-regress` (or `just bench --regress`)
+on Linux with Git history available. The runner builds the pinned `BASE` in [run.py](run.py) and the
+checkout with the same models, `runner.rs`, and toolchain. Update the pin deliberately when accepting
+a new baseline or changing the model API. An incompatible baseline fails the build.
 
 The release build covers every workload. A second build runs single-threaded `credit-live` safety
 with `--profile dev`, `CARGO_PROFILE_DEV_DEBUG=0` and `[profile.dev.package.klaw]` set to
@@ -213,22 +221,32 @@ with `--profile dev`, `CARGO_PROFILE_DEV_DEBUG=0` and `[profile.dev.package.klaw
 becomes generic can move into the unoptimized model crate and slow these runs down.
 
 Five pairs of fresh processes alternate which revision runs first. Both must reach the expected
-count. For each case and mode, peak RSS must increase in at least four of five
-pairs or throughput must drop in all five to signal a sustained change in that metric.
-This guards against scheduling noise on short runs.
+count. Each trial runs the uninstrumented throughput pair back-to-back, then (for `PeakAlloc`-gated
+cases) the `klaw-compare-heap` pair back-to-back, and fails closed if either binary reports an
+unexpected peak metric tag. For each case and mode, peak memory must increase in at least four of
+five pairs or throughput must drop in all five to signal a sustained change in that metric. This
+guards against scheduling noise on short runs.
 
-The gate compares peak RSS without mapped files (`VmHWM` less `RssFile`). Byte-identical copies of the
-benchmark binary reported peaks from 3.35 to 4.57 MB on the async semaphore, depending on how the kernel
-had cached the file, while klaw's own memory was 244 KiB in every run. The tables above keep the full peak.
+Serial and medium workloads (`credit-live`, `credit-streams`, `async-sem*`, `dev/credit-live`) gate
+exact peak live heap bytes (`PeakAlloc`) rather than Linux `VmHWM - RssFile`. On Linux 6.2+ with
+glibc 2.43+, `VmHWM - RssFile` mixed peak and exit-time counters under two noise sources: glibc's
+default `brk` `MADV_HUGEPAGE` alignment on arm64 (2 MiB transparent hugepage jumps under ASLR and
+fragmentation) and per-CPU RSS batching (`2 * nr_cpus` pages = 1 MiB quanta per CPU on 128-core
+hosts). Measuring live heap in a dedicated `klaw-compare-heap` binary eliminates both sources while
+keeping throughput runs completely uninstrumented. Large multi-worker runs (`credit-four/klaw-check-8`,
+`credit-four/klaw-live-8`, `abp/klaw-live-8`) stay on full OS `VmHWM` from `klaw-compare` (with no
+`RssFile` subtraction) so they keep OS-level RSS/arena/fragmentation coverage without shared-atomic
+allocator overhead, and the public tables above keep full OS `VmHWM`.
 
 The nightly job fails when the median checkout/baseline ratio for such a sustained change exceeds
-1.15 for memory or falls to 0.80 or less for throughput, targeting the slowdown seen in
+1.15 for peak memory or falls to 0.80 or less for throughput, targeting the slowdown seen in
 [PR #209](https://github.com/kixel-ai/klaw/pull/209). Both eight-thread `credit-four` checks
-use the tighter 1.10 memory limit. The larger visited set makes the safety peak less sensitive
-to overlap between worker buffers than on [`credit-streams`](https://github.com/kixel-ai/klaw/issues/281).
-Only `credit-streams/klaw-check-8` and the dev run gate throughput alone. Both still report RSS.
+use the tighter 1.10 OS `VmHWM` limit. Every release case gates both throughput and peak memory,
+including `credit-streams/klaw-check-8`; only the `dev` run gates throughput alone while still
+reporting peak heap.
 
 Inspect `.tmp/bench-regress/samples.csv` and `summary.json` locally or download the nightly
 artifact. They include all measured cases even when a threshold fails. The CSV names the Cargo
-`profile`. The summary prefixes dev results with `dev/` and gives each result its
-`max_rss_ratio` (`null` for diagnostic RSS).
+`profile` and `memory_metric` (`heap` or `vmhwm`), recording both `peak_memory_bytes` (gated) and
+`peak_rss_bytes` (`VmHWM`). The summary prefixes dev results with `dev/` and gives each result its
+`memory_metric`, `max_memory_ratio` (`null` for diagnostic memory), `memory_ratio`, and `rss_ratio`.
