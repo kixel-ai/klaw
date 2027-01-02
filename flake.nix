@@ -16,7 +16,7 @@
     quest.url = "github:kixel-ai/quest";
     # Includes LLVM for hosted tests on ARM64 and the Rattle pins for both provers.
     snek = {
-      url = "github:kixel-ai/snek/157cfe5a1630f6bee08a5e1969dc14da9aa0bf0e";
+      url = "github:kixel-ai/snek/7c2e4145682118e2c20650e3ec90fcf9f96e6447";
       inputs.quest.follows = "quest";
     };
   };
