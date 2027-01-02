@@ -13,6 +13,7 @@ use super::recall;
 use super::store::PackedBuf;
 use super::{Classes, Fairness, Property, Recorded, Scope, TOLD_APART, broken, canonical, judges};
 use crate::builder::Parallel;
+use crate::chunks::Chunks;
 use crate::coverage::{Goal, Offer, Seen};
 use crate::matching::{GraphCanonical, Number, SHARDS};
 use crate::parallel::{Observe, Restart, lock, trim_vec};
@@ -275,29 +276,32 @@ const STUTTER: Number = Number {
 	worker: 0,
 };
 
-#[derive(Default)]
+/// 64 KiB chunks for per-level scratch batches, eliminating power-of-two `Vec` doubling waste
+/// across wide BFS levels.
+const BATCH_CHUNK: usize = if cfg!(miri) { 1 << 10 } else { 1 << 16 };
+
 struct Batch {
 	/// Source and first reserved edge. Claims may arrive in any order.
-	states: Vec<(u32, usize)>,
-	marks: Vec<u8>,
-	edges: Vec<(Number, u32)>,
-	steps: Vec<u8>,
+	states: Chunks<(u32, u32), BATCH_CHUNK>,
+	marks: Chunks<u8, BATCH_CHUNK>,
+	edges: Chunks<(Number, u32), BATCH_CHUNK>,
+	steps: Chunks<u8, BATCH_CHUNK>,
+}
+
+impl Default for Batch {
+	fn default() -> Self {
+		Self {
+			states: Chunks::new(),
+			marks: Chunks::new(),
+			edges: Chunks::new(),
+			steps: Chunks::new(),
+		}
+	}
 }
 
 impl Batch {
-	fn clear_and_trim(&mut self, keep_last: bool) {
-		let states = if keep_last { self.states.len() } else { 0 };
-		let marks = if keep_last { self.marks.len() } else { 0 };
-		let edges = if keep_last { self.edges.len() } else { 0 };
-		let steps = if keep_last { self.steps.len() } else { 0 };
-		self.states.clear();
-		self.marks.clear();
-		self.edges.clear();
-		self.steps.clear();
-		trim_vec(&mut self.states, states);
-		trim_vec(&mut self.marks, marks);
-		trim_vec(&mut self.edges, edges);
-		trim_vec(&mut self.steps, steps);
+	fn reset(&mut self) {
+		*self = Self::default();
 	}
 }
 
@@ -317,7 +321,8 @@ where
 
 	fn expand(&self, local: &mut Self::Local, index: u32, state: &M) {
 		let batch = &mut local.batch;
-		batch.states.push((index, batch.edges.len()));
+		let first_edge = u32::try_from(batch.edges.len()).expect("batch fits in u32 edges");
+		batch.states.push((index, first_edge));
 		for property in self.properties {
 			batch
 				.marks
@@ -329,7 +334,9 @@ where
 		let batch = &mut local.batch;
 		let slot = batch.edges.len();
 		batch.edges.push((PENDING, 0));
-		batch.steps.resize(batch.steps.len() + self.judges.len(), 0);
+		for _ in 0..self.judges.len() {
+			batch.steps.push(0);
+		}
 		slot
 	}
 
@@ -339,15 +346,15 @@ where
 		};
 		if before == after {
 			assert_eq!(index, to.index, "{TOLD_APART}");
-			local.batch.edges[slot].0 = STUTTER;
+			local.batch.edges.get_mut(slot).0 = STUTTER;
 			return;
 		}
 		F::promise(before, event, after, &mut local.promised);
 		let label = local.label(&self.shared);
-		local.batch.edges[slot] = (to, label);
+		*local.batch.edges.get_mut(slot) = (to, label);
 		for (j, &i) in self.judges.iter().enumerate() {
 			let holds = self.properties[i].holds(before, after).expect("step predicate");
-			local.batch.steps[slot * self.judges.len() + j] = u8::from(holds);
+			*local.batch.steps.get_mut(slot * self.judges.len() + j) = u8::from(holds);
 		}
 	}
 
@@ -406,14 +413,18 @@ where
 		let input = lock(&self.commit_in).clone().expect("commit input published");
 		let batch = &input.batches[worker];
 		let worker_hi = (worker as u64) << 32;
-		for (row, &(index, _)) in batch.states.iter().enumerate() {
-			let packed = worker_hi | (row as u64);
-			let slot = &input.rows[index as usize - input.first];
-			if cfg!(debug_assertions) {
-				let prev = slot.swap(packed, Ordering::Relaxed);
-				debug_assert_eq!(prev, u64::MAX, "a state expanded twice");
-			} else {
-				slot.store(packed, Ordering::Relaxed);
+		let mut row = 0u64;
+		for slice in batch.states.slices() {
+			for &(index, _) in slice {
+				let packed = worker_hi | row;
+				let slot = &input.rows[index as usize - input.first];
+				if cfg!(debug_assertions) {
+					let prev = slot.swap(packed, Ordering::Relaxed);
+					debug_assert_eq!(prev, u64::MAX, "a state expanded twice");
+				} else {
+					slot.store(packed, Ordering::Relaxed);
+				}
+				row += 1;
 			}
 		}
 		drop(input);
@@ -447,12 +458,16 @@ where
 			out.rel_offsets.push(rel);
 			let marks = row * props;
 			for (p, buf) in out.marks.iter_mut().enumerate() {
-				buf.push(u32::from(batch.marks[marks + p]));
+				buf.push(u32::from(*batch.marks.get(marks + p)));
 			}
-			let e_start = batch.states[row].1;
-			let e_end = batch.states.get(row + 1).map_or(batch.edges.len(), |&(_, s)| s);
+			let e_start = batch.states.get(row).1 as usize;
+			let e_end = if row + 1 < batch.states.len() {
+				batch.states.get(row + 1).1 as usize
+			} else {
+				batch.edges.len()
+			};
 			for slot in e_start..e_end {
-				let (to, label) = batch.edges[slot];
+				let (to, label) = *batch.edges.get(slot);
 				assert_ne!(to, PENDING, "every reserved edge must be checked");
 				if to == STUTTER {
 					continue;
@@ -462,7 +477,7 @@ where
 				if judge_count != 0 {
 					let base = slot * judge_count;
 					for (j, buf) in out.steps.iter_mut().enumerate() {
-						buf.push(u32::from(batch.steps[base + j]));
+						buf.push(u32::from(*batch.steps.get(base + j)));
 					}
 				}
 			}
@@ -474,16 +489,25 @@ where
 	fn level(&self, offsets: &[u32], next_len: usize) {
 		let keep_last = next_len != 0;
 		if let Some(arc) = lock(&self.commit_in).take() {
-			let mut input =
+			let input =
 				Arc::try_unwrap(arc).unwrap_or_else(|_| unreachable!("workers dropped commit input before finish"));
 			let active = offsets.len();
+			let level_len = input.level_len;
+			// Free all per-level batch chunks before growing the graph with this level's edges.
+			drop(input.batches);
+			let mut rows = input.rows;
+			let keep_rows = if keep_last { level_len } else { 0 };
+			if rows.capacity().saturating_mul(size_of::<AtomicU64>()) > 64 * 1024
+				&& rows.capacity() > keep_rows.saturating_mul(4)
+			{
+				rows = Vec::new();
+			}
+			*lock(&self.commit_rows) = rows;
 			{
 				let mut shared = lock(&self.shared);
 				let graph = &mut shared.graph;
 				for worker in 0..active {
 					let mut out = lock(&self.commit_out[worker]);
-					let used_states = out.rel_offsets.len();
-					let used_edges = out.to.len();
 					let base_edge = graph.to.len();
 					graph.offsets.extend_relative(base_edge, &out.rel_offsets);
 					graph.to.extend_from_slice(&out.to);
@@ -494,29 +518,16 @@ where
 					for (&i, buf) in self.judges.iter().zip(&out.steps) {
 						graph.steps[i].extend_buf(buf);
 					}
-					out.clear_and_trim(
-						if keep_last { used_states } else { 0 },
-						if keep_last { used_edges } else { 0 },
-					);
+					// Release each worker's output buffer immediately so it does not stay live
+					// while the next level expands.
+					out.clear_and_trim(0, 0);
 				}
 			}
 			for out in &self.commit_out[active..] {
 				lock(out).clear_and_trim(0, 0);
 			}
-			let mut rows = input.rows;
-			let keep_rows = if keep_last { input.level_len } else { 0 };
-			if rows.capacity().saturating_mul(size_of::<AtomicU64>()) > 64 * 1024
-				&& rows.capacity() > keep_rows.saturating_mul(4)
-			{
-				rows = Vec::new();
-			}
-			*lock(&self.commit_rows) = rows;
-			for (slot, mut batch) in self.batches.iter().zip(input.batches.drain(..)) {
-				batch.clear_and_trim(keep_last);
-				*lock(slot) = batch;
-			}
 			for slot in &self.batches[active..] {
-				lock(slot).clear_and_trim(false);
+				lock(slot).reset();
 			}
 			return;
 		}
@@ -527,10 +538,14 @@ where
 		let level_len: usize = batches.iter().map(|batch| batch.states.len()).sum();
 		rows.resize(level_len, (u32::MAX, 0));
 		for (worker, batch) in batches.iter().enumerate() {
-			for (row, &(index, _)) in batch.states.iter().enumerate() {
-				let source = &mut rows[index as usize - first];
-				debug_assert_eq!(source.0, u32::MAX, "a state expanded twice");
-				*source = (worker as u32, row as u32);
+			let mut row = 0u32;
+			for slice in batch.states.slices() {
+				for &(index, _) in slice {
+					let source = &mut rows[index as usize - first];
+					debug_assert_eq!(source.0, u32::MAX, "a state expanded twice");
+					*source = (worker as u32, row);
+					row += 1;
+				}
 			}
 		}
 		for &(worker, row) in rows.iter() {
@@ -539,12 +554,16 @@ where
 			graph.state();
 			let marks = row * self.properties.len();
 			for (i, values) in graph.marks.iter_mut().enumerate() {
-				values.push(u32::from(batch.marks[marks + i]));
+				values.push(u32::from(*batch.marks.get(marks + i)));
 			}
-			let start = batch.states[row].1;
-			let end = batch.states.get(row + 1).map_or(batch.edges.len(), |&(_, start)| start);
+			let start = batch.states.get(row).1 as usize;
+			let end = if row + 1 < batch.states.len() {
+				batch.states.get(row + 1).1 as usize
+			} else {
+				batch.edges.len()
+			};
 			for slot in start..end {
-				let (to, label) = batch.edges[slot];
+				let (to, label) = *batch.edges.get(slot);
 				assert_ne!(to, PENDING, "every reserved edge must be checked");
 				if to == STUTTER {
 					continue;
@@ -552,19 +571,19 @@ where
 				graph.to.push(to.resolve(offsets));
 				graph.labels.push(label);
 				for (j, &i) in self.judges.iter().enumerate() {
-					graph.steps[i].push(u32::from(batch.steps[slot * self.judges.len() + j]));
+					graph.steps[i].push(u32::from(*batch.steps.get(slot * self.judges.len() + j)));
 				}
 			}
 		}
 		rows.clear();
 		trim_vec(rows, if keep_last { level_len } else { 0 });
 		for batch in &mut batches {
-			batch.clear_and_trim(keep_last);
+			batch.reset();
 		}
 		drop(batches);
 		if !keep_last {
 			for slot in &self.batches[offsets.len()..] {
-				lock(slot).clear_and_trim(false);
+				lock(slot).reset();
 			}
 			for out in &self.commit_out {
 				lock(out).clear_and_trim(0, 0);

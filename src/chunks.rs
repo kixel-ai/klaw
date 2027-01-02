@@ -37,6 +37,11 @@ impl<T, const BYTES: usize> Chunks<T, BYTES> {
 	}
 
 	#[inline]
+	pub(crate) fn slices(&self) -> &[Vec<T>] {
+		&self.chunks
+	}
+
+	#[inline]
 	pub(crate) fn push(&mut self, value: T) {
 		if self.len >> Self::SHIFT == self.chunks.len() {
 			self.begin();

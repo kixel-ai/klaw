@@ -41,6 +41,89 @@ pub(crate) fn trim_vec<T>(vec: &mut Vec<T>, keep: usize) {
 	}
 }
 
+/// Chunked LIFO/level frontier that drops empty chunks mid-level as states are claimed,
+/// eliminating `Vec` doubling waste and avoiding simultaneous 2x–3x frontier capacity retention.
+struct Frontier<M> {
+	chunks: Vec<Vec<M>>,
+	len: usize,
+}
+
+impl<M> Default for Frontier<M> {
+	fn default() -> Self {
+		Self {
+			chunks: Vec::new(),
+			len: 0,
+		}
+	}
+}
+
+impl<M> Frontier<M> {
+	const CHUNK: usize = {
+		let size = if size_of::<M>() == 0 { 1 } else { size_of::<M>() };
+		let count = (64 * 1024) / size;
+		if count < 64 {
+			64
+		} else if count > 4096 {
+			4096
+		} else {
+			count
+		}
+	};
+
+	#[inline]
+	fn len(&self) -> usize {
+		self.len
+	}
+
+	#[inline]
+	fn is_empty(&self) -> bool {
+		self.len == 0
+	}
+
+	#[inline]
+	fn first(&self) -> Option<&M> {
+		self.chunks.first()?.first()
+	}
+
+	#[inline]
+	fn push(&mut self, value: M) {
+		let need_new = self.chunks.last().is_none_or(|c| c.len() == Self::CHUNK);
+		if need_new {
+			let cap = if self.chunks.is_empty() { 0 } else { Self::CHUNK };
+			self.chunks.push(Vec::with_capacity(cap));
+		}
+		self.chunks.last_mut().expect("chunk pushed").push(value);
+		self.len += 1;
+	}
+
+	/// Drain up to `grain` states from the tail in original order, freeing any emptied chunk
+	/// immediately, and return the base index of the first drained state within this frontier.
+	fn drain_tail(&mut self, grain: usize, out: &mut Vec<M>) -> Option<usize> {
+		let last = self.chunks.last_mut()?;
+		let start = last.len().saturating_sub(grain);
+		let before = out.len();
+		out.extend(last.drain(start..));
+		self.len -= out.len() - before;
+		if last.is_empty() {
+			self.chunks.pop();
+		}
+		Some(self.len)
+	}
+
+	fn append(&mut self, other: &mut Self) {
+		if self.is_empty() {
+			std::mem::swap(self, other);
+			return;
+		}
+		for mut chunk in other.chunks.drain(..) {
+			for state in chunk.drain(..) {
+				self.push(state);
+			}
+		}
+		other.len = 0;
+	}
+}
+
 type Panic = crate::panic::Payload;
 type Pass<M, H, N> = Result<(Search<M, H>, Visited<N>), Restart>;
 
@@ -342,7 +425,7 @@ where
 			stop: Mutex::new(None),
 			panic: Mutex::new(None),
 		};
-		*lock(&shared.stations[0].frontier[0]) = vec![self.init.clone()];
+		lock(&shared.stations[0].frontier[0]).push(self.init.clone());
 
 		let mut stats = start.stats;
 		let mut levels = start.levels;
@@ -477,11 +560,7 @@ where
 					}
 					let keep = len.div_ceil(active);
 					for station in &shared.stations {
-						trim_vec(&mut lock(&station.frontier[stats.depth % 2]), keep);
 						trim_vec(&mut lock(&station.parents), keep);
-						if len == 0 {
-							trim_vec(&mut lock(&station.frontier[(stats.depth + 1) % 2]), 0);
-						}
 					}
 					if N::NUMBERED && len == 0 {
 						own.shard();
@@ -766,7 +845,7 @@ struct Station<M, N: Note> {
 	partition: Padded<Mutex<Partition<N>>>,
 	/// The states it reached for even levels and for odd ones, of which one is being claimed, by
 	/// any thread, as the other is filled.
-	frontier: [Mutex<Vec<M>>; 2],
+	frontier: [Mutex<Frontier<M>>; 2],
 	/// The current block's base index, and the links for the next block.
 	first: AtomicUsize,
 	parents: Mutex<Vec<Node>>,
@@ -937,7 +1016,7 @@ struct Worker<'s, 'a, M: Machine, C: Canonical<M>, N: Note, D: Mode, G: Observe<
 	/// The states it claimed and has yet to expand.
 	claimed: Vec<M>,
 	/// The new states it reached, for the next level.
-	next: Vec<M>,
+	next: Frontier<M>,
 	/// The bin it is filling for each part.
 	bins: Vec<Bin<M>>,
 	/// Emptied bins.
@@ -990,7 +1069,7 @@ where
 			busy: None,
 			observing: false,
 			claimed: Vec::new(),
-			next: Vec::new(),
+			next: Frontier::default(),
 			bins: Vec::new(),
 			idle: Vec::new(),
 			full: Vec::new(),
@@ -1163,11 +1242,8 @@ where
 	fn claim(&mut self, depth: usize, grain: usize, source: &mut usize) -> Option<usize> {
 		let shared = self.shared;
 		while shared.unclaimed.load(Ordering::Relaxed) > 0 {
-			let mut states = lock(&shared.stations[*source].frontier[depth % 2]);
-			let start = states.len().saturating_sub(grain);
-			self.claimed.extend(states.drain(start..));
-			drop(states);
-			if !self.claimed.is_empty() {
+			let claimed = lock(&shared.stations[*source].frontier[depth % 2]).drain_tail(grain, &mut self.claimed);
+			if let Some(start) = claimed {
 				shared.unclaimed.fetch_sub(self.claimed.len(), Ordering::Relaxed);
 				return Some(shared.stations[*source].first.load(Ordering::Relaxed) + start);
 			}
@@ -1512,14 +1588,8 @@ where
 		}
 		{
 			let mut next = lock(&self.station().frontier[(turn.depth + 1) % 2]);
-			if next.is_empty() {
-				std::mem::swap(&mut *next, &mut self.next);
-			} else {
-				debug_assert!(shared.counts.is_some(), "a state left unclaimed");
-				next.append(&mut self.next);
-			}
+			next.append(&mut self.next);
 		}
-		trim_vec(&mut self.next, reached);
 		if let Some(counts) = &shared.counts {
 			lock(counts).add_steps(std::mem::replace(&mut self.stats, NONE));
 		}
