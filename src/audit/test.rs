@@ -291,6 +291,74 @@ fn two_step_audit_names_the_actual_suffix_even_if_a_third_path_reached_the_key_f
 	}
 }
 
+/// A merge audit that disagrees hashes the key while comparing behaviors and again while replaying
+/// a witness for its message. A panic in any of those calls names the key and the step it was for.
+/// State 3 reaches the key of 4 and 5 first, so the witness is a merged node and must be replayed.
+#[test]
+fn every_key_hash_panic_in_a_merge_audit_names_the_key() {
+	use crate::tests::{Net, Spec, message};
+	use std::hash::Hasher;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	#[derive(Clone, Debug)]
+	struct Fused {
+		key: u8,
+		left: Arc<AtomicUsize>,
+	}
+	impl PartialEq for Fused {
+		fn eq(&self, other: &Self) -> bool {
+			self.key == other.key
+		}
+	}
+	impl Eq for Fused {}
+	impl Hash for Fused {
+		fn hash<H: Hasher>(&self, h: &mut H) {
+			if self.left.fetch_sub(1, Ordering::Relaxed) == 1 {
+				panic!("key hash boom");
+			}
+			self.key.hash(h);
+		}
+	}
+
+	let init = Net {
+		at: 0,
+		spec: Arc::new(Spec {
+			edges: vec![(0, 3), (0, 1), (0, 2), (1, 4), (2, 5), (3, 6), (4, 7), (5, 8)],
+			broken: vec![],
+			merged: u8::MAX,
+		}),
+	};
+	let run = |fuse: usize| {
+		let left = Arc::new(AtomicUsize::new(fuse));
+		let count = left.clone();
+		let key = move |n: &Net| Fused {
+			key: match n.at {
+				2 => 1,
+				4 | 5 => 3,
+				7 => 6,
+				k => k,
+			},
+			left: left.clone(),
+		};
+		let text = message(|| checker(init.clone()).quotient(key).audit_merges().check());
+		(text, fuse - count.load(Ordering::Relaxed))
+	};
+	let (text, calls) = run(usize::MAX);
+	assert!(text.contains("disagrees after"), "{text}");
+	let mut replayed = false;
+	for fuse in 1..=calls {
+		let (text, _) = run(fuse);
+		assert!(
+			text.starts_with("klaw: the quotient key panicked") && text.ends_with("key hash boom"),
+			"call {fuse} of {calls}: {text}"
+		);
+		// State 5 is compared last, after [2, 4], so only a replay of state 4 ends on event 6.
+		replayed |= fuse == calls && text.contains("panicked on 6 after events [1, 3]");
+	}
+	assert!(replayed, "the last call replays a witness and names its step");
+}
+
 /// `Reduction::compare` must retain behaviors only for key representatives,
 /// never for `Reach::Merge` nodes, bounding memory to `O(representatives)`.
 #[test]

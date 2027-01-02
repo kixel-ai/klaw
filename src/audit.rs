@@ -373,9 +373,9 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 			}
 			let target = agreement.target(&source, &edge, &next, hash);
 			let target_group = guard(
-				MATCHING,
-				|| edge.reached(),
-				None,
+				format_args!("the {} key", agreement.kind),
+				|| edge.here(),
+				Some(edge.event),
 				|| reduction.known_key(&target.key.value),
 			);
 			let answers = checks.step_goals(&state, &edge, &next, verdict, true);
