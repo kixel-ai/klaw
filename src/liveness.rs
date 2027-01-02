@@ -879,7 +879,7 @@ where
 	///
 	/// The threads visit the states, record the graph, and analyze it, several properties at once,
 	/// though one thread alone splits what lies on cycles. The graph grows one level
-	/// at a time. A broken property replays against the recorded fingerprints.
+	/// at a time. A broken property replays against the recorded digest.
 	/// A model panic can require a serial search to name the events.
 	///
 	/// # Panics
@@ -1179,7 +1179,7 @@ fn broken<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 	recall: impl FnOnce(&Replay) -> HashMap<u32, Fingerprint>,
 ) -> Result<(), Error<Trace<M>>> {
 	let levels = LazyLock::new(|| Levels::new(nodes.iter().map(|node| node.parent)));
-	let reverse = LazyLock::new(|| Reverse::new(&graph));
+	let reverse = LazyLock::new(|| Reverse::new(&graph, threads));
 	let queries: Vec<_> = properties.iter().map(Property::query).collect();
 	let everywhere = queries.iter().any(|query| query.everywhere());
 	let shared = everywhere.then(|| lasso::everywhere(&graph, threads));
@@ -1187,7 +1187,7 @@ fn broken<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 	let together = if flood::spreads(&graph, threads) { threads } else { 1 };
 	// Only some take more than one thread, which share what the rest leave.
 	let wide = (queries.iter())
-		.filter(|query| matches!(query, Query::Lasso(form) if !form.everywhere()))
+		.filter(|query| matches!(query, Query::Lasso(form) if !form.everywhere()) || matches!(query, Query::Wedged(_)))
 		.count();
 	let each = (threads.saturating_sub(queries.len() - wide) / wide.max(1)).max(1);
 	let find = |i: usize| {
@@ -1201,7 +1201,7 @@ fn broken<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 		match queries[i] {
 			Query::Lasso(form) => search(form).run(shared.as_ref()),
 			Query::Missed(form, steps) => deadline::missed(&search(form), steps, || &reverse),
-			Query::Wedged(steps) => recover::wedged(&graph, i, steps, || &reverse).map(|start| lasso::Path {
+			Query::Wedged(steps) => recover::wedged(&graph, i, steps, each, || &reverse).map(|start| lasso::Path {
 				start,
 				stem: Vec::new(),
 				cycle: None,

@@ -87,6 +87,9 @@ fn recording_limit_excludes_stutter_and_overflow() {
 			rows: Vec::new(),
 		}),
 		batches: Vec::new(),
+		commit_rows: Mutex::default(),
+		commit_in: Mutex::new(None),
+		commit_out: Vec::new(),
 	};
 	assert!(recording.fits(0));
 	assert!(recording.fits(graph::MOST - 1));

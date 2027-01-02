@@ -60,6 +60,11 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   A search with 2,049 keys peaked at 204 KiB of heap, down from 348 KiB. The table holds up to 2^32 entries.
 - A parallel search that observes steps, such as `.live()`, no longer explores again in serial order when `max_depth`
   cuts it off. Only a panic still needs that second pass.
+- Parallel `.live()` and `.properties()` searches drop the 24 B/state recall table in favor of a 128-bit commitment
+  verified on failure, commit wide BFS levels in parallel over chunked frontiers and batches, reuse a persistent worker
+  pool across graph floods and peeling, parallelize reverse-graph construction and `recoverable` backward floods, and
+  settle small-class SCCs with 64-bit bitmasks. Peak heap on 8-thread `credit-four` dropped from 106.3 to 66.3 B/state
+  and parallel liveness and recoverability checks scale significantly faster across 8–24 cores.
 - `Refinement` builds the next concrete state over a discarded one, as an unrefined search does, where it used to clone
   a fresh one on every step, and implements `Clone::clone_from` to reuse concrete state storage.
 - `Checker::find*` and `Trace::replay` on a `Refinement` no longer run `project` or abstract transitions, and

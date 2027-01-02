@@ -514,13 +514,13 @@ impl Fair for Drifting {
 
 #[test]
 fn detects_a_machine_that_drifts_before_the_replay() {
-	// Three steps to record and three to replay. One thread needs another three to rediscover the
-	// fingerprints, which several keep.
+	// Three steps to record, two (parallel tree walk) or three (serial search) to rediscover the
+	// fingerprints, and three to replay.
 	for threaded in [false, true] {
 		for calls in [3, 6, 9] {
-			let message = match (threaded, calls) {
-				(false, 3) => Some("a second search visited different states"),
-				(true, 3) | (false, 6) => Some("a recorded step did not replay"),
+			let message = match calls {
+				3 => Some("a second search visited different states"),
+				6 => Some("a recorded step did not replay"),
 				_ => None,
 			};
 			let result = std::panic::catch_unwind(|| {
@@ -551,6 +551,170 @@ fn detects_a_machine_that_drifts_before_the_replay() {
 			}
 		}
 	}
+}
+
+/// Non-determinism cases that a naive parent-link replay without a `(index, fingerprint)` digest
+/// would miss:
+/// 1. Drifting into a *different* closed cycle returning to `init` (`0 -> 4 -> 5 -> 0`).
+/// 2. Drifting on a trace-only (`recoverable`) counterexample with zero stem/cycle hops.
+/// 3. Swapping two events' targets (`0 --0--> 1, 0 --1--> 2` becomes `0 --0--> 2, 0 --1--> 1`),
+///    preserving the exact visited state set and BFS depths (catching what an index-free multiset
+///    digest would miss).
+#[test]
+fn parallel_recall_catches_closed_cycle_trace_and_permutation_drift() {
+	#[derive(Clone, Debug)]
+	enum Mode {
+		ClosedCycle,
+		TraceOnly,
+		Permute,
+	}
+
+	#[derive(Clone, Debug)]
+	struct Shifty {
+		at: u8,
+		mode: Mode,
+		calls: Arc<AtomicUsize>,
+	}
+
+	impl PartialEq for Shifty {
+		fn eq(&self, other: &Self) -> bool {
+			self.at == other.at
+		}
+	}
+	impl Eq for Shifty {}
+	impl Hash for Shifty {
+		fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+			self.at.hash(state);
+		}
+	}
+
+	impl Machine for Shifty {
+		type Event = u8;
+
+		fn events(&self, out: &mut Vec<u8>) {
+			match self.mode {
+				Mode::ClosedCycle => out.push(0),
+				Mode::TraceOnly => {
+					if self.at < 2 || (self.at >= 4 && self.at < 5) {
+						out.push(0);
+					}
+				}
+				Mode::Permute => {
+					if self.at == 0 {
+						out.extend([0, 1]);
+					} else {
+						out.push(0);
+					}
+				}
+			}
+		}
+
+		fn step(&self, event: &u8, cx: Step<'_, Self>) -> crate::Transition {
+			let mut n = self.calls.load(Ordering::Relaxed);
+			let drifted = loop {
+				let Some(next) = n.checked_sub(1) else {
+					break true;
+				};
+				match self
+					.calls
+					.compare_exchange_weak(n, next, Ordering::Relaxed, Ordering::Relaxed)
+				{
+					Ok(_) => break false,
+					Err(now) => n = now,
+				}
+			};
+			let next_at = match self.mode {
+				Mode::ClosedCycle => match (drifted, self.at) {
+					(false, 0) => 1,
+					(false, 1) => 2,
+					(false, 2) => 0,
+					(true, 0) => 4,
+					(true, 4) => 5,
+					_ => 0,
+				},
+				Mode::TraceOnly => match (drifted, self.at) {
+					(false, 0) => 1,
+					(false, 1) => 2,
+					(true, 0) => 4,
+					(true, 4) => 5,
+					_ => return cx.refuse(),
+				},
+				Mode::Permute => match (drifted, self.at, *event) {
+					(false, 0, 0) => 1,
+					(false, 0, 1) => 2,
+					(true, 0, 0) => 2,
+					(true, 0, 1) => 1,
+					(_, 1, _) => 1,
+					(_, 2, _) => 2,
+					_ => return cx.refuse(),
+				},
+			};
+			cx.update(|next| next.at = next_at)
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	impl Fair for Shifty {
+		type Class = ();
+
+		fn fairness(&self, _: &u8, _: &Self, out: &mut Vec<Fairness>) {
+			out.push(Fairness::Weak(()));
+		}
+	}
+
+	fn expect_drift(name: &str, f: impl FnOnce() + std::panic::UnwindSafe) {
+		let panic = std::panic::catch_unwind(f).expect_err(name);
+		let text = panic
+			.downcast_ref::<String>()
+			.cloned()
+			.or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string))
+			.expect("panic message");
+		assert!(
+			text.contains("a second search visited different states"),
+			"{name}: unexpected panic {text}"
+		);
+	}
+
+	// 1. ClosedCycle: 3 steps during search (0->1, 1->2, 2->0), then drifts to 0->4->5->0.
+	expect_drift("closed cycle", || {
+		let init = Shifty {
+			at: 0,
+			mode: Mode::ClosedCycle,
+			calls: Arc::new(AtomicUsize::new(3)),
+		};
+		let _ = spread(checker(init), 2)
+			.property(Property::eventually("Never", |_: &Shifty| false))
+			.live();
+	});
+
+	// 2. TraceOnly: 2 steps during search (0->1, 1->2), then drifts to 0->4->5.
+	//    Counterexample is trace to index 2 with zero stem/cycle hops.
+	expect_drift("trace only", || {
+		let init = Shifty {
+			at: 0,
+			mode: Mode::TraceOnly,
+			calls: Arc::new(AtomicUsize::new(2)),
+		};
+		let _ = spread(checker(init), 2)
+			.property(Property::<_, Graph>::recoverable("Target", |s: &Shifty| s.at == 9))
+			.properties();
+	});
+
+	// 3. Permute: 4 steps during search (0->1, 0->2, 1->1, 2->2), then swaps 0's events.
+	//    Visited state set {0, 1, 2} and depths {(0,0), (1,1), (2,1)} are unchanged!
+	expect_drift("permute events", || {
+		let init = Shifty {
+			at: 0,
+			mode: Mode::Permute,
+			calls: Arc::new(AtomicUsize::new(4)),
+		};
+		let _ = spread(checker(init), 2)
+			.property(Property::eventually("Never", |_: &Shifty| false))
+			.live();
+	});
 }
 
 /// A graph takes indices short of `u32::MAX - 1`, leaving room for an [`Id`] of each and one
@@ -667,4 +831,167 @@ fn a_stem_reaches_the_longest_an_id_holds() {
 #[should_panic(expected = "a stem would take 2^32 - 1 steps or more")]
 fn a_longer_stem_panics() {
 	lasso::farther(Id::new(u32::MAX - 1));
+}
+
+#[test]
+fn flood_resumes_worker_panic() {
+	let caller = std::thread::current().id();
+	let both = std::sync::Barrier::new(2);
+	let panic = std::panic::catch_unwind(|| {
+		flood::flood(2, vec![0, 1], |s, _| {
+			both.wait();
+			if std::thread::current().id() != caller {
+				std::panic::panic_any(s);
+			}
+		});
+	})
+	.unwrap_err();
+	assert!(panic.downcast::<u32>().is_ok());
+}
+
+#[test]
+fn partitioned_peel_matches_serial_peel() {
+	let mut next = random(0x243f_6a88_85a3_08d3);
+	for _ in 0..if cfg!(miri) { 4 } else { 200 } {
+		let n = 2 + next(32) as usize;
+		let mut graph = StateGraph::new(0);
+		graph.strong.push(false);
+		for s in 0..n {
+			graph.state();
+			for _ in 0..next(4) {
+				let to = next(n as u64) as u32;
+				if to != s as u32 {
+					let classes: &[usize] = if next(2) == 0 { &[0] } else { &[] };
+					graph.edge(to, classes);
+				}
+			}
+		}
+		graph.end();
+		let groups: fair::Groups = (0..n).map(|_| (next(4) > 0).then(|| Id::new(SEARCHED))).collect();
+		let mut serial = groups.clone();
+		let mut parallel = groups;
+		fair::split(&graph, &mut serial, 1);
+		fair::split(&graph, &mut parallel, 4);
+		let firsts = |g: &fair::Groups| -> Vec<Option<usize>> {
+			g.iter()
+				.map(|group| group.map(|_| g.iter().position(|other| other == group).unwrap()))
+				.collect()
+		};
+		assert_eq!(firsts(&parallel), firsts(&serial));
+	}
+}
+
+#[test]
+fn packed_extend_buf_matches_push_across_widths_and_alignments() {
+	let mut next = random(0x6a09_e667_f3bc_c908);
+	// Exhaustive bit alignment test for every power-of-two width.
+	for width in [0u32, 1, 2, 4, 8, 16, 32] {
+		let max_val = if width == 0 { 7 } else { u32::MAX >> (32 - width) };
+		for prefix_len in [0usize, 1, 2, 3, 7, 15, 16, 31, 32, 63, 64, 65] {
+			let mut expected = Vec::new();
+			let mut packed = Packed::new();
+			for _ in 0..prefix_len {
+				let v = if width == 0 {
+					max_val
+				} else {
+					next(u64::from(max_val) + 1) as u32
+				};
+				expected.push(v);
+				packed.push(v);
+			}
+			for chunk_len in [0usize, 1, 2, 3, 7, 15, 16, 31, 32, 63, 64, 65, 130] {
+				let mut buf = store::PackedBuf::default();
+				buf.reset(packed.width());
+				for _ in 0..chunk_len {
+					let v = if width == 0 {
+						max_val
+					} else {
+						next(u64::from(max_val) + 1) as u32
+					};
+					expected.push(v);
+					buf.push(v);
+				}
+				packed.extend_buf(&buf);
+			}
+			for (i, &v) in expected.iter().enumerate() {
+				assert_eq!(packed.get(i), v, "width={width} prefix={prefix_len} at={i}");
+			}
+		}
+	}
+	// Mixed-width widening, uniform-to-packed, and packed-to-narrower transitions.
+	let mut expected = Vec::new();
+	let mut packed = Packed::new();
+	let chunks: &[(&[u32], u32)] = &[
+		(&[5; 70], 0),
+		(&[5; 13], 0),
+		(&[9; 65], 0),
+		(&[0, 1, 0, 1, 1], 0),
+		(&[0, 3, 2, 1, 3, 0, 2], 4),
+		(&[0x1234, 0x5678, 0, 1], 0),
+		(&[7; 129], 16),
+		(&[u32::MAX, 0, u32::MAX - 1], 0),
+		(&[1, 0, 1], 1),
+	];
+	for &(values, hint) in chunks {
+		let mut buf = store::PackedBuf::default();
+		buf.reset(hint);
+		for &v in values {
+			expected.push(v);
+			buf.push(v);
+		}
+		packed.extend_buf(&buf);
+	}
+	for (i, &v) in expected.iter().enumerate() {
+		assert_eq!(packed.get(i), v, "mixed at={i}");
+	}
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn offsets_extend_relative_handles_u32_overflow() {
+	let mut offsets = Offsets::new();
+	offsets.extend_relative(0, &[0, 3, 7]);
+	assert!(matches!(offsets, Offsets::Short(_)));
+	let near = u32::MAX as usize - 2;
+	offsets.extend_relative(near, &[0, 1, 2, 3, 10]);
+	assert!(matches!(offsets, Offsets::Long(_)));
+	let expected = [0, 3, 7, near, near + 1, near + 2, near + 3, near + 10];
+	assert_eq!(offsets.len(), expected.len());
+	for (i, &v) in expected.iter().enumerate() {
+		assert_eq!(offsets.get(i), v);
+	}
+}
+
+#[test]
+fn parallel_reverse_and_wedged_match_serial() {
+	let mut next = random(0xbb67_ae85_84ca_a73b);
+	for _ in 0..if cfg!(miri) { 4 } else { 150 } {
+		let n = 2 + next(96) as usize;
+		let mut graph = StateGraph::new(1);
+		for s in 0..n {
+			graph.state();
+			graph.marks[0].push(next(4) as u32);
+			for _ in 0..next(4) {
+				let to = next(n as u64) as u32;
+				if to != s as u32 {
+					graph.edge(to, &[]);
+				}
+			}
+		}
+		graph.end();
+		let rev_serial = recover::Reverse::new(&graph, 1);
+		let rev_parallel = recover::Reverse::new(&graph, 4);
+		for s in graph.states() {
+			let mut a = recover::Reverse::into(&rev_serial, s).to_vec();
+			let mut b = recover::Reverse::into(&rev_parallel, s).to_vec();
+			a.sort_unstable();
+			b.sort_unstable();
+			assert_eq!(a, b, "reverse edges for state {s}");
+		}
+		for bound in [None, Some(0), Some(1), Some(2), Some(5)] {
+			let s_res = recover::wedged(&graph, 0, bound, 1, || &rev_serial);
+			let p_res = recover::wedged(&graph, 0, bound, 4, || &rev_parallel);
+			assert_eq!(p_res, s_res, "wedged mismatch for bound={bound:?}");
+		}
+	}
 }

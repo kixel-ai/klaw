@@ -14,7 +14,7 @@ Non-goals: moving `src/hash.rs` other than `Digest`, or moving `src/hash/aes.rs`
 ## Plan
 
 - **1. Port & prove non-generic kernels in `rattle/klaw_core/` (`#![never_panics]`):**
-  - Because [scale-parallel-liveness-and-graph-analysis.md](/quest/m8/scale-parallel-liveness-and-graph-analysis.md) lands in `m8` ahead of `m10`, extract the already-optimized, zero-`recall::Shared`, 4-byte-`Offsets`, bitset-`wedged`, fast-peel/SCC `StateGraph` and analysis kernels directly so they are ported once.
+  - Extract the already-optimized, zero-`recall::Shared`, 4-byte-`Offsets`, bitset-`wedged`, fast-peel/SCC `StateGraph` and analysis kernels directly so they are ported once.
   - Keep `rattle/klaw_core/` target-agnostic (no `#![targets("x86_64-linux")]`, avoiding `usize::BITS` / `{:p}` so `mir2rs` compiles cleanly on `wasm32-unknown-unknown`, 32-bit, `aarch64`, and `x86_64`).
   - Port and prove `#![never_panics]` on 64-bit MIR:
     - `store.rt` & `graph.rt`: `Id(NonZeroU32)`, bit-packed dynamic-width `Packed`, `Offsets` (`u32` → `u64` promotion), CSR `StateGraph`, class-set interning (`Sets`).
@@ -38,7 +38,6 @@ Non-goals: moving `src/hash.rs` other than `Digest`, or moving `src/hash/aes.rs`
 ## Required
 
 - [crates-io-snek-materialize-release-pipeline.md](/quest/m10/crates-io-snek-materialize-release-pipeline.md) - lands `build.rs`, `Cargo.toml` `include`, unprivileged `release.yml` materialization, `quest.toml`/`justfile` path wiring, and `bench`/`eval` copy lists before moving production Rust code
-- [scale-parallel-liveness-and-graph-analysis.md](/quest/m8/scale-parallel-liveness-and-graph-analysis.md) - lands the zero-`recall::Shared`, 4-byte-`Offsets`, bitset-`wedged`, and fast-peel/SCC graph-analysis redesign in Rust first so `rattle/klaw_core` ports the clean engine once without racing `m8` edits
 
 ## Related
 

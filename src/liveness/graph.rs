@@ -90,6 +90,40 @@ impl Sets {
 	pub(super) fn len(&self) -> usize {
 		self.sets.len()
 	}
+
+	/// Precompute a 64-bit class bitmask for every possible label when there are at most 64
+	/// classes, returning `(strong_mask, label_masks)` or `None` if more than 64 classes exist.
+	pub(super) fn masks(&self, strong: &[bool]) -> Option<(u64, Vec<u64>)> {
+		if strong.len() > 64 {
+			return None;
+		}
+		let mut strong_mask = 0u64;
+		for (c, &is_strong) in strong.iter().enumerate() {
+			if is_strong {
+				strong_mask |= 1u64 << c;
+			}
+		}
+		let masks = if self.sets.is_empty() {
+			let mut masks = Vec::with_capacity(strong.len() + 1);
+			masks.push(0);
+			for c in 0..strong.len() {
+				masks.push(1u64 << c);
+			}
+			masks
+		} else {
+			let mut masks = Vec::with_capacity(self.sets.len() + 1);
+			masks.push(0);
+			for set in &self.sets {
+				let mut mask = 0u64;
+				for &c in set {
+					mask |= 1u64 << c;
+				}
+				masks.push(mask);
+			}
+			masks
+		};
+		Some((strong_mask, masks))
+	}
 }
 
 /// States by index, in visiting order, and their steps to other states, in event order. A

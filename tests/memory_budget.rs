@@ -237,10 +237,10 @@ fn memory_budget() {
 	});
 	let finished = |s: &Lanes| s.at >= s.end;
 	let done = || Property::eventually("finished", finished);
-	budget("serial liveness", states, 162, 61, || {
+	budget("serial liveness", states, 130, 61, || {
 		small().property(done()).live().unwrap().stats.distinct
 	});
-	budget("properties", states, 183, 61, || {
+	budget("properties", states, 104, 61, || {
 		small()
 			.property(Property::recoverable("finish possible", finished))
 			.properties()
@@ -287,9 +287,10 @@ fn memory_budget() {
 			.stats
 			.distinct
 	});
-	// Four threads used 25,383–27,163 allocations (up to 0.038/state) and
-	// 96.6 B/state. Allow half a pointer of slack for scheduling and table
-	// layout, so storing one more word of each state fails.
+	// Four threads used 23,231–24,995 allocations (up to 0.035/state) and
+	// 72.6 B/state after dropping the 24 B/state parallel recall table. Allow
+	// half a pointer of slack for scheduling and table layout, so storing one
+	// more word of each state fails.
 	for strong in [false, true] {
 		let check = || {
 			checker(Lanes {
@@ -301,7 +302,7 @@ fn memory_budget() {
 		};
 		let done = || Property::eventually("finished", |s: &Lanes| s.at >= END);
 		let states = END + WIDTH - 1;
-		budget(if strong { "SF" } else { "WF" }, states, states / 20, 101, || {
+		budget(if strong { "SF" } else { "WF" }, states, states / 20, 77, || {
 			check().property(done()).live().unwrap().stats.distinct
 		});
 	}
@@ -315,7 +316,7 @@ fn memory_budget() {
 	};
 	let done = || Property::eventually("finished", |s: &HeapLanes| s.at >= HEAP_END);
 	let states = HEAP_END + HEAP_WIDTH - 1;
-	budget("heap liveness", states, states * 3, 101, || {
+	budget("heap liveness", states, states * 3, 77, || {
 		heap().property(done()).live().unwrap().stats.distinct
 	});
 	// Serial `< SPLIT` heap-backed safety: shallow states stay in Prefix without

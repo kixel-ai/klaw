@@ -10,7 +10,7 @@
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,116 @@ use crate::{Bound, Machine, Stats, ViolationKind};
 
 mod crew;
 
-pub(crate) use crew::lock;
-use crew::{Crew, Halt, Padded, try_lock};
+pub(crate) use crew::{Crew, lock};
+use crew::{Halt, Padded, try_lock};
+
+/// Release an empty scratch buffer whose retained capacity far exceeds recent usage, keeping peak
+/// memory bounded once wide BFS levels narrow.
+#[inline]
+pub(crate) fn trim_vec<T>(vec: &mut Vec<T>, keep: usize) {
+	const MIN_BYTES: usize = 64 * 1024;
+	if vec.is_empty()
+		&& vec.capacity().saturating_mul(size_of::<T>()) > MIN_BYTES
+		&& vec.capacity() > keep.saturating_mul(4)
+	{
+		*vec = Vec::new();
+	}
+}
+
+/// Chunked LIFO/level frontier that drops extra chunks mid-level as states are claimed,
+/// keeping at most one reusable base chunk per station to avoid per-level realloc churn while
+/// eliminating `Vec` doubling waste and simultaneous 2x–3x frontier capacity retention.
+struct Frontier<M> {
+	chunks: Vec<Vec<M>>,
+	len: usize,
+}
+
+impl<M> Default for Frontier<M> {
+	fn default() -> Self {
+		Self {
+			chunks: Vec::new(),
+			len: 0,
+		}
+	}
+}
+
+impl<M> Frontier<M> {
+	const CHUNK: usize = {
+		let size = if size_of::<M>() == 0 { 1 } else { size_of::<M>() };
+		let count = (64 * 1024) / size;
+		if count < 64 {
+			64
+		} else if count > 4096 {
+			4096
+		} else {
+			count
+		}
+	};
+
+	#[inline]
+	fn len(&self) -> usize {
+		self.len
+	}
+
+	#[inline]
+	fn is_empty(&self) -> bool {
+		self.len == 0
+	}
+
+	#[inline]
+	fn first(&self) -> Option<&M> {
+		self.chunks.first()?.first()
+	}
+
+	#[inline]
+	fn push(&mut self, value: M) {
+		let need_new = self.chunks.last().is_none_or(|c| c.len() == Self::CHUNK);
+		if need_new {
+			let cap = if self.chunks.is_empty() { 0 } else { Self::CHUNK };
+			self.chunks.push(Vec::with_capacity(cap));
+		}
+		self.chunks.last_mut().expect("chunk pushed").push(value);
+		self.len += 1;
+	}
+
+	/// Drain up to `grain` states from the tail in original order, freeing every emptied chunk
+	/// past the first immediately, and return the base index of the first drained state.
+	fn drain_tail(&mut self, grain: usize, out: &mut Vec<M>) -> Option<usize> {
+		while self.chunks.last().is_some_and(Vec::is_empty) {
+			if self.chunks.len() == 1 {
+				return None;
+			}
+			self.chunks.pop();
+		}
+		let last = self.chunks.last_mut()?;
+		let start = last.len().saturating_sub(grain);
+		let before = out.len();
+		out.extend(last.drain(start..));
+		self.len -= out.len() - before;
+		if last.is_empty() && self.chunks.len() > 1 {
+			self.chunks.pop();
+		}
+		Some(self.len)
+	}
+
+	fn append(&mut self, other: &mut Self) {
+		if self.is_empty() {
+			std::mem::swap(self, other);
+			return;
+		}
+		for mut chunk in other.chunks.drain(..) {
+			for state in chunk.drain(..) {
+				self.push(state);
+			}
+		}
+		other.len = 0;
+	}
+
+	fn clear_empty(&mut self) {
+		debug_assert_eq!(self.len, 0);
+		self.chunks.clear();
+	}
+}
 
 type Panic = crate::panic::Payload;
 type Pass<M, H, N> = Result<(Search<M, H>, Visited<N>), Restart>;
@@ -76,7 +184,18 @@ pub(crate) trait Observe<M: Machine>: Sync {
 		u32::try_from(index).expect("more than 2^32 states");
 	}
 
-	fn level(&self, _: &[u32]) {}
+	/// Prepare to commit the completed level across `active` workers. Return `true` to run
+	/// [`level_index`](Self::level_index) during the resolve barrier and
+	/// [`level_commit`](Self::level_commit) in a second parallel turn before [`level`](Self::level).
+	fn level_prepare(&self, _: usize, _: &[u32]) -> bool {
+		false
+	}
+
+	fn level_index(&self, _: usize) {}
+
+	fn level_commit(&self, _: usize, _: usize, _: &[u32]) {}
+
+	fn level(&self, _: &[u32], _: usize) {}
 
 	/// Discard speculative observations before reconstructing serial order.
 	fn reset(&mut self) {}
@@ -318,7 +437,7 @@ where
 			stop: Mutex::new(None),
 			panic: Mutex::new(None),
 		};
-		*lock(&shared.stations[0].frontier[0]) = vec![self.init.clone()];
+		lock(&shared.stations[0].frontier[0]).push(self.init.clone());
 
 		let mut stats = start.stats;
 		let mut levels = start.levels;
@@ -412,13 +531,16 @@ where
 					}
 					debug_assert_eq!(nodes.len(), stats.distinct);
 					if N::NUMBERED {
-						if active > 1 && len != 0 {
+						let parallel_commit = active > 1 && goal.level_prepare(active, &offsets);
+						if active > 1 && (len != 0 || parallel_commit) {
 							*lock(&shared.level.offsets) = offsets.clone();
-							shared.level.resolve.store(true, Ordering::Release);
+							shared.level.resolve_visited.store(len != 0, Ordering::Relaxed);
+							shared.level.parallel_commit.store(parallel_commit, Ordering::Relaxed);
+							shared.level.phase.store(PHASE_RESOLVE, Ordering::Release);
 							shared.crew.start(active);
 							own.level();
-							shared.level.resolve.store(false, Ordering::Release);
 							if shared.crew.stopped() {
+								shared.level.phase.store(PHASE_EXPAND, Ordering::Release);
 								return Err(match lock(&shared.panic).take() {
 									Some((payload, observing)) => Restart::Panic {
 										payload,
@@ -428,16 +550,41 @@ where
 									None => Restart::Boundary,
 								});
 							}
+							if parallel_commit {
+								shared.level.phase.store(PHASE_COMMIT, Ordering::Release);
+								shared.crew.start(active);
+								own.level();
+								if shared.crew.stopped() {
+									shared.level.phase.store(PHASE_EXPAND, Ordering::Release);
+									return Err(match lock(&shared.panic).take() {
+										Some((payload, observing)) => Restart::Panic {
+											payload,
+											depth: stats.depth,
+											speculative: observing && self.mode.found().is_none(),
+										},
+										None => Restart::Boundary,
+									});
+								}
+							}
+							shared.level.phase.store(PHASE_EXPAND, Ordering::Release);
 						}
-						goal.level(&offsets);
+						goal.level(&offsets, len);
+					}
+					let keep = len.div_ceil(active);
+					for station in &shared.stations {
+						trim_vec(&mut lock(&station.parents), keep);
 						if len == 0 {
-							own.shard();
-							visited = Visited::join(
-								shared.stations[..active]
-									.iter()
-									.map(|station| lock(&station.partition).visited.take()),
-							);
+							lock(&station.frontier[stats.depth % 2]).clear_empty();
+							lock(&station.frontier[(stats.depth + 1) % 2]).clear_empty();
 						}
+					}
+					if N::NUMBERED && len == 0 {
+						own.shard();
+						visited = Visited::join(
+							shared.stations[..active]
+								.iter()
+								.map(|station| lock(&station.partition).visited.take()),
+						);
 					}
 				}
 				if len == 0 || stop.is_some() {
@@ -682,6 +829,10 @@ struct Shared<'a, M, C, N: Note, D: Mode, G> {
 	panic: Mutex<Option<(Panic, bool)>>,
 }
 
+const PHASE_EXPAND: u8 = 0;
+const PHASE_RESOLVE: u8 = 1;
+const PHASE_COMMIT: u8 = 2;
+
 /// The level being expanded, set before any thread starts it and left alone until all are done.
 #[derive(Default)]
 struct Level {
@@ -692,9 +843,13 @@ struct Level {
 	active: AtomicUsize,
 	/// Whether its steps are offered to the goal.
 	steps: AtomicBool,
-	/// Whether the crew is resolving numbered visited records at the level barrier.
-	resolve: AtomicBool,
-	/// Worker offsets used by the current numbered resolution phase.
+	/// Which phase the crew is executing (`PHASE_EXPAND`, `PHASE_RESOLVE`, or `PHASE_COMMIT`).
+	phase: AtomicU8,
+	/// Whether `PHASE_RESOLVE` resolves numbered visited records.
+	resolve_visited: AtomicBool,
+	/// Whether `PHASE_RESOLVE` indexes observer batches for `PHASE_COMMIT`.
+	parallel_commit: AtomicBool,
+	/// Worker offsets used by the current numbered resolution and commit phases.
 	offsets: Mutex<Vec<u32>>,
 }
 
@@ -706,7 +861,7 @@ struct Station<M, N: Note> {
 	partition: Padded<Mutex<Partition<N>>>,
 	/// The states it reached for even levels and for odd ones, of which one is being claimed, by
 	/// any thread, as the other is filled.
-	frontier: [Mutex<Vec<M>>; 2],
+	frontier: [Mutex<Frontier<M>>; 2],
 	/// The current block's base index, and the links for the next block.
 	first: AtomicUsize,
 	parents: Mutex<Vec<Node>>,
@@ -877,7 +1032,7 @@ struct Worker<'s, 'a, M: Machine, C: Canonical<M>, N: Note, D: Mode, G: Observe<
 	/// The states it claimed and has yet to expand.
 	claimed: Vec<M>,
 	/// The new states it reached, for the next level.
-	next: Vec<M>,
+	next: Frontier<M>,
 	/// The bin it is filling for each part.
 	bins: Vec<Bin<M>>,
 	/// Emptied bins.
@@ -930,7 +1085,7 @@ where
 			busy: None,
 			observing: false,
 			claimed: Vec::new(),
-			next: Vec::new(),
+			next: Frontier::default(),
 			bins: Vec::new(),
 			idle: Vec::new(),
 			full: Vec::new(),
@@ -967,11 +1122,16 @@ where
 	fn level(&mut self) {
 		// The pass stops once a thread panics, so no broken invariant is observed.
 		match std::panic::catch_unwind(AssertUnwindSafe(|| {
-			if self.shared.level.resolve.load(Ordering::Acquire) {
-				self.resolve();
-				Ok(())
-			} else {
-				self.expand()
+			match self.shared.level.phase.load(Ordering::Acquire) {
+				PHASE_RESOLVE => {
+					self.resolve();
+					Ok(())
+				}
+				PHASE_COMMIT => {
+					self.commit();
+					Ok(())
+				}
+				_ => self.expand(),
 			}
 		})) {
 			Ok(Ok(())) => {}
@@ -985,13 +1145,26 @@ where
 		}
 	}
 
-	/// Resolve this worker's numbered visited records during the level barrier. The existing crew
-	/// threads perform this phase, avoiding a fresh OS thread for every level.
+	/// Resolve this worker's numbered visited records and index its level batch during the
+	/// level barrier, reusing the existing crew threads.
 	fn resolve(&mut self) {
-		let before = self.shared.level.before.load(Ordering::Relaxed);
-		let offsets = lock(&self.shared.level.offsets).clone();
-		lock(&self.station().partition).visited.resolve(before, &offsets);
+		if self.shared.level.resolve_visited.load(Ordering::Relaxed) {
+			let before = self.shared.level.before.load(Ordering::Relaxed);
+			let offsets = lock(&self.shared.level.offsets).clone();
+			lock(&self.station().partition).visited.resolve(before, &offsets);
+		}
+		if self.shared.level.parallel_commit.load(Ordering::Relaxed) {
+			self.shared.goal.level_index(self.index);
+		}
 		let active = self.shared.level.active.load(Ordering::Relaxed);
+		self.shared.crew.finish(self.index, active);
+	}
+
+	/// Pack this worker's contiguous partition of the completed level into observer output.
+	fn commit(&mut self) {
+		let active = self.shared.level.active.load(Ordering::Relaxed);
+		let offsets = lock(&self.shared.level.offsets).clone();
+		self.shared.goal.level_commit(self.index, active, &offsets);
 		self.shared.crew.finish(self.index, active);
 	}
 
@@ -1085,11 +1258,8 @@ where
 	fn claim(&mut self, depth: usize, grain: usize, source: &mut usize) -> Option<usize> {
 		let shared = self.shared;
 		while shared.unclaimed.load(Ordering::Relaxed) > 0 {
-			let mut states = lock(&shared.stations[*source].frontier[depth % 2]);
-			let start = states.len().saturating_sub(grain);
-			self.claimed.extend(states.drain(start..));
-			drop(states);
-			if !self.claimed.is_empty() {
+			let claimed = lock(&shared.stations[*source].frontier[depth % 2]).drain_tail(grain, &mut self.claimed);
+			if let Some(start) = claimed {
 				shared.unclaimed.fetch_sub(self.claimed.len(), Ordering::Relaxed);
 				return Some(shared.stations[*source].first.load(Ordering::Relaxed) + start);
 			}
@@ -1430,15 +1600,11 @@ where
 		let reached = self.next.len();
 		if G::LINKS {
 			lock(&self.station().parents).append(&mut self.parents);
+			trim_vec(&mut self.parents, reached);
 		}
 		{
 			let mut next = lock(&self.station().frontier[(turn.depth + 1) % 2]);
-			if next.is_empty() {
-				std::mem::swap(&mut *next, &mut self.next);
-			} else {
-				debug_assert!(shared.counts.is_some(), "a state left unclaimed");
-				next.append(&mut self.next);
-			}
+			next.append(&mut self.next);
 		}
 		if let Some(counts) = &shared.counts {
 			lock(counts).add_steps(std::mem::replace(&mut self.stats, NONE));
