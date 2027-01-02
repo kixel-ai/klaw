@@ -215,7 +215,25 @@ fn memory_budget() {
 	budget("quotient", WIDTH + 1, 28, 64, || {
 		small().quotient(ring).assume_sound().check().unwrap().stats.distinct
 	});
-	budget("history", (1 << 13) - 1, 109, 9, || {
+	budget("task lifecycle", 1001, 3, 1, || {
+		let mut tasks = klaw::Tasks::new();
+		let mut left = 1000;
+		let handle = tasks.spawn(std::future::poll_fn(move |cx| {
+			if left == 0 {
+				return std::task::Poll::Ready(42u64);
+			}
+			left -= 1;
+			cx.waker().wake_by_ref();
+			std::task::Poll::Pending
+		}));
+		let mut polls = 1;
+		while tasks.poll(handle.id()).unwrap().is_pending() {
+			polls += 1;
+		}
+		assert_eq!(tasks.output(handle), Some(&42));
+		polls
+	});
+	budget("history", (1 << 13) - 1, 55, 8, || {
 		klaw::history(Binary).up_to(12).check().unwrap().stats.distinct
 	});
 	budget("history dead ends", usize::from(DEAD_ENDS) + 1, 48, 31, || {
@@ -266,8 +284,8 @@ fn memory_budget() {
 			.distinct
 	});
 	// Merge adjacent pairs of terminal histories, keeping the root separate.
-	// The compact index peaked at 209,120 bytes for 2,049 states on Linux x86-64.
-	budget("keyed history", usize::from(DEAD_ENDS) / 2 + 1, 61, 103, || {
+	// Without audit paths the table peaked at 159,992 bytes for 2,049 states on Linux x86-64.
+	budget("keyed history", usize::from(DEAD_ENDS) / 2 + 1, 48, 79, || {
 		klaw::history(DeadEnds)
 			.up_to(2)
 			.key(|id| id.div_ceil(2))
@@ -277,8 +295,9 @@ fn memory_budget() {
 			.stats
 			.distinct
 	});
-	// 33,632–33,644 allocations, 200 B/state. Same rounding and slack as above.
-	budget("parallel history", (1 << 14) - 1, 33_792, 216, || {
+	// With four workers the arenas used 238 allocations and 13 B/state. Allow
+	// twice the allocations and room for uneven grain distribution and growth.
+	budget("parallel history", (1 << 14) - 1, 512, 32, || {
 		klaw::history(Binary)
 			.up_to(13)
 			.threads(4)

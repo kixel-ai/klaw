@@ -17,6 +17,7 @@ use crate::progress::Hook;
 use crate::search::{Check, Find, Mode};
 use crate::{Counterexample, Error, Exceeded, Progress, Report, Stats, Violation, ViolationKind};
 
+mod batch;
 mod key;
 mod search;
 mod threads;
@@ -640,15 +641,7 @@ type CheckResult<E> = Result<Report<Vec<E>>, Error<Vec<E>>>;
 /// A goal predicate panicked while a worker was evaluating a history.
 type GoalPanic = (usize, Payload);
 
-type Evaluated<'a, H, S> = Result<
-	(
-		Verdict<H>,
-		Option<S>,
-		Option<key::Projected<'a>>,
-		Option<BufferedQuiet<H>>,
-	),
-	GoalPanic,
->;
+type Evaluated<H, S> = Result<(Verdict<H>, Option<S>, Option<key::Projected>, Option<BufferedQuiet<H>>), GoalPanic>;
 
 /// A terminal history's quiet verdict and goals reached there.
 type Settled<H> = (Result<(), H>, Vec<usize>);
@@ -997,6 +990,16 @@ impl<'a, H: History, S, G, A, K> Histories<'a, H, DepthPolicy, S, G, A, K> {
 		S: Ahead<H, M, P>,
 	{
 		let limit = self.depth.0;
+		if let Some(store) = self.key.as_mut()
+			&& self.audit == HistoryAudit::Off
+			&& let Some(cap) = self.histories
+			&& self.searches.workers() > 1
+		{
+			// Only capped probes can access the table concurrently. Partition
+			// at most once per CPU and never more ways than there can be keys.
+			let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+			store.split(self.searches.workers().min(cpus).min(cap));
+		}
 		let mut evaluator = Evaluator::new(
 			&self.model,
 			self.key.as_deref(),
@@ -1051,6 +1054,7 @@ enum Verdict<H> {
 
 /// Reuse the offer buffers across evaluations.
 struct Scratch<E> {
+	keys: key::Candidates,
 	offered: Vec<E>,
 	/// What an audit's second evaluation offers.
 	repeated: Vec<E>,
@@ -1059,6 +1063,7 @@ struct Scratch<E> {
 impl<E> Default for Scratch<E> {
 	fn default() -> Self {
 		Self {
+			keys: key::Candidates::default(),
 			offered: Vec::new(),
 			repeated: Vec::new(),
 		}
@@ -1159,9 +1164,9 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		(!self.defer_find).then(|| self.mode.found()).flatten()
 	}
 
-	fn state_key(&self, state: &H::State, path: &[H::Event]) -> Option<key::Token<'a>> {
+	fn state_key(&self, keys: &mut key::Candidates, state: &H::State, path: &[H::Event]) -> Option<key::Token> {
 		self.key
-			.map(|key| blame(|| key.project(state), || context("`key`", &path, None)))
+			.map(|key| blame(|| key.project(keys, state), || context("`key`", &path, None)))
 	}
 
 	fn audit_leaf_goals(&self, path: &[H::Event], representative: &[H::Event]) {
@@ -1187,19 +1192,31 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 	}
 
 	/// Check membership without admitting a projected key, including during merge lookahead.
-	fn capped_key(&self, state: &H::State, path: &[H::Event], per_depth: bool) -> (key::Token<'a>, Option<u32>) {
+	fn capped_key(
+		&self,
+		keys: &mut key::Candidates,
+		state: &H::State,
+		path: &[H::Event],
+		per_depth: bool,
+	) -> (key::Token, Option<u32>) {
 		let key = self.key.expect("reduced cap");
-		let token = self.state_key(state, path).expect("reduced cap");
+		let token = self.state_key(keys, state, path).expect("reduced cap");
 		let seen = blame(
-			|| key.seen(&token, path.len(), per_depth, self.audit),
+			|| key.seen(keys, &token, path.len(), per_depth, self.audit),
 			|| context("history key equality", &path, None),
 		);
 		(token, seen)
 	}
 
-	fn observe_child(&self, path: &[H::Event], state: &H::State, visit: Visit) -> StepObservation<'a> {
+	fn observe_child(
+		&self,
+		keys: &mut key::Candidates,
+		path: &[H::Event],
+		state: &H::State,
+		visit: Visit,
+	) -> StepObservation {
 		let projected = if let Visit::Capped { per_depth, .. } = visit {
-			let (token, seen) = self.capped_key(state, path, per_depth);
+			let (token, seen) = self.capped_key(keys, state, path, per_depth);
 			if seen.is_none() {
 				return StepObservation::Accepted {
 					key: Some(token),
@@ -1223,14 +1240,19 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 			StepObservation::Broken(ViolationKind::Invariant, rule)
 		} else {
 			StepObservation::Accepted {
-				key: projected.or_else(|| self.state_key(state, path)),
+				key: projected.or_else(|| self.state_key(keys, state, path)),
 				within: true,
 				goals: self.goal_answers(path, state, false),
 			}
 		}
 	}
 
-	fn observe_behavior(&self, path: &[H::Event], visit: Visit) -> BehaviorObservation<'a, H::Event> {
+	fn observe_behavior(
+		&self,
+		keys: &mut key::Candidates,
+		path: &[H::Event],
+		visit: Visit,
+	) -> BehaviorObservation<H::Event> {
 		let state = rebuild(self.model, path, self.mode);
 		let mut offers = Vec::new();
 		blame(
@@ -1259,7 +1281,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 					} else {
 						let mut child_path = path.to_vec();
 						child_path.push(event.clone());
-						self.observe_child(&child_path, &next, visit)
+						self.observe_child(keys, &child_path, &next, visit)
 					}
 				}
 			};
@@ -1292,8 +1314,9 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 	}
 
 	fn audit_merge(&self, path: &[H::Event], representative: &[H::Event], visit: Visit, child: Option<Visit>) {
-		let actual = self.observe_behavior(path, visit);
-		let expected = self.observe_behavior(representative, visit);
+		let mut keys = key::Candidates::default();
+		let actual = self.observe_behavior(&mut keys, path, visit);
+		let expected = self.observe_behavior(&mut keys, representative, visit);
 		assert_eq!(
 			actual.offers.len(),
 			expected.offers.len(),
@@ -1322,7 +1345,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 			};
 			let child_path = extend(path, event);
 			assert!(
-				key::step_same(actual, expected, &child_path, self.key),
+				key::step_same(actual, expected, &child_path, self.key, &keys),
 				"step behavior differs for histories {:?} and {:?}",
 				extend(representative, other),
 				child_path,
@@ -1355,7 +1378,8 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		visit: Visit,
 		hits: &[Option<Vec<H::Event>>],
 		offered: &mut Vec<H::Event>,
-	) -> Evaluated<'a, D::Hit, H::State> {
+		keys: &mut key::Candidates,
+	) -> Evaluated<D::Hit, H::State> {
 		offered.clear();
 		let Reached { state, broken } = match path.split_last() {
 			None => init(self.model),
@@ -1376,7 +1400,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 			return Ok((Verdict::Accepted(Vec::new()), None, None, None));
 		}
 		let projected = if let Visit::Capped { per_depth, .. } = visit {
-			let (token, seen) = self.capped_key(&state, path, per_depth);
+			let (token, seen) = self.capped_key(keys, &state, path, per_depth);
 			let projected = key::Projected::Capped(token, seen);
 			if seen.is_none() {
 				// Keep the projection for the determinism check even when the state is out of bounds.
@@ -1403,7 +1427,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 				let first = key.project_and_admit(&state, path.len(), per_depth, &path);
 				Some(key::Projected::Admitted(first))
 			}
-			(projected, ..) => projected.or_else(|| self.state_key(&state, path).map(key::Projected::Waiting)),
+			(projected, ..) => projected.or_else(|| self.state_key(keys, &state, path).map(key::Projected::Waiting)),
 		};
 		Ok((
 			Verdict::Accepted(holding),
@@ -1420,16 +1444,20 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		parent: Option<H::State>,
 		visit: Visit,
 		hits: &[Option<Vec<H::Event>>],
-		Scratch { offered, repeated }: &mut Scratch<H::Event>,
-	) -> Evaluated<'a, D::Hit, H::State> {
-		let once = self.evaluate_once(path, parent, visit, hits, offered);
+		Scratch {
+			offered,
+			repeated,
+			keys,
+		}: &mut Scratch<H::Event>,
+	) -> Evaluated<D::Hit, H::State> {
+		let once = self.evaluate_once(path, parent, visit, hits, offered, keys);
 		if !self.audit && !self.eager_quiet && visit != Visit::Probe {
 			// Nothing below applies, and repacking the result would copy the state.
 			return once;
 		}
 		let (verdict, state, key, _) = once?;
 		if self.audit {
-			let (second, _, second_key, _) = self.evaluate_once(path, None, visit, hits, repeated)?;
+			let (second, _, second_key, _) = self.evaluate_once(path, None, visit, hits, repeated, keys)?;
 			match (&verdict, &second) {
 				(Verdict::Disabled, Verdict::Disabled) => {}
 				_ if visit == Visit::Probe => assert_eq!(verdict, second, "replay after {path:?}"),
@@ -1448,7 +1476,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 						| (Some(key::Projected::Capped(first, _)), Some(key::Projected::Capped(second, _))) => {
 							assert!(
 								blame(
-									|| self.key.expect("key token").same(first, second),
+									|| self.key.expect("key token").same(keys, first, second),
 									|| context("history key equality", &path, None),
 								),
 								"history key is nondeterministic after {path:?}"
@@ -1458,6 +1486,9 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 						_ => panic!("history key presence differs after {path:?}"),
 					}
 				}
+			}
+			if let Some(key::Projected::Waiting(token) | key::Projected::Capped(token, _)) = second_key {
+				self.key.expect("audited key").discard(keys, token);
 			}
 		}
 		// A step rule past a bound can disagree under audit, but never decides the check.

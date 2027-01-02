@@ -79,6 +79,7 @@ hashbrown = {{ version = "0.17.2", default-features = false }}
 	"rattle/smoke/Cargo.toml": LINTS + 'disallowed_methods = "forbid"\n',
 	"rattle/smoke/generated.rs": ALLOW_UNSAFE,
 	"src/hash/aes.rs": ALLOW_UNSAFE,
+	"src/tasks/job.rs": ALLOW_UNSAFE,
 	"src/lib.rs": "//! A model checker.\n",
 	"src/parallel/crew.rs": '#[allow(clippy::disallowed_methods, reason = "...")]\nfn lock() {}\n',
 }

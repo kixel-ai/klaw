@@ -10,9 +10,10 @@ const AUDIT: bool = false;
 
 /// Admit `state` as a worker's key is: projected first, then admitted in a second call.
 fn in_two<S>(store: &dyn Store<S>, state: &S, depth: usize, per_depth: bool) -> bool {
-	let token = store.project(state);
-	let seen = store.seen(&token, depth, per_depth, AUDIT);
-	let admission = store.admit(token, depth, per_depth, AUDIT, AUDIT).unwrap();
+	let mut keys = Candidates::default();
+	let token = store.project(&mut keys, state);
+	let seen = store.seen(&keys, &token, depth, per_depth, AUDIT);
+	let admission = store.admit(&mut keys, token, depth, per_depth, AUDIT, AUDIT).unwrap();
 	assert_eq!(admission.entry.is_some(), seen.is_none());
 	admission.entry.is_some()
 }
@@ -35,8 +36,10 @@ fn oversized_depth_cannot_alias_an_admitted_key() {
 	let deep = u32::MAX as usize + 1;
 	let message = crate::tests::message(|| store.project_and_admit(&(), deep, true, &()));
 	assert_eq!(message, "history key depth exceeds u32");
+	let mut keys = Candidates::default();
+	let token = store.project(&mut keys, &());
 	assert_eq!(
-		store.admit(store.project(&()), deep, true, false, false).err(),
+		store.admit(&mut keys, token, deep, true, false, false).err(),
 		Some("history key depth exceeds u32")
 	);
 	assert!(!in_two(&*store, &(), 0, true));
@@ -74,23 +77,23 @@ fn admitting_at_once_matches_admitting_in_two_and_a_set() {
 
 /// A key whose projection, `Hash` or `Eq` panics while told to, and which counts its live copies.
 #[derive(Clone)]
-struct Panicky<'a> {
+struct Panicky {
 	value: u8,
-	hash: &'a AtomicBool,
-	eq: &'a AtomicBool,
+	hash: Arc<AtomicBool>,
+	eq: Arc<AtomicBool>,
 	_live: Arc<()>,
 }
 
-impl PartialEq for Panicky<'_> {
+impl PartialEq for Panicky {
 	fn eq(&self, other: &Self) -> bool {
 		assert!(!self.eq.load(Ordering::Relaxed), "broken Eq");
 		self.value == other.value
 	}
 }
 
-impl Eq for Panicky<'_> {}
+impl Eq for Panicky {}
 
-impl Hash for Panicky<'_> {
+impl Hash for Panicky {
 	fn hash<H: Hasher>(&self, _: &mut H) {
 		assert!(!self.hash.load(Ordering::Relaxed), "broken Hash");
 	}
@@ -98,13 +101,13 @@ impl Hash for Panicky<'_> {
 
 #[test]
 fn a_panic_admits_nothing_and_leaves_the_store_usable() {
-	let (live, [projection, hash, eq]) = (Arc::new(()), [(); 3].map(|()| AtomicBool::new(false)));
+	let (live, [projection, hash, eq]) = (Arc::new(()), [(); 3].map(|()| Arc::new(AtomicBool::new(false))));
 	let store = project(|value: &u8| {
 		assert!(!projection.load(Ordering::Relaxed), "broken key");
 		Panicky {
 			value: *value,
-			hash: &hash,
-			eq: &eq,
+			hash: hash.clone(),
+			eq: eq.clone(),
 			_live: live.clone(),
 		}
 	});
@@ -130,17 +133,26 @@ fn a_panic_admits_nothing_and_leaves_the_store_usable() {
 	assert!(!in_two(&*store, &1, 1, false));
 	assert_eq!(Arc::strong_count(&live), 3);
 	// A worker's token must still own the candidate if equality panics.
-	let token = store.project(&2);
+	let mut keys = Candidates::default();
+	let token = store.project(&mut keys, &2);
 	eq.store(true, Ordering::Relaxed);
-	let failed = catch_unwind(AssertUnwindSafe(|| store.admit(token, 1, false, false, false)));
+	let failed = catch_unwind(AssertUnwindSafe(|| {
+		store.admit(&mut keys, token, 1, false, false, false)
+	}));
 	eq.store(false, Ordering::Relaxed);
 	assert!(failed.is_err());
 	assert_eq!(Arc::strong_count(&live), 3);
 	// Admit enough colliding keys to grow the table, with any further user Hash set to panic.
-	let pending: Vec<_> = (2..32).map(|i| store.project(&i)).collect();
+	let pending: Vec<_> = (2..32).map(|i| store.project(&mut keys, &i)).collect();
 	hash.store(true, Ordering::Relaxed);
 	for token in pending {
-		assert!(store.admit(token, 1, false, false, false).unwrap().entry.is_some());
+		assert!(
+			store
+				.admit(&mut keys, token, 1, false, false, false)
+				.unwrap()
+				.entry
+				.is_some()
+		);
 	}
 	hash.store(false, Ordering::Relaxed);
 	for i in 0..32 {
@@ -163,7 +175,8 @@ fn a_duplicate_key_drops_outside_the_lock() {
 	let store = TypedStore {
 		project: |(): &()| Key,
 		engine: Engine::detect(),
-		inner: Mutex::new(Inner::default()),
+		inner: Mutex::new(Table::default()),
+		shards: Vec::new(),
 		_marker: PhantomData,
 	};
 	assert!(store.project_and_admit(&(), 0, false, &()));
@@ -180,20 +193,21 @@ fn a_duplicate_key_drops_outside_the_lock() {
 
 #[test]
 fn a_failed_comparison_cannot_grow_a_full_table() {
-	let (hash, eq) = (AtomicBool::new(false), AtomicBool::new(false));
+	let (hash, eq) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
 	let store = TypedStore {
 		project: |value: &u8| Panicky {
 			value: *value,
-			hash: &hash,
-			eq: &eq,
+			hash: hash.clone(),
+			eq: eq.clone(),
 			_live: Arc::new(()),
 		},
 		engine: Engine::detect(),
-		inner: Mutex::new(Inner::default()),
+		inner: Mutex::new(Table::default()),
+		shards: Vec::new(),
 		_marker: PhantomData,
 	};
 	assert!(store.project_and_admit(&0, 0, false, &()));
-	let capacity = store.lock().table.buckets.capacity();
+	let capacity = store.lock(0).buckets.capacity();
 	for i in 1..capacity {
 		assert!(store.project_and_admit(&u8::try_from(i).unwrap(), 0, false, &()));
 	}
@@ -201,7 +215,39 @@ fn a_failed_comparison_cannot_grow_a_full_table() {
 	let result = catch_unwind(AssertUnwindSafe(|| store.project_and_admit(&0, 0, false, &())));
 	assert!(result.is_err());
 	eq.store(false, Ordering::Relaxed);
-	assert_eq!(store.lock().table.buckets.capacity(), capacity);
+	assert_eq!(store.lock(0).buckets.capacity(), capacity);
 	assert!(!store.project_and_admit(&0, 0, false, &()));
 	assert!(store.project_and_admit(&u8::MAX, 0, false, &()));
+}
+
+#[test]
+fn replay_comparisons_cannot_poison_admission() {
+	struct Bad;
+	impl Hash for Bad {
+		fn hash<H: Hasher>(&self, _: &mut H) {}
+	}
+	impl PartialEq for Bad {
+		fn eq(&self, _: &Self) -> bool {
+			panic!("broken replay comparison")
+		}
+	}
+	impl Eq for Bad {}
+	let store = TypedStore {
+		project: |(): &()| Bad,
+		engine: Engine::detect(),
+		inner: Mutex::new(Table::default()),
+		shards: Vec::new(),
+		_marker: PhantomData,
+	};
+	let mut keys = Candidates::default();
+	let a = store.project(&mut keys, &());
+	let b = store.project(&mut keys, &());
+	let result = catch_unwind(AssertUnwindSafe(|| store.same(&keys, &a, &b)));
+	assert!(result.is_err());
+	assert!(!store.inner.is_poisoned());
+	store.discard(&mut keys, b);
+	assert_eq!(
+		store.admit(&mut keys, a, 0, false, false, false).unwrap().entry,
+		Some(0)
+	);
 }

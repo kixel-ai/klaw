@@ -73,3 +73,58 @@ fn cancellation_drops_the_future_even_with_an_outstanding_waker() {
 	drop(tasks);
 	waker.wake();
 }
+
+#[test]
+fn reuse_ends_at_an_escaped_registration_even_across_threads() {
+	let saved = RefCell::new(None);
+	let count = Cell::new(0);
+	let first = Cell::new(std::ptr::null());
+	let mut tasks = Tasks::new();
+	let id = tasks
+		.spawn(poll_fn(|cx| {
+			let n = count.get();
+			count.set(n + 1);
+			let waker = cx.waker();
+			match n {
+				0 => {
+					first.set(waker.data());
+					waker.wake_by_ref();
+				}
+				1 => {
+					assert_eq!(first.get(), waker.data(), "uncloned registration was replaced");
+					saved.replace(Some(waker.clone()));
+				}
+				2 => {
+					assert_eq!(first.get(), waker.data(), "last external clone was dropped");
+					saved.replace(Some(waker.clone()));
+				}
+				3 => {
+					assert_ne!(first.get(), waker.data());
+					saved.replace(Some(waker.clone()));
+					return Poll::Ready(42);
+				}
+				_ => unreachable!(),
+			}
+			Poll::Pending
+		}))
+		.id();
+	assert_eq!(tasks.poll(id), Ok(Poll::Pending));
+	assert_eq!(tasks.poll(id), Ok(Poll::Pending));
+	assert_eq!(tasks.orphaned(), None);
+	let old = saved.take().unwrap();
+	thread::spawn(move || drop(old.clone())).join().unwrap();
+	assert_eq!(tasks.orphaned(), Some(id));
+	assert_eq!(tasks.poll_spurious(id), Ok(Poll::Pending));
+	let old = saved.take().unwrap();
+	let clone = thread::scope(|scope| {
+		let clone = scope.spawn(move || old.clone());
+		assert_eq!(tasks.poll_spurious(id), Ok(Poll::Ready(())));
+		clone.join().unwrap()
+	});
+	saved.take().unwrap().wake();
+	assert_eq!(tasks.stale_waker(), None);
+	thread::spawn(move || clone.wake()).join().unwrap();
+	assert!(tasks.is_stale_waker(id));
+	assert_eq!(tasks.stale_waker(), Some(id));
+	assert_eq!(tasks.state(id), Some(TaskState::Done));
+}

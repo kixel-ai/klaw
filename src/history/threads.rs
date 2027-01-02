@@ -4,12 +4,15 @@
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
+use super::batch::{Arena, End};
 use super::key::Projected;
-use super::search::{Ahead, Child, Extended, Level, POLL, QuietTag, distinct, offered, write_path};
-use super::{DepthPolicy, Evaluator, Found, Histories, History, Scratch, Verdict, Visit, any, quiet};
+use super::search::{Ahead, Dispatch, Level, POLL, QuietTag, distinct, offered, write_path};
+use super::{DepthPolicy, Evaluator, Found, Histories, History, Verdict, Visit, any, quiet};
 use crate::builder::Parallel;
+use crate::parallel::{Crew, lock};
 use crate::search::Mode;
 
 /// The histories a level needs for each further thread.
@@ -142,29 +145,109 @@ where
 	G: Fn(&H, &H::State, bool) -> bool + Sync,
 {
 	const ALONE: bool = false;
+	fn workers(&self) -> usize {
+		self.threads
+	}
 
-	fn extend<'a>(
+	fn with_workers<R>(
 		&self,
-		evaluator: &Evaluator<'a, H, D, G>,
-		level: &Level<'_, H::Event>,
-	) -> Vec<Extended<'a, H::Event, D::Hit>> {
-		spread(evaluator, level, *self)
+		evaluator: &Evaluator<'_, H, D, G>,
+		run: impl FnOnce(&mut Dispatch<'_, H::Event, D::Hit>) -> R,
+	) -> R {
+		if self.threads == 1 {
+			return run(&mut |level, _| level);
+		}
+		thread::scope(|scope| {
+			// Drop inside the scope, even on unwind, before the scope joins.
+			let mut workers = Vec::new();
+			run(&mut |level, batch| {
+				let parents = width(&level, *self, evaluator.key.is_some());
+				let active = (parents / self.spread).clamp(1, self.threads);
+				if active == 1 {
+					return level;
+				}
+				while workers.len() + 1 < active {
+					let worker = Arc::new(Station {
+						crew: Crew::new(2),
+						job: Mutex::new(None),
+						arena: Mutex::new(Arena::default()),
+						panic: Mutex::new(None),
+					});
+					workers.push(Worker(worker.clone()));
+					scope.spawn(move || worker.run(evaluator));
+				}
+				batch.arenas.resize_with(active.max(batch.arenas.len()), Arena::default);
+				let turn = Arc::new(Job {
+					level,
+					parents,
+					active,
+					cursor: AtomicUsize::new(0),
+					stop: AtomicBool::new(false),
+					accepted: AtomicUsize::new(0),
+				});
+				for (arena, Worker(worker)) in batch.arenas[1..active].iter_mut().zip(&workers) {
+					std::mem::swap(arena, &mut lock(&worker.arena));
+					*lock(&worker.job) = Some(turn.clone());
+					worker.crew.start(2);
+				}
+				turn.work(evaluator, &mut batch.arenas[0]);
+				for (arena, Worker(worker)) in batch.arenas[1..active].iter_mut().zip(&workers) {
+					worker.crew.finish(0, 2);
+					if worker.crew.stopped() {
+						let payload = lock(&worker.panic).take().expect("worker panic");
+						resume_unwind(payload);
+					}
+					std::mem::swap(arena, &mut lock(&worker.arena));
+				}
+				batch.collect();
+				Arc::into_inner(turn).expect("all workers finished").level
+			})
+		})
 	}
 }
 
-/// Extend `level`'s first parents, in order, on up to `threads` threads, one for each `spread` of
-/// them: all of them unless one breaks a rule or panics or they fill the bound, and none where one thread is enough.
-fn spread<'a, H, D, G>(
-	evaluator: &Evaluator<'a, H, D, G>,
-	level: &Level<'_, H::Event>,
-	Parallel { threads, spread }: Parallel,
-) -> Vec<Extended<'a, H::Event, D::Hit>>
-where
-	H: History + Sync,
-	H::Event: Send + Sync,
-	D: Mode + Sync,
-	G: Fn(&H, &H::State, bool) -> bool + Sync,
-{
+/// Pair the caller with each additional worker independently. The crew grows
+/// with actual parallel work, even if the requested upper bound is usize::MAX.
+struct Worker<E, H>(Arc<Station<E, H>>);
+
+impl<E, H> Drop for Worker<E, H> {
+	fn drop(&mut self) {
+		self.0.crew.halt();
+	}
+}
+
+struct Station<E, H> {
+	crew: Crew,
+	job: Mutex<Option<Arc<Job<E>>>>,
+	arena: Mutex<Arena<E, H>>,
+	panic: Mutex<Option<crate::panic::Payload>>,
+}
+
+impl<E: Clone + Eq, T> Station<E, T> {
+	fn run<H: History<Event = E>, D: Mode<Hit = T>, G: Fn(&H, &H::State, bool) -> bool>(
+		&self,
+		evaluator: &Evaluator<'_, H, D, G>,
+	) {
+		// A panic outside the per-parent boundary must also release the
+		// leader. No model code runs under a station lock.
+		let result = catch_unwind(AssertUnwindSafe(|| {
+			self.crew.work(1, || {
+				let job = lock(&self.job).take().expect("active job");
+				let mut arena = std::mem::take(&mut *lock(&self.arena));
+				job.work(evaluator, &mut arena);
+				*lock(&self.arena) = arena;
+				drop(job);
+				self.crew.finish(1, 2);
+			});
+		}));
+		if let Err(payload) = result {
+			*lock(&self.panic) = Some(payload);
+			self.crew.halt();
+		}
+	}
+}
+
+fn width<E>(level: &Level<E>, Parallel { threads, .. }: Parallel, keyed: bool) -> usize {
 	// Reserve one step evaluation for every offer and one per parent in case it is terminal.
 	// A single parent over budget stays with the caller, which can poll between children.
 	let start = level.slot;
@@ -182,159 +265,117 @@ where
 	// A reduced search switches to lookups when it fills the table. Don't
 	// speculate across that change: a panic in a skipped callback cannot be
 	// distinguished from a real failure by replaying a potentially faulty model.
-	let parents = if evaluator.key.is_some() && level.room > 0 && level.room < level.offers.len() - before {
+	if keyed && level.room > 0 && level.room < level.offers.len() - before {
 		level.ends[start..start + parents].partition_point(|&end| end as usize - before <= level.room)
 	} else {
 		parents
-	};
-	let workers = (parents / spread).clamp(1, threads);
-	if workers == 1 {
-		return Vec::new();
 	}
-	// Small claims balance the threads at the level's end.
-	let grain = (parents / (workers * 16)).clamp(1, 64);
-	let cursor = AtomicUsize::new(0);
-	// Once a rule breaks or a history panics, every parent still unclaimed comes later, where the
-	// search needs little or nothing, so it is left to the search.
-	let stop = AtomicBool::new(false);
-	// Likewise once the first parents' children pass the bound on histories.
-	let accepted = AtomicUsize::new(0);
-	let work = || {
-		let mut runs = Vec::new();
-		let mut path = Vec::new();
-		let mut scratch = Scratch::default();
-		while !stop.load(Ordering::Relaxed) {
-			let first = cursor.fetch_add(grain, Ordering::Relaxed);
+}
+
+struct Job<E> {
+	level: Level<E>,
+	active: usize,
+	parents: usize,
+	cursor: AtomicUsize,
+	stop: AtomicBool,
+	accepted: AtomicUsize,
+}
+
+impl<E> Job<E> {
+	fn work<H: History<Event = E>, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
+		&self,
+		evaluator: &Evaluator<'_, H, D, G>,
+		arena: &mut Arena<E, D::Hit>,
+	) where
+		E: Clone + Eq,
+	{
+		let level = &self.level;
+		let parents = self.parents;
+		// As the end approaches small claims keep the last few workers busy.
+		let grain = (parents / (self.active * 16)).clamp(1, 64);
+		while !self.stop.load(Ordering::Relaxed) {
+			let first = self.cursor.fetch_add(grain, Ordering::Relaxed);
 			if first >= parents {
 				break;
 			}
-			let run: Vec<_> = (first..(first + grain).min(parents))
-				.map(|slot| {
-					let extended = extend(evaluator, level, start + slot, &mut path, &mut scratch);
-					let exceeded = match level.visit {
-						Visit::Probe => false,
-						Visit::Capped { .. } => extended.missed_cap(),
-						Visit::Check | Visit::Extend if level.room == usize::MAX => false,
-						Visit::Check | Visit::Extend => {
-							let count = extended.accepted();
-							accepted.fetch_add(count, Ordering::Relaxed).saturating_add(count) > level.room
-						}
-					};
-					if extended.stops(evaluator.found().is_some()) || exceeded {
-						stop.store(true, Ordering::Relaxed);
-					}
-					extended
-				})
-				.collect();
-			runs.push((first, run));
+			arena.runs.push(first);
+			for slot in first..(first + grain).min(parents) {
+				let (stop, count) = extend(evaluator, level, level.slot + slot, arena);
+				let exceeded = matches!(level.visit, Visit::Check | Visit::Extend)
+					&& level.room != usize::MAX
+					&& self.accepted.fetch_add(count, Ordering::Relaxed).saturating_add(count) > level.room;
+				if stop || exceeded {
+					self.stop.store(true, Ordering::Relaxed);
+				}
+			}
 		}
-		runs
-	};
-	// The scope joins all workers before releasing the borrowed level, even on unwind.
-	let mut runs = thread::scope(|scope| {
-		let others: Vec<_> = (1..workers).map(|_| scope.spawn(work)).collect();
-		let mut runs = work();
-		for other in others {
-			runs.extend(other.join().unwrap_or_else(|payload| resume_unwind(payload)));
-		}
-		runs
-	});
-	// Every claim is finished, so in order the runs are the level's first parents without a gap.
-	runs.sort_unstable_by_key(|&(first, _)| first);
-	runs.into_iter().flat_map(|(_, run)| run).collect()
+	}
 }
 
-/// Extend `level`'s `slot`th parent, stopping where one thread would.
-fn extend<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
-	evaluator: &Evaluator<'a, H, D, G>,
-	level: &Level<'_, H::Event>,
+/// Publish only complete verdicts. Keep the first panic after the prefix that
+/// succeeded so the search can raise or ignore it in serial order.
+fn extend<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
+	evaluator: &Evaluator<'_, H, D, G>,
+	level: &Level<H::Event>,
 	slot: usize,
-	path: &mut Vec<H::Event>,
-	scratch: &mut Scratch<H::Event>,
-) -> Extended<'a, H::Event, D::Hit> {
-	let mut extended = Extended::default();
+	arena: &mut Arena<H::Event, D::Hit>,
+) -> (bool, usize) {
+	let mut end = End::default();
+	let mut children = 0;
+	let mut accepted = 0;
+	let mut stop = false;
 	if level
 		.quiet_tags
 		.get(slot)
 		.is_some_and(|&tag| tag != QuietTag::Unsettled)
 	{
-		return extended;
+		arena.finish(0, end);
+		return (false, 0);
 	}
-	// Only `extended` is read after a panic, and a verdict enters it whole.
 	let caught = catch_unwind(AssertUnwindSafe(|| {
-		write_path(level.nodes, level.parents.start + slot, path);
+		write_path(&level.nodes, level.parents.start + slot, &mut arena.path);
 		let mut enabled = false;
 		let visit = level.visit;
-		for event in distinct(offered(level.offers, level.ends, slot)) {
-			path.push(event.clone());
-			let (verdict, state, key, quiet) = match evaluator.evaluate(path, None, visit, level.hits, scratch) {
-				Ok(result) => result,
-				Err(panic) => {
-					extended.goal_panic = Some(panic);
-					return;
-				}
-			};
-			let enough = visit == Visit::Probe
-				|| matches!(verdict, Verdict::Broken(_))
+		for event in distinct(offered(&level.offers, &level.ends, slot)) {
+			arena.path.push(event.clone());
+			let (verdict, state, key, quiet) =
+				match evaluator.evaluate(&arena.path, None, visit, &level.hits, &mut arena.scratch) {
+					Ok(result) => result,
+					Err(panic) => {
+						end.goal_panic = Some(panic);
+						return;
+					}
+				};
+			let refused = verdict == Verdict::Disabled;
+			let stops = matches!(verdict, Verdict::Broken(_))
 				|| matches!(key, Some(Projected::Capped(_, None)))
 				|| (evaluator.found().is_some()
-					&& matches!(&verdict, Verdict::Accepted(holding) if !holding.is_empty()));
-			let refused = verdict == Verdict::Disabled;
-			enabled |= !refused;
-			// Its drop may panic, which must be found before its verdict is published.
+					&& matches!(&verdict,Verdict::Accepted(holding) if !holding.is_empty()));
 			drop(state);
-			extended.children.push(Child {
-				verdict,
-				offers: std::mem::take(&mut scratch.offered),
-				key,
-				quiet,
-			});
-			if enough && !refused {
+			accepted += usize::from(matches!(verdict, Verdict::Accepted(_)));
+			enabled |= !refused;
+			arena.push(verdict, key, quiet);
+			children += 1;
+			stop = stops;
+			if stops || visit == Visit::Probe && !refused {
 				return;
 			}
-			path.pop();
+			arena.path.pop();
 		}
 		if !enabled && evaluator.settles {
-			match evaluator.settle(path, None, level.hits) {
-				Ok(settled) => extended.quiet = Some(settled),
-				Err(panic) => extended.goal_panic = Some(panic),
+			match evaluator.settle(&arena.path, None, &level.hits) {
+				Ok(settled) => {
+					stop = settled.0.is_err() || evaluator.found().is_some() && !settled.1.is_empty();
+					end.quiet = Some(settled);
+				}
+				Err(panic) => end.goal_panic = Some(panic),
 			}
 		}
 	}));
-	extended.panic = caught.err();
-	extended
-}
-
-impl<E, H> Extended<'_, E, H> {
-	fn accepted(&self) -> usize {
-		(self.children.iter())
-			.filter(|child| matches!(child.verdict, Verdict::Accepted(_)))
-			.count()
-	}
-
-	fn found(&self) -> bool {
-		self.children
-			.iter()
-			.any(|child| matches!(&child.verdict, Verdict::Accepted(holding) if !holding.is_empty()))
-			|| self.quiet.as_ref().is_some_and(|(_, holding)| !holding.is_empty())
-	}
-
-	fn missed_cap(&self) -> bool {
-		matches!(
-			self.children.last(),
-			Some(child) if matches!(child.key, Some(Projected::Capped(_, None)))
-		)
-	}
-
-	/// Whether the search ends by this level, if it reaches this parent.
-	fn stops(&self, stop_on_goal: bool) -> bool {
-		let broken = matches!(self.children.last(), Some(child) if matches!(child.verdict, Verdict::Broken(_)));
-		broken
-			|| self.panic.is_some()
-			|| self.goal_panic.is_some()
-			|| matches!(self.quiet, Some((Err(_), _)))
-			|| stop_on_goal && self.found()
-	}
+	end.panic = caught.err();
+	stop |= end.panic.is_some() || end.goal_panic.is_some();
+	arena.finish(children, end);
+	(stop, accepted)
 }
 
 #[cfg(test)]

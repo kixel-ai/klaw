@@ -84,7 +84,7 @@ impl Bell {
 
 /// Runs turns, each on the first few of a search's threads: the first, which starts every turn,
 /// and others that wait for one between.
-pub(super) struct Crew {
+pub(crate) struct Crew {
 	posts: Vec<Padded<Post>>,
 	/// The threads done with the turn.
 	finished: Padded<AtomicUsize>,
@@ -103,7 +103,7 @@ struct Post {
 }
 
 impl Crew {
-	pub(super) fn new(threads: usize) -> Self {
+	pub(crate) fn new(threads: usize) -> Self {
 		Self {
 			posts: (0..threads).map(|_| Padded::default()).collect(),
 			finished: Padded::default(),
@@ -112,20 +112,20 @@ impl Crew {
 		}
 	}
 
-	pub(super) fn halt(&self) {
+	pub(crate) fn halt(&self) {
 		self.stop.store(true, Ordering::Release);
 		for post in &self.posts {
 			post.bell.ring();
 		}
 	}
 
-	pub(super) fn stopped(&self) -> bool {
+	pub(crate) fn stopped(&self) -> bool {
 		self.stop.load(Ordering::Acquire)
 	}
 
 	/// Start the next turn on the first `active` threads, from the first thread, which takes it
 	/// too and must have [`finish`](Crew::finish)ed the last.
-	pub(super) fn start(&self, active: usize) {
+	pub(crate) fn start(&self, active: usize) {
 		let turn = self.turns.load(Ordering::Relaxed) + 1;
 		for post in &self.posts[1..active] {
 			post.turn.store(turn, Ordering::Release);
@@ -134,7 +134,7 @@ impl Crew {
 	}
 
 	/// Take each turn thread `index`, not the first, is told to until the crew halts.
-	pub(super) fn work(&self, index: usize, mut turn: impl FnMut()) {
+	pub(crate) fn work(&self, index: usize, mut turn: impl FnMut()) {
 		let post = &self.posts[index];
 		let mut taken = 0;
 		loop {
@@ -150,7 +150,7 @@ impl Crew {
 
 	/// Thread `index` is done with a turn `active` threads take. The first waits for the others,
 	/// unless the crew halts.
-	pub(super) fn finish(&self, index: usize, active: usize) {
+	pub(crate) fn finish(&self, index: usize, active: usize) {
 		// No turn ends before this thread is done with it.
 		let turn = self.turns.load(Ordering::Relaxed);
 		if self.finished.fetch_add(1, Ordering::AcqRel) + 1 == active {
