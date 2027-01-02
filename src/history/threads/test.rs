@@ -93,7 +93,7 @@ fn deferred_find_finishes_the_worker_batch_and_releases_keys() {
 	Parallel { threads: 2, spread: 1 }.with_workers(&evaluator, |dispatch| dispatch(level, &mut batch));
 	assert_eq!(batch.len(), 2);
 	for _ in 0..batch.len() {
-		let mut parent = batch.next();
+		let mut parent = batch.next().expect("worker result");
 		let mut accepted = 0;
 		while let Some(child) = parent.children.next() {
 			accepted += usize::from(matches!(child.verdict, Verdict::Accepted(_)));
@@ -381,7 +381,7 @@ fn capped_merge_level_stays_parallel_across_multiple_grains() {
 	Parallel { threads: 2, spread: 1 }.with_workers(&evaluator, |dispatch| dispatch(level, &mut batch));
 	assert_ne!(batch.len(), 0);
 	for _ in 0..batch.len() {
-		let mut ext = batch.next();
+		let mut ext = batch.next().expect("worker result");
 		assert!(ext.children.next().is_some());
 		assert!(ext.children.next().is_none());
 		assert!(ext.end.panic.is_none());

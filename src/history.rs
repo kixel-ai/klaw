@@ -1451,7 +1451,8 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		}: &mut Scratch<H::Event>,
 	) -> Evaluated<D::Hit, H::State> {
 		let once = self.evaluate_once(path, parent, visit, hits, offered, keys);
-		if !self.audit && !self.eager_quiet && visit != Visit::Probe {
+		let settle = self.eager_quiet && visit == Visit::Extend && offered.is_empty();
+		if !self.audit && !settle && visit != Visit::Probe {
 			// Nothing below applies, and repacking the result would copy the state.
 			return once;
 		}
@@ -1495,7 +1496,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		if visit == Visit::Probe && matches!(verdict, Verdict::Broken(_)) {
 			return Ok((Verdict::Accepted(Vec::new()), None, None, None));
 		}
-		if self.eager_quiet && visit == Visit::Extend && offered.is_empty() && matches!(verdict, Verdict::Accepted(_)) {
+		if settle && matches!(verdict, Verdict::Accepted(_)) {
 			let state = state.expect("an eager quiet child keeps its live state");
 			let quiet = self.settle_early(path, &state, hits);
 			// Its drop may panic, which belongs to this evaluation, as if it settled in turn.

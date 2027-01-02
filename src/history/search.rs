@@ -74,9 +74,8 @@ impl<E, H> Kept<E, H> {
 		self.quiet.clear();
 	}
 
-	/// Add a history and its offers.
-	fn push(&mut self, offers: impl IntoIterator<Item = E>, quiet: Option<BufferedQuiet<H>>) {
-		self.offers.extend(offers);
+	/// Record a history after appending its offers.
+	fn finish(&mut self, quiet: Option<BufferedQuiet<H>>) {
 		let Ok(end) = u32::try_from(self.offers.len()) else {
 			panic!("more than 2^32 offers in one level");
 		};
@@ -148,12 +147,12 @@ impl<H: History, D: Mode, G> Ahead<H, D, G> for crate::builder::Full {
 ///
 /// Levels retain parent links and flat offer buffers. A single-parent, single-offer chain
 /// can move one live state forward. Otherwise only the current evaluation needs a state.
-pub(super) fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
+pub(super) fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool, A: Ahead<H, D, G>>(
 	evaluator: &Evaluator<'_, H, D, G>,
 	limit: Limit,
 	histories: Option<usize>,
 	progress: &mut Hook<'_>,
-	ahead: &impl Ahead<H, D, G>,
+	ahead: &A,
 ) -> Outcome<H::Event, D::Hit> {
 	if histories == Some(0) {
 		return Outcome::Exceeded(Box::new(Exceeded {
@@ -169,7 +168,7 @@ pub(super) fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	}
 	ahead.with_workers(evaluator, |dispatch| {
 		let mut search = Search::new(evaluator, limit, histories, progress, dispatch);
-		match search.run() {
+		match search.run::<A>() {
 			// A find witness can be longer than one hidden at a merge. Check
 			// pending comparisons against keys admitted up to that witness.
 			ControlFlow::Break(hit @ Outcome::Hit(..)) if evaluator.mode.found().is_some() => {
@@ -302,7 +301,7 @@ where
 		}
 	}
 
-	fn run(&mut self) -> Flow<H::Event, D::Hit> {
+	fn run<A: Ahead<H, D, G>>(&mut self) -> Flow<H::Event, D::Hit> {
 		self.levels.push(1);
 		self.root()?;
 		let mut current = Kept::new();
@@ -320,7 +319,7 @@ where
 				sole: parents.len() == 1,
 			};
 			let before = self.stats.distinct;
-			self.extend_level(turn, parents.clone(), &mut current, &mut batch)?;
+			self.extend_level::<A>(turn, parents.clone(), &mut current, &mut batch)?;
 			if let Some((hit, events)) = self.pending.take() {
 				return ControlFlow::Break(Outcome::Hit(hit, self.stats, events));
 			}
@@ -358,12 +357,13 @@ where
 			.expect("the root fits in an empty table");
 		}
 		self.carried = state;
-		self.next.push(self.scratch.offered.drain(..), quiet);
+		self.next.offers.append(&mut self.scratch.offered);
+		self.next.finish(quiet);
 		ControlFlow::Continue(())
 	}
 
 	/// Extend each of `parents`, which `current` describes, by one event.
-	fn extend_level(
+	fn extend_level<A: Ahead<H, D, G>>(
 		&mut self,
 		turn: Turn,
 		parents: Range<usize>,
@@ -390,14 +390,13 @@ where
 			};
 			// Poll before dispatch, then drain the whole batch in order. The budget covers
 			// all its offers and possible quiet replays, so no poll skips a completed rule.
-			if batch.len() == 0 && (slot == 0 || self.progress.is_set() && self.pending.is_none()) {
+			if !A::ALONE && batch.len() == 0 && (slot == 0 || self.progress.is_set() && self.pending.is_none()) {
 				self.poll(turn)?;
 				self.dispatch(turn, parents.clone(), slot, current, batch);
 			}
-			let last_in_batch = batch.len() == 1;
-			let extended = batch.next();
+			let last_in_batch = !A::ALONE && batch.len() == 1;
 			let offers = offered(&current.offers, &current.ends, slot);
-			self.extend_parent(turn, parent, offers, state, quiet, extended)?;
+			self.extend_parent::<A>(turn, parent, offers, state, quiet, batch)?;
 			if last_in_batch {
 				if let Some(store) = self.evaluator.key {
 					for arena in &mut batch.arenas {
@@ -480,25 +479,29 @@ where
 	}
 
 	/// Extend the history at hand, `parent`, by each of its distinct `offers`, then settle it if it
-	/// turns out to be terminal. Its `state`, `quiet` result and `extended` children are used where
+	/// turns out to be terminal. Its `state`, `quiet` result and any buffered children are used where
 	/// they are known.
-	fn extend_parent(
+	fn extend_parent<A: Ahead<H, D, G>>(
 		&mut self,
 		turn: Turn,
 		parent: usize,
 		offers: &[H::Event],
 		mut state: Option<H::State>,
 		quiet: Option<BufferedQuiet<D::Hit>>,
-		extended: Extended<'_, H::Event, D::Hit>,
+		batch: &mut Batch<H::Event, D::Hit>,
 	) -> Flow<H::Event, D::Hit> {
-		let Extended {
-			mut children,
-			end: End {
-				quiet: settled,
-				mut panic,
-				mut goal_panic,
-			},
-		} = extended;
+		let (mut children, end) = if !A::ALONE
+			&& let Some(Extended { children, end }) = batch.next()
+		{
+			(Some(children), end)
+		} else {
+			(None, End::default())
+		};
+		let End {
+			quiet: settled,
+			mut panic,
+			mut goal_panic,
+		} = end;
 		let mut enabled = false;
 		let mut events = distinct(offers).peekable();
 		let mut first = true;
@@ -510,7 +513,7 @@ where
 			};
 			self.path.push(event.clone());
 			let (visit, beyond) = self.visit(turn);
-			let (verdict, key, quiet, offers, keys) = match children.next() {
+			let (verdict, key, quiet, offers, keys) = match children.as_mut().and_then(|batch| batch.next()) {
 				Some(child) => (
 					child.verdict,
 					child.key,
@@ -597,9 +600,10 @@ where
 							panic!("more than 2^32 histories kept to extend");
 						};
 						match offers {
-							Some(offers) => self.next.push(offers, quiet),
-							None => self.next.push(self.scratch.offered.drain(..), quiet),
+							Some(offers) => self.next.offers.extend(offers),
+							None => self.next.offers.append(&mut self.scratch.offered),
 						}
+						self.next.finish(quiet);
 						self.nodes.push(Node {
 							parent,
 							event: event.clone(),

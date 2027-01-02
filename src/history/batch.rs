@@ -43,12 +43,9 @@ impl<E, H> Batch<E, H> {
 		self.left
 	}
 
-	pub(super) fn next(&mut self) -> Extended<'_, E, H> {
+	pub(super) fn next(&mut self) -> Option<Extended<'_, E, H>> {
 		if self.left == 0 {
-			return Extended {
-				children: Children { arena: None, left: 0 },
-				end: End::default(),
-			};
+			return None;
 		}
 		let &(_, worker) = self.order.last().expect("claimed grain");
 		self.at += 1;
@@ -63,13 +60,10 @@ impl<E, H> Batch<E, H> {
 		} else {
 			(count as usize, End::default())
 		};
-		Extended {
-			children: Children {
-				arena: Some(arena),
-				left,
-			},
+		Some(Extended {
+			children: Children { arena, left },
 			end,
-		}
+		})
 	}
 }
 
@@ -174,7 +168,7 @@ impl<E, H> Arena<E, H> {
 }
 
 pub(super) struct Children<'a, E, H> {
-	arena: Option<&'a mut Arena<E, H>>,
+	arena: &'a mut Arena<E, H>,
 	left: usize,
 }
 
@@ -189,7 +183,7 @@ pub(super) struct Child<'a, E, H> {
 impl<E, H> Children<'_, E, H> {
 	pub(super) fn next(&mut self) -> Option<Child<'_, E, H>> {
 		self.left = self.left.checked_sub(1)?;
-		let arena = self.arena.as_mut().expect("worker result");
+		let arena = &mut *self.arena;
 		let tag = arena.children.pop_front().expect("worker child");
 		let detail = match tag {
 			WAITING => {
