@@ -27,7 +27,9 @@ pub(super) fn split(graph: &StateGraph, groups: &mut Groups, threads: usize) {
 		graph,
 		groups,
 		last: SEARCHED,
-		tally: Tally::new(graph.strong.len()),
+		threads,
+		masks: graph.sets.masks(&graph.strong),
+		tally: Tally::new(if graph.strong.len() > 64 { graph.strong.len() } else { 0 }),
 	};
 	let searched = Some(Id::new(SEARCHED));
 
@@ -664,6 +666,9 @@ struct Split<'g> {
 	/// The last group made. A split drops a state from every later component, so there are at
 	/// most as many components as states, and each takes a group.
 	last: u32,
+	threads: usize,
+	/// Precomputed `(strong_mask, label_masks)` when there are at most 64 fairness classes.
+	masks: Option<(u64, Vec<u64>)>,
 	tally: Tally,
 }
 
@@ -767,6 +772,9 @@ impl Split<'_> {
 		for &s in component {
 			self.groups[s as usize] = Some(group);
 		}
+		if let Some((strong_mask, label_masks)) = &self.masks {
+			return settle_small(graph, self.groups, component, group, *strong_mask, label_masks, self.threads);
+		}
 		self.tally.count(graph, component, group, self.groups);
 		let starved = self.tally.starve(&graph.strong, component.len());
 		let rest = match starved {
@@ -795,6 +803,138 @@ impl Split<'_> {
 		self.tally.clear();
 		rest
 	}
+}
+
+/// Fast 64-bit bitmask fairness tally and strong-fairness pruning for graphs with at most 64
+/// fairness classes, parallelizing large SCCs across `threads`.
+fn settle_small(
+	graph: &StateGraph,
+	groups: &mut Groups,
+	component: &[u32],
+	group: Id,
+	strong_mask: u64,
+	label_masks: &[u64],
+	threads: usize,
+) -> Option<Vec<u32>> {
+	let n_classes = graph.strong.len();
+	if n_classes == 0 {
+		return None;
+	}
+	let valid_mask = if n_classes == 64 {
+		u64::MAX
+	} else {
+		(1u64 << n_classes) - 1
+	};
+	let target = Some(group);
+	let scan = |slice: &[u32], groups: &Groups| -> (u64, u64, u64) {
+		let mut any_en = 0u64;
+		let mut all_en = !0u64;
+		let mut taken = 0u64;
+		for &s in slice {
+			let mut state_en = 0u64;
+			for e in graph.out(s) {
+				let m = label_masks[graph.labels.get(e) as usize];
+				if m == 0 {
+					continue;
+				}
+				state_en |= m;
+				if (m & !taken) != 0 && groups[graph.to(e) as usize] == target {
+					taken |= m;
+				}
+			}
+			any_en |= state_en;
+			all_en &= state_en;
+		}
+		(any_en, all_en, taken)
+	};
+	let workers = if threads > 1 && component.len() >= BLOCK {
+		threads.min(component.len().div_ceil(BLOCK))
+	} else {
+		1
+	};
+	let (any_en, all_en, taken) = if workers <= 1 {
+		scan(component, groups)
+	} else {
+		let chunk = component.len().div_ceil(workers);
+		let groups_ref: &Groups = groups;
+		thread::scope(|scope| {
+			let mut handles = Vec::with_capacity(workers);
+			for slice in component.chunks(chunk) {
+				handles.push(scope.spawn(move || scan(slice, groups_ref)));
+			}
+			let mut any_en = 0u64;
+			let mut all_en = !0u64;
+			let mut taken = 0u64;
+			for h in handles {
+				let (a, all, t) = h.join().unwrap_or_else(|p| resume_unwind(p));
+				any_en |= a;
+				all_en &= all;
+				taken |= t;
+			}
+			(any_en, all_en, taken)
+		})
+	};
+
+	let weak_mask = valid_mask & !strong_mask;
+	if (all_en & !taken & weak_mask) != 0 {
+		for &s in component {
+			groups[s as usize] = None;
+		}
+		return None;
+	}
+	let strong_starved = any_en & !taken & strong_mask;
+	if strong_starved == 0 {
+		return None;
+	}
+
+	if workers <= 1 {
+		let mut rest = Vec::new();
+		for &s in component {
+			if graph
+				.out(s)
+				.any(|e| (label_masks[graph.labels.get(e) as usize] & strong_starved) != 0)
+			{
+				groups[s as usize] = None;
+			} else {
+				rest.push(s);
+			}
+		}
+		return (!rest.is_empty()).then_some(rest);
+	}
+
+	let chunk = component.len().div_ceil(workers);
+	let (kept, dropped) = thread::scope(|scope| {
+		let mut handles = Vec::with_capacity(workers);
+		for slice in component.chunks(chunk) {
+			handles.push(scope.spawn(move || {
+				let mut keep = Vec::new();
+				let mut drop_list = Vec::new();
+				for &s in slice {
+					if graph
+						.out(s)
+						.any(|e| (label_masks[graph.labels.get(e) as usize] & strong_starved) != 0)
+					{
+						drop_list.push(s);
+					} else {
+						keep.push(s);
+					}
+				}
+				(keep, drop_list)
+			}));
+		}
+		let mut kept = Vec::new();
+		let mut dropped = Vec::new();
+		for h in handles {
+			let (k, d) = h.join().unwrap_or_else(|p| resume_unwind(p));
+			kept.extend(k);
+			dropped.extend(d);
+		}
+		(kept, dropped)
+	});
+	for s in dropped {
+		groups[s as usize] = None;
+	}
+	(!kept.is_empty()).then_some(kept)
 }
 
 /// The classes a component enables but never takes inside, if one rules a fair cycle through
@@ -894,8 +1034,9 @@ struct Call {
 	state: u32,
 	/// Whether it may yet be the first of its component opened.
 	root: bool,
-	/// Its next edge to follow.
+	/// Its next edge to follow, and the exclusive end of its outgoing edge range.
 	edge: usize,
+	end: usize,
 }
 
 impl Tarjan {
@@ -917,8 +1058,7 @@ impl Tarjan {
 			let mut call = Call::new(graph, first);
 			'call: loop {
 				let v = call.state as usize;
-				let end = graph.out(call.state).end;
-				while call.edge < end {
+				while call.edge < call.end {
 					let w = graph.to(call.edge);
 					call.edge += 1;
 					// A settled component's states have left the group.
@@ -963,10 +1103,12 @@ impl Tarjan {
 
 impl Call {
 	fn new(graph: &StateGraph, state: u32) -> Self {
+		let out = graph.out(state);
 		Self {
 			state,
 			root: true,
-			edge: graph.out(state).start,
+			edge: out.start,
+			end: out.end,
 		}
 	}
 }

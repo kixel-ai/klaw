@@ -965,3 +965,37 @@ fn offsets_extend_relative_handles_u32_overflow() {
 		assert_eq!(offsets.get(i), v);
 	}
 }
+
+#[test]
+fn parallel_reverse_and_wedged_match_serial() {
+	let mut next = random(0xbb67_ae85_84ca_a73b);
+	for _ in 0..if cfg!(miri) { 4 } else { 150 } {
+		let n = 2 + next(96) as usize;
+		let mut graph = StateGraph::new(1);
+		for s in 0..n {
+			graph.state();
+			graph.marks[0].push(next(4) as u32);
+			for _ in 0..next(4) {
+				let to = next(n as u64) as u32;
+				if to != s as u32 {
+					graph.edge(to, &[]);
+				}
+			}
+		}
+		graph.end();
+		let rev_serial = recover::Reverse::new(&graph, 1);
+		let rev_parallel = recover::Reverse::new(&graph, 4);
+		for s in graph.states() {
+			let mut a = recover::Reverse::into(&rev_serial, s).to_vec();
+			let mut b = recover::Reverse::into(&rev_parallel, s).to_vec();
+			a.sort_unstable();
+			b.sort_unstable();
+			assert_eq!(a, b, "reverse edges for state {s}");
+		}
+		for bound in [None, Some(0), Some(1), Some(2), Some(5)] {
+			let s_res = recover::wedged(&graph, 0, bound, 1, || &rev_serial);
+			let p_res = recover::wedged(&graph, 0, bound, 4, || &rev_parallel);
+			assert_eq!(p_res, s_res, "wedged mismatch for bound={bound:?}");
+		}
+	}
+}
