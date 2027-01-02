@@ -19,7 +19,7 @@ LITERAL = re.compile(
 # The only files that may name each lint. Naming it is the one way to turn it off, however the attribute is wrapped,
 # so the scan reads no attribute syntax. A listed file that no longer names it fails too, which keeps the list true.
 SUPPRESSED = {
-	r"unsafe_code": {"src/hash/aes.rs", "src/tasks/job.rs", "site/wasm/src/abi.rs", "site/wasm/src/buffer.rs", "rattle/smoke/generated.rs"},
+	r"unsafe_code": {"src/hash/aes.rs", "site/wasm/src/abi.rs", "site/wasm/src/buffer.rs", "rattle/smoke/generated.rs"},
 	# Clippy's `style` group holds `disallowed_methods`, `all` holds `style`, and `warnings` is whatever only warns unasked.
 	r"disallowed_methods|clippy\s*::\s*(?:all|style)|(?:allow|expect)\s*\([^)]*\bwarnings": {"src/parallel/crew.rs"},
 }

@@ -59,8 +59,8 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   A search with 2,049 keys peaked at 157 KiB of heap, down from 348 KiB. The table holds up to 2^32 entries.
 - Parallel `History` searches reuse workers, offers and projected key buffers across levels. They still report results
   in serial order. On a binary tree with 16,383 histories this reduced peak heap from 3.1 MiB to about 200 KiB.
-- `Tasks` reuses a registration when no waker escaped the previous poll. Futures and their outputs now share one
-  allocation. Completion still drops the future immediately, but the allocation stays until the pool drops.
+- `Tasks` reuses a registration when no waker escaped the previous poll, so a poll that leaves no waker behind allocates
+  nothing. A future whose destructor panics as it completes no longer leaks its output.
 - A parallel search that observes steps, such as `.live()`, no longer explores again in serial order when `max_depth`
   cuts it off. Only a panic still needs that second pass.
 - `Refinement` builds the next concrete state over a discarded one, as an unrefined search does, where it used to clone

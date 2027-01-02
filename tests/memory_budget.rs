@@ -215,7 +215,7 @@ fn memory_budget() {
 	budget("quotient", WIDTH + 1, 28, 64, || {
 		small().quotient(ring).assume_sound().check().unwrap().stats.distinct
 	});
-	budget("task lifecycle", 1001, 3, 1, || {
+	budget("task lifecycle", 1001, 4, 1, || {
 		let mut tasks = klaw::Tasks::new();
 		let mut left = 1000;
 		let handle = tasks.spawn(std::future::poll_fn(move |cx| {

@@ -9,17 +9,15 @@
 
 use std::any::{Any, TypeId};
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 
 use crate::Disabled;
-
-mod job;
 
 #[cfg(test)]
 mod test;
@@ -210,11 +208,28 @@ impl Task<'_> {
 
 enum Slot<'a> {
 	Active {
-		future: Pin<Box<dyn job::Job + 'a>>,
+		future: Pin<Box<dyn Future<Output = Box<dyn Any>> + 'a>>,
 		registration: Option<Registration>,
 	},
-	Done(Pin<Box<dyn job::Job + 'a>>),
+	Done(Box<dyn Any>),
 	Cancelled,
+}
+
+/// Run `future` and drop it, then box its output.
+///
+/// The output outlives the scope that drops the future, so a destructor that panics still drops
+/// it. `future.await` leaks it instead.
+async fn finish<F>(future: F) -> Box<dyn Any>
+where
+	F: Future,
+	F::Output: Any,
+{
+	let output;
+	{
+		let mut future = pin!(future);
+		output = poll_fn(|cx| future.as_mut().poll(cx)).await;
+	}
+	Box::new(output)
 }
 
 impl Slot<'_> {
@@ -319,7 +334,7 @@ impl<'a> Tasks<'a> {
 			stale: None,
 			output_type: TypeId::of::<F::Output>(),
 			slot: Slot::Active {
-				future: job::pin(future),
+				future: Box::pin(finish(future)),
 				registration: None,
 			},
 		});
@@ -400,14 +415,13 @@ impl<'a> Tasks<'a> {
 			}
 			None => registration.insert(Registration::new()),
 		};
-		let result = future.as_mut().poll(&mut Context::from_waker(&registration.waker));
-		if result.is_ready() {
-			let Slot::Active { future, .. } = std::mem::replace(&mut task.slot, Slot::Cancelled) else {
-				unreachable!()
-			};
-			task.slot = Slot::Done(future);
+		match future.as_mut().poll(&mut Context::from_waker(&registration.waker)) {
+			Poll::Pending => Ok(Poll::Pending),
+			Poll::Ready(output) => {
+				task.slot = Slot::Done(output);
+				Ok(Poll::Ready(()))
+			}
 		}
-		Ok(result)
 	}
 
 	/// Drop an active task's future immediately and mark it [`TaskState::Cancelled`].
@@ -484,7 +498,7 @@ impl<'a> Tasks<'a> {
 	pub fn output<T: Any>(&self, handle: TaskHandle<T>) -> Option<&T> {
 		self.assert_output_type(handle);
 		match self.slot(handle.id) {
-			Some(Slot::Done(output)) => Some(output.output().downcast_ref::<T>().expect("validated task output type")),
+			Some(Slot::Done(output)) => Some(output.downcast_ref::<T>().expect("validated task output type")),
 			_ => None,
 		}
 	}
