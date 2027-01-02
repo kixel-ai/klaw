@@ -300,6 +300,13 @@ impl Default for Batch {
 }
 
 impl Batch {
+	fn clear_keep_first(&mut self) {
+		self.states.clear_keep_first();
+		self.marks.clear_keep_first();
+		self.edges.clear_keep_first();
+		self.steps.clear_keep_first();
+	}
+
 	fn reset(&mut self) {
 		*self = Self::default();
 	}
@@ -489,11 +496,20 @@ where
 	fn level(&self, offsets: &[u32], next_len: usize) {
 		let keep_last = next_len != 0;
 		if let Some(arc) = lock(&self.commit_in).take() {
-			let input =
+			let mut input =
 				Arc::try_unwrap(arc).unwrap_or_else(|_| unreachable!("workers dropped commit input before finish"));
 			let active = offsets.len();
 			let level_len = input.level_len;
-			// Free all per-level batch chunks before growing the graph with this level's edges.
+			// Free all extra per-level batch chunks before growing the graph, keeping only chunk
+			// zero across levels so narrow-level runs avoid per-level realloc churn.
+			for (slot, mut batch) in self.batches.iter().zip(input.batches.drain(..)) {
+				if keep_last {
+					batch.clear_keep_first();
+				} else {
+					batch.reset();
+				}
+				*lock(slot) = batch;
+			}
 			drop(input.batches);
 			let mut rows = input.rows;
 			let keep_rows = if keep_last { level_len } else { 0 };
@@ -578,7 +594,11 @@ where
 		rows.clear();
 		trim_vec(rows, if keep_last { level_len } else { 0 });
 		for batch in &mut batches {
-			batch.reset();
+			if keep_last {
+				batch.clear_keep_first();
+			} else {
+				batch.reset();
+			}
 		}
 		drop(batches);
 		if !keep_last {

@@ -211,7 +211,13 @@ pub(super) fn flood_bounded(
 				trim_bucket(b, used);
 			}
 			buckets = (0..threads)
-				.map(|i| if i < need { std::mem::take(&mut *lock(&out[i])) } else { Vec::new() })
+				.map(|i| {
+					if i < need {
+						std::mem::take(&mut *lock(&out[i]))
+					} else {
+						Vec::new()
+					}
+				})
 				.collect();
 			taken += 1;
 		}

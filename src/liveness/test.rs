@@ -886,11 +886,7 @@ fn packed_extend_buf_matches_push_across_widths_and_alignments() {
 	let mut next = random(0x6a09_e667_f3bc_c908);
 	// Exhaustive bit alignment test for every power-of-two width.
 	for width in [0u32, 1, 2, 4, 8, 16, 32] {
-		let max_val = if width == 0 {
-			7
-		} else {
-			u32::MAX >> (32 - width)
-		};
+		let max_val = if width == 0 { 7 } else { u32::MAX >> (32 - width) };
 		for prefix_len in [0usize, 1, 2, 3, 7, 15, 16, 31, 32, 63, 64, 65] {
 			let mut expected = Vec::new();
 			let mut packed = Packed::new();

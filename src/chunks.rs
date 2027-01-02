@@ -41,6 +41,16 @@ impl<T, const BYTES: usize> Chunks<T, BYTES> {
 		&self.chunks
 	}
 
+	/// Clear all elements, releasing every chunk past the first so small levels reuse chunk zero
+	/// without reallocation while wide levels release their extra chunks immediately.
+	pub(crate) fn clear_keep_first(&mut self) {
+		self.chunks.truncate(1);
+		if let Some(first) = self.chunks.first_mut() {
+			first.clear();
+		}
+		self.len = 0;
+	}
+
 	#[inline]
 	pub(crate) fn push(&mut self, value: T) {
 		if self.len >> Self::SHIFT == self.chunks.len() {

@@ -289,7 +289,13 @@ fn peel_atomic(graph: &StateGraph, groups: &Groups, threads: usize) -> Vec<u32> 
 				trim_bucket(b, used);
 			}
 			buckets = (0..workers)
-				.map(|i| if i < need { std::mem::take(&mut *lock(&out[i])) } else { Vec::new() })
+				.map(|i| {
+					if i < need {
+						std::mem::take(&mut *lock(&out[i]))
+					} else {
+						Vec::new()
+					}
+				})
 				.collect();
 		}
 	});
@@ -773,7 +779,15 @@ impl Split<'_> {
 			self.groups[s as usize] = Some(group);
 		}
 		if let Some((strong_mask, label_masks)) = &self.masks {
-			return settle_small(graph, self.groups, component, group, *strong_mask, label_masks, self.threads);
+			return settle_small(
+				graph,
+				self.groups,
+				component,
+				group,
+				*strong_mask,
+				label_masks,
+				self.threads,
+			);
 		}
 		self.tally.count(graph, component, group, self.groups);
 		let starved = self.tally.starve(&graph.strong, component.len());
@@ -1029,14 +1043,16 @@ struct Tarjan {
 	calls: Vec<Call>,
 }
 
-/// An open state.
+/// An open state, packed into 16 bytes so deep DFS stacks keep peak memory low.
 struct Call {
 	state: u32,
+	/// Remaining outgoing edges, or `u16::MAX` when the state has at least `u16::MAX` edges
+	/// and the end must be queried from the graph.
+	left: u16,
 	/// Whether it may yet be the first of its component opened.
 	root: bool,
-	/// Its next edge to follow, and the exclusive end of its outgoing edge range.
+	/// Its next edge to follow.
 	edge: usize,
-	end: usize,
 }
 
 impl Tarjan {
@@ -1058,9 +1074,17 @@ impl Tarjan {
 			let mut call = Call::new(graph, first);
 			'call: loop {
 				let v = call.state as usize;
-				while call.edge < call.end {
+				let end = if call.left == u16::MAX {
+					graph.out(call.state).end
+				} else {
+					call.edge + usize::from(call.left)
+				};
+				while call.edge < end {
 					let w = graph.to(call.edge);
 					call.edge += 1;
+					if call.left != u16::MAX {
+						call.left -= 1;
+					}
 					// A settled component's states have left the group.
 					if split.groups[w as usize] != id {
 						continue;
@@ -1104,11 +1128,12 @@ impl Tarjan {
 impl Call {
 	fn new(graph: &StateGraph, state: u32) -> Self {
 		let out = graph.out(state);
+		let left = u16::try_from(out.end - out.start).unwrap_or(u16::MAX);
 		Self {
 			state,
+			left,
 			root: true,
 			edge: out.start,
-			end: out.end,
 		}
 	}
 }

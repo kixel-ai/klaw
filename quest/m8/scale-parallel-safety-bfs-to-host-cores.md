@@ -9,7 +9,7 @@
 
 Eliminate the concurrency crutches and frontier memory waste in `src/parallel.rs` and `src/parallel/crew.rs`, scaling parallel safety BFS cleanly across all host cores (1, 2, 4, 8, 16, 24 threads on the 24-core reference host) toward DDR5 random-access bandwidth limits while eliminating the multi-thread peak-RSS penalty (`49.3 → ≤ 32–34 B/state` on `credit-four`, approaching serial RSS).
 
-Non-goals: changing the 128-bit visited-table bucket layout (owned by [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md)); parallel liveness recording and graph analysis (owned by [scale-parallel-liveness-and-graph-analysis.md](/quest/m8/scale-parallel-liveness-and-graph-analysis.md)).
+Non-goals: changing the 128-bit visited-table bucket layout (owned by [cache-line-batched-128-bit-visited-table.md](/quest/m8/cache-line-batched-128-bit-visited-table.md)); parallel liveness recording and graph analysis.
 
 ## Plan
 

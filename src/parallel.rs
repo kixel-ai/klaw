@@ -41,8 +41,9 @@ pub(crate) fn trim_vec<T>(vec: &mut Vec<T>, keep: usize) {
 	}
 }
 
-/// Chunked LIFO/level frontier that drops empty chunks mid-level as states are claimed,
-/// eliminating `Vec` doubling waste and avoiding simultaneous 2x–3x frontier capacity retention.
+/// Chunked LIFO/level frontier that drops extra chunks mid-level as states are claimed,
+/// keeping at most one reusable base chunk per station to avoid per-level realloc churn while
+/// eliminating `Vec` doubling waste and simultaneous 2x–3x frontier capacity retention.
 struct Frontier<M> {
 	chunks: Vec<Vec<M>>,
 	len: usize,
@@ -96,15 +97,21 @@ impl<M> Frontier<M> {
 		self.len += 1;
 	}
 
-	/// Drain up to `grain` states from the tail in original order, freeing any emptied chunk
-	/// immediately, and return the base index of the first drained state within this frontier.
+	/// Drain up to `grain` states from the tail in original order, freeing every emptied chunk
+	/// past the first immediately, and return the base index of the first drained state.
 	fn drain_tail(&mut self, grain: usize, out: &mut Vec<M>) -> Option<usize> {
+		while self.chunks.last().is_some_and(Vec::is_empty) {
+			if self.chunks.len() == 1 {
+				return None;
+			}
+			self.chunks.pop();
+		}
 		let last = self.chunks.last_mut()?;
 		let start = last.len().saturating_sub(grain);
 		let before = out.len();
 		out.extend(last.drain(start..));
 		self.len -= out.len() - before;
-		if last.is_empty() {
+		if last.is_empty() && self.chunks.len() > 1 {
 			self.chunks.pop();
 		}
 		Some(self.len)
@@ -121,6 +128,11 @@ impl<M> Frontier<M> {
 			}
 		}
 		other.len = 0;
+	}
+
+	fn clear_empty(&mut self) {
+		debug_assert_eq!(self.len, 0);
+		self.chunks.clear();
 	}
 }
 
@@ -561,6 +573,10 @@ where
 					let keep = len.div_ceil(active);
 					for station in &shared.stations {
 						trim_vec(&mut lock(&station.parents), keep);
+						if len == 0 {
+							lock(&station.frontier[stats.depth % 2]).clear_empty();
+							lock(&station.frontier[(stats.depth + 1) % 2]).clear_empty();
+						}
 					}
 					if N::NUMBERED && len == 0 {
 						own.shard();
