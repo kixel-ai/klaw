@@ -672,11 +672,11 @@ fn parallel_live_past_split_matches_serial_with_spread_one() {
 		mode: Check,
 	};
 	let goals = crate::coverage::Goals::<crate::coverage::Goal<'_, Tree>>::default();
-	let mut seen = crate::coverage::Seen::new(&goals);
+	let seen = crate::coverage::Seen::new(&goals);
 	let mut nodes = Vec::new();
 	let mut hook = crate::Hook::default();
 	let Ok((Search::Done(spread_one), visited)) =
-		run.pass::<crate::matching::Number, _>(workers(4), &mut seen, Names::NONE, &mut nodes, &mut hook)
+		run.pass::<crate::matching::Number, _>(workers(4), &seen, Names::NONE, &mut nodes, &mut hook)
 	else {
 		panic!("expected complete numbered pass");
 	};
