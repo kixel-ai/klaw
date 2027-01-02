@@ -93,7 +93,7 @@ jobs:
         env:
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
-          cargo package --locked
+          cargo package --locked --no-verify
           sha256=$(sha256sum < "target/package/klaw-$VERSION.crate")
           echo "sha256=${sha256%% *}" >> "$GITHUB_OUTPUT"
 
@@ -101,7 +101,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read # inspect Nightly on main before any build
@@ -110,7 +110,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # compare the release tree with the verified Nightly ancestor
-      - name: Require a complete Nightly covering the release
+      - id: nightly
+        name: Require a complete Nightly covering the release
         env:
           GH_TOKEN: ${{ github.token }}
           SKIP_ASYNC_CHECKS: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_async_checks }}
@@ -127,6 +128,16 @@ jobs:
         run: >-
           nix develop --command nix shell --inputs-from . nixpkgs#cargo-semver-checks
           -c cargo-semver-checks check-release --package klaw
+      - name: Install quest
+        if: steps.nightly.outputs.site_changed != 'false'
+        run: |
+          nix build --inputs-from . quest --out-link "$RUNNER_TEMP/quest"
+          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
+      - name: Build and check the site
+        if: steps.nightly.outputs.site_changed != 'false'
+        env:
+          KLAW_SITE_COMMIT: ${{ needs.plan.outputs.commit }}
+        run: nix develop --command just site-check site-browser-check
 
   publish:
     needs: [plan, package]

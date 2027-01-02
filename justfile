@@ -27,9 +27,9 @@ verify base='' full='false':
         printf '\n==================== NOT VERIFIED: %s ====================\n%s\n\n' "$1" "$2" >&2
     }
 
-    # Look for shared state and unsafe code both before and after the change.
+    # Look for shared state, unsafe code, and sanitizer/build config both before and after the change.
     sanitize=false
-    paths='^(src/(audit|chunks|coverage|hash|history/(key|threads)|liveness/(flood|scc|threads)|matching|parallel|progress|tasks)(\.rs$|/)|site/wasm/src/)'
+    paths='^(src/(audit|chunks|coverage|hash|history/(key|threads)|liveness/(flood|scc|threads)|matching|parallel|progress|tasks)(\.rs$|/)|site/wasm/|(justfile|flake\.(nix|lock)|Cargo\.(toml|lock)|\.config/nextest\.toml)$)'
     shared='Atomic|Mutex|RwLock|UnsafeCell|Barrier|Condvar|OnceLock|mpsc|std::ptr::|thread::|use std::thread;|\bunsafe\b'
     while IFS= read -r file; do
         if [[ $file =~ $paths ]]; then sanitize=true; fi
@@ -39,10 +39,8 @@ verify base='' full='false':
     done <<<"$changed"
 
     # The gate already checks the snapshot and runs live TLC on fixture changes.
-    skip=(--skip tlc-oracle)
-    if ! grep -qE '^eval/cold-start/|^Cargo\.toml$' <<<"$changed"; then skip+=(--skip eval-check); fi
-    quest test --tier nightly --base "$base" "${skip[@]}" \
-        --skip advisories --skip bench-regress --skip miri --skip miri-2 --skip miri-smoke --skip tsan --skip site
+    quest test --tier nightly --base "$base" \
+        --skip tlc-oracle --skip advisories --skip bench-regress --skip miri --skip miri-2 --skip miri-smoke --skip tsan --skip site
     if picks site; then just site-check; fi
     if [[ {{ quote(full) }} == true ]]; then
         just miri
@@ -55,8 +53,8 @@ verify base='' full='false':
         quest test --only miri-smoke
         echo "Sanitizers: miri-smoke only. Full Miri and TSan did not run. Use \`just verify --full\` locally. Nightly and \`just release-check\` run both on Linux x86-64." >&2
     elif picks miri; then
-        echo "Skipped Miri and ThreadSanitizer: this diff changes files they read, but no concurrent or unsafe code." >&2
-        echo "Run \`just verify --full\` if it changes their recipes, toolchain, or dependencies." >&2
+        echo "Skipped Miri and ThreadSanitizer: this diff changes files they read, but no concurrent, unsafe, or sanitizer-config code." >&2
+        echo "Run \`just verify --full\` to cover all non-concurrent tests too." >&2
     fi
     # Last, as only the Linux dev shell brings Chromium. There, its absence fails.
     if picks site; then
@@ -111,8 +109,13 @@ _miri mode slice='':
         export MIRI_SYSROOT="${MIRI_SYSROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/klaw/miri-sysroot/${toolchain##*/}}"
         # Four CPUs for a direct gate.
         workers="${QUEST_WORKERS:-4}"
-        mkdir -p "$MIRI_SYSROOT"
-        cargo miri setup --print-sysroot </dev/null >/dev/null
+        # Serialize sysroot setup across concurrent worktrees sharing the same cache directory.
+        setup_miri() {
+            local sysroot="${MIRI_SYSROOT%/}"
+            mkdir -p "$sysroot"
+            flock "$sysroot.lock" cargo miri setup "$@" </dev/null >/dev/null
+        }
+        setup_miri --print-sysroot
         export base_flags="-Zmiri-strict-provenance"
         # Amortize interpreter startup, but require a pass for each filter in the batch.
         run_miri() {
@@ -120,6 +123,20 @@ _miri mode slice='':
             read -ra filters <<<"$2"
             MIRIFLAGS="$1" cargo miri test --locked "${@:3}" -- --test-threads 1 "${filters[@]}" </dev/null |
                 awk -v filter="$2" -v check_names=1 -f tests/require-pass.awk
+        }
+        # Nextest runs each test in an interpreter of its own, and fails if it finds none.
+        sweep() {
+            MIRIFLAGS="$1" cargo miri nextest run --locked --config-file .config/nextest.toml --profile miri \
+                --no-fail-fast --test-threads "$workers" --lib "${@:2}" </dev/null
+        }
+        # The ABI packs pointers into 32 bits, as WASM's are, and its host turns them back from integers, which strict
+        # provenance forbids.
+        run_abi() {
+            (
+                export MIRI_SYSROOT="${MIRI_SYSROOT%/}-i686"
+                setup_miri --target i686-unknown-linux-gnu
+                sweep "" --manifest-path site/wasm/Cargo.toml --target i686-unknown-linux-gnu -E "test(/^abi::/)"
+            )
         }
         export wakeups="parallel::crew::test:: parallel::test::a_ring_is_never_lost"
         sweep_seeds() {
@@ -132,33 +149,23 @@ _miri mode slice='':
             smoke=("$wakeups" chunks::test:: tasks::test:: history::test::walk_restores_
                 liveness::test::threads::a_class_that_panics_is_never_half_added hash::test::splitting_writes_changes_nothing)
             run_miri "$base_flags" "${smoke[*]}" --lib
-            # The ABI needs 32-bit pointers. Check its leak/reclaim core natively and its exports on i686 below.
+            # The ABI needs 32-bit pointers. Check its leak/reclaim core natively and its exports on i686.
             run_miri "$base_flags" buffer::test:: --lib --manifest-path site/wasm/Cargo.toml
+            run_abi
             sweep_seeds 3
             exit
         fi
-        # Nextest runs each test in an interpreter of its own, and fails if it finds none.
-        sweep() {
-            MIRIFLAGS="$1" cargo miri nextest run --locked --config-file .config/nextest.toml --profile miri \
-                --no-fail-fast --test-threads "$workers" --lib "${@:2}" </dev/null
-        }
         sweep "$base_flags" --partition "slice:$slice"
         if [[ "$slice" != 1/* ]]; then exit; fi
-        for test in \
-            refinement::checks_stutter_steps_and_reuses_checker_capabilities \
-            refinement::rejects_a_concrete_step_without_an_abstract_match \
-            refinement::explicit_ \
-            refinement::reports_abstract_transition_and_invariant_rules; do
-            run_miri "$base_flags" "$test" --test integration
-        done
-        sweep "$base_flags" --manifest-path site/wasm/Cargo.toml
-        # The ABI packs pointers into 32 bits, as WASM's are, and its host turns them back from integers, which strict
-        # provenance forbids.
-        (
-            export MIRI_SYSROOT="$MIRI_SYSROOT-i686"
-            cargo miri setup --target i686-unknown-linux-gnu </dev/null
-            sweep "" --manifest-path site/wasm/Cargo.toml --target i686-unknown-linux-gnu -E "test(/^abi::/)"
+        refinement=(
+            refinement::checks_stutter_steps_and_reuses_checker_capabilities
+            refinement::rejects_a_concrete_step_without_an_abstract_match
+            refinement::explicit_
+            refinement::reports_abstract_transition_and_invariant_rules
         )
+        run_miri "$base_flags" "${refinement[*]}" --test integration
+        sweep "$base_flags" --manifest-path site/wasm/Cargo.toml
+        run_abi
         sweep_seeds 15
     BASH
 
@@ -196,7 +203,7 @@ tsan:
 bench *args:
     if command -v tlc >/dev/null; then python3 bench/compare/run.py {{ args }}; else python3 bench/compare/run.py --skip-tlc {{ args }}; fi
 
-# Compare klaw's verdicts against TLC's on small random graphs, with `TLC_JAR` or `tlc` if installed, else from nixpkgs.
+# Compare klaw's verdicts against TLC's on small random graphs, pinned via flake.lock when nix is available (else `TLC_JAR` or `tlc`).
 tlc-oracle: (_tlc "verdicts_match_tlc")
 
 # Check the snapshot against live TLC independently of klaw.
@@ -207,8 +214,8 @@ _tlc test:
     set -euo pipefail
     export CARGO_TARGET_DIR=.tmp/target-tlc
     oracle=(cargo test --locked --test tlc_oracle -- --ignored --exact {{ quote(test) }} --nocapture)
-    if [[ -z "${TLC_JAR:-}" ]] && ! command -v tlc >/dev/null; then
-        # The pinned package wraps a JRE. Fetch its jar directly and use a JDK for the batch driver.
+    if command -v nix >/dev/null; then
+        # Pin TLC and JDK to flake.lock so an ambient host tlc or TLC_JAR cannot drift or poison the task cache.
         TLC_JAR=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#tlaplus.src)
         export TLC_JAR
         oracle=(nix shell --inputs-from . nixpkgs#jdk_headless -c "${oracle[@]}")

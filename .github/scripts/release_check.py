@@ -5,12 +5,16 @@ import os
 import re
 import subprocess
 import tomllib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = "kixel-ai/klaw"
 NIGHTLY = ".github/workflows/nightly.yml"
 CARGO = ("Cargo.toml", "Cargo.lock", "site/wasm/Cargo.lock")
 DOCS = {"CHANGELOG.md", "llms.txt", "README.md", "VISION.md", "AGENTS.md"}
+SITE_FILES = {"CHANGELOG.md", "README.md", "llms.txt", *CARGO}
+MAX_NIGHTLY_AGE = timedelta(hours=72)
+MAX_CLOCK_SKEW = timedelta(minutes=5)
 
 
 def require(condition, message):
@@ -39,25 +43,53 @@ def expected_jobs():
 	return {f"nightly ({suite})": fast if suite == "fast" else {f"Run {suite}"} for suite in matrix}
 
 
+def now():
+	return datetime.now(timezone.utc)
+
+
+def parse_utc(timestamp):
+	require(
+		isinstance(timestamp, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", timestamp),
+		f"Invalid Nightly timestamp {timestamp!r}",
+	)
+	return datetime.fromisoformat(timestamp)
+
+
 def successful(record):
 	return record["status"] == "completed" and record["conclusion"] == "success"
 
 
 def nightly():
-	# The filter selects the candidate. Verify its identity, status and complete attempt independently.
-	runs = api("workflows/nightly.yml/runs?branch=main&status=success&per_page=1")["workflow_runs"]
-	require(len(runs) == 1, "No Nightly success on main")
+	# Inspect the latest Nightly on main without filtering by status or conclusion, so a newer in-progress,
+	# re-running, failed, or cancelled run fails closed instead of falling back to an older green run.
+	runs = api("workflows/nightly.yml/runs?branch=main&per_page=1")["workflow_runs"]
+	require(runs, "No Nightly run on main")
 	run = runs[0]
 	require(
 		run["name"] == "Nightly" and run["path"] == NIGHTLY and run["event"] in ("schedule", "workflow_dispatch")
 		and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
-		and run["head_branch"] == "main" and successful(run),
-		"Expected a successful Nightly on kixel-ai/klaw main",
+		and run["head_branch"] == "main",
+		"Expected a Nightly run on kixel-ai/klaw main",
 	)
 	sha = run["head_sha"]
 	require(re.fullmatch("[0-9a-f]{40}", sha) and sha == run["head_commit"]["id"], "Invalid Nightly commit")
 	run_id, attempt = run["id"], run["run_attempt"]
 	require(all(type(n) is int and n > 0 for n in (run_id, attempt)), "Invalid Nightly run or attempt")
+	require(
+		run["status"] == "completed",
+		f"Latest Nightly {run_id} attempt {attempt} on {sha} is still {run['status']!r}",
+	)
+	require(
+		successful(run),
+		f"Latest Nightly {run_id} attempt {attempt} on {sha} concluded with {run['conclusion']!r}",
+	)
+	started = parse_utc(run["run_started_at"])
+	age = now() - started
+	require(age >= -MAX_CLOCK_SKEW, f"Nightly {run_id} attempt {attempt} start time {run['run_started_at']} is in the future")
+	require(
+		age <= MAX_NIGHTLY_AGE,
+		f"Latest Nightly {run_id} attempt {attempt} started at {run['run_started_at']} is older than 72 hours",
+	)
 	# A rerun of just the failed jobs cannot establish a complete pass. Reject truncated pages too.
 	page = api(f"runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
 	jobs = page["jobs"]
@@ -98,6 +130,10 @@ def without_version(commit, path):
 	return json.dumps(data, sort_keys=True, allow_nan=False)
 
 
+def affects_site(path):
+	return path in SITE_FILES or path.startswith("skills/")
+
+
 def covers(base, head):
 	require(git("rev-parse", "HEAD").decode().strip() == head, "Checkout does not match the release commit")
 	ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", base, head])
@@ -110,10 +146,13 @@ def covers(base, head):
 	# Keep both sides of renames, unusual filenames and mode changes visible. No checkout or text conversion.
 	diff = git("diff", "--raw", "-z", "--no-renames", "--ignore-submodules=none", base, head, "--")
 	fields = iter(diff.split(b"\0")[:-1])
+	site_changed = False
 	for change, raw in zip(fields, fields, strict=True):
 		path = raw.decode()
 		old, new, *_ = change.decode().removeprefix(":").split()
 		require({old, new} <= {"100644", "000000"}, f"Unsupported file mode for {path!r}")
+		if affects_site(path):
+			site_changed = True
 		if path in DOCS or path.startswith(("skills/", "quest/")):
 			continue
 		require(
@@ -121,6 +160,13 @@ def covers(base, head):
 			f"Nightly does not cover {path!r}. Run Nightly on main before releasing.",
 		)
 		require(without_version(base, path) == without_version(head, path), f"Non-version change in {path!r}")
+	return site_changed
+
+
+def write_output(name, value):
+	if output := os.environ.get("GITHUB_OUTPUT"):
+		with open(output, "a") as file:
+			print(f"{name}={value}", file=file)
 
 
 def main():
@@ -129,8 +175,10 @@ def main():
 		print(f"::warning::{warning}")
 		with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
 			print(f"## {warning}", file=summary)
+		write_output("site_changed", "true")
 		return
-	covers(nightly(), os.environ["GITHUB_SHA"])
+	site_changed = covers(nightly(), os.environ["GITHUB_SHA"])
+	write_output("site_changed", "true" if site_changed else "false")
 
 
 if __name__ == "__main__":

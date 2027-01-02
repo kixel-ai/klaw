@@ -67,6 +67,7 @@
           # extra components out of the default shell's stable toolchain.
           devShells.miri = pkgs.mkShell {
             packages = [
+              pkgs.flock
               pkgs.just
               pkgs.cargo-nextest
               pkgs.clang

@@ -46,6 +46,7 @@ jobs:
           nix build --inputs-from . quest --out-link "$RUNNER_TEMP/quest"
           echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
       - id: setup
+        if: matrix.suite != 'rattle-prove' && !startsWith(matrix.suite, 'miri')
         uses: kixel-ai/quest/.github/actions/setup-mbx@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
         with:
           auth: oidc
@@ -94,12 +95,13 @@ jobs:
         if: matrix.suite != 'fast'
         name: Run ${{ matrix.suite }}
         timeout-minutes: ${{ startsWith(matrix.suite, 'miri') && 45 || matrix.suite == 'tsan' && 30 || 20 }}
-        # The arm64 queue covers the three lints. Keep the Rust checks on x86_64 too,
+        # The arm64 queue covers the three lints; miri/miri-2 subsume miri-smoke and fast's
+        # tlc-oracle subsumes tlc-oracle-fixtures. Keep the remaining Rust checks on x86_64 too,
         # including any new tasks unless they get their own runner.
         run: |
           case "$SUITE" in
             rust)
-              args=(--tier nightly --skip lint --skip actionlint --skip quest-check)
+              args=(--tier nightly --skip lint --skip actionlint --skip quest-check --skip miri-smoke --skip tlc-oracle-fixtures)
               suites=$(yq -er '.jobs.nightly | (.strategy.matrix.suite + [.steps[].env.FAST_SUITE | select(.)])[]' .github/workflows/nightly.yml)
               while read -r suite; do
                 if [[ "$suite" != rust && "$suite" != fast ]]; then args+=(--skip "$suite"); fi

@@ -13,7 +13,7 @@
 //! around again through another.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs, thread};
 
@@ -520,7 +520,7 @@ fn run_cli(dir: &Path, jar: Option<&Path>) {
 		.stdout(log.try_clone().unwrap())
 		.stderr(log)
 		.status()
-		.expect("TLC starts: run `just tlc-oracle`, or set TLC_JAR");
+		.expect("TLC starts: run `just tlc-oracle`, or set TLC_JAR when running this test directly or without Nix");
 	fs::write(dir.join("status"), status.code().unwrap().to_string()).unwrap();
 }
 
@@ -550,11 +550,18 @@ fn run_tlc(dir: &Path, count: usize) {
 						.args(group)
 						.status()
 						.unwrap();
-					assert!(
-						status.success(),
-						"TLC batch {group:?} failed in {}: {status}",
-						dir.display()
-					);
+					if !status.success() {
+						let last = group.iter().rev().find_map(|case| {
+							let log = fs::read_to_string(dir.join(case).join("log")).ok()?;
+							Some((case, log))
+						});
+						match last {
+							Some((case, log)) => {
+								panic!("TLC batch {group:?} failed ({status}); last log ({case}):\n{log}")
+							}
+							None => panic!("TLC batch {group:?} failed ({status}) with no case logs written"),
+						}
+					}
 				}
 			});
 		}
@@ -842,22 +849,46 @@ fn compare(cases: &[Case], verdicts: &[Verdict]) {
 	);
 }
 
+struct TempDir(Option<PathBuf>);
+
+impl TempDir {
+	fn create(path: PathBuf) -> Self {
+		// A prematurely terminated JVM must never leave us reading a previous run's verdicts.
+		fs::create_dir(&path).unwrap();
+		Self(Some(path))
+	}
+
+	fn path(&self) -> &Path {
+		self.0.as_deref().unwrap()
+	}
+
+	fn remove(mut self) {
+		fs::remove_dir_all(self.0.take().unwrap()).unwrap();
+	}
+}
+
+impl Drop for TempDir {
+	fn drop(&mut self) {
+		if let Some(path) = self.0.take() {
+			let _ = fs::remove_dir_all(path);
+		}
+	}
+}
+
 fn live(cases: &[Case]) -> Vec<Verdict> {
 	// Both ignored tests can run in the same libtest process.
-	let dir = env::temp_dir().join(format!(
+	let dir = TempDir::create(env::temp_dir().join(format!(
 		"klaw-tlc-oracle-{}-{:?}",
 		std::process::id(),
 		thread::current().id()
-	));
-	// A prematurely terminated JVM must never leave us reading a previous run's verdicts.
-	fs::create_dir(&dir).unwrap();
+	)));
 	for (i, case) in cases.iter().enumerate() {
-		let dir = dir.join(i.to_string());
+		let dir = dir.path().join(i.to_string());
 		fs::create_dir(&dir).unwrap();
 		fs::write(dir.join("Case.tla"), &case.module).unwrap();
 		fs::write(dir.join("Case.cfg"), &case.config).unwrap();
 	}
-	run_tlc(&dir, cases.len());
+	run_tlc(dir.path(), cases.len());
 	let mut results = Vec::new();
 	for (i, case) in cases.iter().enumerate() {
 		let temporal = match &case.model {
@@ -867,10 +898,27 @@ fn live(cases: &[Case]) -> Vec<Verdict> {
 				.find_map(|(name, result)| matches!(result, Verdict::Broken { steps: None, .. }).then_some(name)),
 			Model::Refinement(_) => None,
 		};
-		results.push(verdict(&dir.join(i.to_string()), temporal));
+		results.push(verdict(&dir.path().join(i.to_string()), temporal));
 	}
-	fs::remove_dir_all(&dir).unwrap();
+	dir.remove();
 	results
+}
+
+#[test]
+fn temp_dir_cleans_up_on_panic() {
+	let path = env::temp_dir().join(format!(
+		"klaw-tlc-oracle-drop-{}-{:?}",
+		std::process::id(),
+		thread::current().id()
+	));
+	let check = path.clone();
+	let result = std::panic::catch_unwind(move || {
+		let dir = TempDir::create(check);
+		fs::write(dir.path().join("marker"), b"x").unwrap();
+		panic!("simulated TLC failure");
+	});
+	assert!(result.is_err());
+	assert!(!path.exists(), "TempDir leaked {}", path.display());
 }
 
 const SNAPSHOT: &str = "tests/fixtures/tlc-verdicts.txt";

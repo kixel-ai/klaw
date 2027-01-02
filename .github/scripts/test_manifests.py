@@ -234,7 +234,7 @@ class Guards(unittest.TestCase):
 			self.replaces(manifest, "[lints.rust]", '[lints.rust]\nwarnings = "allow"', "must not allow warnings")
 		for method in ("Mutex::lock", "RwLock::read", "RwLock::write"):
 			self.replaces("clippy.toml", f"std::sync::{method}", "std::sync::Other", f"must disallow std::sync::{method}")
-		for directory in ("", "site/", "site/wasm/"):
+		for directory in ("", "site/", "site/wasm/", "rattle/", "rattle/smoke/"):
 			for name in (".clippy.toml", "clippy.toml"):
 				if directory + name != "clippy.toml":
 					self.rejects(directory + name, "", f"{directory}{name} would hide the bans")

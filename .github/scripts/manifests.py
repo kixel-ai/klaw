@@ -142,7 +142,17 @@ def lints(root):
 	if missing:
 		raise SystemExit(f"clippy.toml must disallow {', '.join(sorted(missing))}")
 	# Clippy reads the nearest file up from each crate, and `.clippy.toml` before `clippy.toml`.
-	for nearer in (".clippy.toml", "site/.clippy.toml", "site/clippy.toml", "site/wasm/.clippy.toml", "site/wasm/clippy.toml"):
+	for nearer in (
+		".clippy.toml",
+		"site/.clippy.toml",
+		"site/clippy.toml",
+		"site/wasm/.clippy.toml",
+		"site/wasm/clippy.toml",
+		"rattle/.clippy.toml",
+		"rattle/clippy.toml",
+		"rattle/smoke/.clippy.toml",
+		"rattle/smoke/clippy.toml",
+	):
 		if (root / nearer).exists():
 			raise SystemExit(f"{nearer} would hide the bans in clippy.toml")
 

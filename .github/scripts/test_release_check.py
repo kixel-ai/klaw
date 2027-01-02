@@ -8,17 +8,26 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 import release_check as gate
 
 GREEN = {"status": "completed", "conclusion": "success"}
+NOW = datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc)
+STARTED = "2027-01-02T00:36:14Z"
 SHA = "a" * 40
 REPO = {"full_name": "kixel-ai/klaw"}
 FAST = {"advisories", "eval-check", "fuzz-smoke", "tlc-oracle"}
 NIGHTLY = gate.workflow(".github/workflows/nightly.yml")["jobs"]["nightly"]
 MATRIX = NIGHTLY["strategy"]["matrix"]["suite"]
+QUEST_TOML = tomllib.loads(Path("quest.toml").read_text())
+
+
+def quest_json(*args):
+	out = subprocess.check_output(["quest", "test", "--all", "--platform", "linux/x86_64", *args, "--json"], text=True)
+	return json.loads(out)["include"]
 
 
 class Workflow(unittest.TestCase):
@@ -27,24 +36,84 @@ class Workflow(unittest.TestCase):
 		skip = release["on"]["workflow_dispatch"]["inputs"]["skip_async_checks"]
 		self.assertEqual(skip["type"], "boolean")
 		self.assertIs(skip["default"], False)
+
+		recover = next(step for step in release["jobs"]["plan"]["steps"] if step.get("id") == "recover")
+		self.assertIn("cargo package --locked --no-verify", recover["run"])
+
 		package = release["jobs"]["package"]
 		self.assertEqual(package["permissions"], {"contents": "read", "actions": "read"})
+		self.assertGreaterEqual(package["timeout-minutes"], 60)
+		self.assertFalse(any("setup-mbx" in step.get("uses", "") for step in package["steps"]))
 		steps = {s["run"]: s for s in package["steps"] if "run" in s}
 		for command in ("python3 .github/scripts/release_check.py", "nix develop --command just eval-check tlc-oracle fuzz-smoke"):
 			self.assertNotIn("if", steps[command])
 			self.assertFalse(steps[command].get("continue-on-error"))
-		self.assertIn("package", release["jobs"]["publish"]["needs"])
+		self.assertEqual(steps["python3 .github/scripts/release_check.py"]["id"], "nightly")
+		site_step = steps["nix develop --command just site-check site-browser-check"]
+		self.assertEqual(site_step["if"], "steps.nightly.outputs.site_changed != 'false'")
+		self.assertFalse(site_step.get("continue-on-error"))
+		install_quest = next(step for step in package["steps"] if step.get("name") == "Install quest")
+		self.assertEqual(install_quest["if"], "steps.nightly.outputs.site_changed != 'false'")
+
+		publish = release["jobs"]["publish"]
+		self.assertIn("package", publish["needs"])
+		self.assertFalse(any("setup-nix" in step.get("uses", "") for step in publish["steps"]))
+		self.assertFalse(any("nix " in step.get("run", "") for step in publish["steps"]))
+		publish_runs = "\n".join(step.get("run", "") for step in publish["steps"])
+		self.assertIn("cargo package --locked --no-verify", publish_runs)
+		self.assertIn("cargo publish --locked --no-verify", publish_runs)
+
+		self.assertGreaterEqual(release["jobs"]["build-site"]["timeout-minutes"], 30)
 
 	def test_task_coverage(self):
 		run = next(step for step in NIGHTLY["steps"] if step.get("id") == "run")
-		args = subprocess.check_output(
-			["bash", "-ec", 'nix() { printf "%s\\n" "$@"; }\n' + run["run"]],
-			env=os.environ | {"SUITE": "rust", "RUNNER_TEMP": "/tmp"}, text=True,
-		).splitlines()
-		self.assertIn("--tier", args)
-		self.assertEqual(args[args.index("--tier") + 1], "nightly")
-		skips = [args[i + 1] for i, arg in enumerate(args) if arg == "--skip"]
-		self.assertCountEqual(skips, (set(MATRIX) - {"fast", "rust"}) | FAST | {"lint", "actionlint", "quest-check"})
+		all_nightly = {entry["task"]: entry for entry in quest_json("--tier", "nightly")}
+		selected = {}
+		for suite in MATRIX:
+			if suite == "fast":
+				selected[suite] = sorted(
+					task for fast_suite in sorted(FAST) for entry in quest_json("--only", fast_suite) for task in [entry["task"]]
+				)
+				self.assertCountEqual(selected[suite], FAST)
+				continue
+			args = subprocess.check_output(
+				["bash", "-ec", 'nix() { printf "%s\\n" "$@"; }\n' + run["run"]],
+				env=os.environ | {"SUITE": suite, "RUNNER_TEMP": "/tmp"}, text=True,
+			).splitlines()
+			self.assertEqual(args[:5], ["develop", "--command", "quest", "test", "--all"])
+			quest_args = args[5:]
+			report = quest_args.index("--report")
+			del quest_args[report : report + 2]
+			if suite == "site":
+				self.assertIn("--no-cache", quest_args)
+				env_idx = quest_args.index("--env")
+				self.assertEqual(quest_args[env_idx + 1], "site:KLAW_SITE_BROWSER=1")
+				del quest_args[env_idx : env_idx + 2]
+				quest_args.remove("--no-cache")
+			selected[suite] = [entry["task"] for entry in quest_json(*quest_args)]
+
+		expected_rust = ["manifest-check", "deny", "clippy", "wasm-check", "test", "doc", "doctest", "bench-check"]
+		self.assertCountEqual(selected["rust"], expected_rust)
+		self.assertNotIn("miri-smoke", selected["rust"])
+		self.assertNotIn("tlc-oracle-fixtures", selected["rust"])
+		for suite in MATRIX:
+			if suite not in ("rust", "fast"):
+				self.assertEqual(selected[suite], [suite])
+
+		seen = [task for tasks in selected.values() for task in tasks]
+		self.assertEqual(len(seen), len(set(seen)), f"duplicate task selection: {seen}")
+		skipped = {"lint", "actionlint", "quest-check", "miri-smoke", "tlc-oracle-fixtures"}
+		self.assertEqual(set(seen) | skipped, set(all_nightly))
+		self.assertEqual(set(all_nightly) | {"x86-check"}, set(QUEST_TOML["tests"]))
+
+		setup = next(step for step in NIGHTLY["steps"] if step.get("id") == "setup")
+		self.assertIn("setup-mbx", setup["uses"])
+		self.assertEqual(setup["if"], "matrix.suite != 'rattle-prove' && !startsWith(matrix.suite, 'miri')")
+		for suite, tasks in selected.items():
+			uses_mbx = any("mbx" in all_nightly[task]["caches"] for task in tasks)
+			runs_setup = suite != "rattle-prove" and not suite.startswith("miri")
+			self.assertEqual(runs_setup, uses_mbx, f"setup-mbx mismatch for {suite}")
+
 		self.assertFalse(NIGHTLY["strategy"]["fail-fast"])
 		self.assertEqual(NIGHTLY["name"], "nightly (${{ matrix.suite }})")
 		self.assertEqual(run["name"], "Run ${{ matrix.suite }}")
@@ -89,6 +158,7 @@ class Evidence(unittest.TestCase):
 		self.run = dict(
 			GREEN, id=123, run_attempt=2, name="Nightly", path=".github/workflows/nightly.yml", event="schedule",
 			repository=REPO, head_repository=REPO, head_branch="main", head_sha=SHA, head_commit={"id": SHA},
+			run_started_at=STARTED,
 		)
 		self.jobs = [
 			dict(
@@ -100,11 +170,12 @@ class Evidence(unittest.TestCase):
 		self.runs = {"workflow_runs": [self.run]}
 		self.page = {"total_count": len(self.jobs), "jobs": self.jobs}
 		responses = {
-			"workflows/nightly.yml/runs?branch=main&status=success&per_page=1": self.runs,
+			"workflows/nightly.yml/runs?branch=main&per_page=1": self.runs,
 			"runs/123/attempts/2/jobs?per_page=100": self.page,
 		}
 		self.enterContext(patch.object(gate, "api", side_effect=responses.__getitem__))
 		self.enterContext(patch.object(gate, "workflow", return_value={"jobs": {"nightly": NIGHTLY}}))
+		self.enterContext(patch.object(gate, "now", return_value=NOW))
 
 	def test_one_complete_attempt(self):
 		with contextlib.redirect_stdout(io.StringIO()):
@@ -112,8 +183,37 @@ class Evidence(unittest.TestCase):
 				self.run["event"] = event
 				self.assertEqual(gate.nightly(), SHA)
 
+	def test_newer_failed_or_running_nightly_fails_closed(self):
+		for conclusion in ("failure", "cancelled", "timed_out", "skipped"):
+			failed = dict(self.run, id=124, run_attempt=1, conclusion=conclusion)
+			with self.subTest(conclusion=conclusion), patch.dict(self.runs, workflow_runs=[failed, self.run]):
+				with self.assertRaisesRegex(SystemExit, f"concluded with {conclusion!r}"):
+					gate.nightly()
+		for status in ("queued", "in_progress"):
+			rerunning = dict(self.run, id=124, run_attempt=2, status=status, conclusion=None)
+			with self.subTest(status=status), patch.dict(self.runs, workflow_runs=[rerunning, self.run]):
+				with self.assertRaisesRegex(SystemExit, f"is still {status!r}"):
+					gate.nightly()
+
+	def test_stale_and_future_nightly_rejected(self):
+		with contextlib.redirect_stdout(io.StringIO()):
+			with patch.dict(self.run, run_started_at="2026-12-30T12:00:00Z"):
+				self.assertEqual(gate.nightly(), SHA)
+			with patch.dict(self.run, run_started_at="2027-01-02T12:04:00Z"):
+				self.assertEqual(gate.nightly(), SHA)
+		with patch.dict(self.run, run_started_at="2026-12-30T11:59:59Z"):
+			with self.assertRaisesRegex(SystemExit, "older than 72 hours"):
+				gate.nightly()
+		with patch.dict(self.run, run_started_at="2027-01-02T12:06:00Z"):
+			with self.assertRaisesRegex(SystemExit, "in the future"):
+				gate.nightly()
+		for bad in ("2027-01-02", "2027-01-02T00:00:00+00:00", "", None):
+			with self.subTest(timestamp=bad), patch.dict(self.run, run_started_at=bad):
+				with self.assertRaisesRegex(SystemExit, "Invalid Nightly timestamp"):
+					gate.nightly()
+
 	def test_missing_sanitizer_runner(self):
-		tasks = tomllib.loads(Path("quest.toml").read_text())["tests"]
+		tasks = QUEST_TOML["tests"]
 		for suite, task in tasks.items():
 			if task["run"].split()[:2] in (["just", "miri"], ["just", "tsan"]):
 				with patch.dict(NIGHTLY["strategy"]["matrix"], suite=[s for s in MATRIX if s != suite]):
@@ -122,7 +222,7 @@ class Evidence(unittest.TestCase):
 
 	def test_missing_or_unreadable(self):
 		self.runs["workflow_runs"] = []
-		with self.assertRaisesRegex(SystemExit, "No Nightly"):
+		with self.assertRaisesRegex(SystemExit, "No Nightly run"):
 			gate.nightly()
 		with patch.object(gate, "api", side_effect=subprocess.CalledProcessError(1, "gh")):
 			with self.assertRaises(subprocess.CalledProcessError):
@@ -167,14 +267,22 @@ class Evidence(unittest.TestCase):
 	def test_only_an_explicit_dispatch_can_skip(self):
 		self.runs["workflow_runs"] = []
 		for event, skip in [("push", "true"), ("push", "false"), ("workflow_dispatch", "false")]:
-			with patch.dict(os.environ, GITHUB_EVENT_NAME=event, SKIP_ASYNC_CHECKS=skip), self.assertRaisesRegex(SystemExit, "No Nightly"):
+			with patch.dict(os.environ, GITHUB_EVENT_NAME=event, SKIP_ASYNC_CHECKS=skip), self.assertRaisesRegex(SystemExit, "No Nightly run"):
 				gate.main()
 		with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as log:
 			summary = Path(directory, "summary")
-			with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", SKIP_ASYNC_CHECKS="true", GITHUB_STEP_SUMMARY=str(summary)):
+			output = Path(directory, "output")
+			with patch.dict(
+				os.environ,
+				GITHUB_EVENT_NAME="workflow_dispatch",
+				SKIP_ASYNC_CHECKS="true",
+				GITHUB_STEP_SUMMARY=str(summary),
+				GITHUB_OUTPUT=str(output),
+			):
 				gate.main()
 			self.assertIn("::warning::", log.getvalue())
 			self.assertIn("SKIPPED", summary.read_text())
+			self.assertEqual(output.read_text().strip(), "site_changed=true")
 
 
 class Changes(unittest.TestCase):
@@ -219,12 +327,51 @@ unsafe_code = "deny"
 		return head.decode().strip()
 
 	def test_same_commit_and_routine_bump(self):
-		gate.covers(self.base, self.base)
+		self.assertFalse(gate.covers(self.base, self.base))
 		bump = {path: data.replace('version = "0.10.1"', 'version = "0.11.0"').replace('klaw = "0.10"', 'klaw = "0.11"')
 			for path, data in self.files.items()}
 		self.assertTrue(all(bump[p] != self.files[p] for p in bump))
 		docs = {"CHANGELOG.md", "README.md", "VISION.md", "llms.txt", "AGENTS.md", "quest/a/b.md", "skills/a/SKILL.md"}
-		gate.covers(self.base, self.commit(bump | dict.fromkeys(docs, "release"), self.base))
+		self.assertTrue(gate.covers(self.base, self.commit(bump | dict.fromkeys(docs, "release"), self.base)))
+
+	def test_site_changed_classification(self):
+		for path in ("VISION.md", "AGENTS.md", "quest/new.md"):
+			head = self.commit({path: "notes"}, self.base)
+			with self.subTest(path=path):
+				self.assertFalse(gate.covers(self.base, head))
+			gate.git("restore", "--source", self.base, "--staged", "--worktree", "--", path)
+		starter = "eval/cold-start/tasks/sample/starter/Cargo.toml"
+		head = self.commit({starter: self.files[starter].replace("0.10", "0.11")}, self.base)
+		self.assertFalse(gate.covers(self.base, head))
+		gate.git("restore", "--source", self.base, "--staged", "--worktree", "--", starter)
+
+		for path in ("CHANGELOG.md", "README.md", "llms.txt", "skills/klaw/SKILL.md"):
+			head = self.commit({path: "updated"}, self.base)
+			with self.subTest(path=path):
+				self.assertTrue(gate.covers(self.base, head))
+			gate.git("restore", "--source", self.base, "--staged", "--worktree", "--", path)
+		for path in gate.CARGO:
+			head = self.commit({path: self.files[path].replace('version = "0.10.1"', 'version = "0.11.0"')}, self.base)
+			with self.subTest(path=path):
+				self.assertTrue(gate.covers(self.base, head))
+			gate.git("restore", "--source", self.base, "--staged", "--worktree", "--", path)
+
+		site_paths = QUEST_TOML["tests"]["site"]["paths"]
+		for path in (*gate.DOCS, *gate.CARGO, "skills/klaw/SKILL.md"):
+			in_site = any(path == p or (p.endswith("/") and path.startswith(p)) for p in site_paths)
+			self.assertEqual(gate.affects_site(path), in_site, f"site_changed mismatch for {path}")
+
+	def test_main_writes_site_changed_output(self):
+		output = Path(self.enterContext(tempfile.TemporaryDirectory()), "output")
+		with patch.object(gate, "nightly", return_value=self.base):
+			with patch.dict(os.environ, GITHUB_EVENT_NAME="push", SKIP_ASYNC_CHECKS="false", GITHUB_SHA=self.base, GITHUB_OUTPUT=str(output)):
+				gate.main()
+			self.assertEqual(output.read_text().strip(), "site_changed=false")
+			output.write_text("")
+			head = self.commit({"CHANGELOG.md": "release notes"}, self.base)
+			with patch.dict(os.environ, GITHUB_EVENT_NAME="push", SKIP_ASYNC_CHECKS="false", GITHUB_SHA=head, GITHUB_OUTPUT=str(output)):
+				gate.main()
+			self.assertEqual(output.read_text().strip(), "site_changed=true")
 
 	def test_unrelated_and_wrong_checkout(self):
 		other = self.commit({"README.md": "unrelated"})

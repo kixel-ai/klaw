@@ -45,10 +45,12 @@ paths = ["rattle/", "snek.toml", "flake.nix", "flake.lock"]
 inputs = [".gitattributes", "tests/require-pass.awk"]
 dev_shell = "rattle"
 run = """
+set -o pipefail
 snek toolchain
 snek prove --check
 snek prove --hosted --tests klaw
 # Keep Cargo, its lockfile and the emitted Rust separate from the published crate.
+rm -rf .tmp/rattle-smoke
 mkdir -p .tmp/rattle-smoke
 cp rattle/smoke/{Cargo.toml,Cargo.lock,lib.rs,generated.rs,test.rs} .tmp/rattle-smoke/
 snek rs emit klaw_core --out .tmp/rattle-smoke/generated
@@ -332,7 +334,7 @@ run = 'just miri 2/2'
 [tests.miri-smoke]
 tier = "nightly"
 cache = true
-paths = ["site/wasm/", "src/", "tests/", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
+paths = ["site/wasm/", "src/", "tests/", ".config/nextest.toml", "justfile", "flake.nix", "flake.lock", "Cargo.toml", "Cargo.lock", ".cargo/"]
 run = 'just _miri smoke'
 
 # ThreadSanitizer is Linux x86-64-only and instruments std with the same pinned nightly shell.
