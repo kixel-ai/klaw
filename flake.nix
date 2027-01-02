@@ -47,6 +47,7 @@
               # bench/compare/run.py and site/verify_browser.py are Python.
               (python3.withPackages (pythonPackages: [ pythonPackages.playwright ]))
               ruff
+              yq-go # Read the Nightly matrix in release gate fixtures, as on GitHub's Ubuntu runner.
               # `wasm-opt`, for site/build.py.
               binaryen
             ]

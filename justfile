@@ -64,6 +64,17 @@ verify base='':
         fi
     fi
 
+# Exercise the release commit locally. The hosted gate also requires a matching green Nightly.
+release-check: eval-check tlc-oracle fuzz-smoke site-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]]; then
+        just miri
+        just tsan
+    else
+        echo '==================== NOT VERIFIED: run just miri and just tsan on Linux x86-64 ====================' >&2
+    fi
+
 # Prove the libraries and check the MIR records. Run the native checker tests through LLVM on both Linux hosts.
 rattle-prove:
     quest test --all --only rattle-prove --no-cache

@@ -15,15 +15,17 @@ concurrency:
 
 jobs:
   nightly:
+    name: nightly (${{ matrix.suite }})
     if: github.repository == 'kixel-ai/klaw' && github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
-        suite: [rust, rattle-prove, site, advisories, tlc-oracle, eval-check, fuzz-smoke, bench-regress, miri, miri-2, tsan]
+        suite: [rust, rattle-prove, site, fast, bench-regress, miri, miri-2, tsan]
     env:
       SUITE: ${{ matrix.suite }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Leave room for three additional 20-minute steps even after an earlier timeout.
+    timeout-minutes: ${{ matrix.suite == 'fast' && 120 || 60 }}
     permissions:
       contents: read
       id-token: write # signs in to the mbx cache, quest's task cache, and quest ci post
@@ -43,12 +45,54 @@ jobs:
         run: |
           nix build --inputs-from . quest --out-link "$RUNNER_TEMP/quest"
           echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
+      - id: setup
+        uses: kixel-ai/quest/.github/actions/setup-mbx@7248306aa0b4ee346a2610e15f11fad87df0eb2e # v0.39.33
         with:
           auth: oidc
+      # Keep failed steps visible in alert.yml's failed-step log. A failure must not skip the next suite.
+      - id: advisories
+        name: Run advisories
+        if: ${{ !cancelled() && matrix.suite == 'fast' && steps.setup.outcome == 'success' }}
+        env: { FAST_SUITE: advisories }
+        timeout-minutes: 20
+        run: .github/scripts/nightly-fast.sh
+      - id: eval-check
+        name: Run eval-check
+        if: ${{ !cancelled() && matrix.suite == 'fast' && steps.setup.outcome == 'success' }}
+        env: { FAST_SUITE: eval-check }
+        timeout-minutes: 20
+        run: .github/scripts/nightly-fast.sh
+      - id: fuzz-smoke
+        name: Run fuzz-smoke
+        if: ${{ !cancelled() && matrix.suite == 'fast' && steps.setup.outcome == 'success' }}
+        env: { FAST_SUITE: fuzz-smoke }
+        timeout-minutes: 20
+        run: .github/scripts/nightly-fast.sh
+      - id: tlc-oracle
+        name: Run tlc-oracle
+        if: ${{ !cancelled() && matrix.suite == 'fast' && steps.setup.outcome == 'success' }}
+        env: { FAST_SUITE: tlc-oracle }
+        timeout-minutes: 20
+        run: .github/scripts/nightly-fast.sh
+      - name: Post each fast suite to Kixel Quest
+        if: ${{ always() && matrix.suite == 'fast' && steps.setup.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          QUEST_INGEST_URL: https://kixel.quest
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          results=$(jq -r 'to_entries[] | select(.value.outputs.started) |
+            [.key, .value.outcome, .value.outputs.started, .value.outputs.ended] | @tsv' <<< "$STEPS")
+          while read -r suite status started ended; do
+            args=(--job "nightly-$suite" --status "$status" --started-at "$started")
+            if [[ -n "$ended" ]]; then args+=(--ended-at "$ended"); fi
+            if [[ -d "$RUNNER_TEMP/$suite" ]]; then args+=(--report "$RUNNER_TEMP/$suite"); fi
+            nix develop --command quest ci post "${args[@]}" || echo "::warning::Could not post $suite"
+          done <<< "$results"
       # GitHub cancels a job at its limit, which alert.yml skips. A step at its limit fails.
       - id: run
-        name: Run ${{ matrix.suite == 'site' && 'site and site-browser-check in headless Chromium' || matrix.suite }}
+        if: matrix.suite != 'fast'
+        name: Run ${{ matrix.suite }}
         timeout-minutes: ${{ startsWith(matrix.suite, 'miri') && 45 || matrix.suite == 'tsan' && 30 || 20 }}
         # The arm64 queue covers the three lints. Keep the Rust checks on x86_64 too,
         # including any new tasks unless they get their own runner.
@@ -56,9 +100,9 @@ jobs:
           case "$SUITE" in
             rust)
               args=(--tier nightly --skip lint --skip actionlint --skip quest-check)
-              suites=$(yq -er '.jobs.nightly.strategy.matrix.suite[]' .github/workflows/nightly.yml)
+              suites=$(yq -er '.jobs.nightly | (.strategy.matrix.suite + [.steps[].env.FAST_SUITE | select(.)])[]' .github/workflows/nightly.yml)
               while read -r suite; do
-                if [[ "$suite" != rust ]]; then args+=(--skip "$suite"); fi
+                if [[ "$suite" != rust && "$suite" != fast ]]; then args+=(--skip "$suite"); fi
               done <<< "$suites" ;;
             # Include Chromium in the same 20-minute step and Quest result as the fresh build.
             site) args=(--only site --no-cache --env site:KLAW_SITE_BROWSER=1) ;;

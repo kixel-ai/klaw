@@ -29,8 +29,9 @@ Passes are shared through Kixel Quest's remote task cache, which only `main` and
 | `just eval-check` | Nightly and release | Grades `eval/cold-start/`'s reference models against this checkout |
 | `just tlc-oracle` | Nightly and release | Compares live TLC with both klaw and the snapshot (fetches a JVM) |
 | `just fix` | Local | Formatters (`quest fmt`), `cargo shear --fix`, and `cargo sort --no-format` |
+| `just release-check` | Local | Run the reference eval, live TLC, fuzz smoke and site check, plus full Miri and TSan on Linux x86-64. Other hosts print **NOT VERIFIED** for those two suites. |
 | `just verify` | Nightly | The checks this branch's diff calls for: affected gate tests, `eval-check` for changes under `eval/cold-start/` or to the root `Cargo.toml`, `fuzz-smoke`, `site-check` and `site-browser-check`, and, for concurrent or `unsafe` code, `miri` and `tsan` (`just verify <ref>` diffs against another base) |
-| `just fuzz-smoke` | Nightly | Replays configurable graph, property, `Refinement`, History, Tasks, progress, and panic cases |
+| `just fuzz-smoke` | Nightly and release | Replays configurable graph, property, `Refinement`, History, Tasks, progress, and panic cases |
 | `just site-check` | Nightly | Tests and lints `site/wasm/` and builds the staged `klaw.kixel.me` assets |
 | `just site-browser-check` | Nightly | Serves the staged assets in headless Chromium, checks every playground model and the JavaScript-disabled fallback, and verifies same-origin requests |
 | `just miri` | Nightly | Runs every unit test of klaw and `site/wasm/` not ignored with a reason, and a few refinement integration tests, under Miri. Sweeps preemption seeds for worker wakeups. Run after changing unsafe or lock-free code. Size a slow test with `cfg!(miri)`, and exclude one only with `#[cfg_attr(miri, ignore = "reason")]`. |
@@ -49,7 +50,12 @@ The admin bypass of `main`'s rulesets is for emergencies.
 # Releases
 
 `release.yml` publishes `klaw` to crates.io on each push to `main` that changes `Cargo.toml` (or manual dispatch on `main`), whenever it holds a version crates.io lacks.
-The unprivileged `package` job runs `just eval-check tlc-oracle` on the release commit and `cargo-semver-checks` against crates.io. Both must pass before publishing. Before 1.0, a breaking change requires a minor version bump.
+The read-only `package` job checks the latest successful Nightly on `main`. Its last attempt must include every job, including every Miri slice and TSan.
+It accepts that commit or a descendant with only documentation, skills, quest and klaw version edits. The [readiness check](.github/scripts/release_check.py) compares the parsed manifests and lockfiles. Changes to dependencies, build settings, workflows or Rust need a new Nightly.
+If evidence is missing, dispatch **Nightly** on `main` or re-run **all** jobs of the latest Nightly if it already targets the intended commit. A cancelled run cannot qualify. If the selected run is partial or unreadable, the gate stops without trying older successes.
+Once Nightly passes, re-run the failed release jobs only if `main` is still at the original release commit. A rerun keeps the old SHA. If `main` advanced, check that its current commit is the one to publish and dispatch a fresh **Release** on `main` after Nightly covers it.
+For emergency hotfixes only, a manual release on `main` can set `skip_async_checks`. This skips the Nightly requirement and writes a warning to the log and run summary. It defaults to false and is unavailable on pushes.
+Every new release still runs `just eval-check tlc-oracle fuzz-smoke` on the release commit and `cargo-semver-checks` against crates.io. All must pass before publishing. Before 1.0, a breaking change requires a minor version bump.
 The `publish` job uses the Cargo version `rust-toolchain.toml` pins, without Nix so that job trusts less, then stages and hashes the `.crate`. Cargo packages again to upload, and `attest` fails if the bytes differ. Both Cargo commands use `--no-verify` so build scripts never run beside the OIDC token.
 crates.io trusts only `.github/workflows/release.yml` in the `crates-io` environment, which only `main` may deploy to.
 
@@ -58,7 +64,7 @@ Open the section with a one- or two-sentence summary, which `just ci` requires a
 A new minor version also updates `llms.txt` and each `eval/cold-start/tasks/*/starter/Cargo.toml`.
 `just ci` checks that each starter requires klaw's major.minor version and that `site/wasm/Cargo.lock` records the exact version from the root manifest.
 `site/wasm/` is a workspace of its own, so a change to klaw's version or dependencies also needs `cargo update --manifest-path site/wasm/Cargo.toml --workspace`. Run `just site-check` after that update because `just ci` does not run the nightly site test.
-A fix that leaves `Cargo.toml` alone starts no release, so dispatch `release.yml` on `main` once it lands.
+A fix that leaves `Cargo.toml` alone starts no release. After the fix lands, run **Nightly** on `main` and dispatch `release.yml` there once it passes.
 
 After publishing, `attest` checks the downloaded `.crate` against the staged SHA-256, the crates.io index checksum and the clean release commit, then signs a SLSA v1 build provenance attestation.
 Once verified, `github-release` tags the published commit `vX.Y.Z` and cuts a GitHub Release from that section. It can finish a missing release for an existing tag on that commit.

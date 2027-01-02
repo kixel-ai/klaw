@@ -58,10 +58,11 @@ snek test --target debug -- test --locked --offline --manifest-path .tmp/rattle-
 [tests.actionlint]
 tier = "gate"
 phase = "fast"
-paths = [".github/"]
+paths = [".github/", "quest.toml"]
 run = """
 actionlint
 zizmor --offline --quiet .github
+python3 .github/scripts/test_release_check.py
 """
 
 [tests.manifest-check]

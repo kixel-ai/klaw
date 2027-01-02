@@ -38,5 +38,4 @@ Non-goals: adopting `snek release publish` (which currently hardcodes `<name>-v<
 
 ## Related
 
-- [consolidate-nightly-ci-jobs-and-add-pre-release-gate.md](/quest/m8/consolidate-nightly-ci-jobs-and-add-pre-release-gate.md) - pre-release verification gate
 - [extract-klaw-core-graph-and-liveness-mir2rs.md](/quest/m10/extract-klaw-core-graph-and-liveness-mir2rs.md) - populates `rattle/klaw_core/` once this pipeline and CI path wiring are live

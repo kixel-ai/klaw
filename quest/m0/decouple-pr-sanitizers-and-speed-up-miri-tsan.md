@@ -28,7 +28,3 @@ Cut per-PR `just verify` sanitizer compute from ~2,600+ CPU-s (uncached full `ju
   - Keep `just site-check` (`--no-cache`) whenever `site-browser-check` will run (so `.tmp/klaw-site/deploy.json` and staged assets always match `HEAD` and never test stale files).
   - In `just fuzz-smoke`, pass `CARGO_BUILD_JOBS` only when `QUEST_WORKERS` is set (`${QUEST_WORKERS:+CARGO_BUILD_JOBS="$QUEST_WORKERS"}`), leaving it unset otherwise so Cargo defaults to all cores portably on both Linux and macOS without requiring GNU `nproc`.
 - **Verification:** Measure before/after wall and CPU times for `just miri`, `just tsan`, `just miri-smoke`, and `just verify` on a concurrent `src/parallel.rs` diff; confirm `a_large_graph_is_one_threads` still satisfies `edges > 1 << 18` and `sets > 1 << 12` under TSan; confirm `tests/require-pass.awk` still fails closed on zero-test filters; run `just fix`, `nix develop --command quest gate just ci`, `just miri`, and `just tsan`.
-
-## Related
-
-- [consolidate-nightly-ci-jobs-and-add-pre-release-gate.md](/quest/m8/consolidate-nightly-ci-jobs-and-add-pre-release-gate.md) - gates crates.io releases on Nightly Miri/TSan passes

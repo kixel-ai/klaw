@@ -15,8 +15,9 @@ Cut `klaw 0.11.0` once `moq-dev/moq#14949` merges and the `m9` breaking changes 
   - Verify `moq-dev/moq#14949` is merged (`Cargo.toml` on `moq-dev/moq` `main` depends on `klaw = "0.10"` or `#14949` closed as `COMPLETED` with a merged PR).
   - Verify PR `#282` (`always-128-bit`) and the required `m9` quest have landed on `main`, and verify `bench/compare/run.py`'s `BASE` has already been re-pinned past PR `#282` (with `BASE_CHECKER` removed); if not yet re-pinned, update `BASE` and remove `BASE_CHECKER` before cutting `0.11.0`.
   - Refresh `bench/compare/results.csv`, `bench/compare/scaling.csv`, and `assets/charts/*.svg` if benchmark measurements changed materially, updating `COMMIT`/`KLAW` metadata cleanly.
+  - Land any benchmark or chart updates before the version bump. Get a complete green Nightly on `main` covering those changes and all Rust changes before landing the release PR.
 - **Version bump and release hygiene (per `CONTRIBUTING.md`):**
-  - Bump `Cargo.toml` to `0.11.0`, date `## [0.11.0]` in `CHANGELOG.md` with a 1–2 sentence summary, and update `llms.txt` (`klaw@0.11`), `eval/cold-start/tasks/*/starter/Cargo.toml`, and `site/wasm/Cargo.lock` (`cargo update --manifest-path site/wasm/Cargo.toml --workspace`).
+  - Bump `Cargo.toml` and `Cargo.lock` to `0.11.0`, date `## [0.11.0]` in `CHANGELOG.md` with a 1–2 sentence summary, and update `llms.txt` (`klaw@0.11`), `eval/cold-start/tasks/*/starter/Cargo.toml`, and `site/wasm/Cargo.lock` (`cargo update --manifest-path site/wasm/Cargo.toml --workspace`).
   - Run `just fix`, `nix develop --command quest gate just ci`, `just site-check`, and `just site-browser-check`.
   - After release lands on `main`, confirm `.github/workflows/release.yml` publishes `0.11.0` to crates.io, signs provenance, tags `v0.11.0`, and deploys `klaw.kixel.me`.
   - File a follow-up issue in `moq-dev/moq` for upgrading to `klaw 0.11.0` (removing `.fingerprint()` calls and adopting any tightened typestates).
