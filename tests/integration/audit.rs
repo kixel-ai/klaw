@@ -827,10 +827,19 @@ fn merge_audits_allow_renamed_refusals() {
 }
 
 #[test]
-fn only_the_full_audit_follows_a_merged_state_to_its_children() {
+fn both_audits_follow_a_merged_state_to_its_children() {
 	// 1 and 2 both lead to key 2. Only following 2 to 4 reveals its broken invariant.
 	let run = || checker(Model(0, Fault::AsymmetricRule)).quotient(group);
-	run().audit_merges().check().unwrap();
+	run()
+		.max_depth(1)
+		.audit_merges()
+		.check()
+		.unwrap_err()
+		.exceeded()
+		.unwrap();
+	rejects("disagrees after [1, 3] and [2, 4]: invariant", || {
+		drop(run().audit_merges().check())
+	});
 	rejects("disagrees after [1, 3] and [2, 4]: invariant", || {
 		drop(run().audit().check())
 	});
@@ -2311,4 +2320,90 @@ fn a_panicking_fairness_class_names_its_step() {
 	}
 	let expected = ["1 after events []", "2 after events [1]", "3 after events [1, 2]"];
 	assert_eq!(steps, HashSet::from(expected.map(str::to_owned)));
+}
+
+#[test]
+fn two_step_merge_compares_renamed_suffixes() {
+	for fault in [Fault::AsymmetricRule, Fault::AsymmetricQuiet, Fault::AsymmetricNext] {
+		let key = || checker(Model(0, fault));
+		for search in [
+			&(|| drop(key().quotient(group).audit_merges().check())) as &dyn Fn(),
+			&|| drop(key().canonical(group).audit_merges().check()),
+			&|| drop(key().quotient(group).audit_merges().threads(2).check()),
+			&|| drop(key().canonical(group).audit_merges().threads(2).check()),
+		] {
+			rejects("disagrees after [1, 3] and [2, 4]", search);
+		}
+	}
+}
+
+#[test]
+fn two_step_merge_observes_goals_and_properties() {
+	let run = || checker(Model(0, Fault::None));
+	rejects(r#"goal "four""#, || {
+		drop(
+			run()
+				.canonical(group)
+				.audit_merges()
+				.cover("four", |m| m.0 == 4)
+				.check(),
+		);
+	});
+	rejects(r#"property "four""#, || {
+		let property = Property::eventually("four", |m: &Model| m.0 == 4);
+		drop(run().quotient(group).audit_merges().property(property).live());
+	});
+}
+
+#[test]
+fn two_step_history_uses_only_the_admitted_prefix() {
+	struct Fork;
+
+	impl klaw::History for Fork {
+		type State = u8;
+		type Event = u8;
+
+		fn init(&self, _: &mut klaw::Rules) -> u8 {
+			0
+		}
+
+		fn events(&self, _: &[u8], state: &u8, out: &mut Vec<u8>) {
+			match state {
+				0 => out.extend([1, 2]),
+				1 | 2 => out.push(3),
+				3 | 4 => out.push(5),
+				_ => {}
+			}
+		}
+
+		fn step(&self, state: u8, event: &u8, cx: klaw::HistoryStep<'_, u8>) -> klaw::Transition {
+			cx.accept(if state == 0 { *event } else { state + 2 })
+		}
+
+		fn quiet(&self, _: &u8) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let goal = |_: &Fork, state: &u8| *state == 6;
+	let key = |state: &u8| state.div_ceil(2);
+	let run = || klaw::history(Fork).max_depth(3).key(key).audit_merges();
+	// The merge at 2 precedes the last slot. Which keys fit is decided in
+	// search order. No goals on the over-budget child or grandchild.
+	for cap in [2, 3] {
+		let result = run().max_histories(cap).find(|_, state| {
+			assert!(usize::from(key(state)) < cap);
+			false
+		});
+		assert_eq!(result.unwrap_err().bound, klaw::Bound::Histories(cap));
+	}
+	let cut = klaw::history(Fork).max_depth(2).key(key).audit_merges().find(goal);
+	assert_eq!(cut.unwrap_err().bound, klaw::Bound::Depth(2));
+	let leaf = klaw::history(Fork).up_to(2).key(key).audit_merges().find(goal);
+	assert_eq!(leaf.unwrap(), None);
+	for cap in [4, 5] {
+		rejects("histories [1, 3, 5] and [2, 3, 5]", || {
+			drop(run().max_histories(cap).find(goal))
+		});
+	}
 }

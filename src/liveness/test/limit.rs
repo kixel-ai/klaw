@@ -9,16 +9,11 @@ use crate::tests::{Boom, Chain, message};
 struct Full<'p>(Recorder<'p, Chain, Liveness>);
 
 impl Record<Chain> for Full<'_> {
-	type Id = u32;
+	type Table = Index;
 
-	fn visit(&mut self, print: Fingerprint, index: u32, at: &At) -> Result<u32, u32> {
-		let new = self.0.visit(print, index, at)?;
-		admit(if new == 2 { graph::MOST as u32 } else { new }, at);
-		Ok(new)
-	}
-
-	fn seen(&self, print: Fingerprint) -> Option<u32> {
-		self.0.seen(print)
+	fn visit(&mut self, print: Fingerprint, index: u32, at: &At) {
+		self.0.visit(print, index, at);
+		admit(if index == 2 { graph::MOST as u32 } else { index }, at);
 	}
 
 	fn expand(&mut self, state: &Chain, at: &At) {

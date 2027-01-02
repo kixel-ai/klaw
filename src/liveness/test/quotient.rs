@@ -98,6 +98,15 @@ fn audits_accept_exactly_the_sound_quotients() {
 			}
 			i += 1;
 		}
+		// Continue one edge further from every direct target, checking its
+		// successors' complete shapes, including property and fairness labels.
+		for &(_, via, _) in steps.iter().filter(|step| reps.contains(&step.0)) {
+			for &(_, to, _) in steps.iter().filter(|step| step.0 == via) {
+				agrees &= reps
+					.iter()
+					.any(|&rep| copied.key(rep) == copied.key(to) && behavior(rep) == behavior(to));
+			}
+		}
 		let merges = std::panic::AssertUnwindSafe(|| drop(copied.live(copied.checker().audit_merges())));
 		let result = std::panic::catch_unwind(merges);
 		assert_eq!(result.is_ok(), agrees, "{}", context());

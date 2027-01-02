@@ -9,7 +9,7 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 - **Breaking** — Every `Checker` search tells states apart by a 128-bit hash of each state, or of its key. Exact
   matching by `Eq`, the default since 0.7, is gone.
-  - Unequal states that feed `Hash` the same input now count as one, so a search can miss a violation. Run `.audit()`,
+  - After the unsharded prefix, unequal states with the same hash can hide a violation. Run `.audit()`,
     which reports them, on each model unless it derives `Hash` and every field is made of integers, strings, and the
     standard library's collections of them. A handwritten `Hash` may skip a field `Eq` compares, a `PathBuf` hashes
     `x` and `/x` alike, and some collections leave out their length, as those of `im-rc` 15.1 and `bitvec` 1.1 do.
@@ -25,13 +25,21 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 
 ### Changed
 
+- `.audit_merges()` now compares up to two steps at merges under `.canonical`, `.quotient` and `Histories::key`.
+  Search bounds can shorten the comparison. Even a pass gives no evidence about unchecked continuations.
+- Even without an audit, `Checker` now checks `Eq` on each unsharded fingerprint hit and panics on unequal
+  states or keys. This covers only the first `SPLIT` states (16,384, or 64 under Miri), including hits while
+  full. The next admission drops all exact copies. Parallel searches start unsharded and can split earlier
+  when workers first share a level. Later hits on any key rely on the hash alone. Deep hits inside the
+  guard can replay a path to reconstruct a heap-backed state or key instead of keeping every copy.
+
 - A `History` search no longer evaluates an accepted history's first offer early, as 0.10.1 did. A branching async model
   gives up the 1.2× speedup that brought and uses less memory. Verdicts, counts and witnesses are unchanged. A panic in
   the `Drop` of a state the search is done with is no longer hidden, and on one thread each goal is again asked at most
   once of each history.
 - A `History` search with `on_progress` asks `quiet` of a history, and any quiet goal, only on that history's turn, so
   stopping the search runs neither early.
-- A search that used to match exactly keeps 16 bytes a state instead of a clone. In the recorded benchmarks that cut
+- After splitting, the visited set keeps 16 bytes per fingerprint instead of a clone. In the recorded benchmarks that cut
   peak memory from 859 to 412 MiB on 10.97M inline states, and from 192 to 30 MiB on 810k heap-backed ones, and both ran
   faster. States or keys under 16 bytes can take more: 4,097 `usize` keys peaked at 252 KiB instead of 188 KiB.
 - `.audit()` always reports unequal states that feed `Hash` the same input, and under a `.canonical(key)` or

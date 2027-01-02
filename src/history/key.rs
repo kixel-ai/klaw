@@ -53,7 +53,12 @@ pub(super) struct Admission {
 pub(super) enum StepObservation<'a> {
 	Disabled,
 	Broken(ViolationKind, &'static str),
-	Accepted { key: Option<Token<'a>>, goals: Vec<bool> },
+	Accepted {
+		key: Option<Token<'a>>,
+		goals: Vec<bool>,
+		/// The history is inside both bounds and may be extended.
+		within: bool,
+	},
 }
 
 pub(super) struct BehaviorObservation<'a, E> {
@@ -73,7 +78,18 @@ pub(super) fn step_same<E: fmt::Debug, S>(
 	match (a, b) {
 		(StepObservation::Disabled, StepObservation::Disabled) => true,
 		(StepObservation::Broken(ak, ar), StepObservation::Broken(bk, br)) => ak == bk && ar == br,
-		(StepObservation::Accepted { key: ak, goals: ag }, StepObservation::Accepted { key: bk, goals: bg }) => {
+		(
+			StepObservation::Accepted {
+				key: ak,
+				goals: ag,
+				within: a,
+			},
+			StepObservation::Accepted {
+				key: bk,
+				goals: bg,
+				within: b,
+			},
+		) => {
 			let same_key = match (ak, bk) {
 				(None, None) => true,
 				(Some(a), Some(b)) => {
@@ -81,7 +97,7 @@ pub(super) fn step_same<E: fmt::Debug, S>(
 				}
 				_ => false,
 			};
-			same_key && ag == bg
+			same_key && ag == bg && a == b
 		}
 		_ => false,
 	}

@@ -396,8 +396,9 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady, G>
 	/// for each, breaking ties in offer order.
 	///
 	/// With goals, the search records an 8-byte parent link per state, follows the selected
-	/// paths and frees the links before returning. Without goals it only builds the tree
-	/// on a second search if it needs a trace.
+	/// paths and frees the links before returning. Without goals it builds the full trace
+	/// tree only on a second search if it needs a trace. The unsharded collision guard
+	/// can temporarily keep parent links and checkpoints for deep heap-backed keys.
 	///
 	/// # Panics
 	///
@@ -428,7 +429,7 @@ impl<'a, M: Machine + 'a, C: Canonical<M> + 'a, A: AuditReady, G>
 		let result = run.search(
 			Some(|offer: &Offer<'_, M>, depth, index, at: Option<&At>| hits.observe(offer, depth, index, at)),
 			names,
-			&mut Visited::<()>::default(),
+			&mut (),
 			&mut nodes,
 			&mut progress,
 		);

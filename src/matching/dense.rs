@@ -3,7 +3,7 @@
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 
-use super::{Note, Number, SPLIT, Set, Shards, Tables, shard};
+use super::{Note, Number, Set, Shards, shard};
 use crate::chunks::{CHUNK_BYTES, Chunks};
 use crate::hash::Fingerprint;
 
@@ -42,7 +42,7 @@ pub(crate) struct Table<T, S, const BYTES: usize> {
 /// 16 MiB combined.
 const SHARD_BYTES: usize = if cfg!(miri) { 1 << 8 } else { 16 << 10 };
 pub(crate) type Dense = Table<(Fingerprint, Number), Slots, SHARD_BYTES>;
-pub(crate) type Index = Table<Fingerprint, Tables<Slots>, CHUNK_BYTES>;
+pub(crate) type Index = Table<Fingerprint, Shards<Slots>, CHUNK_BYTES>;
 
 impl<T, S: Default, const BYTES: usize> Default for Table<T, S, BYTES> {
 	fn default() -> Self {
@@ -108,16 +108,7 @@ impl Set for Dense {
 		Some(self.keys.get(i as usize).1)
 	}
 
-	fn len(&self) -> usize {
-		self.keys.len()
-	}
-
-	fn into_prints(self) -> impl Iterator<Item = (Fingerprint, Number)> {
-		self.keys.into_iter()
-	}
-
-	/// Sharding preserves insertion order within each shard. Even when a split
-	/// falls in this level, only its suffix can still have a worker offset.
+	/// Only the suffix discovered by this level can have a worker offset.
 	fn resolve(&mut self, before: usize, offsets: &[u32]) {
 		for i in (0..self.keys.len()).rev() {
 			let number = &mut self.keys.get_mut(i).1;
@@ -132,7 +123,10 @@ impl Set for Dense {
 // Concrete and never inlined, so compiled as this crate is rather than as the machine's.
 impl Index {
 	pub(crate) fn new() -> Self {
-		Self::default()
+		Self {
+			keys: Chunks::new(),
+			slots: Shards::new(),
+		}
 	}
 
 	#[inline(never)]
@@ -143,24 +137,7 @@ impl Index {
 	/// Number `print` as the next, or else return, as `Err`, its number.
 	#[inline(never)]
 	pub(crate) fn insert(&mut self, print: Fingerprint) -> Result<u32, u32> {
-		if self.keys.len() == SPLIT && matches!(self.slots, Tables::One(_)) {
-			self.split();
-		}
 		self.slots.get_mut(shard(print)).insert(&mut self.keys, print, || print)
-	}
-
-	#[cold]
-	#[inline(never)]
-	fn split(&mut self) {
-		let Tables::One(one) = &self.slots else { unreachable!() };
-		let keys = &self.keys;
-		let place = |&i: &u32| keys.get(i as usize)[0];
-		let mut shards = Shards::<Slots>::new();
-		for &slot in &one.0 {
-			let table = shards.get_mut(shard(*keys.get(slot as usize)));
-			table.0.insert_unique(place(&slot), slot, place);
-		}
-		self.slots = Tables::Sharded(shards);
 	}
 }
 

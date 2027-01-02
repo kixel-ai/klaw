@@ -18,7 +18,16 @@ pub(super) struct Behavior<E> {
 	pub(super) refused: usize,
 	/// How many steps are alike, which a bisimulation need not keep either, so one for a quotient,
 	/// and the first event taking one, which only an explanation reads.
-	pub(super) successors: HashMap<Successor, (usize, E)>,
+	pub(super) successors: HashMap<Successor, Example<E>>,
+}
+
+/// A witness for a class of equivalent steps. Keep the concrete target's
+/// index when available so explanations use its events, even if another
+/// path reached its key first.
+pub(super) struct Example<E> {
+	pub(super) count: usize,
+	pub(super) event: E,
+	pub(super) target: Option<usize>,
 }
 
 /// What an audit compares of a step.
@@ -44,14 +53,14 @@ pub(crate) struct Observed {
 
 impl<E> PartialEq for Behavior<E> {
 	fn eq(&self, other: &Self) -> bool {
-		let count = |behavior: &Self, step| behavior.successors.get(step).map(|(count, _)| *count);
+		let count = |behavior: &Self, step| behavior.successors.get(step).map(|example| example.count);
 		self.invariant == other.invariant
 			&& self.quiet == other.quiet
 			&& self.goals == other.goals
 			&& self.marks == other.marks
 			&& self.refused == other.refused
 			&& self.successors.len() == other.successors.len()
-			&& (self.successors.iter()).all(|(step, (alike, _))| count(other, step) == Some(*alike))
+			&& (self.successors.iter()).all(|(step, example)| count(other, step) == Some(example.count))
 	}
 }
 
@@ -104,9 +113,9 @@ impl Names<'_> {
 		}
 		// The least step that each state takes more often than the other.
 		let more = [(first, second), (second, first)].map(|(behavior, other)| {
-			let alike = |step| other.successors.get(step).map_or(0, |(count, _)| *count);
+			let alike = |step| other.successors.get(step).map_or(0, |example| example.count);
 			(behavior.successors.iter())
-				.filter(|(step, (count, _))| *count > alike(step))
+				.filter(|(step, example)| example.count > alike(step))
 				.min_by_key(|(step, _)| *step)
 		});
 		let told = |numbered| more.map(|step| step.map(|(step, _)| self.step(step, numbered)));
@@ -116,9 +125,10 @@ impl Names<'_> {
 			details => details,
 		};
 		let steps = more.into_iter().flatten().zip(details.into_iter().flatten());
-		let steps = steps.map(|((step, (_, event)), details)| {
+		let steps = steps.map(|((step, example), details)| {
+			let event = &example.event;
 			let [a, b] = both.map(|behavior| match behavior.successors.get(step) {
-				Some((count, _)) if self.counts => count.to_string(),
+				Some(example) if self.counts => example.count.to_string(),
 				Some(_) => "some".to_owned(),
 				None => "none".to_owned(),
 			});

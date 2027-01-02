@@ -26,7 +26,7 @@ Non-goals: 128-bit fingerprint visited tables (owned by [klaw-core-128bit-hash-a
   - Add `on_progress` hook (`Progress`, `SearchPhase`, `ControlFlow::Break(())` returning `Bound::Stopped`).
 - **4. `Refinement` & `Audit` typestates (`rattle/klaw/src/{refine,audit}.rt`):**
   - Port `refinement(concrete, abstract_init, project)` with stutter simulation, `.allow_early_quiet()`, and non-overridable `.map_event(f)` matching the landed 0.11.0 API, reusing the concrete state without extra clones.
-  - Port sealed audit policy typestates (`Unreduced`, `Unaudited`, `Audited`, `Assumed`, `CanAudit`, `WeakenAudit`) plus determinism, `Eq`/`Hash`/`Clone` agreement (backed by `klaw_core::sample`), reduction bisimulation/symmetry checks, and multi-step merge audits matching the landed [deepen-reduction-and-hash-coverage-audits.md](/quest/m9/deepen-reduction-and-hash-coverage-audits.md).
+  - Port sealed audit policy typestates (`Unreduced`, `Unaudited`, `Audited`, `Assumed`, `CanAudit`, `WeakenAudit`) plus determinism, `Eq`/`Hash`/`Clone` agreement (backed by `klaw_core::sample`), reduction bisimulation/symmetry checks, and multi-step merge audits matching the two-step checks in `klaw`.
 - **5. Verification:**
   - Port unit tests covering every property constructor, vacuity, `Refinement`, loud audit/misuse rejection, `on_progress`, and `Walk`, and verify `snek prove --check klaw` + `snek test klaw` (on both `aarch64` and `x86_64`) + `nix develop --command quest gate just ci`.
   - Document any breaking API bump in `rattle/klaw/README.md` so `kixel-ai/snek#946` consumers (`native_klaw_handoff`, `native_klaw_lifecycle`) can upgrade cleanly when bumping their `[external.klaw]` SHA.
@@ -34,7 +34,6 @@ Non-goals: 128-bit fingerprint visited tables (owned by [klaw-core-128bit-hash-a
 ## Required
 
 - [extract-klaw-core-graph-and-liveness-mir2rs.md](/quest/m10/extract-klaw-core-graph-and-liveness-mir2rs.md) - provides the shared `klaw_core` graph, liveness, recover, deadline, past, recall, and sample kernels
-- [deepen-reduction-and-hash-coverage-audits.md](/quest/m9/deepen-reduction-and-hash-coverage-audits.md) - settles the exact `0.11.0` multi-step merge audit and exact-prefix `Hash` guard semantics before porting to Rattle
 
 ## Related
 

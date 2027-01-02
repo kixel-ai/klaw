@@ -26,24 +26,24 @@ fn fingerprints_sharing_a_slot_stay_apart() {
 	for state in 0..STATES {
 		assert_eq!(dense.find(print(state)), Some(number(!state)));
 	}
-	assert_eq!(dense.len(), STATES as usize);
+	assert_eq!(dense.keys.len(), STATES as usize);
 	// In insertion order, which numbering a level's suffix relies on.
 	assert!(
 		dense
-			.into_prints()
+			.keys
+			.into_iter()
 			.eq((0..STATES).map(|state| (print(state), number(!state))))
 	);
 }
 
 #[test]
-fn splitting_preserves_colliding_fingerprints_and_their_numbers() {
+fn shards_preserve_colliding_fingerprints_and_their_numbers() {
 	// Identical placement hashes both within a shard and across shards.
 	let print = |key: u32| [0, u64::from(key % 2) << 63 | u64::from(key)];
 	let mut index = Index::new();
 	for key in 0..16 {
 		assert_eq!(index.insert(print(key)), Ok(key));
 	}
-	index.split();
 	for key in 0..16 {
 		assert_eq!(index.find(print(key)), Some(key));
 		assert_eq!(index.insert(print(key)), Err(key));

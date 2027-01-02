@@ -27,7 +27,7 @@
 use klaw::{Machine, Step};
 
 // The state needs `Clone + Eq + Hash + Debug`. Unequal states must feed `Hash` different input, or
-// they count as one and a broken model can pass. Run `.audit()` unless `Hash` is derived and every
+// a collision can hide a violation. Run `.audit()` unless `Hash` is derived and every
 // field is made of integers, strings, and std collections of them. `PathBuf` hashes `x` and `/x` alike.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Pool {
@@ -112,6 +112,10 @@ fn fairness(&self, event: &Self::Event, next: &Self, out: &mut Vec<Fairness<Self
 `klaw::refinement(concrete, abstract_init, project)` returns a composable `Machine` adapter. A concrete step whose projection changes must match one enabled abstract event and keep its `Commit` and `transition` rules. `project` runs before the concrete invariant, so it must handle a reached state that breaks that invariant. The checker reports the broken rule, or `RefinementStep` if no abstract step reaches the target, before checking that invariant. Concrete and projected invariants are checked on each visited state. An unchanged projection is an abstract stutter. Matching is existential by default. Where the concrete machine stops, an abstract event still enabled breaks `RefinementQuiet` by default, and the abstract `quiet` rule must pass otherwise. `.map_event(...)` supplies a direct mapping, and `.allow_early_quiet()` allows a concrete terminal while an optional abstract event remains enabled. The projected invariant still has to pass. With early quiet, the abstract `quiet` rule applies only where no abstract event is enabled. Projection and mapper are excluded from equality, hashing, and debug output, so normal checks, audits, reductions, properties, liveness, and `walk` apply. Predicates use `state.concrete()`. Abstract fairness and progress are not inherited.
 
 ## Bounded history and real futures
+
+`Checker` matches 128-bit fingerprints. While unsharded it also checks `Eq` on every hit, even at capacity, and panics on a mismatch. This covers only the first `SPLIT` states or keys (16,384, or 64 under Miri). The next admission drops all exact copies. Parallel searches start unsharded and can drop them earlier when workers first share a level. Later hits on any key rely on the fingerprint alone. Deep hits inside the guard can replay a path to reconstruct a heap-backed key.
+
+After `.quotient`, `.canonical` or a history `.key`, `.audit_merges()` checks up to two steps from each merge. It compares behavior at the merge and at matching children, including outgoing rules, goals and keys, plus applicable properties and fairness. Later differences can escape. A state or history cap can prevent following a new key, and depth limits can shorten the comparison. A report covers the search alone. Never infer agreement beyond the observations made. Pair with `.audit()` on a small finite instance.
 
 A `History` state may be non-`Clone`, non-`Eq`, and non-`Hash`. `init` returns the empty state, `events` filters against live state, and `step` consumes it. Use `.max_depth(d)` for a complete claim or `.up_to(d)` for a prefix. `HistoryCommit::require` checks resulting state. `quiet` runs only when no event extends history. A key reduction uses `.key(|state| snapshot)` and needs `.audit()`, `.audit_merges()`, or `.assume_sound()`.
 

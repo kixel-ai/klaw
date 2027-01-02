@@ -509,7 +509,7 @@ fn an_observer_s_limit_ends_the_level_that_passes_it() {
 		};
 		let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 			let (nodes, progress) = (&mut Vec::new(), &mut crate::Hook::default());
-			let visited = &mut Visited::<()>::default();
+			let visited = &mut Visited::<()>::undealt();
 			let done = run.pass(workers(threads), &full, Names::NONE, nodes, progress, visited);
 			assert!(matches!(done, Ok(Search::Done(_))));
 		}));

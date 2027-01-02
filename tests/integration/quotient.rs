@@ -26,29 +26,36 @@ impl Machine for Log {
 }
 
 #[test]
-fn merge_audit_covers_the_reduced_graph_and_only_its_immediate_targets() {
+fn merge_audit_covers_the_reduced_graph_and_exactly_two_steps_per_merge() {
 	// Until tick 8 each first choice reaches a new key. At 8 both choices merge back.
 	let run = || checker(Log(Vec::new())).quotient(|s| s.0.len().min(8)).audit_merges();
-	for (audit, last) in [
-		(run(), 9),
-		(run().max_depth(8), 9),
-		(run().max_states(9), 9),
-		(run().max_depth(7), 7),
-		(run().max_states(8), 7),
+	for (audit, direct, last) in [
+		(run(), 9, 10),
+		(run().max_depth(8), 9, 8),
+		(run().max_states(9), 9, 10),
+		(run().max_depth(7), 7, 7),
+		(run().max_states(8), 7, 7),
 	] {
 		let seen = std::cell::RefCell::new(std::collections::HashSet::new());
 		// The search finds the root immediately, so the audit alone must visit the rest.
 		let found = audit.find(|s| {
-			assert!(s.0.len() <= last, "followed a merge or passed the frontier");
+			assert!(s.0.len() <= direct.max(last), "followed a merge or passed the frontier");
 			seen.borrow_mut().insert(s.0.clone());
 			true
 		});
 		assert!(found.unwrap().unwrap().events.is_empty());
 		let mut expected = std::collections::HashSet::from([vec![]]);
-		for tick in 0..last {
+		for tick in 0..direct {
 			for choice in [false, true] {
 				let mut log: Vec<_> = (0..tick).map(|t| (t, false)).collect();
 				log.push((tick, choice));
+				if tick + 1 < last && (choice || tick == 8) {
+					for next in [false, true] {
+						let mut child = log.clone();
+						child.push((tick + 1, next));
+						expected.insert(child);
+					}
+				}
 				expected.insert(log);
 			}
 		}

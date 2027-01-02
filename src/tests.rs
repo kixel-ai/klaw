@@ -138,16 +138,30 @@ pub(crate) fn message<T>(run: impl FnOnce() -> T) -> String {
 	}
 }
 
-/// States that feed `Hash` the same input are taken to be one, so a search passes a broken model,
-/// which an audit refuses.
+/// Both prefix matching and the audit reject these unequal states. An
+/// explicit projection can still merge them, hiding the broken rule.
 #[test]
 fn a_hash_that_skips_a_field_needs_an_audit() {
 	let exit = Colliding { at: 0, exit: true };
 	let back = Colliding { at: 0, exit: false };
 	// 2 is merged into 1, so never expanded, and the step from it that breaks the rule never taken.
-	let stats = checker(exit.clone()).check().unwrap().stats;
+	let merge = |c: &Colliding| c.at.min(1);
+	let stats = checker(exit.clone())
+		.quotient(merge)
+		.assume_sound()
+		.check()
+		.unwrap()
+		.stats;
 	assert_eq!((stats.distinct, stats.generated), (2, 2));
-	assert!(checker(back.clone()).find(|c| c.at == 2).unwrap().is_none());
+	assert!(
+		checker(back.clone())
+			.quotient(merge)
+			.assume_sound()
+			.find(|c| c.at == 2)
+			.unwrap()
+			.is_none()
+	);
+	assert!(message(|| checker(back.clone()).find(|c| c.at == 2)).contains("Hash collision"));
 
 	let refused = |run: &dyn Fn()| message(run);
 	for search in [
@@ -305,7 +319,7 @@ fn steps_a_state_once_past_a_deeper_failure_for_its_quietness() {
 		let search = checker(init).run(Check).search(
 			Some(|_: &Offer<'_, _>, _, _, _: Option<&At>| false),
 			Names::NONE,
-			&mut Visited::<()>::default(),
+			&mut (),
 			&mut (),
 			&mut Hook::default(),
 		);
@@ -367,7 +381,7 @@ fn direct(init: &Net, bounds: Bounds) -> String {
 	let done = run.search(
 		Some(|_: &Offer<'_, _>, _, _, _: Option<&At>| false),
 		Names::NONE,
-		&mut Visited::<()>::default(),
+		&mut (),
 		&mut nodes,
 		&mut Hook::default(),
 	);
@@ -404,10 +418,19 @@ fn check_replays_what_a_search_keeping_parents_reports() {
 			depth: (next(3) == 0).then(|| next(4) as usize),
 			replay: None,
 		};
-		let mut checker = checker(init.clone());
-		checker.bounds = bounds;
-		let got = outcome(checker.check().map(|report| report.stats));
-		let expected = direct(&init, bounds);
+		let observed = |run: &dyn Fn() -> String| {
+			std::panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| {
+				let text = *panic.downcast::<String>().unwrap();
+				assert!(merged < u8::MAX && text.contains("Hash collision"), "{text}");
+				format!("collision {text}")
+			})
+		};
+		let got = observed(&|| {
+			let mut checker = checker(init.clone());
+			checker.bounds = bounds;
+			outcome(checker.check().map(|report| report.stats))
+		});
+		let expected = observed(&|| direct(&init, bounds));
 		assert_eq!(got, expected, "{:?} {:?}", init.spec.edges, init.spec.broken);
 		let kind = match got.split_once(' ') {
 			Some(("invariant", rest)) if rest.starts_with("[] ") => "initial invariant",
@@ -804,4 +827,213 @@ fn panic_reconstruction_stops_at_the_panicking_level() {
 	let panic = std::panic::catch_unwind(|| checker(Chain(0)).check()).unwrap_err();
 	assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 2);
 	assert_eq!(panic.downcast_ref::<&str>(), Some(&"original panic"));
+}
+
+#[test]
+fn exact_prefix_guards_repeated_states_even_at_a_bound() {
+	let start = || checker(Colliding { at: 0, exit: true });
+	let check = |run: &dyn Fn()| {
+		let text = message(run);
+		assert!(text.contains("Hash collision") && text.contains("Eq"), "{text}");
+	};
+	check(&|| drop(start().check()));
+	check(&|| drop(start().max_states(2).check()));
+	check(&|| drop(start().quotient(Clone::clone).assume_sound().check()));
+	check(&|| {
+		drop(
+			start()
+				.canonical(|c| std::rc::Rc::new(c.clone()))
+				.assume_sound()
+				.threads(2)
+				.check(),
+		)
+	});
+	check(&|| drop(spread(start(), 2).check()));
+	check(&|| drop(spread(start().max_states(2), 2).check()));
+	let prop = || Property::eventually("at one", |c: &Colliding| c.at == 1);
+	check(&|| drop(start().property(prop()).live()));
+	check(&|| drop(spread(start(), 2).property(prop()).live()));
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct Last(usize, usize);
+
+impl Hash for Last {
+	fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+		self.0.min(self.1 - 1).hash(h);
+	}
+}
+
+impl Machine for Last {
+	type Event = ();
+	fn events(&self, out: &mut Vec<()>) {
+		out.push(());
+	}
+	fn step(&self, _: &(), cx: Step<'_, Self>) -> Transition {
+		cx.update(|s| s.0 += 1)
+	}
+}
+
+#[test]
+fn exact_prefix_guards_the_hit_at_split() {
+	let n = matching::SPLIT;
+	for length in [n - 1, n] {
+		let root = || checker(Last(0, length));
+		assert!(message(|| root().check()).contains("Hash collision"));
+		assert!(message(|| root().max_states(length).check()).contains("Hash collision"));
+		assert!(message(|| spread(root(), 2).check()).contains("Hash collision"));
+	}
+	// One more distinct key switches the representation. No retained copy even
+	// for a key that was inserted during the prefix.
+	assert_eq!(checker(Last(0, n + 1)).check().unwrap().stats.distinct, n + 1);
+}
+
+/// A width of two forces the first deal, then a singleton makes worker
+/// zero expand alone again. Neither the old nor a new key is guarded then.
+#[test]
+fn exact_prefix_ends_at_the_first_deal_even_if_the_level_contracts() {
+	#[derive(Clone)]
+	struct Key<'a>(u8, &'a AtomicBool, bool);
+
+	impl Eq for Key<'_> {}
+	impl PartialEq for Key<'_> {
+		fn eq(&self, other: &Self) -> bool {
+			self.0 == other.0
+		}
+	}
+	impl Hash for Key<'_> {
+		fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+			// 4 collides with 3, 5 with 0.
+			(if self.0 == 5 { 0 } else { self.0.min(3) }).hash(h);
+		}
+	}
+	impl Drop for Key<'_> {
+		fn drop(&mut self) {
+			if self.0 == 0 {
+				self.1.store(true, Ordering::SeqCst);
+				assert!(!self.2, "drop at deal");
+			}
+		}
+	}
+	let run = |fail| {
+		let dropped = AtomicBool::new(false);
+		let root = Net {
+			at: 0,
+			spec: Arc::new(Spec {
+				edges: vec![(0, 1), (0, 2), (1, 3), (2, 3), (3, 4), (3, 5)],
+				broken: vec![],
+				merged: u8::MAX,
+			}),
+		};
+		let search = checker(root)
+			.canonical(|state| {
+				assert_eq!(dropped.load(Ordering::SeqCst), state.at >= 3, "at {}", state.at);
+				Key(state.at, &dropped, fail)
+			})
+			.assume_sound();
+		spread(search, 2).check().unwrap().stats.distinct
+	};
+	assert_eq!(run(false), 4);
+	assert!(message(|| run(true)).contains("drop at deal"));
+	assert_eq!(run(false), 4);
+}
+
+/// Long heap-backed paths must check hits without retaining a growing
+/// snapshot at every depth. This closure returns a non-Send key.
+#[test]
+fn exact_prefix_replays_deep_keys_through_the_last_slot() {
+	struct Key<'a>(usize, &'a AtomicUsize, std::marker::PhantomData<std::rc::Rc<()>>);
+	impl Clone for Key<'_> {
+		fn clone(&self) -> Self {
+			self.1.fetch_add(1, Ordering::Relaxed);
+			Self(self.0, self.1, self.2)
+		}
+	}
+	impl Drop for Key<'_> {
+		fn drop(&mut self) {
+			self.1.fetch_sub(1, Ordering::Relaxed);
+		}
+	}
+	impl Eq for Key<'_> {}
+	impl PartialEq for Key<'_> {
+		fn eq(&self, other: &Self) -> bool {
+			self.0 == other.0
+		}
+	}
+	impl Hash for Key<'_> {
+		fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+			self.0.min(matching::SPLIT - 1).hash(h);
+		}
+	}
+
+	let held = AtomicUsize::new(0);
+	let run = || {
+		checker(Last(0, matching::SPLIT + 1))
+			.canonical(|state| {
+				assert!(
+					held.fetch_add(1, Ordering::Relaxed) <= matching::SPLIT.isqrt() + 1,
+					"held a key per step"
+				);
+				Key(state.0, &held, std::marker::PhantomData)
+			})
+			.assume_sound()
+			.max_states(matching::SPLIT)
+	};
+	for text in [message(|| run().check()), message(|| spread(run(), 2).check())] {
+		assert!(text.contains("Hash collision"), "{text}");
+	}
+	assert_eq!(held.load(Ordering::Relaxed), 0);
+}
+
+/// A heap state repeats one level back and at two much older indices. A
+/// successful plain parallel check must use the real global parent index.
+#[test]
+fn deep_repeats_use_bounded_replay_and_global_parents() {
+	#[derive(Clone, Debug)]
+	struct Count(Box<usize>, Arc<AtomicUsize>);
+	impl Eq for Count {}
+	impl PartialEq for Count {
+		fn eq(&self, other: &Self) -> bool {
+			self.0 == other.0
+		}
+	}
+	impl Hash for Count {
+		fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+			self.0.hash(h)
+		}
+	}
+	const STRIDE: usize = matching::SPLIT.isqrt();
+	// The widest checkpoint gap. Jump to its final slot outside the cache.
+	const GAP: usize = if cfg!(miri) { 4 } else { 512 };
+	impl Machine for Count {
+		type Event = usize;
+		fn events(&self, out: &mut Vec<usize>) {
+			let n = *self.0;
+			if n < matching::SPLIT - 1 {
+				out.push(n + 1);
+			}
+			if n > 0 {
+				out.push(n - 1);
+			}
+			if n == 4 * STRIDE {
+				out.push(2 * STRIDE + 3);
+			}
+			if n == matching::SPLIT - 1 {
+				out.push(n - GAP);
+			}
+		}
+		fn step(&self, event: &usize, cx: Step<'_, Self>) -> crate::Transition {
+			self.1.fetch_add(1, Ordering::Relaxed);
+			cx.update(|s| *s.0 = *event)
+		}
+	}
+	for parallel in [true, false] {
+		let steps = Arc::new(AtomicUsize::new(0));
+		let run = checker(Count(Box::new(0), steps.clone()));
+		let report = if parallel { spread(run, 2).check() } else { run.check() }.unwrap();
+		assert_eq!(report.stats.distinct, matching::SPLIT);
+		// Recent hits take no replay. The two old ones take three steps
+		// and the maximum possible replay from a checkpoint.
+		assert_eq!(steps.load(Ordering::Relaxed), report.stats.generated + 3 + GAP - 1);
+	}
 }

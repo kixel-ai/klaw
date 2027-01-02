@@ -108,6 +108,32 @@ fn bounded_check_holds_linear_memory() {
 	}
 }
 
+/// A small heap-backed key can still require replay from a large concrete
+/// checkpoint. Fill the prefix without spending quadratic time hashing logs.
+#[test]
+fn prefix_checkpoints_hold_linear_log_memory() {
+	let bounded_by_key = |states| {
+		let search = klaw::checker(Log(Vec::new()))
+			.quotient(|s| Box::new(s.0.len()))
+			.assume_sound()
+			.max_states(states);
+		let (bytes, result) = peak(|| search.check());
+		let Err(Error::Exceeded(exceeded)) = result else {
+			panic!("expected the bound exceeded");
+		};
+		assert_eq!(exceeded.stats.distinct, states);
+		assert_eq!(exceeded.trace.events.len(), states);
+		bytes
+	};
+	// The same 4x growth and allowance as bounded_check_holds_linear_memory.
+	let short = bounded_by_key(1 << 12);
+	let full = bounded_by_key(1 << 14);
+	assert!(
+		full < short * 6,
+		"{short} bytes at 4096 states, {full} at the last slot"
+	);
+}
+
 /// A long trace formats only its first 16 and last 48 steps, naming how many it elides.
 #[test]
 fn long_trace_formats_its_ends() {

@@ -11,31 +11,26 @@ const UNBOUNDED: Bounds = Bounds {
 };
 
 /// A record of two states, which no search may ask to hold a third.
-struct Two(Visited);
+struct Two;
 
 impl<M: Machine> Record<M> for Two {
-	type Id = ();
+	type Table = Visited;
 
 	const LIMIT: Option<u32> = Some(2);
 	const OVERFLOW: &'static str = "more than two states";
 
-	fn visit(&mut self, print: Fingerprint, index: u32, _: &At) -> Result<(), ()> {
+	fn visit(&mut self, _: Fingerprint, index: u32, _: &At) {
 		assert!(index < 2, "visited past the limit");
-		self.0.note(print, ())
-	}
-
-	fn seen(&self, print: Fingerprint) -> Option<()> {
-		self.0.find(print)
 	}
 
 	/// As a liveness search does, so that `Eq` is called.
-	fn stutters(&self, state: &M, next: &M, (): &()) -> bool {
+	fn stutters(&self, state: &M, next: &M, _: &u32) -> bool {
 		state == next
 	}
 
 	fn expand(&mut self, _: &M, _: &At) {}
 
-	fn step(&mut self, _: &M, _: &M::Event, _: &M, (): (), _: &At) {}
+	fn step(&mut self, _: &M, _: &M::Event, _: &M, _: u32, _: &At) {}
 }
 
 /// Search a [`Chain`] in [`Two`], returning what it covered and any bound it passed.
@@ -49,7 +44,7 @@ fn two(nodes: u8, boom: Boom, canonical: &impl Canonical<Chain>, bounds: Bounds)
 	let done = run.search(
 		None::<fn(&Offer<'_, Chain>, usize, u32, Option<&At>) -> bool>,
 		Names::NONE,
-		&mut Two(Visited::default()),
+		&mut Two,
 		&mut Vec::new(),
 		&mut Hook::default(),
 	);

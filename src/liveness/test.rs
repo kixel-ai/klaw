@@ -155,13 +155,23 @@ fn vacuity_agrees_across_threads_and_reductions() {
 	}
 }
 
-/// The cycle through 2, which `Hash` tells apart from 1 no more than a search does, goes unseen
-/// unless audited.
+/// An assumed key can hide the cycle. Both the exact prefix and an audit
+/// detect the same mistake in a handwritten hash.
 #[test]
 fn a_hash_that_skips_a_field_hides_a_cycle() {
 	let search =
 		|| checker(Colliding { at: 0, exit: false }).property(Property::eventually("AtOne", |c: &Colliding| c.at == 1));
-	assert_eq!(search().live().unwrap().stats.distinct, 2);
+	assert_eq!(
+		search()
+			.quotient(|c| c.at.min(1))
+			.assume_sound()
+			.live()
+			.unwrap()
+			.stats
+			.distinct,
+		2
+	);
+	assert!(crate::tests::message(|| search().live()).contains("Hash collision"));
 	let refused = crate::tests::message(|| drop(search().audit().live()));
 	assert!(
 		refused.contains("Hash collision for unequal states after [1] and [2]"),

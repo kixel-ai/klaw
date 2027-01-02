@@ -707,7 +707,8 @@ impl<'a, H: History + 'a, D, S, G, A, K> Histories<'a, H, D, S, G, A, K> {
 	/// extending each level of histories and every 256 replays on one thread. Parallel searches
 	/// poll at level boundaries and between worker chunks, so the cadence and stopping point
 	/// can vary with the thread count. The callback needs neither `Send` nor `Sync` and can be set
-	/// before or after [`threads`](Histories::threads).
+	/// before or after [`threads`](Histories::threads). A capped merge audit also polls before
+	/// the first deferred comparison and every 256 comparisons, with unchanged search counts.
 	///
 	/// Once `f` breaks it
 	/// is not called again, and the search ends with [`Error::Exceeded`] by [`Bound::Stopped`],
@@ -809,7 +810,8 @@ impl<'a, H: History + 'a, D, S, G, A: CanAudit, K> Histories<'a, H, D, S, G, A, 
 
 impl<'a, H: History + 'a, D, S, G, A: WeakenAudit> Histories<'a, H, D, S, G, A, Unkeyed> {
 	/// Project each live state to a hashable abstract state and admit only the first history for
-	/// each key. Call [`audit`](Histories::audit) or [`assume_sound`](Histories::assume_sound)
+	/// each key in a reduced search. Call [`audit`](Histories::audit),
+	/// [`audit_merges`](Histories::audit_merges) or [`assume_sound`](Histories::assume_sound)
 	/// before running a keyed search.
 	///
 	/// A key can be chosen only once, regardless of where its audit is placed:
@@ -874,14 +876,25 @@ impl<'a, H: History + 'a, D, S, G> Histories<'a, H, D, S, G, Unaudited, Keyed> {
 		this.with_policy()
 	}
 
-	/// Audit immediate behavior at one-step merges while retaining the reduced search. This misses
-	/// differences that become visible only after continuing from a merged history. Pair it with a
-	/// smaller full [`audit`](Histories::audit) when behavior can differ after more than one step.
+	/// Compare up to two steps from each merge while keeping the reduced search. Compare
+	/// the distinct offers, acceptance, rule results, goals, quietness and projected keys
+	/// of the merged history and its representative, then repeat at each matching accepted
+	/// child. A later difference can still escape. Also run [`audit`](Histories::audit)
+	/// on a smaller instance.
+	///
+	/// Both paths use the remaining depth of the merged history. At [`up_to`](Histories::up_to)
+	/// the leaf has no outgoing checks. At [`max_depth`](Histories::max_depth) the audit still
+	/// probes offers for acceptance and step rules to settle terminality, without inspecting
+	/// the resulting states. At [`max_histories`](Histories::max_histories) it may project a
+	/// child to test membership, but asks invariants and goals and continues only for admitted
+	/// keys. Comparisons before the cap can wait for ordered admission to finish. An early
+	/// find checks pending merges against the keys admitted so far before returning its
+	/// witness. A violation or cancellation can end the audit early.
+	/// A report counts only the search. No agreement follows for an unchecked suffix.
 	///
 	/// # Panics
 	///
-	/// Panics when immediate behavior, rule results, goals, quietness, or projected child keys
-	/// disagree at a merge.
+	/// Panics when the histories disagree on an observation the audit compares.
 	///
 	/// A full audit before the key already made the reduction audited, so a merge-only audit cannot
 	/// replace it:
@@ -1190,6 +1203,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 			if seen.is_none() {
 				return StepObservation::Accepted {
 					key: Some(token),
+					within: false,
 					goals: Vec::new(),
 				};
 			}
@@ -1210,6 +1224,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		} else {
 			StepObservation::Accepted {
 				key: projected.or_else(|| self.state_key(state, path)),
+				within: true,
 				goals: self.goal_answers(path, state, false),
 			}
 		}
@@ -1238,6 +1253,7 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 						// The step still decides terminality, but its state is outside the check.
 						StepObservation::Accepted {
 							key: None,
+							within: false,
 							goals: Vec::new(),
 						}
 					} else {
@@ -1275,30 +1291,46 @@ impl<'a, H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool> Evaluator<'a, 
 		}
 	}
 
-	fn audit_merge(&self, path: &[H::Event], representative: &[H::Event], visit: Visit) {
+	fn audit_merge(&self, path: &[H::Event], representative: &[H::Event], visit: Visit, child: Option<Visit>) {
 		let actual = self.observe_behavior(path, visit);
 		let expected = self.observe_behavior(representative, visit);
 		assert_eq!(
 			actual.offers.len(),
 			expected.offers.len(),
-			"distinct events differ for histories {representative:?} and {path:?}"
+			"distinct events differ for histories {representative:?} and {path:?}: {:?} vs {:?}",
+			expected.offers,
+			actual.offers
 		);
 		assert!(
 			actual.offers.iter().all(|event| expected.offers.contains(event)),
-			"events differ for histories {representative:?} and {path:?}"
+			"events differ for histories {representative:?} and {path:?}: {:?} vs {:?}",
+			expected.offers,
+			actual.offers
 		);
 		for (event, actual) in &actual.steps {
-			let (_, expected) = expected
+			let (other, expected) = expected
 				.steps
 				.iter()
 				.find(|(other, _)| other == event)
 				.unwrap_or_else(|| {
 					panic!("step event {event:?} missing for histories {representative:?} and {path:?}")
 				});
+			let extend = |prefix: &[H::Event], by: &H::Event| {
+				let mut events = prefix.to_vec();
+				events.push(by.clone());
+				events
+			};
 			assert!(
 				key::step_same(actual, expected, path, self.key),
-				"step behavior differs for histories {representative:?} and {path:?}"
+				"step behavior differs for histories {:?} and {:?}",
+				extend(representative, other),
+				extend(path, event),
 			);
+			if let Some(visit) = child
+				&& matches!(actual, StepObservation::Accepted { within: true, .. })
+			{
+				self.audit_merge(&extend(path, event), &extend(representative, other), visit, None);
+			}
 		}
 		assert_eq!(
 			actual.quiet, expected.quiet,

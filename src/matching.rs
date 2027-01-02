@@ -10,6 +10,8 @@ use crate::builder::{Identity, Quotient, Symmetry};
 use crate::hash::{Engine, Fingerprint};
 
 mod dense;
+mod prefix;
+pub(crate) use prefix::{Compact, Prefix, Probe};
 
 use dense::Dense;
 pub(crate) use dense::Index;
@@ -28,6 +30,11 @@ pub trait Canonical<M> {
 
 	/// The key `state` is matched by.
 	fn key<'a>(&self, state: &'a M) -> Cow<'a, Self::Key>;
+
+	/// An identity key also holds the queued state during the exact prefix.
+	fn state(_key: Self::Key) -> M {
+		unreachable!("a reduced search keeps its own queue")
+	}
 }
 
 /// A matching that can merge unequal states by key.
@@ -56,6 +63,10 @@ impl<M: Clone + Eq + Hash> Canonical<M> for Identity {
 
 	fn key<'a>(&self, state: &'a M) -> Cow<'a, M> {
 		Cow::Borrowed(state)
+	}
+
+	fn state(key: M) -> M {
+		key
 	}
 }
 
@@ -117,18 +128,16 @@ impl Number {
 /// checks a model.
 pub(crate) trait Note: Copy + Default + Send {
 	const NUMBERED: bool;
-	/// A whole short search or one shard of a large one.
+	/// One shard of a large search.
 	type Set: Set<Note = Self>;
 
 	fn new(worker: usize, index: usize) -> Self;
 	fn number(self) -> Number;
 
 	/// [`Visited::note`].
-	fn note(tables: &mut Tables<Self::Set>, print: Fingerprint, note: Self) -> Result<(), Self>;
+	fn note(tables: &mut Shards<Self::Set>, print: Fingerprint, note: Self) -> Result<(), Self>;
 	/// [`Visited::find`].
-	fn find(tables: &Tables<Self::Set>, print: Fingerprint) -> Option<Self>;
-	/// The shards `tables` keep, or move into.
-	fn shards(tables: Tables<Self::Set>) -> Shards<Self::Set>;
+	fn find(tables: &Shards<Self::Set>, print: Fingerprint) -> Option<Self>;
 }
 
 impl Note for () {
@@ -141,18 +150,13 @@ impl Note for () {
 	}
 
 	#[inline(never)]
-	fn note(tables: &mut Tables<Fingerprints>, print: Fingerprint, (): ()) -> Result<(), ()> {
+	fn note(tables: &mut Shards<Fingerprints>, print: Fingerprint, (): ()) -> Result<(), ()> {
 		tables.note(print, ())
 	}
 
 	#[inline(never)]
-	fn find(tables: &Tables<Fingerprints>, print: Fingerprint) -> Option<()> {
+	fn find(tables: &Shards<Fingerprints>, print: Fingerprint) -> Option<()> {
 		tables.find(print)
-	}
-
-	#[inline(never)]
-	fn shards(tables: Tables<Fingerprints>) -> Shards<Fingerprints> {
-		tables.shards()
 	}
 }
 
@@ -171,18 +175,13 @@ impl Note for Number {
 	}
 
 	#[inline(never)]
-	fn note(tables: &mut Tables<Dense>, print: Fingerprint, note: Self) -> Result<(), Self> {
+	fn note(tables: &mut Shards<Dense>, print: Fingerprint, note: Self) -> Result<(), Self> {
 		tables.note(print, note)
 	}
 
 	#[inline(never)]
-	fn find(tables: &Tables<Dense>, print: Fingerprint) -> Option<Self> {
+	fn find(tables: &Shards<Dense>, print: Fingerprint) -> Option<Self> {
 		tables.find(print)
-	}
-
-	#[inline(never)]
-	fn shards(tables: Tables<Dense>) -> Shards<Dense> {
-		tables.shards()
 	}
 }
 
@@ -196,12 +195,6 @@ pub(crate) trait Set: Default + Send {
 
 	/// What was kept of `print` if it was visited, marking nothing.
 	fn find(&self, print: Fingerprint) -> Option<Self::Note>;
-
-	/// How many states are visited.
-	fn len(&self) -> usize;
-
-	/// Every fingerprint visited.
-	fn into_prints(self) -> impl Iterator<Item = (Fingerprint, Self::Note)>;
 
 	/// Resolve the newly appended suffix, if the table numbers states.
 	fn resolve(&mut self, before: usize, offsets: &[u32]);
@@ -228,25 +221,18 @@ impl Set for Fingerprints {
 		self.0.find(print[0], |kept| *kept == print).map(|_| ())
 	}
 
-	fn len(&self) -> usize {
-		self.0.len()
-	}
-
-	fn into_prints(self) -> impl Iterator<Item = (Fingerprint, ())> {
-		self.0.into_iter().map(|print| (print, ()))
-	}
-
 	fn resolve(&mut self, _: usize, _: &[u32]) {}
 }
 
 impl Visited<Number> {
 	/// Free the slots, keeping only the fingerprint and final node number for replay.
 	pub(crate) fn into_chunks(self) -> Vec<Vec<(Fingerprint, Number)>> {
-		let tables = match self.0 {
-			Tables::One(table) => vec![Some(table)],
-			Tables::Sharded(shards) => shards.tables,
-		};
-		tables.into_iter().flatten().flat_map(Dense::into_chunks).collect()
+		self.0
+			.tables
+			.into_iter()
+			.flatten()
+			.flat_map(Dense::into_chunks)
+			.collect()
 	}
 }
 
@@ -290,19 +276,26 @@ impl<T> Shards<T> {
 	}
 }
 
-/// How many states a [`Visited`] keeps in one table before moving them into shards.
+/// How many exact keys fit before the first miss needs shards.
 pub(crate) const SPLIT: usize = if cfg!(miri) { 1 << 6 } else { 1 << 14 };
 
 /// The visited states of a search, or a part of them.
-pub(crate) struct Visited<N: Note = ()>(Tables<N::Set>);
-
-impl<N: Note> Default for Visited<N> {
-	fn default() -> Self {
-		Self(Tables::default())
-	}
-}
+pub(crate) struct Visited<N: Note = ()>(Shards<N::Set>);
 
 impl<N: Note> Visited<N> {
+	/// A worker owns no shards until the prefix splits or a deal assigns
+	/// it a partition. This placeholder cannot be probed or inserted into.
+	pub(crate) fn undealt() -> Self {
+		Self(Shards {
+			first: 0,
+			tables: Vec::new(),
+		})
+	}
+
+	pub(crate) fn take(&mut self) -> Self {
+		std::mem::replace(self, Self::undealt())
+	}
+
 	/// Mark `print` visited, keeping `note` of it if it is new, or else returning, as `Err`, what
 	/// was kept.
 	pub(crate) fn note(&mut self, print: Fingerprint, note: N) -> Result<(), N> {
@@ -315,13 +308,8 @@ impl<N: Note> Visited<N> {
 	}
 
 	pub(crate) fn resolve(&mut self, before: usize, offsets: &[u32]) {
-		match &mut self.0 {
-			Tables::One(table) => table.resolve(before, offsets),
-			Tables::Sharded(shards) => {
-				for table in shards.tables.iter_mut().flatten() {
-					table.resolve(before, offsets);
-				}
-			}
+		for table in self.0.tables.iter_mut().flatten() {
+			table.resolve(before, offsets);
 		}
 	}
 
@@ -330,14 +318,14 @@ impl<N: Note> Visited<N> {
 		if count == 1 {
 			return vec![self];
 		}
-		let mut tables = N::shards(self.0).tables;
+		let mut tables = self.0.tables;
 		assert_eq!(tables.len(), SHARDS, "split a part");
 		let mut parts: Vec<_> = (0..count)
 			.rev()
 			.map(|i| {
 				let first = first(i, count);
 				let tables = tables.split_off(first);
-				Self(Tables::Sharded(Shards { first, tables }))
+				Self(Shards { first, tables })
 			})
 			.collect();
 		parts.reverse();
@@ -347,81 +335,54 @@ impl<N: Note> Visited<N> {
 	/// Undo a [`split`](Visited::split), given every part in order.
 	pub(crate) fn join(parts: impl IntoIterator<Item = Self>) -> Self {
 		let mut parts = parts.into_iter();
-		let whole = parts.next().expect("a part");
-		let Tables::Sharded(mut whole) = whole.0 else {
-			assert!(parts.next().is_none(), "joined an unsplit table");
-			return whole;
-		};
-		for part in parts {
-			let Tables::Sharded(mut part) = part.0 else {
-				panic!("joined an unsplit table");
-			};
+		let mut whole = parts.next().expect("a part").0;
+		for Self(mut part) in parts {
 			assert_eq!(part.first, whole.tables.len(), "joined parts out of order");
 			whole.tables.append(&mut part.tables);
 		}
 		assert_eq!((whole.first, whole.tables.len()), (0, SHARDS), "joined some parts");
-		Self(Tables::Sharded(whole))
+		Self(whole)
 	}
 }
 
-/// The tables of a [`Visited`]: one while small, as setting up every shard costs more than a
-/// short search, then [`Shards`], so a large search grows one shard at a time and splits into
-/// parts for several threads.
-pub(crate) enum Tables<T> {
-	One(T),
-	Sharded(Shards<T>),
-}
-
-impl<T: Default> Default for Tables<T> {
-	fn default() -> Self {
-		Self::One(T::default())
-	}
-}
-
-impl<T: Default> Tables<T> {
-	fn get(&self, shard: usize) -> Option<&T> {
-		match self {
-			Self::One(table) => Some(table),
-			Self::Sharded(shards) => shards.get(shard),
-		}
-	}
-
-	fn get_mut(&mut self, shard: usize) -> &mut T {
-		match self {
-			Self::One(table) => table,
-			Self::Sharded(shards) => shards.get_mut(shard),
-		}
-	}
-}
-
-impl<T: Set> Tables<T> {
+impl<T: Set> Shards<T> {
 	fn note(&mut self, print: Fingerprint, note: T::Note) -> Result<(), T::Note> {
-		if let Self::One(table) = self
-			&& table.len() == SPLIT
-		{
-			*self = Self::Sharded(std::mem::take(self).shards());
-		}
 		self.get_mut(shard(print)).note(print, note)
-	}
-
-	#[cold]
-	#[inline(never)]
-	fn shards(self) -> Shards<T> {
-		match self {
-			Self::One(table) => {
-				let mut shards = Shards::<T>::new();
-				for (print, note) in table.into_prints() {
-					let new = shards.get_mut(shard(print)).note(print, note).is_ok();
-					debug_assert!(new, "distinct fingerprints");
-				}
-				shards
-			}
-			Self::Sharded(shards) => shards,
-		}
 	}
 
 	fn find(&self, print: Fingerprint) -> Option<T::Note> {
 		self.get(shard(print))?.find(print)
+	}
+}
+
+impl<N: Note> Compact for Visited<N> {
+	fn new() -> Self {
+		Self(Shards::new())
+	}
+
+	fn insert(&mut self, print: Fingerprint, index: u32) -> Result<(), u32> {
+		self.note(print, N::new(0, index as usize))
+			.map_err(|note| note.number().index)
+	}
+
+	fn find(&self, print: Fingerprint) -> Option<u32> {
+		self.find(print).map(|note| note.number().index)
+	}
+}
+
+impl Compact for Index {
+	fn new() -> Self {
+		Self::new()
+	}
+
+	fn insert(&mut self, print: Fingerprint, index: u32) -> Result<(), u32> {
+		let new = self.insert(print)?;
+		debug_assert_eq!(new, index);
+		Ok(())
+	}
+
+	fn find(&self, print: Fingerprint) -> Option<u32> {
+		self.find(print)
 	}
 }
 

@@ -25,7 +25,3 @@ Cut `klaw 0.11.0` once `moq-dev/moq#14949` merges and the `m9` breaking changes 
 ## Waiting
 
 - moq-dev/moq: merge `moq-dev/moq`'s upgrade to `klaw 0.10.x` ([moq-dev/moq#14949](https://github.com/moq-dev/moq/issues/14949)) before publishing `0.11.0` to crates.io; verify `Cargo.toml` on `moq-dev/moq` `main` depends on `klaw = "0.10"` or `#14949` has `stateReason == COMPLETED` with a merged PR
-
-## Required
-
-- [deepen-reduction-and-hash-coverage-audits.md](/quest/m9/deepen-reduction-and-hash-coverage-audits.md) - multi-step merge audit and exact-prefix `Hash` guard included in `0.11.0`

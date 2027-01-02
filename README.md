@@ -101,7 +101,7 @@ This repository’s tests run the snippet, so that is its exact output.
 | Code that can't be cloned, by [advancing its live history state](examples/history.rs) | `klaw::history(model).max_depth(d)` or `.up_to(d)` |
 | [Real futures](examples/async_tasks.rs) for lost wakeups, stale wakers, and cancel safety | `klaw::history` with `klaw::Tasks` |
 | One schedule, such as a counterexample kept as a regression test | `klaw::walk(init).run(events)` |
-| The model itself, including determinism, `Eq`, `Hash`, and reduction keys | `.audit()` on a finite instance, `.audit_limit(n)` on a concrete prefix, or `.audit_merges()` across a finite reduced graph (checks one step per merge; pair with `.audit()` on a small instance) |
+| The model itself, including determinism, `Eq`, `Hash`, and reduction keys | `.audit()` on a finite instance, `.audit_limit(n)` on a concrete prefix, or `.audit_merges()` across a finite reduced graph (checks up to two steps per merge) |
 
 Give each property in a check a unique name. A rule like “every request gets a reply” could pass
 if the model never makes a request. To catch that, `.live()` and `.properties()` return
@@ -120,9 +120,15 @@ A passing search returns a `klaw::Report<P>` with counts in `report.stats` and a
 for each coverage goal. `report.witness(name)` borrows that path as a `&Trace<M>` for a
 machine or a `&Vec<E>` for a history. Reading it never runs the model again.
 
-klaw tells states apart by a 128-bit hash and keeps no copy of them. Among 100 million states the chance that any
-two collide is about 10⁻²³. Unequal states must feed `Hash` different input, or they count as one and a broken model
-could pass. `#[derive(Hash)]` does this for integers, strings, and the standard library's collections of them. Run
+klaw matches machine states or their reduction keys by a 128-bit hash. Even without an audit, a hit while
+the table is unsharded checks `Eq` and panics on a collision. This covers only the first `SPLIT` states
+(16,384, or 64 under Miri). A hit while full is checked. Admitting the next new state or sharing work
+between workers drops all exact copies. Parallel searches start unsharded and can split early. After the
+split, even hits on earlier states rely on the hash alone. For potentially heap-backed states or
+keys, the guard can replay a deep path on a hit to avoid keeping a growing log at every depth.
+
+Among 100 million states the chance of a random collision is about 10⁻²³. Unequal states must feed
+`Hash` different input, or a broken model could pass. `#[derive(Hash)]` does this for integers, strings, and the standard library's collections of them. Run
 `.audit()`, which reports such states, on a model with any other field or a handwritten `Hash`: one may skip a field, a
 `PathBuf` hashes `x` and `/x` alike, and some crates' collections leave out their length.
 
@@ -131,6 +137,12 @@ Use `.audit()` on a finite model, `.audit_limit(n)` for a positive number of con
 `.audit_merges()` after setting a key. One audit covers the whole builder, even choices made later.
 If you already audited the same key and hash on a smaller instance, you can skip that work with
 `.assume_sound()` after the key. A bad key can then hide a violation.
+
+For `.canonical`, `.quotient` and keyed histories, `.audit_merges()` compares behavior at each
+merge and one step further, including the outgoing steps at both points. It cannot rule out later
+divergence. `max_depth`, `max_states` and `max_histories` can cut the comparison short. The report
+describes the search only. Even a passing search says nothing about unchecked continuations.
+Use a full `.audit()` on a small finite instance too.
 
 Symmetric peers can use `.quotient(canonical_key).audit().property(property).live()` when rules,
 goals, properties, and fairness classes are invariant, including a global `WF(Next)` promise.

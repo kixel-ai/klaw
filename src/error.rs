@@ -467,7 +467,9 @@ pub enum Bound {
 ///   it checked every history it admitted.
 /// - [`Bound::Stopped`] differs: the search halts where its callback broke, so the states still
 ///   queued were admitted and keep the invariant, but neither their quiet rule nor any step out of
-///   them was checked, and the last level of histories admitted was not asked its quiet rule.
+///   them was checked. A history search can stop before settling the last level or during
+///   deferred merge comparisons, even after exploration. Its counts describe exploration
+///   alone and give no assurance about unexamined continuations.
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Eq)]
 pub struct Exceeded<P> {
@@ -486,7 +488,9 @@ pub struct Exceeded<P> {
 	/// growing. Serial searches choose the first in offer order.
 	/// Under [`Stopped`](Bound::Stopped), to the state it would have expanded next,
 	/// or for a parallel check to a state in the interrupted level. Once every state was visited,
-	/// the path leads to the last of them.
+	/// the path leads to the last of them. If a history search stops during a deferred
+	/// merge audit, the trace is the merged history it was about to compare, which can
+	/// be shorter than the deepest admitted history.
 	pub trace: P,
 }
 

@@ -18,7 +18,7 @@ mod reduction;
 pub(crate) mod sample;
 
 use agreement::Agreement;
-use behavior::{Behavior, Names, Observed, Successor};
+use behavior::{Behavior, Example, Names, Observed, Successor};
 use determinism::Checks;
 pub(crate) use determinism::{Promises, Temporal};
 use reduction::Reduction;
@@ -88,12 +88,25 @@ impl<E: fmt::Debug> Edge<'_, E> {
 	}
 }
 
-struct Visit<M> {
+/// Finish the representative traversal before comparing merges, and those before
+/// checking their children. A child also reached directly must get a full merge check.
+enum Reach<E> {
+	Expand,
+	Merge,
+	/// The matching edge out of the merge's representative, for diagnostics.
+	Child {
+		source: usize,
+		event: E,
+		target: usize,
+	},
+}
+
+struct Visit<M: Machine> {
 	state: M,
 	index: usize,
 	group: usize,
 	depth: usize,
-	expand: bool,
+	reach: Reach<M::Event>,
 }
 
 impl<'a, M: Machine, S, C: matching::Reduced, A: CanAudit, G, P> Checker<'a, M, S, C, A, G, P> {
@@ -107,12 +120,18 @@ impl<'a, M: Machine, S, C: matching::Reduced, A: CanAudit, G, P> Checker<'a, M, 
 	/// [`live`](Checker::live). [`canonical`](Checker::canonical) preserves step and refusal
 	/// counts up to renaming. [`quotient`](Checker::quotient) compares sets of steps instead.
 	///
-	/// The audit retains these targets by `Eq`, but never queues their children. A later
-	/// multi-threaded search may expand a different representative for a key and continue
-	/// from a merge target whose children this audit did not examine. Keep history in `Eq`
-	/// and project it away in the key so the audit can see different histories. A
-	/// difference visible only by continuing from a merged target can still go unnoticed.
-	/// Pair this with a separate [`audit`](Checker::audit) on a small finite instance.
+	/// The audit compares up to two steps from each merge. It repeats the same comparison
+	/// at each matching child, including its outgoing steps. The second step compares
+	/// edge observations and target keys without expanding the grandchildren for this merge.
+	/// A transition past a bound can still be observed, including any key and step goals.
+	/// The extra comparison follows only children within the depth bound whose keys the
+	/// representative traversal admitted. Lookahead never admits a key or changes the report.
+	///
+	/// A pass means the observations made agreed. It says nothing about a continuation cut
+	/// short by a bound, differences hidden by `Eq`, or later divergence. A parallel search
+	/// can choose different representatives. Keep history in `Eq` and project it away in the
+	/// key so the audit can tell histories apart. Also run [`audit`](Checker::audit) on a
+	/// small finite instance.
 	///
 	/// ```compile_fail,E0599
 	/// fn exact<M: klaw::Machine>(init: M) {
@@ -157,16 +176,17 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 		let (mut agreement, initial) = Agreement::new(&self.canonical, engine, &self.init);
 		let mut reduction = C::REDUCED.then(|| Reduction::new(initial, agreement.kind, C::BISIMILAR, merges));
 		let mut links = Vec::new();
-		// FIFO puts each representative before any merge into its key. Both run the
-		// same checks, but only an expanding state can admit keys or queue children.
+		// Only the representative queue admits keys. Each entry in the second queue
+		// can add at most one more generation, even on an infinite concrete graph.
+		let mut comparisons = VecDeque::new();
 		let mut queue = VecDeque::from([Visit {
 			state: self.init.clone(),
 			index: 0,
 			group: 0,
 			depth: 0,
-			expand: true,
+			reach: Reach::Expand,
 		}]);
-		while let Some(visit) = queue.pop_front() {
+		while let Some(visit) = queue.pop_front().or_else(|| comparisons.pop_front()) {
 			let state = &visit.state;
 			let index = visit.index;
 			let here = || path(&links, index, None);
@@ -201,19 +221,20 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 							goals: answers,
 							observed: None,
 						};
-						reduction.record(&mut behavior, &event, false, step);
+						reduction.record(&mut behavior, &event, false, step, None);
 					}
 					continue;
 				}
 				let target = agreement.target(&source, &edge, &next, hash);
-				let (group, within, expand) = if let Some(reduction) = &mut reduction {
+				let (group, reach) = if let Some(reduction) = &mut reduction {
 					let group = reduction.number(&target, &edge);
-					let (within, expand) = reduction.admit(group, visit.expand && kept, past, self.bounds);
-					(group, within, expand)
+					let reach = reduction.admit(group, &visit.reach, past, self.bounds);
+					(group, reach)
 				} else {
 					let within = target.known.is_some() || (!past && self.bounds.full(agreement.len()).is_none());
-					(links.len() + 1, within, true)
+					(links.len() + 1, within.then_some(Reach::Expand))
 				};
+				let within = reach.is_some();
 				let answers = checks.step_goals(state, &edge, &next, verdict, !rules || C::REDUCED || within);
 				// A reduced key's states are compared by every step they take, even
 				// past the frontier, which another of them may be nearer.
@@ -223,6 +244,7 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 					}
 					_ => None,
 				};
+				let mut reach = reach;
 				if let Some(reduction) = &reduction {
 					let step = Successor {
 						key: group,
@@ -230,19 +252,32 @@ impl<M: Machine, S, C: Canonical<M>, A: AuditReady, G, P> Checker<'_, M, S, C, A
 						goals: answers,
 						observed,
 					};
-					reduction.record(&mut behavior, &event, target.stutter, step);
+					if matches!(visit.reach, Reach::Merge) && !past && target.known.is_none() {
+						reach = reduction.child(visit.group, &step);
+					}
+					let index = target
+						.known
+						.map(|seen| seen.index)
+						.or_else(|| reach.as_ref().map(|_| links.len() + 1));
+					reduction.record(&mut behavior, &event, target.stutter, step, index);
 				}
-				if target.known.is_some() || !within {
+				let Some(reach) = reach else { continue };
+				if target.known.is_some() {
 					continue;
 				}
 				links.push((index, event));
 				agreement.remember(&next, hash, target.key, links.len(), group);
-				queue.push_back(Visit {
+				let pending = if matches!(reach, Reach::Expand) {
+					&mut queue
+				} else {
+					&mut comparisons
+				};
+				pending.push_back(Visit {
 					state: next,
 					index: links.len(),
 					group,
 					depth: visit.depth + 1,
-					expand,
+					reach,
 				});
 			}
 			checks.finish(state, &|| path(&links, index, None), &mut behavior, live.as_deref());

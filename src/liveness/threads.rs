@@ -97,7 +97,7 @@ where
 		batches: (0..workers.threads.min(SHARDS)).map(|_| Mutex::default()).collect(),
 	};
 	let mut nodes = Vec::new();
-	let mut visited = Visited::<Number>::default();
+	let mut visited = Visited::<Number>::undealt();
 	let search = run.pass(workers, &recording, names, &mut nodes, progress, &mut visited);
 	let done = match search {
 		Ok(done) => done,

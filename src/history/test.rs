@@ -2852,3 +2852,116 @@ fn walk_restores_the_original_panic_even_if_rebuilding_fails() {
 	assert_eq!(panic.downcast_ref::<Vec<u8>>().unwrap(), &[0, 1]);
 	assert!(catch_unwind(AssertUnwindSafe(|| walk.state())).is_err());
 }
+
+/// Two different parents reach histories with the same key. The hidden bit survives
+/// another step before it changes the last key.
+struct Delayed;
+impl History for Delayed {
+	type State = u8;
+	type Event = u8;
+
+	fn init(&self, _: &mut Rules) -> u8 {
+		0
+	}
+
+	fn events(&self, _: &[u8], state: &u8, out: &mut Vec<u8>) {
+		match state {
+			0 => out.extend([1, 2]),
+			1 | 2 => out.push(3),
+			3 | 4 => out.push(5),
+			5 | 6 => out.push(7),
+			_ => {}
+		}
+	}
+
+	fn step(&self, state: u8, event: &u8, cx: HistoryStep<'_, u8>) -> crate::Transition {
+		cx.accept(if state == 0 { *event } else { state + 2 })
+	}
+
+	fn quiet(&self, _: &u8) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+fn delayed(state: &u8) -> u8 {
+	match state {
+		4 | 6 => state - 1,
+		_ => *state,
+	}
+}
+
+#[test]
+fn two_step_history_merge_preserves_both_paths() {
+	let run = || history(Delayed).up_to(4).key(delayed).audit_merges();
+	let serial = crate::tests::message(|| run().check());
+	let parallel = crate::tests::message(|| on(run(), 2).check());
+	assert_eq!(serial, parallel);
+	assert!(
+		serial.contains("[1, 3, 5, 7]") && serial.contains("[2, 3, 5, 7]"),
+		"{serial}"
+	);
+}
+
+#[test]
+fn two_step_history_merge_at_the_cap() {
+	// The hidden bit affects the goal on the grandchild even when keys agree.
+	let search = || {
+		history(Delayed)
+			.max_depth(4)
+			.max_histories(6)
+			.key(|s| delayed(s).min(7))
+			.audit_merges()
+	};
+	let goal = |_: &Delayed, s: &u8| *s == 8;
+	let text = crate::tests::message(|| search().find(goal));
+	assert!(text.contains("[1, 3, 5, 7]") && text.contains("[2, 3, 5, 7]"), "{text}");
+}
+
+#[test]
+fn deferred_merges_precede_a_find_witness() {
+	let run = || {
+		history(Delayed)
+			.up_to(4)
+			.max_histories(100)
+			.key(|s| delayed(s).min(7))
+			.audit_merges()
+	};
+	let goal = |_: &Delayed, s: &u8| *s == 6 || *s == 7;
+	for text in [
+		crate::tests::message(|| {
+			run()
+				.on_progress(|p| {
+					assert_eq!(p.levels.len(), p.stats.depth + 1);
+					ControlFlow::Continue(())
+				})
+				.find(goal)
+		}),
+		crate::tests::message(|| on(run(), 2).find(goal)),
+	] {
+		assert!(text.contains("[1, 3, 5]") && text.contains("[2, 3, 5]"), "{text}");
+	}
+}
+
+#[test]
+fn deferred_merges_can_be_cancelled() {
+	let run = || {
+		history(Delayed)
+			.up_to(4)
+			.max_histories(100)
+			.key(delayed)
+			.audit_merges()
+			.on_progress(|p| {
+				if p.stats.depth == 4 {
+					ControlFlow::Break(())
+				} else {
+					ControlFlow::Continue(())
+				}
+			})
+	};
+	for result in [run().check(), on(run(), 2).check()] {
+		let error = result.unwrap_err();
+		let stop = error.exceeded().unwrap();
+		assert_eq!(stop.bound, Bound::Stopped);
+		assert_eq!(stop.trace, [2, 3]);
+	}
+}

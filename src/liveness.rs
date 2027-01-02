@@ -1090,7 +1090,7 @@ fn search<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 fn finish<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 	run: Run<'_, M, C, Check>,
 	properties: &[Property<'_, M, F>],
-	recorded: Recorded<F::Class, Index>,
+	recorded: Recorded<F::Class, Digest>,
 	mut progress: Hook<'_>,
 ) -> Result<(Stats, Vec<Node>), Error<Trace<M>>> {
 	let Recorded {
@@ -1101,11 +1101,10 @@ fn finish<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 		visited,
 	} = recorded;
 	analyze(run.init, &nodes, stats, &mut progress)?;
-	// The analysis reads the graph alone, so free the tables before it allocates.
-	let kept = Digest::keep(visited);
+	// Matching tables are already gone. Only the digest is needed for replay.
 	broken(run, properties, &nodes, stats, graph, &classes, 1, |replay| {
 		progress.tell(stats, SearchPhase::Replay);
-		kept.recall(run, replay.states())
+		visited.recall(run, replay.states())
 	})?;
 	Ok((stats, nodes))
 }
@@ -1144,13 +1143,13 @@ fn record<M: Machine, F: Scope<M>, C: GraphCanonical<M>>(
 	names: Names<'_>,
 	observe: Option<impl FnMut(&Offer<'_, M>, usize, u32, Option<&At>) -> bool>,
 	progress: &mut Hook<'_>,
-) -> Result<Recorded<F::Class, Index>, Error<Trace<M>>> {
+) -> Result<Recorded<F::Class, Digest>, Error<Trace<M>>> {
 	let mut recorder = Recorder::new(properties);
 	let mut nodes = Vec::new();
 	let done = run.search(observe, names, &mut recorder, &mut nodes, progress);
 	let stats = run.verdict(&nodes, done)?;
 	let Recorder {
-		index: visited,
+		digest: visited,
 		mut graph,
 		classes,
 		..
@@ -1362,8 +1361,8 @@ struct Recorder<'p, M: Machine, F: Scope<M>> {
 	properties: &'p [Property<'p, M, F>],
 	/// Which properties have a step predicate.
 	judges: Vec<usize>,
-	/// Each visited state's index, by its fingerprint.
-	index: Index,
+	/// Fingerprints in discovery order, to check the replay.
+	digest: Digest,
 	graph: StateGraph,
 	classes: Classes<F::Class>,
 	/// The last step's promises, then the classes they name, kept to reuse.
@@ -1441,7 +1440,7 @@ impl<'p, M: Machine, F: Scope<M>> Recorder<'p, M, F> {
 		Self {
 			properties,
 			judges: judges(properties),
-			index: Index::new(),
+			digest: Digest::default(),
 			graph: StateGraph::new(properties.len()),
 			classes: Classes::new(),
 			promised: Vec::new(),
@@ -1451,20 +1450,14 @@ impl<'p, M: Machine, F: Scope<M>> Recorder<'p, M, F> {
 }
 
 impl<M: Machine, F: Scope<M>> Record<M> for Recorder<'_, M, F> {
-	type Id = u32;
+	type Table = Index;
 
 	const LIMIT: Option<u32> = Some(graph::MOST as u32);
 	const OVERFLOW: &'static str = graph::OVERFLOW;
 
-	fn visit(&mut self, print: Fingerprint, index: u32, at: &At) -> Result<u32, u32> {
-		let new = self.index.insert(print)?;
-		admit(new, at);
-		debug_assert_eq!(new, index, "states are numbered as visited");
-		Ok(new)
-	}
-
-	fn seen(&self, print: Fingerprint) -> Option<u32> {
-		self.index.find(print)
+	fn visit(&mut self, print: Fingerprint, index: u32, at: &At) {
+		admit(index, at);
+		self.digest.add(print);
 	}
 
 	fn expand(&mut self, state: &M, at: &At) {

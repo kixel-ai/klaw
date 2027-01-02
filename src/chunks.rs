@@ -61,6 +61,7 @@ impl<T, const BYTES: usize> Chunks<T, BYTES> {
 		&mut self.chunks[index >> Self::SHIFT][index & ((1 << Self::SHIFT) - 1)]
 	}
 
+	#[cfg(test)]
 	pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
 		self.chunks.iter().flatten()
 	}

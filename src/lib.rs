@@ -198,8 +198,20 @@
 //! that led there. Searches that omit these links on a pass reconstruct them on failure.
 //! Every trace replays from the initial state.
 //!
-//! It tells visited states apart by a 128-bit fingerprint of each one's `Hash`, or of its key's,
-//! and keeps no copy of the state. As in TLC, "every reachable state" holds up to collisions,
+//! The checker matches a 128-bit fingerprint of each state's `Hash`, or of its key's.
+//! While unsharded it checks `Eq` on each fingerprint hit, panicking on a mismatch.
+//! It keeps exact states or keys. For types that may own heap storage it can instead
+//! reconstruct an older deep key on a hit by replaying up to 511 steps from a checkpoint,
+//! so a growing log need not be copied at every depth. This can repeat `events`, `step`
+//! and projection calls. Recent keys are compared directly. Checkpoints grow farther
+//! apart with depth, keeping the sum of log lengths linear on a chain.
+//! The guard covers only the first `SPLIT` states or keys
+//! (16,384, or 64 under Miri), including hits while full. The next admission drops all
+//! exact copies and guard paths. Parallel searches start unsharded and can drop them earlier when workers
+//! first share a level. After splitting, even hits on earlier keys rely on fingerprints alone.
+//! Keyed histories use a separate table with exact comparisons throughout.
+//!
+//! As in TLC, "every reachable state" holds up to collisions,
 //! because only the first state with a given fingerprint is expanded. For `n` states the chance
 //! of any collision is about `n² / 2¹²⁹`, about 10⁻²³ at 100 M states, where TLC's 64 bits give
 //! about 1 in 3,700. Fingerprints use a fixed-key hash, four rounds of AES a block where the CPU
@@ -207,7 +219,7 @@
 //! assumes states that nobody chose to collide, and a `Hash` that feeds it all of each.
 //!
 //! **Unequal states must feed `Hash` different input.** States that feed it the same share a
-//! fingerprint, so all but the first go unchecked, and a search can pass a broken model. A derived
+//! fingerprint, so a search can miss a violation after the guard ends. A derived
 //! `Hash` is only as good as its fields'. Integers, strings, and the standard library's collections
 //! of them are safe, as are types that derive it from those. A `PathBuf` is not, as `x` and `/x`
 //! hash alike. Nor is a handwritten `Hash` that skips a field `Eq` compares, or a collection that
@@ -225,8 +237,10 @@
 //! apart, or where states sharing a key behave differently. It keeps every concrete state, so run it on a
 //! small instance while developing the model, or cap it with [`audit_limit`](Checker::audit_limit).
 //! When the reduced graph is finite but concrete histories or clocks grow without bound,
-//! [`audit_merges`](Checker::audit_merges) checks one step from each key's representative.
-//! It misses differences hidden by `Eq` or only visible deeper along a merged path.
+//! [`audit_merges`](Checker::audit_merges) compares up to two steps from each merge.
+//! It can miss differences hidden by `Eq` or visible only later. The same horizon applies to
+//! [`Histories::audit_merges`]. Depth and state or history bounds can shorten it further.
+//! A report covers the search alone. A pass gives no evidence about unchecked continuations.
 //!
 //! [`Histories::audit`] instead repeats `init`, `step`, `events`, and the rule checks
 //! during the search and, for keyed histories, compares each merged history's offers, rules,
@@ -332,7 +346,7 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 
 use coverage::{Goal, Goals, Offer, quiet, state, step};
-use matching::{Canonical, Visited};
+use matching::Canonical;
 use progress::Hook;
 use search::{At, Audit, Bounds, Check, Find, Mode, Names, Run, SPREAD};
 
@@ -340,8 +354,8 @@ use search::{At, Audit, Bounds, Check, Find, Mode, Names, Run, SPREAD};
 /// events, so the checker can enumerate every step.
 ///
 /// Its `Eq` must compare every field that steps or rules read. Its `Hash` must feed the hasher the
-/// same input for equal states and different input for unequal ones: the checker takes states that
-/// hash the same input to be equal, so it would never check the second. Derive both, and run
+/// same input for equal states and different input for unequal ones. After the unsharded prefix
+/// a collision can hide a state. Cloning must preserve equality and hashing. Derive both, and run
 /// [`Checker::audit`], which panics where it finds either broken, if either is handwritten or a
 /// field is made of anything but integers, strings, and the standard library's collections of them.
 pub trait Machine: Clone + Eq + Hash + fmt::Debug {
@@ -1102,8 +1116,9 @@ impl<'a, M: Machine + Send + Sync, S, C, A, G, P> Checker<'a, M, S, C, A, G, P> 
 	/// a bound or breaks a rule, workers can ask fairness, step predicates and goals about
 	/// more steps between admitted states than a serial search does.
 	///
-	/// A [`check`](Checker::check) without coverage goals omits parent links during its initial
-	/// pass, rebuilding them only when a failure, bound or interruption needs a trace. A check with
+	/// A [`check`](Checker::check) without coverage goals builds the full trace tree only
+	/// when a failure, bound or interruption needs a trace. The unsharded collision guard can
+	/// temporarily keep parent links and checkpoints for deep heap-backed keys. A check with
 	/// coverage goals, and every [`find`](Checker::find), keeps each state's parent and event position as
 	/// it goes. A worker panic can require serial replay, which `on_progress` can interrupt only
 	/// if a coverage goal panicked. The machine must be
@@ -1269,13 +1284,7 @@ impl<M: Machine, C: Canonical<M>, A: AuditReady> Checker<'_, M, Full, C, A, NoGo
 		let mut progress = std::mem::take(&mut self.progress);
 		let run = self.run(Find);
 		let goal = Some(|offer: &Offer<'_, M>, _, _, _: Option<&At>| goal(offer));
-		let found = run.search(
-			goal,
-			Names::NONE,
-			&mut Visited::<()>::default(),
-			&mut nodes,
-			&mut progress,
-		);
+		let found = run.search(goal, Names::NONE, &mut (), &mut nodes, &mut progress);
 		run.witness(&nodes, found)
 	}
 }

@@ -211,7 +211,7 @@ fn memory_budget() {
 	budget("safety", states, 30, 43, || small().check().unwrap().stats.distinct);
 	// All positions on a ring can stay on it or advance to the next ring.
 	let ring = |s: &Lanes| if s.at < WIDTH { s.at } else { WIDTH - 1 + s.at / WIDTH };
-	// A key smaller than its 16-byte fingerprint costs less to store, yet only the latter is kept.
+	// A reduction keeps its small exact keys and queues concrete states separately.
 	budget("quotient", WIDTH + 1, 28, 64, || {
 		small().quotient(ring).assume_sound().check().unwrap().stats.distinct
 	});

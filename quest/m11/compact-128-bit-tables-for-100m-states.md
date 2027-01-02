@@ -32,4 +32,3 @@ Add an opt-in 100M-state scale benchmark, profile the exact peak-memory breakdow
 ## Related
 
 - [out-of-core-bfs-and-fingerprint-store.md](/quest/m11/out-of-core-bfs-and-fingerprint-store.md) - extends safety checking past single-machine RAM toward 1B+ states
-- [deepen-reduction-and-hash-coverage-audits.md](/quest/m9/deepen-reduction-and-hash-coverage-audits.md) - guards the unsharded `Tables::One` prefix before `SPLIT`

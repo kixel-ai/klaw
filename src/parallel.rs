@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::builder::Parallel;
 use crate::coverage::Offer;
 use crate::hash::{Engine, Fingerprint};
-use crate::matching::{Canonical, Note, Number, SHARDS, Visited, fingerprint, part};
+use crate::matching::{Canonical, Fingerprints, Note, Number, Prefix, Probe, SHARDS, Set, Visited, fingerprint, part};
 use crate::progress::Hook;
 use crate::search::{At, End, Mode, Names, Node, ReplayLimit, Run, Search};
 use crate::step::Taken;
@@ -204,7 +204,7 @@ where
 		nodes: &mut Vec<Node>,
 		progress: &mut Hook<'_>,
 	) -> Search<M, D::Hit> {
-		let mut visited = Visited::<()>::default();
+		let mut visited = Visited::<()>::undealt();
 		let mut result = if goal.empty() {
 			self.pass(workers, &Bare, names, nodes, progress, &mut visited)
 		} else {
@@ -259,13 +259,7 @@ where
 		let (run, resumed) = restart.resume(self, progress, &mut silent);
 		let observe =
 			|offer: &Offer<'_, M>, depth, index, at: Option<&At>| goal.offer(&mut local, offer, depth, index, at);
-		let result = run.search(
-			(!goal.empty()).then_some(observe),
-			names,
-			&mut Visited::<()>::default(),
-			nodes,
-			resumed,
-		);
+		let result = run.search((!goal.empty()).then_some(observe), names, &mut (), nodes, resumed);
 		if let Search::Done(_) = result {
 			restart.completed();
 		}
@@ -283,9 +277,9 @@ where
 	) -> Result<Search<M, D::Hit>, Restart> {
 		let start = match self.blame(nodes, names, |tree, at| {
 			if G::LINKS {
-				self.start(visited, tree, at)
+				self.start(tree, at)
 			} else {
-				self.start(visited, &mut (), at)
+				self.start(&mut (), at)
 			}
 		}) {
 			Ok(level) => level,
@@ -306,8 +300,8 @@ where
 			stop: Mutex::new(None),
 			panic: Mutex::new(None),
 		};
-		lock(&shared.stations[0].partition).visited = std::mem::take(visited);
-		*lock(&shared.stations[0].frontier[0]) = start.queue.into();
+		lock(&shared.stations[0].partition).visited = visited.take();
+		*lock(&shared.stations[0].frontier[0]) = vec![self.init.clone()];
 
 		let mut stats = start.stats;
 		let mut levels = start.levels;
@@ -315,6 +309,7 @@ where
 			let halt = Halt(&shared.crew);
 			let mut handles = Vec::new();
 			let mut own = Worker::new(&shared, 0);
+			own.prefix = Some(start.prefix);
 			let mut spread = Spread::new(workers.spread);
 			let mut parts = 1;
 			let mut len = 1;
@@ -326,6 +321,7 @@ where
 				}
 				let active = spread.active(len, threads);
 				if active != parts {
+					own.shard();
 					shared.deal(parts, active);
 					parts = active;
 				}
@@ -373,6 +369,11 @@ where
 				} else {
 					None
 				};
+				if !G::LINKS && own.prefix.is_some() {
+					// Worker zero's next level starts at the previous distinct
+					// count. A bare pass still needs global parents for replay.
+					shared.stations[0].first.store(before, Ordering::Relaxed);
+				}
 				if G::LINKS && stop.is_none() {
 					offsets.clear();
 					for station in &shared.stations[..active] {
@@ -405,10 +406,11 @@ where
 						}
 						goal.level(&offsets);
 						if len == 0 {
+							own.shard();
 							*visited = Visited::join(
 								shared.stations[..active]
 									.iter()
-									.map(|station| std::mem::take(&mut lock(&station.partition).visited)),
+									.map(|station| lock(&station.partition).visited.take()),
 							);
 						}
 					}
@@ -592,11 +594,21 @@ impl<M: Machine> Bin<M> {
 
 /// Rejections need no space per visited state. They exist only in a failing level, so
 /// they never have to move when the visited set is dealt again between levels.
-#[derive(Default)]
 struct Partition<N: Note> {
 	visited: Visited<N>,
-	rejected: Option<Box<Visited>>,
+	// Rejections are local to this partition and never need shards.
+	rejected: Option<Box<Fingerprints>>,
 	unchecked: bool,
+}
+
+impl<N: Note> Default for Partition<N> {
+	fn default() -> Self {
+		Self {
+			visited: Visited::undealt(),
+			rejected: None,
+			unchecked: false,
+		}
+	}
 }
 
 impl<N: Note> Partition<N> {
@@ -683,7 +695,7 @@ impl<M: Machine, C: Canonical<M>, N: Note, D: Mode, G: Observe<M>> Shared<'_, M,
 		let whole = Visited::join(
 			self.stations[..from]
 				.iter()
-				.map(|station| std::mem::take(&mut lock(&station.partition).visited)),
+				.map(|station| lock(&station.partition).visited.take()),
 		);
 		for (station, part) in self.stations.iter().zip(whole.split(to)) {
 			lock(&station.partition).visited = part;
@@ -799,7 +811,9 @@ impl Stats {
 }
 
 /// One thread, with what it reuses from state to state and level to level.
-struct Worker<'s, 'a, M: Machine, C, N: Note, D: Mode, G: Observe<M>> {
+struct Worker<'s, 'a, M: Machine, C: Canonical<M>, N: Note, D: Mode, G: Observe<M>> {
+	/// Only worker zero can own the table before the first deal.
+	prefix: Option<Prefix<C::Key, M>>,
 	shared: &'s Shared<'a, M, C, N, D, G>,
 	index: usize,
 	local: G::Local,
@@ -857,6 +871,7 @@ where
 {
 	fn new(shared: &'s Shared<'a, M, C, N, D, G>, index: usize) -> Self {
 		Self {
+			prefix: None,
 			shared,
 			index,
 			local: Default::default(),
@@ -875,6 +890,15 @@ where
 			source_free: Vec::new(),
 			spare: None,
 			events: Vec::new(),
+		}
+	}
+
+	/// At a barrier no worker holds the table. Finish rehashing and dropping
+	/// keys on the caller before publishing the replacement to the stations.
+	fn shard(&mut self) {
+		if let Some(prefix) = self.prefix.take() {
+			let table = prefix.split(self.shared.engine, |_, _| {});
+			lock(&self.station().partition).visited = table;
 		}
 	}
 
@@ -1084,13 +1108,38 @@ where
 				}
 				continue;
 			};
-			let print = fingerprint(shared.run.canonical, shared.engine, next);
 			// When a bound can cut the observed steps, look them up in event order.
 			// A later bin could otherwise hide an earlier edge or publish one past the cut.
 			if turn.partition.is_some() || (STEPS && turn.last.is_some()) {
+				let print;
+				let mut exact = None;
+				if let Some(prefix) = &mut self.prefix {
+					debug_assert_eq!(turn.active, 1);
+					let key = shared.run.canonical.key(next);
+					print = shared.engine.digest(&*key);
+					match prefix.probe(
+						key,
+						print,
+						shared.engine,
+						turn.last.is_none(),
+						|| (turn.depth + 1, via(), next),
+						|start, positions| shared.run.restore(start, positions),
+					) {
+						Probe::Hit(i) => exact = Some(Err(N::new(0, i as usize))),
+						Probe::New => exact = Some(Ok(())),
+						Probe::Miss if turn.last.is_some() => exact = Some(Ok(())),
+						Probe::Miss => {
+							let prefix = self.prefix.take().expect("worker zero owns the prefix");
+							let table = prefix.split(shared.engine, |_, _| {});
+							turn.partition.as_mut().expect("worker zero owns the table").visited = table;
+						}
+					}
+				} else {
+					print = fingerprint(shared.run.canonical, shared.engine, next);
+				}
 				let (to, new) = if let Some(bound) = turn.last {
 					let to = match &turn.partition {
-						Some(part) => part.visited.find(print),
+						Some(part) => exact.map_or_else(|| part.visited.find(print), Result::err),
 						None => lock(&shared.stations[part(print, turn.active)].partition)
 							.visited
 							.find(print),
@@ -1104,7 +1153,7 @@ where
 				} else {
 					let part = turn.partition.as_mut().expect("only a single worker admits inline");
 					let number = N::new(self.index, turn.base + self.next.len());
-					match part.visited.note(print, number) {
+					match exact.unwrap_or_else(|| part.visited.note(print, number)) {
 						Ok(()) => {
 							part.validate(print, || {
 								shared.admit(1)?;
@@ -1138,6 +1187,7 @@ where
 				}
 				continue;
 			}
+			let print = fingerprint(shared.run.canonical, shared.engine, next);
 			let part = part(print, turn.active);
 			let bin = &mut self.bins[part];
 			bin.prints.push(print);

@@ -631,7 +631,7 @@ fn checker_names_a_panicking_hash_or_eq() {
 	let reached = "klaw: `Hash` or `Eq` panicked on Two after events []";
 	for (hash, boom) in [(true, "hash boom"), (false, "eq boom")] {
 		let init = || Brittle { at: 0, hash };
-		// These match by `Hash` alone.
+		// The first repeat is 1 + 1. The exact prefix calls Eq there.
 		let matches: [Run<'_>; 3] = [
 			("find", Box::new(|| drop(checker(init()).find(|_| false)))),
 			("check", Box::new(|| drop(checker(init()).check()))),
@@ -641,7 +641,11 @@ fn checker_names_a_panicking_hash_or_eq() {
 			if hash {
 				assert_eq!(message(check), format!("{reached}: {boom}"), "{run}");
 			} else {
-				check();
+				assert_eq!(
+					message(check),
+					"klaw: `Hash` or `Eq` panicked on One after events [One]: eq boom",
+					"{run}"
+				);
 			}
 		}
 		// These also compare the states a step leads between.

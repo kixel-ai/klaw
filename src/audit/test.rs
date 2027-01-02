@@ -38,7 +38,14 @@ impl Draw {
 					holds: vec![None, Some(self.odd())],
 				}),
 			};
-			successors.entry(successor).or_insert((0, event)).0 += 1;
+			successors
+				.entry(successor)
+				.or_insert(Example {
+					count: 0,
+					event,
+					target: None,
+				})
+				.count += 1;
 		}
 		Behavior {
 			invariant: self.verdict(),
@@ -54,10 +61,10 @@ impl Draw {
 
 /// All that an audit compares, written out.
 fn plain(behavior: &Behavior<u64>) -> String {
-	let step = |(step, (alike, _)): (&Successor, &(usize, u64))| {
+	let step = |(step, example): (&Successor, &Example<u64>)| {
 		let observed = step.observed.as_ref().map(|seen| (&seen.classes, &seen.holds));
 		let all = (step.key, step.verdict, &step.goals, observed);
-		(format!("{all:?}"), *alike)
+		(format!("{all:?}"), example.count)
 	};
 	let steps: BTreeMap<_, _> = behavior.successors.iter().map(step).collect();
 	let Behavior {
@@ -144,7 +151,11 @@ fn classes_of_one_name_are_numbered() {
 					holds: vec![None],
 				}),
 			},
-			(1, "go"),
+			Example {
+				count: 1,
+				event: "go",
+				target: None,
+			},
 		)]),
 	};
 	let names = Names {
@@ -162,4 +173,107 @@ fn classes_of_one_name_are_numbered() {
 			 {steps} [Strong(Class) #1]: none after [a] vs some after [b]"
 		)
 	);
+}
+
+/// All nodes at distance at most two from the chosen representatives must
+/// have the same one-step image as every other such node of the same color.
+/// Compute the sets literally, independently of the audit queue and hashes.
+#[test]
+fn two_step_audit_matches_colored_graphs() {
+	use crate::tests::{Net, Spec, spread};
+	use std::sync::Arc;
+	let mut draw = Draw(0x13a9_ec46_5432_1234);
+	let mut deeper = 0;
+	for i in 0..if cfg!(miri) { 6 } else { 512 } {
+		let mut edges = vec![(0, 1), (0, 2), (1, 3), (2, 4)];
+		for _ in 0..draw.below(10) {
+			edges.push((draw.below(7) as u8, draw.below(7) as u8));
+		}
+		if i == 0 {
+			edges = vec![(0, 1), (0, 2), (1, 3), (2, 4), (4, 5)];
+		}
+		let color = |n: u8| n.div_ceil(2);
+		let children = |n| edges.iter().filter_map(move |&(a, b)| (a == n).then_some(b));
+		let mut reps = vec![0];
+		let mut cursor = 0;
+		while cursor < reps.len() {
+			for b in children(reps[cursor]) {
+				if !reps.iter().any(|&a| color(a) == color(b)) {
+					reps.push(b);
+				}
+			}
+			cursor += 1;
+		}
+		let direct: Vec<_> = reps.iter().copied().flat_map(children).collect();
+		let second: Vec<_> = direct.iter().copied().flat_map(children).collect();
+		let init = Net {
+			at: 0,
+			spec: Arc::new(Spec {
+				edges: edges.clone(),
+				broken: vec![],
+				merged: u8::MAX,
+			}),
+		};
+		for quotient in [true, false] {
+			let image = |n| {
+				let mut targets: Vec<_> = children(n).filter(|&b| !quotient || b != n).map(color).collect();
+				targets.sort_unstable();
+				if quotient {
+					targets.dedup();
+				}
+				(children(n).next().is_none(), targets)
+			};
+			let agrees = |&b: &u8| reps.iter().any(|&a| color(a) == color(b) && image(a) == image(b));
+			let one = direct.iter().all(agrees);
+			let two = one && second.iter().all(agrees);
+			deeper += usize::from(one && !two);
+			let run = || checker(init.clone());
+			let key = |n: &Net| color(n.at);
+			let result = std::panic::catch_unwind(|| {
+				if quotient {
+					spread(run().quotient(key).audit_merges(), 2).check()
+				} else {
+					spread(run().canonical(key).audit_merges(), 2).check()
+				}
+			});
+			match result {
+				Ok(report) => {
+					assert!(two, "{edges:?}");
+					assert_eq!(report.unwrap().stats.distinct, reps.len());
+				}
+				Err(payload) => {
+					let text = payload.downcast_ref::<String>().unwrap();
+					assert!(!two && text.contains("disagrees after"), "{edges:?}: {text}");
+				}
+			}
+		}
+	}
+	assert!(deeper > 0);
+}
+
+/// State 3 represents the same key as 4 and 5, but the merged paths
+/// continue through 4 and 5. Only 4 takes event 6.
+#[test]
+fn two_step_audit_names_the_actual_suffix_even_if_a_third_path_reached_the_key_first() {
+	use crate::tests::{Net, Spec, message};
+	use std::sync::Arc;
+
+	let init = Net {
+		at: 0,
+		spec: Arc::new(Spec {
+			edges: vec![(0, 3), (0, 1), (0, 2), (1, 4), (2, 5), (3, 6), (4, 7), (5, 8)],
+			broken: vec![],
+			merged: u8::MAX,
+		}),
+	};
+	let key = |n: &Net| match n.at {
+		2 => 1,
+		4 | 5 => 3,
+		7 => 6,
+		k => k,
+	};
+	let text = message(|| checker(init).quotient(key).audit_merges().check());
+	for part in ["after [1, 3] and [2, 4]", "steps like 6 ", "steps like 7 "] {
+		assert!(text.contains(part), "{text}");
+	}
 }

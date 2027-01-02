@@ -196,6 +196,11 @@ pub(super) fn search<H: History, D: Mode, G: Fn(&H, &H::State, bool) -> bool>(
 	}
 	let mut search = Search::new(evaluator, limit, histories, progress, ahead);
 	match search.run() {
+		// A find witness can be longer than one hidden at a merge. Check
+		// pending comparisons against keys admitted up to that witness.
+		ControlFlow::Break(hit @ Outcome::Hit(..)) if evaluator.mode.found().is_some() => {
+			search.audit_deferred(true).unwrap_or(hit)
+		}
 		ControlFlow::Break(outcome) => outcome,
 		ControlFlow::Continue(()) => search.finish(),
 	}
@@ -230,6 +235,9 @@ struct Trail<E> {
 	paths: key::Paths<E>,
 	/// Each [`Node`]'s path.
 	nodes: Vec<u32>,
+	/// A merge before the cap is settled. Only the ordered search knows which
+	/// children and grandchildren fit, even with a single slot remaining.
+	deferred: Vec<(u32, u32)>,
 }
 
 /// A search under way.
@@ -308,6 +316,7 @@ where
 			carried: None,
 			trail: (keyed && evaluator.audit).then(|| Trail {
 				paths: key::Paths::default(),
+				deferred: Vec::new(),
 				nodes: Vec::new(),
 			}),
 			exceeded: None,
@@ -631,7 +640,7 @@ where
 			Some(Projected::Admitted(false)) => return Place::Merged,
 			Some(Projected::Capped(_, Some(path))) => {
 				if self.evaluator.audit {
-					self.audit_merge(turn, true, path);
+					self.audit_merge(turn.length, &self.path, true, path);
 				}
 				return Place::Merged;
 			}
@@ -656,7 +665,14 @@ where
 		)
 		.unwrap_or_else(|limit| panic!("{limit}"));
 		if let Some(representative) = admission.audit_representative {
-			self.audit_merge(turn, false, representative);
+			if self.reduced && self.histories.is_some() && turn.keep && turn.length < self.depth {
+				let trail = self.trail.as_mut().expect("key paths");
+				let parent = if parent == 0 { 0 } else { trail.nodes[parent - 1] };
+				let actual = trail.paths.push(parent, event.clone());
+				trail.deferred.push((actual, representative));
+			} else {
+				self.audit_merge(turn.length, &self.path, false, representative);
+			}
 		}
 		if self.reduced && admission.entry.is_none() {
 			return Place::Merged;
@@ -671,28 +687,50 @@ where
 		}))
 	}
 
-	/// Compare the history at hand with the one at `representative`, which has the same key.
-	fn audit_merge(&self, turn: Turn, capped: bool, representative: u32) {
+	fn audit_deferred(&mut self, early: bool) -> Option<Outcome<H::Event, D::Hit>> {
+		let trail = self.trail.as_ref()?;
+		// An early witness can interrupt a level before it joins levels.
+		let stats = Stats {
+			depth: self.levels.len() - 1,
+			..self.stats
+		};
+		let capped = early || self.histories == Some(stats.distinct);
+		let mut path = Vec::new();
+		for (i, &(actual, representative)) in trail.deferred.iter().enumerate() {
+			trail.paths.write(actual, &mut path);
+			if i.is_multiple_of(POLL) && self.progress.is_set() && self.progress.explore(stats, &self.levels) {
+				return Some(self.exceed(Bound::Stopped, stats, path));
+			}
+			self.audit_merge(path.len(), &path, capped, representative);
+		}
+		None
+	}
+
+	/// Apply the later history's horizon to both paths. At up_to the leaf
+	/// has no offers. At max_depth one more offer can settle terminality.
+	fn audit_merge(&self, length: usize, actual: &[H::Event], capped: bool, representative: u32) {
 		let mut path = Vec::new();
 		let trail = self.trail.as_ref().expect("key paths");
 		trail.paths.write(representative, &mut path);
-		if !turn.keep {
-			return self.evaluator.audit_leaf_goals(&self.path, &path);
+		if length == self.last {
+			return self.evaluator.audit_leaf_goals(actual, &path);
 		}
-		// A full audit counts this history too. A reduced merge
-		// consumes no slot and can still reach an admitted key.
+		// Full audits already extend both paths and count this history too.
 		let fills = !self.reduced && self.histories == Some(self.stats.distinct + 1);
-		let visit = if turn.length == self.depth || fills {
-			Visit::Probe
-		} else if capped {
-			Visit::Capped {
-				per_depth: self.per_depth_keys,
-				keep: false,
+		let visit = |depth| {
+			if depth == self.depth || fills {
+				Visit::Probe
+			} else if capped {
+				Visit::Capped {
+					per_depth: self.per_depth_keys,
+					keep: false,
+				}
+			} else {
+				Visit::Check
 			}
-		} else {
-			Visit::Check
 		};
-		self.evaluator.audit_merge(&self.path, &path, visit);
+		let child = (self.reduced && length + 1 < self.last).then(|| visit(length + 1));
+		self.evaluator.audit_merge(actual, &path, visit(length), child);
 	}
 
 	/// Settle the history at hand, which is terminal, where the search checks quiet rules or goals.
@@ -781,6 +819,9 @@ where
 
 	/// The outcome once no level is left.
 	fn finish(mut self) -> Outcome<H::Event, D::Hit> {
+		if let Some(stop) = self.audit_deferred(false) {
+			return stop;
+		}
 		match self.exceeded.take() {
 			Some((bound, trace)) => self.exceed(bound, self.stats, trace),
 			None => Outcome::Complete(self.stats, self.hits),

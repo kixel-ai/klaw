@@ -25,6 +25,24 @@ use std::hash::{Hash, Hasher};
 /// What visited states are told apart by: 128 bits that stand for all a state feeds its `Hash`.
 pub(crate) type Fingerprint = [u64; 2];
 
+/// A digest of a sequence of fingerprints, as wide as each.
+///
+/// Adding a fingerprint is a bijection of the digest before it, so sequences differing in one
+/// never share a digest, and those differing in more, whose fingerprints are as good as random,
+/// do as rarely as two states share a fingerprint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Digest(u128);
+
+impl Digest {
+	pub(crate) fn add(&mut self, print: Fingerprint) {
+		// Any odd factor with bits throughout: this is the fraction of the golden ratio.
+		const FACTOR: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
+		let print = u128::from(print[1]) << 64 | u128::from(print[0]);
+		// A product's low bits depend on low bits alone, so swap the halves.
+		self.0 = ((self.0 ^ print).wrapping_add(1)).wrapping_mul(FACTOR).rotate_left(64);
+	}
+}
+
 /// The hash the CPU runs fastest. Detect it once per search, as each state is hashed with it.
 #[derive(Clone, Copy)]
 pub(crate) enum Engine {
