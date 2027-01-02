@@ -20,8 +20,13 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
   construct each builder path separately, and explicit `Histories` types that name the audit policy must use
   `klaw::builder::Audited` where appropriate. Explicit types for keyed searches must also end in
   `klaw::history::Keyed`; the default final parameter is `klaw::history::Unkeyed`.
-- **Breaking** — `Refinement::map_event` can set one explicit event mapper. A second mapper is rejected at compile time
-  instead of silently replacing the first.
+- **Breaking** — `Refinement::map_event` and `Refinement::allow_early_quiet` can each be configured once, bounded by
+  the public sealed traits `klaw::builder::CanMapEvent` and `klaw::builder::CanAllowEarlyQuiet`. A second mapper or
+  redundant `.allow_early_quiet()` call is rejected at compile time instead of silently replacing or nesting.
+- **Breaking** — `Refinement` now checks abstract step matching in `Machine::transition` after `concrete.transition`,
+  reporting `RefinementStep` and failed abstract step/transition rules as `ViolationKind::Transition` instead of
+  `ViolationKind::StepRule`. Panics inside projection, event mapping, or abstract stepping during a transition are now
+  blamed on `` `transition` `` instead of `` `step` ``.
 
 ### Changed
 
@@ -55,7 +60,9 @@ Versions follow [Semantic Versioning](https://semver.org/): before 1.0, a minor 
 - A parallel search that observes steps, such as `.live()`, no longer explores again in serial order when `max_depth`
   cuts it off. Only a panic still needs that second pass.
 - `Refinement` builds the next concrete state over a discarded one, as an unrefined search does, where it used to clone
-  a fresh one on every step.
+  a fresh one on every step, and implements `Clone::clone_from` to reuse concrete state storage.
+- `Checker::find*` and `Trace::replay` on a `Refinement` no longer run `project` or abstract transitions, and
+  `concrete.transition` always runs before projecting the next state.
 - `Histories::key` no longer requires `Key: Clone`.
 
 ### Fixed

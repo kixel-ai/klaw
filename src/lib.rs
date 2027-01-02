@@ -465,6 +465,7 @@ pub fn checker<'a, M: Machine>(init: M) -> Checker<'a, M> {
 /// Type-state markers and sealed traits used by the checker builders.
 pub mod builder {
 	pub use crate::audit::policy::{Assumed, AuditReady, Audited, CanAudit, Unaudited, Unreduced, WeakenAudit};
+	pub use crate::refine::{CanAllowEarlyQuiet, CanMapEvent};
 	use crate::{Graph, Liveness};
 
 	pub(crate) mod sealed {

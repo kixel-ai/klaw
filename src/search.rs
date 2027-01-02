@@ -81,10 +81,6 @@ pub(crate) trait Mode: Copy {
 	/// What a rule stops the search with, if checked and broken.
 	fn rule(self, kind: ViolationKind, rule: impl FnOnce() -> Result<(), &'static str>) -> Option<Self::Hit>;
 
-	/// What the first rule `taken` breaks, a step of `base` by `event`, stops the search with, if
-	/// checked and broken.
-	fn step<M: Machine>(self, taken: &Taken<'_, M>, base: &M, event: &M::Event) -> Option<Self::Hit>;
-
 	/// What a goal that holds stops the search with, if it does.
 	fn found(self) -> Option<Self::Hit>;
 }
@@ -106,11 +102,6 @@ impl Mode for Check {
 		rule().err().map(|rule| Breach { rule, kind })
 	}
 
-	#[inline]
-	fn step<M: Machine>(self, taken: &Taken<'_, M>, base: &M, event: &M::Event) -> Option<Breach> {
-		taken.breach(base, event)
-	}
-
 	fn found(self) -> Option<Breach> {
 		None
 	}
@@ -121,11 +112,6 @@ impl Mode for Find {
 
 	#[inline]
 	fn rule(self, _: ViolationKind, _: impl FnOnce() -> Result<(), &'static str>) -> Option<()> {
-		None
-	}
-
-	#[inline]
-	fn step<M: Machine>(self, _: &Taken<'_, M>, _: &M, _: &M::Event) -> Option<()> {
 		None
 	}
 
@@ -722,7 +708,7 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				let after = taken.next.unwrap_or(&state);
 				if passed.as_ref().is_none_or(|(_, depth, _)| *depth == stats.depth) {
 					mark(What::Transition);
-					if let Some(hit) = mode.step(&taken, &state, &event) {
+					if let Some(hit) = mode.rule(taken.kind(), || taken.check(&state, &event)) {
 						deeper = Some((hit, Offer::step(&state, &event, after).end(index)));
 						break;
 					}

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::liveness::Scope;
-use crate::step::{Broken, Taken};
+use crate::step::Taken;
 
 /// The model's code an audit runs to tell its fairness classes apart.
 const CLASS: &str = "`Hash` or `Eq` of a fairness class";
@@ -70,8 +70,7 @@ pub(super) fn step<M: Machine>(
 		here()
 	);
 	let what = |what| format!("{what} for {event:?} after {}", here());
-	let rule = |broken: Option<Broken>| broken.map(|broken| broken.rule);
-	same(&rule(broken), &rule(again), || what("step rule"));
+	same(&broken, &again, || what("step rule"));
 	same(&Items(outputs), &Items(others), || what("step output"));
 	let check = |next: &M| {
 		let taken = Taken {

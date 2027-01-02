@@ -1075,7 +1075,7 @@ where
 				parent: index,
 				event: u32::try_from(position).expect("more than 2^32 events"),
 			};
-			if let Some(hit) = mode.step(&taken, state, &event) {
+			if let Some(hit) = mode.rule(taken.kind(), || taken.check(state, &event)) {
 				if !G::LINKS {
 					return Err(Stopped);
 				}

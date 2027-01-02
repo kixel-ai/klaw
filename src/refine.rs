@@ -4,7 +4,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
-use crate::step::{Broken, Taken};
+use crate::step::Taken;
 use crate::{Fair, Fairness, Machine, Step, Transition};
 
 /// Use existential matching of a concrete step against the abstract machine's enabled events.
@@ -47,14 +47,28 @@ where
 }
 
 mod sealed {
-	use super::{EarlyQuiet, Existential};
-	use crate::Machine;
+	use super::{EarlyQuiet, Existential, Mapped};
 
-	pub trait CanMapEvent<C: Machine, A: Machine> {}
+	pub trait Mapping {}
 
-	impl<C: Machine, A: Machine> CanMapEvent<C, A> for Existential {}
-	impl<C: Machine, A: Machine, E: CanMapEvent<C, A>> CanMapEvent<C, A> for EarlyQuiet<E> {}
+	impl Mapping for Existential {}
+	impl<E: Mapping> Mapping for EarlyQuiet<E> {}
+	impl<E: Mapping, F> Mapping for Mapped<E, F> {}
 }
+
+/// A [`Refinement`] event-mapping configuration that can still accept an explicit event mapper via
+/// [`Refinement::map_event`]. Sealed.
+pub trait CanMapEvent: sealed::Mapping {}
+
+impl CanMapEvent for Existential {}
+impl<E: CanMapEvent> CanMapEvent for EarlyQuiet<E> {}
+
+/// A [`Refinement`] event-mapping configuration that can still enable
+/// [`Refinement::allow_early_quiet`]. Sealed.
+pub trait CanAllowEarlyQuiet: sealed::Mapping {}
+
+impl CanAllowEarlyQuiet for Existential {}
+impl<E: CanAllowEarlyQuiet, F> CanAllowEarlyQuiet for Mapped<E, F> {}
 
 #[derive(Clone, Debug)]
 #[doc(hidden)]
@@ -77,16 +91,19 @@ where
 
 /// A concrete Machine that stutter-simulates an abstract Machine.
 ///
-/// Construct one with refinement. The concrete state is retained as the checker state. Each
-/// accepted concrete step must either leave its projection unchanged or reach it with one accepted
-/// abstract step, or the step breaks RefinementStep or the abstract rule it failed. Invariants of
-/// the concrete and projected states are checked as any invariant is, once a search admits the
-/// state. So the projection runs on a state before its concrete invariant does: it must handle
-/// concrete states that break the invariant, and a step breaking both is reported as
-/// RefinementStep. By default a concrete quiet state must also have no enabled abstract event.
-/// The adapter checks safety and step simulation. It does not inherit abstract fairness or prove
-/// abstract progress. State predicates and liveness properties can express projected progress
-/// explicitly over this adapter.
+/// Construct one with [`refinement`]. The concrete state is retained as the checker state. Each
+/// accepted concrete step runs the concrete [`Machine::transition`] rule first; if that passes, it
+/// must either leave its projection unchanged or reach it with one accepted abstract step, or the
+/// step breaks `RefinementStep` or the abstract rule it failed, reported as
+/// [`ViolationKind::Transition`](crate::ViolationKind::Transition). Because
+/// [`Checker::find`](crate::Checker::find) checks no rules, it does not run `project` or abstract
+/// transitions. Invariants of the concrete and projected states are checked as any invariant is,
+/// once a search admits the state. So the projection runs on a reached state after concrete
+/// transition checks pass and before its concrete invariant does: it must handle concrete states
+/// that break the invariant, and a step breaking both is reported as `RefinementStep`. By default a
+/// concrete quiet state must also have no enabled abstract event. The adapter checks safety and
+/// step simulation. It does not inherit abstract fairness or prove abstract progress. State
+/// predicates and liveness properties can express projected progress explicitly over this adapter.
 ///
 /// Each visited state stores the concrete value, a one-byte initialization marker, and cloned P and
 /// E values. The marker is ignored by equality, hashing, and debug output.
@@ -111,7 +128,8 @@ where
 /// The initial projection is compared with abstract_init once. A mismatch is retained as the
 /// constant RefinementInit violation without adding abstract state to every visited node.
 ///
-/// `project` runs on each state a step reaches before the concrete
+/// `project` runs during [`Machine::transition`] on each state a step reaches after the concrete
+/// [transition](Machine::transition) passes and before the concrete
 /// [invariant](Machine::invariant) is checked there, so it must not assume that the invariant holds.
 ///
 /// ```
@@ -175,9 +193,23 @@ where
 	///     .map_event(|_, _, _| None)
 	///     .map_event(|_, _, _| None);
 	/// ```
+	/// ```compile_fail,E0599
+	/// # use klaw::{Machine, Step, Transition, refinement};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct State;
+	/// # impl Machine for State {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> Transition { cx.refuse() }
+	/// # }
+	/// let _ = refinement(State, State, |_| State)
+	///     .map_event(|_, _, _| None)
+	///     .allow_early_quiet()
+	///     .map_event(|_, _, _| None);
+	/// ```
 	pub fn map_event<F>(self, map: F) -> Refinement<C, A, P, Mapped<E, F>>
 	where
-		E: sealed::CanMapEvent<C, A>,
+		E: CanMapEvent,
 		F: Clone + Fn(&C, &C::Event, &C) -> Option<A::Event>,
 	{
 		Refinement {
@@ -191,7 +223,41 @@ where
 
 	/// Permit concrete stopping while abstract events remain enabled. The abstract
 	/// [`quiet`](Machine::quiet) rule then applies only where no abstract event is enabled.
-	pub fn allow_early_quiet(self) -> Refinement<C, A, P, EarlyQuiet<E>> {
+	///
+	/// Calling this method again is rejected so redundant nesting is caught at compile time.
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Machine, Step, Transition, refinement};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct State;
+	/// # impl Machine for State {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> Transition { cx.refuse() }
+	/// # }
+	/// let _ = refinement(State, State, |_| State)
+	///     .allow_early_quiet()
+	///     .allow_early_quiet();
+	/// ```
+	///
+	/// ```compile_fail,E0599
+	/// # use klaw::{Machine, Step, Transition, refinement};
+	/// # #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	/// # struct State;
+	/// # impl Machine for State {
+	/// #     type Event = ();
+	/// #     fn events(&self, _: &mut Vec<()>) {}
+	/// #     fn step(&self, _: &(), cx: Step<'_, Self>) -> Transition { cx.refuse() }
+	/// # }
+	/// let _ = refinement(State, State, |_| State)
+	///     .allow_early_quiet()
+	///     .map_event(|_, _, _| None)
+	///     .allow_early_quiet();
+	/// ```
+	pub fn allow_early_quiet(self) -> Refinement<C, A, P, EarlyQuiet<E>>
+	where
+		E: CanAllowEarlyQuiet,
+	{
 		Refinement {
 			concrete: self.concrete,
 			project: self.project,
@@ -336,6 +402,13 @@ where
 			abstract_state: PhantomData,
 		}
 	}
+
+	fn clone_from(&mut self, source: &Self) {
+		self.concrete.clone_from(&source.concrete);
+		self.project.clone_from(&source.project);
+		self.mapping.clone_from(&source.mapping);
+		self.init_mismatch = source.init_mismatch;
+	}
 }
 
 impl<C, A, P, E> PartialEq for Refinement<C, A, P, E>
@@ -423,28 +496,25 @@ where
 			*cx.spare() = spare.map(refine);
 			return cx.refuse();
 		};
-		// The projection runs before the concrete invariant is checked, so it must handle concrete
-		// states that break it.
-		let broken = taken.broken.or_else(|| {
-			let rule = self.abstract_step(event, taken.next).err()?;
-			// A broken concrete transition rule is reported first, by `transition`.
-			Some(Broken { rule, yields: true })
-		});
 		let moved = taken.next.is_some();
+		let broken = taken.broken;
 		let mut commit = if moved {
 			cx.replace(refine(spare.expect("the next state")))
 		} else {
 			*cx.spare() = spare.map(refine);
 			cx.stay()
 		};
-		if let Some(broken) = broken {
-			commit.broken(broken);
+		if let Some(rule) = broken {
+			commit.rule(Err(rule));
 		}
 		commit.done()
 	}
 
 	fn transition(&self, event: &Self::Event, next: &Self) -> Result<(), &'static str> {
-		self.concrete.transition(event, &next.concrete)
+		self.concrete.transition(event, &next.concrete)?;
+		// The projection runs before the concrete invariant is checked, so it must handle concrete
+		// states that break it.
+		self.abstract_step(event, (!std::ptr::eq(self, next)).then_some(&next.concrete))
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {

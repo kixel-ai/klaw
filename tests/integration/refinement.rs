@@ -127,7 +127,7 @@ fn rejects_a_concrete_step_without_an_abstract_match() {
 	};
 	assert_eq!(
 		(violation.rule.as_ref(), violation.kind),
-		("RefinementStep", klaw::ViolationKind::StepRule)
+		("RefinementStep", klaw::ViolationKind::Transition)
 	);
 	assert_eq!(violation.trace().events, [ConcreteEvent::Inc]);
 }
@@ -449,7 +449,7 @@ fn reports_abstract_transition_and_invariant_rules() {
 	};
 	assert_eq!(
 		(transition.rule.as_ref(), transition.kind),
-		("AbstractTransition", klaw::ViolationKind::StepRule)
+		("AbstractTransition", klaw::ViolationKind::Transition)
 	);
 
 	let invariant = checker(refinement(
@@ -1065,12 +1065,15 @@ fn observed_rich<I: Machine, M: Machine>(
 		Err(Error::Violation(violation)) => {
 			let events = violation.trace().events.clone();
 			let rule = violation.rule.to_string();
-			assert_eq!(
-				violation.kind == klaw::ViolationKind::Invariant,
-				rule == "RichAbstractInvariantRule",
-				"{rule} reported as {:?}",
-				violation.kind
-			);
+			let expected_kind = match rule.as_str() {
+				"RichAbstractInvariantRule" => klaw::ViolationKind::Invariant,
+				"RefinementQuiet" => klaw::ViolationKind::Quiet,
+				"RefinementStep" | "RichAbstractStepRule" | "RichAbstractTransitionRule" => {
+					klaw::ViolationKind::Transition
+				}
+				other => panic!("unexpected rule {other}"),
+			};
+			assert_eq!(violation.kind, expected_kind, "{rule} reported as {:?}", violation.kind);
 			if violation.kind == klaw::ViolationKind::Quiet {
 				let mut cursor = walk(violation.trace().init.clone());
 				cursor.run(events).unwrap();
@@ -1269,7 +1272,7 @@ impl Machine for Small {
 /// The one shortest verdict, by definition rather than by search. A `bounded` check
 /// admits only the initial state.
 fn small_oracle(concrete: Small, spec: Small, project: [u8; 2], early: bool, bounded: bool) -> Verdict {
-	use klaw::ViolationKind::{Invariant, Quiet, StepRule};
+	use klaw::ViolationKind::{Invariant, Quiet, Transition};
 
 	let invariant = |node: u8| {
 		if concrete.breaks(node) {
@@ -1298,7 +1301,7 @@ fn small_oracle(concrete: Small, spec: Small, project: [u8; 2], early: bool, bou
 	}
 	if concrete.steps(0, 1) {
 		if !simulates(0, 1) {
-			return Verdict::Broken("RefinementStep", StepRule, 1);
+			return Verdict::Broken("RefinementStep", Transition, 1);
 		}
 		if bounded {
 			return Verdict::Exceeded;
@@ -1312,7 +1315,7 @@ fn small_oracle(concrete: Small, spec: Small, project: [u8; 2], early: bool, bou
 			return Verdict::Broken(rule, Quiet, 1);
 		}
 		if concrete.steps(1, 0) && !simulates(1, 0) {
-			return Verdict::Broken("RefinementStep", StepRule, 2);
+			return Verdict::Broken("RefinementStep", Transition, 2);
 		}
 	}
 	Verdict::Holds
@@ -1429,7 +1432,7 @@ fn an_unmatched_step_is_reported_at_any_bound_before_a_broken_concrete_invariant
 				|concrete: &RuleConcrete| Abstract(2 * concrete.value),
 			))
 		};
-		let expected = Verdict::Broken("RefinementStep", klaw::ViolationKind::StepRule, 1);
+		let expected = Verdict::Broken("RefinementStep", klaw::ViolationKind::Transition, 1);
 		assert_eq!(verdict(build().check()), expected);
 		assert_eq!(verdict(build().max_depth(0).check()), expected);
 		assert_eq!(verdict(build().max_states(1).check()), expected);
@@ -1747,4 +1750,528 @@ fn a_refinement_clones_its_concrete_state_no_more_often_than_a_bare_machine() {
 	// Nested, each layer hands its spare to the next.
 	let twice = || refinement(once(), Anywhere(0), |once| Anywhere(once.concrete().0[0]));
 	assert_eq!(fresh(&|| checker(twice()).check().unwrap().stats), bare);
+}
+
+#[test]
+fn find_skips_projection_and_abstract_transition() {
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct CountingAbstract {
+		value: u8,
+	}
+
+	thread_local! {
+		static ABSTRACT_TRANSITIONS: Cell<usize> = const { Cell::new(0) };
+	}
+
+	impl Machine for CountingAbstract {
+		type Event = ();
+
+		fn events(&self, out: &mut Vec<()>) {
+			if self.value < 2 {
+				out.push(());
+			}
+		}
+
+		fn step(&self, _: &(), cx: Step<'_, Self>) -> klaw::Transition {
+			if self.value < 2 {
+				cx.update(|next| next.value += 1)
+			} else {
+				cx.refuse()
+			}
+		}
+
+		fn transition(&self, _: &(), _: &Self) -> Result<(), &'static str> {
+			ABSTRACT_TRANSITIONS.with(|calls| calls.set(calls.get() + 1));
+			Ok(())
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let projections = Arc::new(AtomicUsize::new(0));
+	let build = || {
+		let count = Arc::clone(&projections);
+		let machine = refinement(
+			Concrete {
+				value: 0,
+				phase: false,
+				bad_step: true,
+				allow_leap: false,
+			},
+			CountingAbstract { value: 0 },
+			move |concrete: &Concrete| {
+				count.fetch_add(1, Ordering::Relaxed);
+				CountingAbstract { value: concrete.value }
+			},
+		);
+		// Reset after the initial projection check during construction.
+		projections.store(0, Ordering::Relaxed);
+		ABSTRACT_TRANSITIONS.with(|calls| calls.set(0));
+		machine
+	};
+
+	let found = checker(build()).find(|s| s.concrete().value == 2).unwrap();
+	assert!(found.is_some());
+	assert_eq!(projections.load(Ordering::Relaxed), 0);
+	assert_eq!(ABSTRACT_TRANSITIONS.with(Cell::get), 0);
+
+	let found = checker(build())
+		.find_step(|_, event, _| *event == ConcreteEvent::Inc)
+		.unwrap();
+	assert!(found.is_some());
+	assert_eq!(projections.load(Ordering::Relaxed), 0);
+	assert_eq!(ABSTRACT_TRANSITIONS.with(Cell::get), 0);
+
+	let found = checker(build()).find_quiet(|s| s.concrete().value == 2).unwrap();
+	assert!(found.is_some());
+	assert_eq!(projections.load(Ordering::Relaxed), 0);
+	assert_eq!(ABSTRACT_TRANSITIONS.with(Cell::get), 0);
+
+	let found = checker(build()).threads(2).find(|s| s.concrete().value == 2).unwrap();
+	assert!(found.is_some());
+	assert_eq!(projections.load(Ordering::Relaxed), 0);
+	assert_eq!(ABSTRACT_TRANSITIONS.with(Cell::get), 0);
+}
+
+#[test]
+fn concrete_transition_failure_runs_before_projecting_next() {
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	let projected_next = Arc::new(AtomicUsize::new(0));
+	let build = || {
+		let projected_next = Arc::clone(&projected_next);
+		projected_next.store(0, Ordering::Relaxed);
+		refinement(
+			RuleConcrete { value: 0, kind: 1 },
+			Abstract(0),
+			move |concrete: &RuleConcrete| {
+				if concrete.value == 1 {
+					projected_next.fetch_add(1, Ordering::Relaxed);
+				}
+				Abstract(concrete.value)
+			},
+		)
+	};
+
+	for (name, result) in [
+		("check", checker(build()).check()),
+		("audit", checker(build()).audit().check()),
+		("parallel", checker(build()).threads(2).check()),
+	] {
+		let Error::Violation(violation) = result.unwrap_err() else {
+			panic!("{name}: expected violation");
+		};
+		assert_eq!(
+			(violation.rule.as_ref(), violation.kind),
+			("ConcreteTransition", klaw::ViolationKind::Transition),
+			"{name}"
+		);
+		assert_eq!(projected_next.load(Ordering::Relaxed), 0, "{name}");
+	}
+
+	let error = walk(build()).step(()).unwrap_err();
+	let violation = error.violation().expect("walk violation");
+	assert_eq!(
+		(violation.rule.as_ref(), violation.kind),
+		("ConcreteTransition", klaw::ViolationKind::Transition)
+	);
+	assert_eq!(projected_next.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn refinement_clone_from_reuses_concrete_storage() {
+	fn project_heap(heap: &Heap) -> Abstract {
+		Abstract(heap.0[0])
+	}
+	let src = refinement(Heap(vec![1; 64]), Abstract(1), project_heap);
+	let mut dst = refinement(Heap(vec![0; 64]), Abstract(0), project_heap);
+	FRESH.with(|fresh| fresh.set(0));
+	dst.clone_from(&src);
+	assert_eq!(dst.concrete().0, src.concrete().0);
+	assert_eq!(FRESH.with(Cell::get), 0);
+}
+
+#[test]
+fn abstract_mismatch_is_reported_under_audit_reductions_coverage_properties_liveness_and_parallel() {
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	struct MismatchConcrete {
+		step: u8,
+		tag: bool,
+	}
+
+	impl Machine for MismatchConcrete {
+		type Event = bool;
+
+		fn events(&self, out: &mut Vec<bool>) {
+			if self.step == 0 {
+				out.extend([false, true]);
+			}
+		}
+
+		fn step(&self, flip: &bool, cx: Step<'_, Self>) -> klaw::Transition {
+			if self.step != 0 {
+				return cx.refuse();
+			}
+			cx.update(|next| {
+				next.step = 1;
+				next.tag = *flip;
+			})
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			if self.step == 1 { Ok(()) } else { Err("Deadlock") }
+		}
+	}
+
+	impl Fair for MismatchConcrete {
+		type Class = ();
+
+		fn fairness(&self, _: &bool, _: &Self, out: &mut Vec<Fairness>) {
+			out.push(Fairness::Weak(()));
+		}
+	}
+
+	type Refined = klaw::Refinement<MismatchConcrete, Abstract, fn(&MismatchConcrete) -> Abstract>;
+
+	fn mismatch_project(c: &MismatchConcrete) -> Abstract {
+		// Concrete jumps from 0 to 2, which Abstract cannot take in one step.
+		Abstract(if c.step == 0 { 0 } else { 2 })
+	}
+
+	let build = || -> Refined {
+		refinement(
+			MismatchConcrete { step: 0, tag: false },
+			Abstract(0),
+			mismatch_project as fn(&MismatchConcrete) -> Abstract,
+		)
+	};
+
+	let assert_mismatch =
+		|name: &str, result: Result<klaw::Report<klaw::Trace<Refined>>, Error<klaw::Trace<Refined>>>| {
+			let Error::Violation(violation) = result.unwrap_err() else {
+				panic!("{name}: expected violation");
+			};
+			assert_eq!(
+				(violation.rule.as_ref(), violation.kind, violation.trace().events.len()),
+				("RefinementStep", klaw::ViolationKind::Transition, 1),
+				"{name}"
+			);
+		};
+
+	// Key collapses `tag` (sound) and even merges the bad step's target with the source key.
+	let collapse_tag = |s: &Refined| s.concrete().step;
+	let collapse_all = |_: &Refined| 0u8;
+
+	assert_mismatch("serial", checker(build()).check());
+	assert_mismatch("audit", checker(build()).audit().check());
+	assert_mismatch("parallel", checker(build()).parallel().check());
+	assert_mismatch("threads(2)+audit", checker(build()).threads(2).audit().check());
+	assert_mismatch(
+		"quotient+audit",
+		checker(build()).quotient(collapse_tag).audit().check(),
+	);
+	assert_mismatch(
+		"quotient+assume_sound",
+		checker(build()).quotient(collapse_all).assume_sound().check(),
+	);
+	assert_mismatch(
+		"quotient+audit_merges",
+		checker(build()).quotient(collapse_tag).audit_merges().check(),
+	);
+	assert_mismatch(
+		"quotient+parallel",
+		checker(build()).quotient(collapse_tag).audit().parallel().check(),
+	);
+	assert_mismatch(
+		"canonical+audit",
+		checker(build()).canonical(collapse_tag).audit().check(),
+	);
+	assert_mismatch(
+		"canonical+assume_sound",
+		checker(build()).canonical(collapse_all).assume_sound().check(),
+	);
+	assert_mismatch(
+		"canonical+parallel",
+		checker(build()).canonical(collapse_tag).audit().parallel().check(),
+	);
+	assert_mismatch(
+		"cover+serial",
+		checker(build()).cover("init", |s| s.concrete().step == 0).check(),
+	);
+	assert_mismatch(
+		"cover+parallel",
+		checker(build())
+			.cover("init", |s| s.concrete().step == 0)
+			.parallel()
+			.check(),
+	);
+	assert_mismatch(
+		"properties+serial",
+		checker(build())
+			.property(Property::<_, klaw::Graph>::recoverable("done", |s: &Refined| {
+				s.concrete().step == 1
+			}))
+			.properties(),
+	);
+	assert_mismatch(
+		"properties+parallel",
+		checker(build())
+			.property(Property::<_, klaw::Graph>::recoverable("done", |s: &Refined| {
+				s.concrete().step == 1
+			}))
+			.parallel()
+			.properties(),
+	);
+	assert_mismatch(
+		"live+serial",
+		checker(build())
+			.property(Property::eventually("done", |s: &Refined| s.concrete().step == 1))
+			.live(),
+	);
+	assert_mismatch(
+		"live+parallel",
+		checker(build())
+			.property(Property::eventually("done", |s: &Refined| s.concrete().step == 1))
+			.parallel()
+			.live(),
+	);
+
+	let walk_err = walk(build()).step(false).unwrap_err();
+	let walk_violation = walk_err.violation().expect("walk violation");
+	assert_eq!(
+		(walk_violation.rule.as_ref(), walk_violation.kind),
+		("RefinementStep", klaw::ViolationKind::Transition)
+	);
+}
+
+/// Wide graph reaching >= 256 states at depth 1 and > 4096 distinct states so `.threads(2)`
+/// actually splits levels across multiple workers in integration tests.
+#[test]
+fn multi_worker_parallel_matches_serial_on_passing_and_failing_refinements() {
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	struct Wide {
+		depth: u8,
+		branch: u16,
+		bad: bool,
+	}
+
+	impl Machine for Wide {
+		type Event = u16;
+
+		fn events(&self, out: &mut Vec<u16>) {
+			match self.depth {
+				0 => out.extend(0..260),
+				1 => out.extend(0..16),
+				_ => {}
+			}
+		}
+
+		fn step(&self, event: &u16, cx: Step<'_, Self>) -> klaw::Transition {
+			match self.depth {
+				0 => cx.update(|next| {
+					next.depth = 1;
+					next.branch = *event;
+				}),
+				1 => cx.update(|next| {
+					next.depth = 2;
+					next.branch = self.branch * 16 + *event;
+				}),
+				_ => cx.refuse(),
+			}
+		}
+
+		fn quiet(&self) -> Result<(), &'static str> {
+			if self.depth == 2 { Ok(()) } else { Err("Deadlock") }
+		}
+	}
+
+	fn wide_project(w: &Wide) -> Abstract {
+		if w.bad && w.depth == 2 && w.branch == 259 * 16 + 15 {
+			// Invalid leap from 1 to 3 at depth 2.
+			Abstract(3)
+		} else {
+			Abstract(w.depth)
+		}
+	}
+
+	let ok_init = || {
+		refinement(
+			Wide {
+				depth: 0,
+				branch: 0,
+				bad: false,
+			},
+			Abstract(0),
+			wide_project,
+		)
+	};
+	let serial_ok = checker(ok_init())
+		.cover("leaf", |s| s.concrete().depth == 2)
+		.check()
+		.unwrap();
+	let parallel_ok = checker(ok_init())
+		.threads(2)
+		.cover("leaf", |s| s.concrete().depth == 2)
+		.check()
+		.unwrap();
+	assert_eq!(serial_ok.stats.distinct, 1 + 260 + 260 * 16);
+	assert!(serial_ok.stats.distinct > 4096);
+	assert_eq!(
+		(
+			serial_ok.stats.distinct,
+			serial_ok.stats.generated,
+			serial_ok.stats.quiet
+		),
+		(
+			parallel_ok.stats.distinct,
+			parallel_ok.stats.generated,
+			parallel_ok.stats.quiet
+		)
+	);
+	assert_eq!(
+		serial_ok.witness("leaf").unwrap().events.len(),
+		parallel_ok.witness("leaf").unwrap().events.len()
+	);
+
+	let bad_init = || {
+		refinement(
+			Wide {
+				depth: 0,
+				branch: 0,
+				bad: true,
+			},
+			Abstract(0),
+			wide_project,
+		)
+	};
+	let Error::Violation(serial_err) = checker(bad_init()).check().unwrap_err() else {
+		panic!("expected serial violation");
+	};
+	let Error::Violation(parallel_err) = checker(bad_init()).threads(2).check().unwrap_err() else {
+		panic!("expected parallel violation");
+	};
+	assert_eq!(
+		(
+			serial_err.rule.as_ref(),
+			serial_err.kind,
+			serial_err.trace().events.len()
+		),
+		("RefinementStep", klaw::ViolationKind::Transition, 2)
+	);
+	assert_eq!(
+		(
+			parallel_err.rule.as_ref(),
+			parallel_err.kind,
+			parallel_err.trace().events.len()
+		),
+		("RefinementStep", klaw::ViolationKind::Transition, 2)
+	);
+}
+
+#[test]
+fn panics_in_projection_and_abstract_transition_are_blamed_on_transition_and_skipped_by_find() {
+	let build = || {
+		refinement(
+			RuleConcrete { value: 0, kind: 0 },
+			Abstract(0),
+			|concrete: &RuleConcrete| {
+				assert!(concrete.value == 0, "project boom");
+				Abstract(concrete.value)
+			},
+		)
+	};
+	let told = |run: &dyn Fn()| {
+		let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).expect_err("did not panic");
+		*error.downcast::<String>().expect("a message")
+	};
+	let runs: [(&str, &dyn Fn()); 4] = [
+		("check", &|| drop(checker(build()).check())),
+		("audit", &|| drop(checker(build()).audit().check())),
+		("parallel", &|| drop(checker(build()).threads(2).check())),
+		("walk", &|| drop(walk(build()).step(()))),
+	];
+	for (name, run) in runs {
+		assert_eq!(
+			told(run),
+			"klaw: `transition` panicked on () after events []: project boom",
+			"{name}"
+		);
+	}
+	assert!(checker(build()).find(|s| s.concrete().value == 1).unwrap().is_some());
+}
+
+#[test]
+fn trace_replay_does_not_invoke_projection() {
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	let projections = Arc::new(AtomicUsize::new(0));
+	let count = Arc::clone(&projections);
+	let machine = refinement(
+		Concrete {
+			value: 0,
+			phase: false,
+			bad_step: true,
+			allow_leap: false,
+		},
+		Abstract(0),
+		move |concrete: &Concrete| {
+			count.fetch_add(1, Ordering::Relaxed);
+			Abstract(concrete.value)
+		},
+	);
+	let Error::Violation(violation) = checker(machine).check().unwrap_err() else {
+		panic!("expected violation");
+	};
+	assert_eq!(
+		(violation.rule.as_ref(), violation.kind),
+		("RefinementStep", klaw::ViolationKind::Transition)
+	);
+	projections.store(0, Ordering::Relaxed);
+	let final_state = violation.trace().replay().finish();
+	assert_eq!(final_state.concrete().value, 2);
+	assert_eq!(projections.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn public_builder_refinement_traits_compose_in_both_orders() {
+	type MapFn<C, A> = fn(&C, &<C as Machine>::Event, &C) -> Option<<A as Machine>::Event>;
+
+	fn add_map<C, A, P, E>(
+		machine: klaw::Refinement<C, A, P, E>,
+		map: MapFn<C, A>,
+	) -> klaw::Refinement<C, A, P, klaw::Mapped<E, MapFn<C, A>>>
+	where
+		C: Machine,
+		A: Machine,
+		P: Clone + Fn(&C) -> A,
+		E: klaw::EventMapping<C, A> + klaw::builder::CanMapEvent,
+	{
+		machine.map_event(map)
+	}
+
+	fn add_early<C, A, P, E>(machine: klaw::Refinement<C, A, P, E>) -> klaw::Refinement<C, A, P, klaw::EarlyQuiet<E>>
+	where
+		C: Machine,
+		A: Machine,
+		P: Clone + Fn(&C) -> A,
+		E: klaw::EventMapping<C, A> + klaw::builder::CanAllowEarlyQuiet,
+	{
+		machine.allow_early_quiet()
+	}
+
+	fn map_inc(_: &Concrete, event: &ConcreteEvent, _: &Concrete) -> Option<AbstractEvent> {
+		matches!(event, ConcreteEvent::Inc).then_some(AbstractEvent::Inc)
+	}
+
+	let a = add_early(add_map(make(false), map_inc));
+	let b = add_map(add_early(make(false)), map_inc);
+	assert_eq!(checker(a).check().unwrap().stats.distinct, 6);
+	assert_eq!(checker(b).check().unwrap().stats.distinct, 6);
 }

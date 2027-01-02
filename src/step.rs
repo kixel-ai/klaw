@@ -47,15 +47,7 @@ pub struct Step<'a, M> {
 struct Outcome {
 	accepted: bool,
 	dirty: bool,
-	broken: Option<Broken>,
-}
-
-/// A rule the step itself broke.
-#[derive(Clone, Copy)]
-pub(crate) struct Broken {
-	pub(crate) rule: &'static str,
-	/// Whether a rule [`Machine::transition`] breaks is reported instead.
-	pub(crate) yields: bool,
+	broken: Option<&'static str>,
 }
 
 impl<'a, M: Machine> Step<'a, M> {
@@ -171,13 +163,8 @@ impl Commit<'_> {
 	/// Record the first failed rule, checked before [`Machine::transition`].
 	pub fn rule(&mut self, result: Result<(), &'static str>) {
 		if let Err(rule) = result {
-			self.broken(Broken { rule, yields: false });
+			self.outcome.broken.get_or_insert(rule);
 		}
-	}
-
-	/// Record `broken` unless a rule already is.
-	pub(crate) fn broken(&mut self, broken: Broken) {
-		self.outcome.broken.get_or_insert(broken);
 	}
 
 	/// Break `rule` unless it `holds`.
@@ -207,7 +194,7 @@ impl Commit<'_> {
 pub(crate) struct Taken<'a, M> {
 	/// The state it reached, in the spare it was given, or `None` if it stayed where it was.
 	pub(crate) next: Option<&'a M>,
-	pub(crate) broken: Option<Broken>,
+	pub(crate) broken: Option<&'static str>,
 }
 
 impl<'a, M: Machine> Taken<'a, M> {
@@ -249,29 +236,33 @@ impl<'a, M: Machine> Taken<'a, M> {
 		taken
 	}
 
-	/// The first rule the step breaks, its own or the one [`Machine::transition`] names, asked at
-	/// most once.
+	/// What kind of rule [`check`](Taken::check) finds broken, if any: apart from it, so that every
+	/// step's check still returns in registers.
 	#[inline]
-	pub(crate) fn breach(&self, base: &M, event: &M::Event) -> Option<Breach> {
-		let own = |broken: Broken| Breach {
-			rule: broken.rule,
-			kind: ViolationKind::StepRule,
-		};
+	pub(crate) fn kind(&self) -> ViolationKind {
 		match self.broken {
-			Some(broken) if !broken.yields => Some(own(broken)),
-			_ => match base.transition(event, self.next.unwrap_or(base)) {
-				Ok(()) => self.broken.map(own),
-				Err(rule) => Some(Breach {
-					rule,
-					kind: ViolationKind::Transition,
-				}),
-			},
+			Some(_) => ViolationKind::StepRule,
+			None => ViolationKind::Transition,
 		}
 	}
 
-	/// As [`breach`](Taken::breach), by its rule alone.
+	/// The step's own broken rule, or else what [`Machine::transition`] says of it.
+	#[inline]
 	pub(crate) fn check(&self, base: &M, event: &M::Event) -> Result<(), &'static str> {
-		self.breach(base, event).map_or(Ok(()), |breach| Err(breach.rule))
+		match self.broken {
+			Some(rule) => Err(rule),
+			None => base.transition(event, self.next.unwrap_or(base)),
+		}
+	}
+
+	/// The first rule the step breaks, its own or the one [`Machine::transition`] names, with its
+	/// kind.
+	#[inline]
+	pub(crate) fn breach(&self, base: &M, event: &M::Event) -> Option<Breach> {
+		self.check(base, event).err().map(|rule| Breach {
+			rule,
+			kind: self.kind(),
+		})
 	}
 }
 

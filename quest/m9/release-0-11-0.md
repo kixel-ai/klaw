@@ -29,7 +29,6 @@ Cut `klaw 0.11.0` once `moq-dev/moq#14949` merges and the `m9` breaking changes 
 ## Required
 
 - [simplify-prefix-guard-and-fix-parallel-limits.md](/quest/m0/simplify-prefix-guard-and-fix-parallel-limits.md) - recovers PR `#308`'s `Prefix` throughput regression and fixes its deep-replay panic-blame/latency cliff while preserving `SPLIT` coverage before `0.11.0`
-- [clean-up-refinement-step-and-typestate-surface.md](/quest/m9/clean-up-refinement-step-and-typestate-surface.md) - locks `0.11.0`'s breaking `Refinement` `ViolationKind::Transition` and `CanMapEvent` public surface before release
 
 ## Related
 
