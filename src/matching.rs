@@ -453,7 +453,7 @@ pub(crate) struct Fingerprints {
 	limit: u32,
 }
 
-const _: () = assert!(size_of::<Fingerprints>() == 24);
+const _: () = assert!(size_of::<Fingerprints>() == 2 * size_of::<usize>() + 8);
 
 impl Fingerprints {
 	#[inline(always)]
@@ -567,10 +567,10 @@ impl Set for Fingerprints {
 		let mut idx = fast_range(p0, n);
 		loop {
 			let b = &self.buckets[idx].0;
-			if (b[0][0] == p0) | (b[1][0] == p0) | (b[2][0] == p0) | (b[3][0] == p0) {
-				if (b[0] == print) | (b[1] == print) | (b[2] == print) | (b[3] == print) {
-					return Err(());
-				}
+			if ((b[0][0] == p0) | (b[1][0] == p0) | (b[2][0] == p0) | (b[3][0] == p0))
+				&& ((b[0] == print) | (b[1] == print) | (b[2] == print) | (b[3] == print))
+			{
+				return Err(());
 			}
 			// Buckets fill strictly in slot order 0..4 with no deletions, so `b[3] == EMPTY`
 			// uniquely determines whether the bucket has an empty slot.
@@ -612,10 +612,10 @@ impl Set for Fingerprints {
 		let mut idx = fast_range(p0, n);
 		loop {
 			let b = &self.buckets[idx].0;
-			if (b[0][0] == p0) | (b[1][0] == p0) | (b[2][0] == p0) | (b[3][0] == p0) {
-				if (b[0] == print) | (b[1] == print) | (b[2] == print) | (b[3] == print) {
-					return Some(());
-				}
+			if ((b[0][0] == p0) | (b[1][0] == p0) | (b[2][0] == p0) | (b[3][0] == p0))
+				&& ((b[0] == print) | (b[1] == print) | (b[2] == print) | (b[3] == print))
+			{
+				return Some(());
 			}
 			if b[3] == EMPTY {
 				return None;

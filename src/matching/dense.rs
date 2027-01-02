@@ -405,7 +405,7 @@ struct IndexShard {
 	limit: u32,
 }
 
-const _: () = assert!(size_of::<IndexShard>() == 24);
+const _: () = assert!(size_of::<IndexShard>() == 2 * size_of::<usize>() + 8);
 
 impl IndexShard {
 	fn with_capacity(capacity: usize) -> Self {

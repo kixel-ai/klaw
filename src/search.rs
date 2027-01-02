@@ -1524,13 +1524,12 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 				state_ref.events(events);
 
 				let total_events = events.len();
-				for position in 0..total_events {
+				for (position, event_ref) in events.iter().enumerate() {
 					let Ok(event_pos) = u32::try_from(position) else {
 						resume_at = Some(position);
 						stopped = true;
 						break;
 					};
-					let event_ref = &events[position];
 					let mut local_stats = Stats::START;
 					local_stats.generated = 0;
 					local_stats.refused = 0;
