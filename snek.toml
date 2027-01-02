@@ -1,0 +1,3 @@
+repository = "kixel-ai/klaw"
+crates = ["rattle/*"]
+mir-url = "https://mir.moq.dev"

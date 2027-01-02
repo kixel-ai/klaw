@@ -1,2 +1,5 @@
 * text=auto eol=lf
 quest/**/*.md merge=quest
+
+# Proof records hash the bytes in the checkout.
+rattle/** -text

@@ -62,7 +62,8 @@
           "quest",
           "nixpkgs"
         ],
-        "quest": "quest"
+        "quest": "quest",
+        "snek": "snek"
       }
     },
     "rust-overlay": {
@@ -83,6 +84,71 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "snek": {
+      "inputs": {
+        "nixpkgs": [
+          "snek",
+          "quest",
+          "nixpkgs"
+        ],
+        "quest": [
+          "quest"
+        ],
+        "swole": "swole"
+      },
+      "locked": {
+        "lastModified": 1798842374,
+        "narHash": "sha256-P/Qq8FtpmB++WZ1cnQSonCVUQ2PkRL4o6KUQgz6yA4U=",
+        "owner": "kixel-ai",
+        "repo": "snek",
+        "rev": "157cfe5a1630f6bee08a5e1969dc14da9aa0bf0e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "kixel-ai",
+        "repo": "snek",
+        "rev": "157cfe5a1630f6bee08a5e1969dc14da9aa0bf0e",
+        "type": "github"
+      }
+    },
+    "swole": {
+      "inputs": {
+        "flake-utils": [
+          "snek",
+          "quest",
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "snek",
+          "swole",
+          "quest",
+          "nixpkgs"
+        ],
+        "quest": [
+          "snek",
+          "quest"
+        ],
+        "rust-overlay": [
+          "snek",
+          "quest",
+          "rust-overlay"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797113035,
+        "narHash": "sha256-MDZkonx+CUmoS6f8nXaPFOi3IDnhoDEZ2hAK/hucdhU=",
+        "owner": "kixel-ai",
+        "repo": "swole",
+        "rev": "59ad9a247c05bc5c10a766123898c0309d977a58",
+        "type": "github"
+      },
+      "original": {
+        "owner": "kixel-ai",
+        "repo": "swole",
+        "rev": "59ad9a247c05bc5c10a766123898c0309d977a58",
         "type": "github"
       }
     },

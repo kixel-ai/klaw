@@ -1,0 +1,2 @@
+{"call":"snapshot","args":["0102ff"],"result":{"object":"state"}}
+{"call":"checksum","args":[{"object":"state"}],"result":"258"}

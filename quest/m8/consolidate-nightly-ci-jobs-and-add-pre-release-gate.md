@@ -2,7 +2,7 @@
 
 ## Goal
 
-Cut cold Nightly runner setup overhead in `.github/workflows/nightly.yml` from 10 Ubuntu runners to 7 (saving 3× ~60–90s cold Nix/Quest/mbx setups per nightly run) by consolidating fast suites into one job, and add a mandatory pre-release async-suite verification gate (`just release-check` + `.github/workflows/release.yml`) so keeping `fuzz-smoke`, `miri`, and `tsan` async never lets an unverified Rust change reach crates.io.
+Cut cold Nightly runner setup overhead in `.github/workflows/nightly.yml` from 11 Ubuntu runners to 8 (saving 3× ~60–90s cold Nix/Quest/mbx setups per nightly run) by consolidating fast suites into one job, and add a mandatory pre-release async-suite verification gate (`just release-check` + `.github/workflows/release.yml`) so keeping `fuzz-smoke`, `miri`, and `tsan` async never lets an unverified Rust change reach crates.io.
 
 ## Plan
 
@@ -10,7 +10,7 @@ Cut cold Nightly runner setup overhead in `.github/workflows/nightly.yml` from 1
 - Build on the `package` job's `eval-check`/`tlc-oracle` wiring and preserve the Chromium timeout and reporting.
 - **Consolidate fast Nightly suites (`.github/workflows/nightly.yml`):**
   - Replace the 4 separate tiny matrix entries (`advisories`, `eval-check`, `fuzz-smoke`, `tlc-oracle`) with one `fast` matrix job sharing a single `setup-nix` + `nix build quest` + `setup-mbx` setup (~80s total test runtime instead of 4× ~75s setup overhead), running all four suites without fail-fast so every suite reports even if one fails, and posting clean suite-level results to `quest ci post`.
-  - Keep `rust`, `site` (Chromium), `bench-regress`, `miri`, `miri-2`, and `tsan` as dedicated matrix jobs so heavy jobs run in parallel and failure alerts stay cleanly scoped.
+  - Keep `rust`, `rattle-prove`, `site` (Chromium), `bench-regress`, `miri`, `miri-2`, and `tsan` as dedicated matrix jobs so heavy jobs run in parallel and failure alerts stay cleanly scoped.
   - Keep `rust`'s `--skip` list fail-closed (derived from the suites covered by the other jobs so any new `quest.toml` task still runs automatically).
 - **Add mandatory pre-release async-suite readiness gate (`.github/workflows/release.yml`, `justfile`, `CONTRIBUTING.md`):**
   - Add a `just release-check` recipe that runs the full async verification surface locally (`eval-check`, `tlc-oracle`, `fuzz-smoke`, `site-check`, plus `miri` and `tsan` on Linux x86-64 or a clear `NOT VERIFIED` banner otherwise).

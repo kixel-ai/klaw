@@ -1,0 +1,130 @@
+use super::*;
+
+#[derive(Clone, Drop, PartialEq, Eq, Hash)]
+struct Count(u8);
+
+impl Machine for Count {
+    type Event = u8;
+
+    fn events(&self, out: &mut Vec<u8>) {
+        if self.0 < 2 {
+            out.push(1);
+            out.push(2);
+        }
+    }
+
+    fn step(&self, by: u8, cx: &mut Step<Self>) -> Result<(), Disabled> {
+        let Some(next) = self.0.checked_add(by) else { return Err(Disabled) };
+        if next > 2 { return Err(Disabled); }
+        cx.mutate().0 = next;
+        cx.emit(|| next);
+        Ok(())
+    }
+
+    fn quiet(&self) -> Result<(), &'static str> { Ok(()) }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq, Hash)]
+struct Impure(u8);
+
+impl Machine for Impure {
+    type Event = u8;
+    fn events(&self, out: &mut Vec<u8>) { out.push(self.0); }
+    fn step(&self, event: u8, cx: &mut Step<Self>) -> Result<(), Disabled> {
+        match event {
+            0 => { cx.mutate(); }
+            1 => cx.replace(self.clone()),
+            2 => cx.require(false, "broken"),
+            _ => cx.emit(|| event),
+        }
+        Err(Disabled)
+    }
+}
+
+// Assertions are executable tests. Only the tests may panic on failure.
+#[test]
+fn refuse_before_acting() panics_only_if { ⊤ } {
+    for event in 0..4u8 {
+        let mut cursor = walk(Impure(event));
+        let refused = ContractError::RefusedAfterActing;
+        assert!(matches!(cursor.step(event), Err(WalkError::Contract(e)) if e == refused));
+        assert!(matches!(cursor.check_quiet(), Err(WalkError::Contract(e)) if e == refused));
+        assert!(cursor.taken() == 0 && cursor.outputs().is_empty());
+        assert!(matches!(checker(Impure(event)).check(), Err(Error::Contract(e)) if e == refused));
+    }
+}
+
+#[test]
+fn zero_states() panics_only_if { ⊤ } {
+    let Err(Error::Exceeded(e)) = checker(Impure(0)).max_states(0).check() else { panic!() };
+    assert!(e.bound == Bound::States(0));
+    assert!(e.levels == vec![0] && e.trace.events.is_empty());
+    assert!(e.stats == Stats { distinct: 0, generated: 0, depth: 0, queue: 0, refused: 0, quiet: 0 });
+}
+
+#[test]
+fn batch_keeps_accepted_prefix() panics_only_if { ⊤ } {
+    let mut cursor = walk(Count(0));
+    assert!(matches!(cursor.run([1, 2, 1]), Err(WalkError::Disabled(_))));
+    assert!(cursor.state().0 == 1 && cursor.as_trace().events == vec![1]);
+    assert!(cursor.outputs().first().is_some_and(|s| *s == "1"));
+    assert!(matches!(cursor.check_quiet(), Err(WalkError::NotQuiet(_))));
+    let mut branch = cursor.clone();
+    assert!(branch.step(1).is_ok() && branch.check_quiet().is_ok());
+    assert!(branch.into_state().0 == 2 && cursor.taken() == 1);
+}
+
+#[test]
+fn first_shortest_witness() panics_only_if { ⊤ } {
+    let target = 2u8;
+    let Ok(report) = checker(Count(0))
+        .cover("two", |s| s.0 == target)
+        .cover_quiet("stop", |_| true)
+        .cover_step("move", |_, e, _| *e == 1)
+        .check() else { panic!() };
+    let Some(path) = report.witness("two") else { panic!() };
+    assert!(path.events == vec![2]);
+    let mut replay = path.replay();
+    assert!(matches!(replay.step(), Ok(Some(&2))));
+    assert!(replay.outputs().first().is_some_and(|s| *s == "2"));
+    assert!(replay.taken() == 1 && replay.state().0 == 2);
+    assert!(matches!(replay.step(), Ok(None)));
+    let duplicate = checker(Count(0)).cover("x", |_| false).cover_quiet("x", |_| true).check();
+    assert!(matches!(duplicate, Err(Error::Contract(ContractError::DuplicateGoal))));
+}
+
+#[derive(Clone, Drop, PartialEq, Eq, Hash)]
+struct Fork(u8);
+
+impl Machine for Fork {
+    type Event = u8;
+
+    fn events(&self, out: &mut Vec<u8>) {
+        match self.0 {
+            0 => { out.push(1); out.push(2); }
+            1 => out.push(3),
+            2 => { out.push(0); out.push(4); out.push(5); }
+            _ => {}
+        }
+    }
+
+    fn step(&self, event: u8, cx: &mut Step<Self>) -> Result<(), Disabled> {
+        if event == 0 { return Err(Disabled); }
+        cx.replace(Fork(event));
+        Ok(())
+    }
+
+    fn invariant(&self) -> Result<(), &'static str> {
+        if self.0 == 3 { Err("invariant") } else { Ok(()) }
+    }
+}
+
+#[test]
+fn deeper_failure_does_not_mask_enabled_state() panics_only_if { ⊤ } {
+    // 1 steps into a broken invariant. Its sibling 2 refuses 0, then accepts
+    // 4, so its default deadlock rule must never fire or require trying 5.
+    let Err(Error::Violation(v)) = checker(Fork(0)).check() else { panic!() };
+    assert!(v.kind == ViolationKind::Invariant && v.rule == "invariant");
+    assert!(v.trace().events == vec![1, 3]);
+    assert!(v.stats == Some(Stats { distinct: 4, generated: 4, depth: 1, queue: 2, refused: 1, quiet: 0 }));
+}

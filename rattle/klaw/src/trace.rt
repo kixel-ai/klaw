@@ -1,0 +1,62 @@
+use crate::{Machine, ContractError, take};
+
+#[derive(Clone, Drop)]
+pub struct Trace<M: Machine> {
+    pub init: M,
+    pub events: Vec<M::Event>,
+}
+
+impl<M: Machine> Trace<M> {
+    pub fn replay(&self) -> Replay<M> {
+        self.with_cycle(&[])
+    }
+
+    pub(crate) fn with_cycle<'a>(&'a self, cycle: &'a [M::Event]) -> Replay<'a, M> {
+        Replay { state: self.init.clone(), events: &self.events, cycle, at: 0, outputs: Vec::new() }
+    }
+
+    pub(crate) fn then(&self, event: &M::Event) -> Self {
+        let mut next = self.clone();
+        next.events.push(event.clone());
+        next
+    }
+}
+
+/// Re-execute recorded events without checking rules, including the last
+/// event of a violation. A refusal is an error, never the end of the trace.
+#[derive(Drop)]
+pub struct Replay<'a, M: Machine> {
+    state: M,
+    events: &'a [M::Event],
+    cycle: &'a [M::Event],
+    at: usize,
+    outputs: Vec<String>,
+}
+
+impl<'a, M: Machine + 'a> Replay<'a, M> {
+    pub fn state(&self) -> &M { &self.state }
+    pub fn taken(&self) -> usize { self.at }
+    pub fn outputs(&self) -> &[String] { &self.outputs }
+
+    pub fn step(&mut self) -> Result<Option<&'a M::Event>, ContractError> {
+        let event = if self.at < self.events.len() {
+            &self.events[self.at]
+        } else {
+            let Some(event) = self.cycle.get(self.at - self.events.len()) else { return Ok(None) };
+            event
+        };
+        let mut outputs = Vec::new();
+        let Some(step) = take(&self.state, event, Some(&mut outputs))? else {
+            return Err(ContractError::InvalidTrace);
+        };
+        if let Some(next) = step.next { self.state = next; }
+        self.outputs = outputs;
+        self.at = self.at.checked_add(1).ok_or(ContractError::Overflow)?;
+        Ok(Some(event))
+    }
+
+    pub fn finish(mut self) -> Result<M, ContractError> {
+        while self.step()?.is_some() {}
+        Ok(self.state)
+    }
+}

@@ -1,0 +1,325 @@
+use core::hash::Hash;
+use core::marker::Unconditional;
+use std::collections::{HashMap, VecDeque};
+use crate::{Bound, Breach, ContractError, Error, Exceeded, Machine, Report, Stats, Trace, ViolationKind, take};
+use crate::coverage::{Edge, Goal, Goals, Offer, Predicate, State};
+
+#[derive(Drop)]
+pub struct Identity;
+#[derive(Drop)]
+pub struct Symmetry<F>(F);
+#[derive(Drop)]
+pub struct Quotient<F>(F);
+
+pub trait Matching<M: Machine>: Drop {
+    type Key: Hash + Drop;
+    fn key(&self, state: &M) -> Self::Key;
+}
+
+impl<M: Machine> Matching<M> for Identity {
+    type Key = M;
+    fn key(&self, state: &M) -> M { state.clone() }
+}
+
+impl<M: Machine, K: Hash + Drop, F: Fn(&M) -> K + Drop + Unconditional> Matching<M> for Symmetry<F> {
+    type Key = K;
+    fn key(&self, state: &M) -> K { (self.0)(state) }
+}
+
+impl<M: Machine, K: Hash + Drop, F: Fn(&M) -> K + Drop + Unconditional> Matching<M> for Quotient<F> {
+    type Key = K;
+    fn key(&self, state: &M) -> K { (self.0)(state) }
+}
+
+#[derive(Drop)]
+pub struct Checker<M: Machine, C = Identity, G = ()> {
+    init: M,
+    matching: C,
+    states: Option<usize>,
+    depth: Option<usize>,
+    goals: G,
+    duplicate: bool,
+}
+
+pub fn checker<M: Machine>(init: M) -> Checker<M> {
+    Checker { init, matching: Identity, states: None, depth: None, goals: (), duplicate: false }
+}
+
+impl<M: Machine, G: Goals<M>> Checker<M, Identity, G> {
+    fn keyed<C: Matching<M>>(self, matching: C) -> Checker<M, C, G> {
+        Checker {
+            init: self.init, matching, states: self.states, depth: self.depth,
+            goals: self.goals, duplicate: self.duplicate,
+        }
+    }
+
+    /// Equal keys may rename events, preserving the machine's behavior.
+    pub fn canonical<K: Hash + Drop, F: Fn(&M) -> K + Drop + Unconditional>(self, key: F)
+        -> Checker<M, Symmetry<F>, G>
+    {
+        self.keyed(Symmetry(key))
+    }
+
+    /// Equal keys denote bisimilar states.
+    pub fn quotient<K: Hash + Drop, F: Fn(&M) -> K + Drop + Unconditional>(self, key: F)
+        -> Checker<M, Quotient<F>, G>
+    {
+        self.keyed(Quotient(key))
+    }
+}
+
+impl<M: Machine, C: Matching<M>, G: Goals<M>> Checker<M, C, G> {
+    pub fn max_states(mut self, n: usize) -> Self { self.states = Some(n); self }
+    pub fn max_depth(mut self, n: usize) -> Self { self.depth = Some(n); self }
+
+    fn add<P: Predicate<M>>(self, name: &str, predicate: P) -> Checker<M, C, Goal<M, G, P>> {
+        let duplicate = self.duplicate || self.goals.contains(name);
+        let goals = Goal { earlier: self.goals, name: name.to_string(), predicate, witness: None };
+        Checker { goals, duplicate, init: self.init, matching: self.matching, states: self.states, depth: self.depth }
+    }
+
+    pub fn cover<F: Fn(&M) -> bool + Drop + Unconditional>(self, name: &str, pred: F)
+        -> Checker<M, C, Goal<M, G, State<F>>>
+    {
+        self.add(name, State(pred, false))
+    }
+
+    pub fn cover_quiet<F: Fn(&M) -> bool + Drop + Unconditional>(self, name: &str, pred: F)
+        -> Checker<M, C, Goal<M, G, State<F>>>
+    {
+        self.add(name, State(pred, true))
+    }
+
+    pub fn cover_step<F: Fn(&M, &M::Event, &M) -> bool + Drop + Unconditional>(self, name: &str, pred: F)
+        -> Checker<M, C, Goal<M, G, Edge<F>>>
+    {
+        self.add(name, Edge(pred))
+    }
+
+    pub fn check(mut self) -> Result<Report<M>, Error<M>> {
+        if self.duplicate { return Err(Error::Contract(ContractError::DuplicateGoal)); }
+        let (stats, _) = self.search(NoFind, false, &mut (), &mut HashMap::new())?;
+        Report::collect(self.goals, stats)
+    }
+
+    fn bound(&self, stats: Stats) -> Option<Bound> {
+        if let Some(n) = self.states {
+            if stats.distinct >= n { return Some(Bound::States(n)); }
+        }
+        if let Some(d) = self.depth {
+            if stats.depth >= d { return Some(Bound::Depth(d)); }
+        }
+        None
+    }
+}
+
+#[derive(Drop)]
+struct NoFind;
+impl<M: Machine> Predicate<M> for NoFind {
+    fn holds(&self, _offer: &Offer<M>) -> bool { false }
+}
+
+/// A find checks no rules. Only checkers without coverage obligations
+/// expose these methods, so a find can never discard a requested goal.
+impl<M: Machine, C: Matching<M>> Checker<M, C> {
+    pub fn find<F: Fn(&M) -> bool + Drop + Unconditional>(mut self, goal: F)
+        -> Result<Option<Trace<M>>, Error<M>>
+    {
+        Ok(self.search(State(goal, false), true, &mut (), &mut HashMap::new())?.1)
+    }
+
+    pub fn find_quiet<F: Fn(&M) -> bool + Drop + Unconditional>(mut self, goal: F)
+        -> Result<Option<Trace<M>>, Error<M>>
+    {
+        Ok(self.search(State(goal, true), true, &mut (), &mut HashMap::new())?.1)
+    }
+
+    pub fn find_step<F: Fn(&M, &M::Event, &M) -> bool + Drop + Unconditional>(mut self, goal: F)
+        -> Result<Option<Trace<M>>, Error<M>>
+    {
+        Ok(self.search(Edge(goal), true, &mut (), &mut HashMap::new())?.1)
+    }
+}
+
+/// The root is 0. Each other state has just one incoming event in the
+/// discovery tree. Only a hit needs to copy all the events on its path.
+#[derive(Drop)]
+pub struct Tree<'a, M: Machine> {
+    init: &'a M,
+    links: Vec<(usize, M::Event)>,
+}
+
+impl<M: Machine> Tree<'_, M> {
+    fn add(&mut self, parent: usize, event: &M::Event) -> Result<usize, ContractError> {
+        if parent > self.links.len() { return Err(ContractError::InvalidTrace); }
+        self.links.push((parent, event.clone()));
+        Ok(self.links.len())
+    }
+
+    pub(crate) fn trace(&self, mut index: usize) -> Result<Trace<M>, ContractError> {
+        let mut events = Vec::new();
+        while index > 0 {
+            if index > self.links.len() { return Err(ContractError::InvalidTrace); }
+            let (parent, event) = &self.links[index - 1];
+            if *parent >= index { return Err(ContractError::InvalidTrace); }
+            events.push(event.clone());
+            index = *parent;
+        }
+        events.reverse();
+        Ok(Trace { init: self.init.clone(), events })
+    }
+
+    fn step(&self, index: usize, event: &M::Event) -> Result<Trace<M>, ContractError> {
+        let mut trace = self.trace(index)?;
+        trace.events.push(event.clone());
+        Ok(trace)
+    }
+}
+
+fn increment(n: &mut usize) -> Result<(), ContractError> {
+    *n = n.checked_add(1).ok_or(ContractError::Overflow)?;
+    Ok(())
+}
+
+impl<M: Machine, C: Matching<M>, G: Goals<M>> Checker<M, C, G> {
+    fn search<P: Predicate<M>, R: Record<M>>(
+        &mut self, goal: P, finding: bool, record: &mut R, seen: &mut HashMap<C::Key, usize>,
+    )
+        -> Result<(Stats, Option<Trace<M>>), Error<M>>
+    {
+        let root = Trace { init: self.init.clone(), events: Vec::new() };
+        let mut stats = Stats { distinct: 0, generated: 0, depth: 0, queue: 0, refused: 0, quiet: 0 };
+        if self.states == Some(0) {
+            return Err(Error::Exceeded(Exceeded { bound: Bound::States(0), stats, levels: vec![0], trace: root }));
+        }
+        stats.distinct = 1;
+        stats.queue = 1;
+        if !finding {
+            if let Err(rule) = self.init.invariant() {
+                let broken = Breach { rule, kind: ViolationKind::Invariant };
+                return Err(Error::Violation(broken.violation(root, Some(stats))));
+            }
+        }
+
+        seen.insert(self.matching.key(&self.init), 0usize);
+        let mut queue = VecDeque::new();
+        let mut tree = Tree { init: &self.init, links: Vec::new() };
+        queue.push_back((self.init.clone(), 0usize));
+        let mut levels = Vec::new();
+        let mut passed: Option<(Bound, usize, Trace<M>)> = None;
+        while !queue.is_empty() {
+            let width = queue.len();
+            stats.depth = levels.len();
+            levels.push(width);
+            // A quiet rule on this level has a shorter path than any failure
+            // discovered by stepping out of it. Keep the first such failure.
+            let mut deeper: Option<(Breach, Trace<M>)> = None;
+            for _ in 0..width {
+                let (state, index) = queue.pop_front().ok_or(ContractError::InvalidTrace)?;
+                let mut events = Vec::new();
+                state.events(&mut events);
+                let mut quiet = true;
+                for event in events {
+                    let Some(cx) = take(&state, &event, None)? else {
+                        increment(&mut stats.refused)?;
+                        continue;
+                    };
+                    quiet = false;
+                    increment(&mut stats.generated)?;
+                    // After a deeper failure, each state still needs its first
+                    // accepted step to rule out a shorter quiet violation.
+                    if deeper.is_some() { break; }
+                    if let Some((_, depth, _)) = &passed {
+                        if *depth != stats.depth { continue; }
+                    }
+                    let after = cx.next.as_ref().unwrap_or(&state);
+                    let offer = Offer::Step(&state, &event, after);
+                    if finding {
+                        if goal.holds(&offer) { return Ok((stats, Some(tree.step(index, &event)?))); }
+                    } else if let Err(broken) = cx.check(&event) {
+                        deeper = Some((broken, tree.step(index, &event)?));
+                        continue;
+                    }
+
+                    // On the level crossing a bound, continue checking steps
+                    // but admit nothing else. Deeper states only test quietness.
+                    if passed.is_some() { continue; }
+                    if let Some(next) = &cx.next {
+                        let key = self.matching.key(next);
+                        let target = if let Some(&known) = seen.get(&key) {
+                            known
+                        } else {
+                            if let Some(bound) = self.bound(stats) {
+                                passed = Some((bound, stats.depth, tree.step(index, &event)?));
+                                continue;
+                            }
+                            let id = seen.len();
+                            seen.insert(key, id);
+                            stats.distinct = seen.len();
+                            if !finding {
+                                if let Err(rule) = next.invariant() {
+                                    let broken = Breach { rule, kind: ViolationKind::Invariant };
+                                    deeper = Some((broken, tree.step(index, &event)?));
+                                    continue;
+                                }
+                            }
+                            queue.push_back((next.clone(), tree.add(index, &event)?));
+                            id
+                        };
+                        record.edge(&state, &event, next, index, target)?;
+                    }
+                    self.goals.observe(&offer, &tree, index)?;
+                }
+                record.end_state(&state, stats.depth)?;
+                stats.queue = stats.queue.max(queue.len());
+                if quiet { increment(&mut stats.quiet)?; }
+                let offer = Offer::State(&state, quiet);
+                if finding && goal.holds(&offer) { return Ok((stats, Some(tree.trace(index)?))); }
+                self.goals.observe(&offer, &tree, index)?;
+                if quiet && !finding {
+                    if let Err(rule) = state.quiet() {
+                        let broken = Breach { rule, kind: ViolationKind::Quiet };
+                        return Err(Error::Violation(broken.violation(tree.trace(index)?, Some(stats))));
+                    }
+                }
+            }
+            if let Some((broken, path)) = deeper {
+                return Err(Error::Violation(broken.violation(path, Some(stats))));
+            }
+        }
+        if let Some((bound, _, trace)) = passed {
+            return Err(Error::Exceeded(Exceeded { bound, stats, levels, trace }));
+        }
+        record.finish(&tree)?;
+        Ok((stats, None))
+    }
+}
+
+/// The liveness recorder sees the very same search as check(), including
+/// its level ordering, shortest witnesses, safety precedence and bounds.
+pub(crate) trait Record<M: Machine> {
+    fn edge(&mut self, _s: &M, _event: &M::Event, _t: &M, _from: usize, _to: usize)
+        -> Result<(), ContractError> { Ok(()) }
+    fn end_state(&mut self, _state: &M, _depth: usize) -> Result<(), ContractError> { Ok(()) }
+    fn finish(&mut self, _tree: &Tree<M>) -> Result<(), ContractError> { Ok(()) }
+}
+
+impl<M: Machine> Record<M> for () {}
+
+pub trait LiveMatching<M: Machine>: Matching<M> {}
+impl<M: Machine> LiveMatching<M> for Identity {}
+impl<M: Machine, K: Hash + Drop, F: Fn(&M) -> K + Drop + Unconditional> LiveMatching<M> for Quotient<F> {}
+
+impl<M: crate::Fair, C: LiveMatching<M>, G: Goals<M>> Checker<M, C, G> {
+    /// Check safety and bounds first, then properties in order, then coverage.
+    /// A quotient must preserve state predicates and, per non-stuttering
+    /// step, its target key, class set and step predicates.
+    pub fn live<P: crate::Properties<M>>(mut self, properties: P) -> Result<Report<M>, Error<M>> {
+        if self.duplicate { return Err(Error::Contract(ContractError::DuplicateGoal)); }
+        let mut recorder = crate::liveness::Recorder::<M, P>::new(properties)?;
+        let mut seen = HashMap::new();
+        let (stats, _) = self.search(NoFind, false, &mut recorder, &mut seen)?;
+        recorder.verdict(&self.matching, &seen, stats)?;
+        Report::collect(self.goals, stats)
+    }
+}

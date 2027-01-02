@@ -1,0 +1,2 @@
+sum 0102ff 258 miri
+sum 00 0 miri

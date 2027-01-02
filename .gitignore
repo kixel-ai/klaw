@@ -17,3 +17,6 @@ result
 .direnv
 .wrangler/
 __pycache__/
+
+# Materialized only when testing the crates.io package.
+/rattle/klaw_core/src/generated/

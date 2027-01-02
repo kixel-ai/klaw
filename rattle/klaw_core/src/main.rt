@@ -1,0 +1,45 @@
+//! An owned handle for testing translation, packaging and destruction during unwinding.
+#![never_panics]
+
+use record::{Log, Show, call, shown};
+
+#[derive(Drop)]
+pub struct Snapshot {
+    bytes: Vec<u8>,
+}
+
+pub fn snapshot(input: &[u8]) -> Snapshot {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(input);
+    Snapshot { bytes }
+}
+
+pub fn checksum(state: &Snapshot) -> u64 {
+    let mut total = 0u64;
+    for &byte in state.bytes.iter() {
+        total = total.wrapping_add(byte as u64);
+    }
+    total
+}
+
+pub fn sum(input: &[u8]) -> u64 {
+    checksum(&snapshot(input))
+}
+
+struct Here;
+shown! { hidden Snapshot }
+
+#[unconfined]
+fn recorded() {
+    let mut log: Log<Here> = Log::empty();
+    log.gives("state");
+    let state = call!(log, snapshot(&[1, 2, 255]));
+    call!(log, checksum(log.object("state", &state)));
+    record::print(&log.into_text());
+}
+
+#[unconfined]
+fn main() -> u8 {
+    recorded();
+    if sum(&[1, 2, 255]) == 258 { 0 } else { 1 }
+}

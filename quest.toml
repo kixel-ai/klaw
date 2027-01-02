@@ -37,6 +37,24 @@ ruff check --select F
 listed '*.sh' | xargs -0 -r shellcheck
 """
 
+# Quest keys passes by OS and architecture. Both Linux provers must pass independently.
+[tests.rattle-prove]
+tier = "gate"
+platforms = ["linux/aarch64", "linux/x86_64"]
+paths = ["rattle/", "snek.toml", "flake.nix", "flake.lock"]
+inputs = [".gitattributes", "tests/require-pass.awk"]
+dev_shell = "rattle"
+run = """
+snek toolchain
+snek prove --check
+snek prove --hosted --tests klaw
+# Keep Cargo, its lockfile and the emitted Rust separate from the published crate.
+mkdir -p .tmp/rattle-smoke
+cp rattle/smoke/{Cargo.toml,Cargo.lock,lib.rs,generated.rs,test.rs} .tmp/rattle-smoke/
+snek rs emit klaw_core --out .tmp/rattle-smoke/generated
+snek test --target debug -- test --locked --offline --manifest-path .tmp/rattle-smoke/Cargo.toml --lib | awk -v filter=klaw_core -f tests/require-pass.awk
+"""
+
 [tests.actionlint]
 tier = "gate"
 phase = "fast"
@@ -62,6 +80,7 @@ paths = [
     "eval/cold-start/tasks/",
     "llms.txt",
     "quest.toml",
+    "rattle/smoke/",
     "site/wasm/Cargo.lock",
     "site/wasm/Cargo.toml",
     "site/wasm/src/",

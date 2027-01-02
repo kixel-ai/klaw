@@ -1,0 +1,6 @@
+deps = ["record"]
+
+[rs]
+exports = ["klaw_core::snapshot", "klaw_core::checksum", "klaw_core::sum"]
+calls = "klaw_core::recorded"
+interpreted = ["klaw_core::sum"]

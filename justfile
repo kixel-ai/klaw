@@ -64,6 +64,10 @@ verify base='':
         fi
     fi
 
+# Prove the libraries and check the MIR records. Run the native checker tests through LLVM on both Linux hosts.
+rattle-prove:
+    quest test --all --only rattle-prove --no-cache
+
 # Lint and format-check the crate, its docs, workflows, dependency tree, and quest tree.
 check *args:
     quest test --all --only lint --only actionlint --only manifest-check --only deny --only clippy --only doc --only quest-check {{ args }}

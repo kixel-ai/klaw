@@ -15,7 +15,7 @@ LITERAL = re.compile(
 # The only files that may name each lint. Naming it is the one way to turn it off, however the attribute is wrapped,
 # so the scan reads no attribute syntax. A listed file that no longer names it fails too, which keeps the list true.
 SUPPRESSED = {
-	r"unsafe_code": {"src/hash/aes.rs", "site/wasm/src/abi.rs", "site/wasm/src/buffer.rs"},
+	r"unsafe_code": {"src/hash/aes.rs", "site/wasm/src/abi.rs", "site/wasm/src/buffer.rs", "rattle/smoke/generated.rs"},
 	# Clippy's `style` group holds `disallowed_methods`, `all` holds `style`, and `warnings` is whatever only warns unasked.
 	r"disallowed_methods|clippy\s*::\s*(?:all|style)|(?:allow|expect)\s*\([^)]*\bwarnings": {"src/parallel/crew.rs"},
 }
@@ -86,10 +86,15 @@ def check(root):
 	if not slices or slices != [(len(slices), at + 1) for at in range(len(slices))]:
 		raise SystemExit(f"quest.toml must run every slice of `just miri` once, found {slices}")
 
+	smoke = read(root / "rattle/smoke/Cargo.toml")
+	for table in (smoke, *smoke.get("target", {}).values()):
+		if any(table.get(key) for key in ("dependencies", "build-dependencies", "dev-dependencies")):
+			raise SystemExit("rattle/smoke/Cargo.toml must have no dependencies")
+
 	lints(root)
 	sources = {
 		path.relative_to(root).as_posix(): path.read_text()
-		for top in ("src", "site/wasm/src")
+		for top in ("src", "site/wasm/src", "rattle/smoke")
 		for path in (root / top).rglob("*.rs")
 	}
 	attributes(sources)
@@ -118,8 +123,8 @@ def changelog(root, version):
 
 
 def lints(root):
-	"""Both crates deny what they must, and clippy.toml's bans hold in both."""
-	for name in ("Cargo.toml", "site/wasm/Cargo.toml"):
+	"""Every crate denies what it must, and clippy.toml covers all of them."""
+	for name in ("Cargo.toml", "site/wasm/Cargo.toml", "rattle/smoke/Cargo.toml"):
 		table = read(root / name).get("lints", {})
 		for group, lint in (("rust", "unsafe_code"), ("clippy", "allow_attributes_without_reason")):
 			if level(table.get(group, {}).get(lint)) not in ("deny", "forbid"):
@@ -128,6 +133,9 @@ def lints(root):
 		for group, lint in (("rust", "warnings"), ("clippy", "all"), ("clippy", "style"), ("clippy", "disallowed_methods")):
 			if level(table.get(group, {}).get(lint)) == "allow":
 				raise SystemExit(f"{name}: [lints.{group}] must not allow {lint}")
+		# The generated files are outside the source scan. A local allow(clippy::all) can override deny.
+		if name == "rattle/smoke/Cargo.toml" and level(table.get("clippy", {}).get("disallowed_methods")) != "forbid":
+			raise SystemExit(f"{name}: [lints.clippy] must forbid disallowed_methods")
 
 	banned = {method["path"] for method in read(root / "clippy.toml")["disallowed-methods"]}
 	missing = {"std::sync::Mutex::lock", "std::sync::RwLock::read", "std::sync::RwLock::write"} - banned

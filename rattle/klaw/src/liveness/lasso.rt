@@ -1,0 +1,267 @@
+//! A shortest prefix to a breaking component, then a closed walk through
+//! every fairness obligation and the property-specific witness.
+
+use super::{Column, Form, StateGraph, ContractError, InvalidTrace, at, slot};
+use super::fair::{self, Groups};
+use std::collections::VecDeque;
+
+#[derive(Drop)]
+pub(super) struct Path {
+    pub(super) start: usize,
+    pub(super) stem: Vec<usize>,
+    pub(super) cycle: Vec<usize>,
+}
+
+impl Column {
+    fn everywhere(&self) -> bool { matches!(self.form, Form::Settles | Form::StepsSettle) }
+
+    fn stays(&self, s: usize) -> Result<bool, ContractError> {
+        match self.form {
+            Form::Eventually => Ok(!at(&self.marks, s)?.0),
+            Form::LeadsTo => Ok(!at(&self.marks, s)?.1),
+            _ => Ok(true),
+        }
+    }
+}
+
+/// Hops are edge indices, so even parallel steps keep their own labels.
+type Parents = Vec<Option<(usize, usize)>>;
+
+fn path(parent: &Parents, mut s: usize) -> Result<(usize, Vec<usize>), ContractError> {
+    let mut hops = Vec::new();
+    while let Some((from, edge)) = at(parent, s)? {
+        hops.push(edge);
+        s = from;
+    }
+    hops.reverse();
+    Ok((s, hops))
+}
+
+#[derive(Drop)]
+struct Stems {
+    distance: Vec<Option<usize>>,
+    parent: Parents,
+}
+
+impl Stems {
+    /// Insert triggers at their original BFS depth. Prefixes may pass
+    /// through states later excluded from the fair components.
+    fn search(g: &StateGraph, p: &Column) -> Result<Self, ContractError> {
+        let mut distance = vec![None; g.len()];
+        let mut parent = vec![None; g.len()];
+        let mut seeds = VecDeque::new();
+        if p.form == Form::LeadsTo {
+            for s in 0..g.len() {
+                if at(&p.marks, s)? == (true, false) { seeds.push_back(s); }
+            }
+        } else if p.stays(0)? {
+            seeds.push_back(0usize);
+        }
+        let mut queue = VecDeque::new();
+        loop {
+            if let Some(&s) = seeds.front() {
+                let depth = at(&g.depths, s)?;
+                let next = match queue.front() {
+                    Some(&u) => at(&distance, u)?.ok_or(InvalidTrace)?,
+                    None => depth,
+                };
+                if depth <= next {
+                    seeds.pop_front();
+                    if at(&distance, s)?.is_none() {
+                        *slot(&mut distance, s)? = Some(depth);
+                        queue.push_back(s);
+                    }
+                    continue;
+                }
+            }
+            let Some(s) = queue.pop_front() else { break };
+            let depth = at(&distance, s)?.ok_or(InvalidTrace)?;
+            for e in g.out(s)? {
+                let t = g.target(e)?;
+                if at(&distance, t)?.is_none() && p.stays(t)? {
+                    *slot(&mut distance, t)? = Some(depth.checked_add(1).ok_or(ContractError::Overflow)?);
+                    *slot(&mut parent, t)? = Some((s, e));
+                    queue.push_back(t);
+                }
+            }
+        }
+        Ok(Self { distance, parent })
+    }
+}
+
+pub(super) fn broken(g: &StateGraph, columns: &[Column]) -> Result<Option<(usize, Path)>, ContractError> {
+    let shared = if columns.iter().any(|p| p.everywhere()) {
+        Some(fair::split(g, vec![true; g.len()])?)
+    } else { None };
+    for (i, p) in columns.iter().enumerate() {
+        let stems = Stems::search(g, p)?;
+        let restricted;
+        let groups = if p.everywhere() {
+            shared.as_ref().ok_or(InvalidTrace)?
+        } else {
+            let mut region = Vec::new();
+            for s in 0..g.len() {
+                let fair = match &shared {
+                    Some(all) => at(all, s)?.is_some(),
+                    None => true,
+                };
+                region.push(fair && at(&stems.distance, s)?.is_some());
+            }
+            restricted = fair::split(g, region)?;
+            &restricted
+        };
+        let search = Search { g, p, groups };
+        if let Some(path) = search.shortest(&stems)? { return Ok(Some((i, path))); }
+    }
+    Ok(None)
+}
+
+#[derive(Drop)]
+struct Search<'a> {
+    g: &'a StateGraph,
+    p: &'a Column,
+    groups: &'a Groups,
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Visit { Takes(usize), Disables(usize), Needed }
+
+impl Search<'_> {
+    fn shortest(&self, stems: &Stems) -> Result<Option<Path>, ContractError> {
+        let g = self.g;
+        let mut witness = vec![false; g.len()];
+        for s in 0..g.len() {
+            let Some(group) = at(self.groups, s)? else { continue };
+            let found = match self.p.form {
+                Form::Eventually => true,
+                Form::LeadsTo => at(&self.p.marks, s)?.0,
+                Form::Settles => !at(&self.p.marks, s)?.0,
+                Form::StepsSettle => {
+                    let mut fails = false;
+                    for e in g.out(s)? {
+                        if !at(&self.p.steps, e)? && at(self.groups, g.target(e)?)? == Some(group) {
+                            fails = true;
+                            break;
+                        }
+                    }
+                    fails
+                }
+            };
+            if found { *slot(&mut witness, group)? = true; }
+        }
+        // Prefer a triggered stem on ties, then the earliest BFS index.
+        let mut best: Option<(usize, bool, usize)> = None;
+        for s in 0..g.len() {
+            let Some(group) = at(self.groups, s)? else { continue };
+            let holds = at(&witness, group)?;
+            if !holds && self.p.form != Form::LeadsTo { continue; }
+            let triggered = (at(&stems.distance, s)?.ok_or(InvalidTrace)?, false, s);
+            if best.is_none_or(|old| triggered < old) { best = Some(triggered); }
+            if holds && self.p.form == Form::LeadsTo {
+                // The cycle itself can visit a trigger, so any path in works.
+                let direct = (at(&g.depths, s)?, true, s);
+                if best.is_none_or(|old| direct < old) { best = Some(direct); }
+            }
+        }
+        let Some((_, direct, entry)) = best else { return Ok(None) };
+        let (start, stem) = if direct { (entry, Vec::new()) } else { path(&stems.parent, entry)? };
+        let cycle = self.cycle(entry, direct || self.p.everywhere())?;
+        Ok(Some(Path { start, stem, cycle }))
+    }
+
+    fn meets(&self, visit: Visit, s: usize, edge: Option<usize>) -> Result<bool, ContractError> {
+        match (visit, edge) {
+            (Visit::Takes(c), Some(e)) => Ok(self.g.classes(e)?.contains(&c)),
+            (Visit::Disables(c), None) => Ok(!self.g.enables(s, c)?),
+            (Visit::Needed, Some(e)) => Ok(self.p.form == Form::StepsSettle && !at(&self.p.steps, e)?),
+            (Visit::Needed, None) => match self.p.form {
+                Form::Settles => Ok(!at(&self.p.marks, s)?.0),
+                Form::LeadsTo => Ok(at(&self.p.marks, s)?.0),
+                _ => Ok(false),
+            },
+            _ => Ok(false),
+        }
+    }
+
+    fn satisfy(&self, todo: &mut Vec<Visit>, s: usize, edge: Option<usize>) -> Result<(), ContractError> {
+        let mut left = Vec::new();
+        for &visit in &*todo {
+            if !self.meets(visit, s, edge)? { left.push(visit); }
+        }
+        *todo = left;
+        Ok(())
+    }
+
+    fn cycle(&self, entry: usize, needed: bool) -> Result<Vec<usize>, ContractError> {
+        let g = self.g;
+        let group = at(self.groups, entry)?.ok_or(InvalidTrace)?;
+        let mut enabled = vec![false; g.strong.len()];
+        let mut taken = vec![false; g.strong.len()];
+        let mut members = Vec::new();
+        for s in 0..g.len() {
+            if at(self.groups, s)? != Some(group) { continue; }
+            members.push(s);
+            for e in g.out(s)? {
+                let inside = at(self.groups, g.target(e)?)? == Some(group);
+                for &c in g.classes(e)? {
+                    *slot(&mut enabled, c)? = true;
+                    if inside { *slot(&mut taken, c)? = true; }
+                }
+            }
+        }
+        let mut todo = Vec::new();
+        for c in 0..g.strong.len() {
+            if at(&taken, c)? { todo.push(Visit::Takes(c)); }
+            else if at(&enabled, c)? {
+                if at(&g.strong, c)? { return Err(InvalidTrace); }
+                todo.push(Visit::Disables(c));
+            }
+        }
+        if needed { todo.push(Visit::Needed); }
+        let mut s = entry;
+        let mut cycle = Vec::new();
+        let mut parent = vec![None; g.len()];
+        self.satisfy(&mut todo, entry, None)?;
+        while !todo.is_empty() || s != entry {
+            for &member in &members { *slot(&mut parent, member)? = None; }
+            let (end, last) = self.segment(entry, s, &todo, &mut parent)?;
+            let (_, mut hops) = path(&parent, end)?;
+            if let Some(e) = last { hops.push(e); }
+            for e in hops {
+                self.satisfy(&mut todo, s, Some(e))?;
+                s = g.target(e)?;
+                self.satisfy(&mut todo, s, None)?;
+                cycle.push(e);
+            }
+        }
+        Ok(cycle)
+    }
+
+    /// Nearest outstanding state or step in the component, or the way
+    /// home once the last obligation has been met.
+    fn segment(&self, entry: usize, start: usize, todo: &[Visit], parent: &mut Parents)
+        -> Result<(usize, Option<usize>), ContractError>
+    {
+        let group = at(self.groups, entry)?;
+        let mut queue = VecDeque::new();
+        queue.push_back(start);
+        while let Some(s) = queue.pop_front() {
+            if todo.is_empty() && s == entry { return Ok((s, None)); }
+            for &v in todo {
+                if self.meets(v, s, None)? { return Ok((s, None)); }
+            }
+            for e in self.g.out(s)? {
+                let t = self.g.target(e)?;
+                if at(self.groups, t)? != group { continue; }
+                for &v in todo {
+                    if self.meets(v, s, Some(e))? { return Ok((s, Some(e))); }
+                }
+                if t != start && at(parent, t)?.is_none() {
+                    *slot(parent, t)? = Some((s, e));
+                    queue.push_back(t);
+                }
+            }
+        }
+        Err(InvalidTrace)
+    }
+}

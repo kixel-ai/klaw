@@ -56,6 +56,8 @@ hashbrown = {{ version = "0.17.2", default-features = false }}
 	"site/wasm/src/buffer.rs": ALLOW_UNSAFE,
 	"site/wasm/src/driver.rs": "fn drive() {}\n",
 	"skills/klaw/SKILL.md": "# klaw\n",
+	"rattle/smoke/Cargo.toml": LINTS + 'disallowed_methods = "forbid"\n',
+	"rattle/smoke/generated.rs": ALLOW_UNSAFE,
 	"src/hash/aes.rs": ALLOW_UNSAFE,
 	"src/lib.rs": "//! A model checker.\n",
 	"src/parallel/crew.rs": '#[allow(clippy::disallowed_methods, reason = "...")]\nfn lock() {}\n',
@@ -114,6 +116,16 @@ class Guards(unittest.TestCase):
 		for key in ('package = "other"', "optional = true"):
 			self.replaces("Cargo.toml", "default-features = false", key, "depend on hashbrown directly")
 		self.appends("Cargo.toml", "\n[features]\nextra = []\n", "no [features]")
+
+	def test_generated_boundary(self):
+		name = "rattle/smoke/Cargo.toml"
+		self.appends(name, '\n[dependencies]\nmir2rs-rt = "1"\n', "no dependencies")
+		self.appends(name, '\n[target."cfg(unix)".dependencies]\nlibc = "0.2"\n', "no dependencies")
+		self.replaces(name, 'unsafe_code = "deny"', 'unsafe_code = "allow"', "must deny unsafe_code")
+		for off in ('disallowed_methods = "deny"', 'disallowed_methods = { level = "warn" }', ""):
+			self.replaces(name, 'disallowed_methods = "forbid"', off, "must forbid disallowed_methods")
+		self.appends("rattle/smoke/test.rs", ALLOW_UNSAFE, "rattle/smoke/test.rs")
+		self.replaces("rattle/smoke/generated.rs", "unsafe_code", "dead_code", "unsafe_code: expected only in")
 
 	def test_changelog_opens_with_the_dated_version(self):
 		self.replaces("CHANGELOG.md", "## [0.10.1]", "## [0.10.2] - 2027-01-02\n\nNext.\n\n## [0.10.1]", "0.10.1 to be the first")
@@ -208,7 +220,7 @@ class Guards(unittest.TestCase):
 		self.accepts("src/search/test.rs", '#[test]\n#[cfg_attr(miri, ignore = "too slow")]\nfn f() { g(a, ignore) }\n')
 
 	def test_lints_stay_on(self):
-		for manifest in ("Cargo.toml", "site/wasm/Cargo.toml"):
+		for manifest in ("Cargo.toml", "site/wasm/Cargo.toml", "rattle/smoke/Cargo.toml"):
 			for lint in ("unsafe_code", "allow_attributes_without_reason"):
 				on = f'{lint} = "deny"'
 				for off in (f'{lint} = "warn"', f'{lint} = {{ level = "warn", priority = 1 }}', ""):
@@ -217,7 +229,8 @@ class Guards(unittest.TestCase):
 				self.accepts(manifest, TREE[manifest].replace(on, f'{lint} = "forbid"'))
 			for lint in ("disallowed_methods", "style", "all"):
 				for off in ('"allow"', '{ level = "allow", priority = -1 }'):
-					self.replaces(manifest, "[lints.clippy]", f"[lints.clippy]\n{lint} = {off}", f"must not allow {lint}")
+					base = TREE[manifest].replace(f'{lint} = "forbid"', "")
+					self.rejects(manifest, base + f"\n{lint} = {off}\n", f"must not allow {lint}")
 			self.replaces(manifest, "[lints.rust]", '[lints.rust]\nwarnings = "allow"', "must not allow warnings")
 		for method in ("Mutex::lock", "RwLock::read", "RwLock::write"):
 			self.replaces("clippy.toml", f"std::sync::{method}", "std::sync::Other", f"must disallow std::sync::{method}")
