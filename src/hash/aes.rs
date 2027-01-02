@@ -92,12 +92,13 @@ fn absorb([mut prior, mut last]: [Vector; 2], blocks: &[Block]) -> [Vector; 2] {
 
 #[inline]
 #[target_feature(enable = "aes")]
-fn finish(state: [Vector; 2], blocks: &[Block], last: Block, len: u64) -> [u64; 2] {
-	let mut state = absorb(state, blocks);
-	if !len.is_multiple_of(16) {
-		state = absorb(state, &[last]);
+fn finish([mut prior, mut last]: [Vector; 2], blocks: &[Block], tail: Block, len: u64) -> [u64; 2] {
+	for &block in blocks {
+		(prior, last) = (last, xor(last, permute(prior, load(block))));
 	}
-	let [prior, last] = state;
+	if !len.is_multiple_of(16) {
+		(prior, last) = (last, xor(last, permute(prior, load(tail))));
+	}
 	store(xor(last, permute(prior, load([len, 0]))))
 }
 
@@ -106,7 +107,7 @@ type Vector = uint8x16_t;
 #[cfg(target_arch = "x86_64")]
 type Vector = __m128i;
 
-#[inline]
+#[inline(always)]
 #[target_feature(enable = "aes")]
 fn load([low, high]: Block) -> Vector {
 	#[cfg(target_arch = "aarch64")]
@@ -115,7 +116,7 @@ fn load([low, high]: Block) -> Vector {
 	return _mm_set_epi64x(high as i64, low as i64);
 }
 
-#[inline]
+#[inline(always)]
 #[target_feature(enable = "aes")]
 fn store(vector: Vector) -> [u64; 2] {
 	#[cfg(target_arch = "aarch64")]
@@ -130,7 +131,7 @@ fn store(vector: Vector) -> [u64; 2] {
 	]
 }
 
-#[inline]
+#[inline(always)]
 #[target_feature(enable = "aes")]
 fn xor(a: Vector, b: Vector) -> Vector {
 	#[cfg(target_arch = "aarch64")]
@@ -140,7 +141,7 @@ fn xor(a: Vector, b: Vector) -> Vector {
 }
 
 /// Four AES rounds of `a ^ b`, each adding its key first.
-#[inline]
+#[inline(always)]
 #[target_feature(enable = "aes")]
 fn permute(a: Vector, b: Vector) -> Vector {
 	#[cfg(target_arch = "aarch64")]

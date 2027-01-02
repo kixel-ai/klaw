@@ -106,3 +106,24 @@ fn a_panic_at_the_limit_still_blames_the_model() {
 		);
 	}
 }
+
+#[test]
+fn block_queue_preserves_fifo_order_push_front_and_reclaims_blocks() {
+	let mut q = BlockQueue::<u64>::new();
+	let count = BlockQueue::<u64>::CAP * 3 + 17;
+	for i in 0..count as u64 {
+		q.push_back(i);
+	}
+	assert!(q.middle.len() >= 2, "expected multiple full blocks");
+	assert_eq!(q.pop_front(), Some(0));
+	assert_eq!(q.pop_front(), Some(1));
+	q.push_front(1);
+	q.push_front(0);
+	for i in 0..count as u64 {
+		assert_eq!(q.pop_front(), Some(i), "mismatch at {i}");
+	}
+	assert_eq!(q.pop_front(), None);
+	assert!(q.middle.is_empty());
+	assert!(q.front.is_empty());
+	assert!(q.tail.is_empty());
+}

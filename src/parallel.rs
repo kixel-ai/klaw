@@ -582,7 +582,21 @@ impl<M: Machine> Bin<M> {
 		mut next: usize,
 	) -> Result<(), Stopped> {
 		let steps = !self.from.is_empty();
+		if last.is_none()
+			&& !steps
+			&& (!N::NUMBERED
+				|| next
+					.checked_add(self.prints.len().saturating_sub(1))
+					.is_some_and(|max| max <= u32::MAX as usize && shared.goal.fits(max)))
+		{
+			self.new = part.visited.note_bin(&self.prints, worker, next, &mut self.edges);
+			return Ok(());
+		}
 		for (i, (&print, state)) in self.prints.iter().zip(&self.states).enumerate() {
+			if i % 32 == 0 {
+				let end = (i + 32).min(self.prints.len());
+				part.visited.touch_bin(&self.prints[i..end]);
+			}
 			let to = if let Some(bound) = last {
 				let Some(to) = part.visited.find(print) else {
 					shared.past(bound, || self.parents[i], state);

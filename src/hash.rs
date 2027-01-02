@@ -72,9 +72,10 @@ impl Engine {
 /// 16 bytes of input, each word little-endian.
 type Block = [u64; 2];
 
-/// How many blocks a [`Buffer`] gathers before its [`Core`] absorbs them: enough to spread the
-/// cost of a call, and few enough that the CPU overlaps them with the writes that follow.
-const BATCH: usize = 4;
+/// How many blocks a [`Buffer`] gathers before its [`Core`] absorbs them: 8 blocks (128 bytes)
+/// keeps typical protocol states from crossing an out-of-line `absorb` boundary mid-hash while
+/// still fitting in two stack cache lines.
+const BATCH: usize = 8;
 
 /// What hashes a stream of blocks.
 trait Core: Copy {
@@ -114,6 +115,12 @@ macro_rules! buffer {
 				}
 			}
 
+			#[cold]
+			#[inline(never)]
+			fn flush(&mut self) {
+				self.core.absorb(&self.blocks);
+			}
+
 			/// Write the low `size` bytes of `value`, whose others are zero.
 			#[inline(always)]
 			fn push(&mut self, value: u64, size: usize) {
@@ -125,7 +132,24 @@ macro_rules! buffer {
 					// In two shifts, as a word that was empty took all 64 bits.
 					self.tail = value >> 1 >> (63 - 8 * fill);
 					if at == 2 * BATCH - 1 {
-						self.core.absorb(&self.blocks);
+						self.flush();
+					}
+				}
+			}
+
+			/// Specialized single-byte push avoiding the cross-word remainder shift.
+			#[inline(always)]
+			fn push_u8(&mut self, value: u8) {
+				let len = self.len as usize;
+				let fill = len & 7;
+				self.len = self.len.wrapping_add(1);
+				self.tail |= u64::from(value) << (8 * fill);
+				if fill == 7 {
+					let at = (len >> 3) & (2 * BATCH - 1);
+					self.blocks[at >> 1][at & 1] = self.tail;
+					self.tail = 0;
+					if at == 2 * BATCH - 1 {
+						self.flush();
 					}
 				}
 			}
@@ -170,7 +194,7 @@ macro_rules! buffer {
 
 			#[cfg_attr(not(debug_assertions), inline)]
 			fn write_u8(&mut self, value: u8) {
-				self.push(value.into(), size_of::<u8>());
+				self.push_u8(value);
 			}
 
 			#[cfg_attr(not(debug_assertions), inline)]

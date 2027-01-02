@@ -5,10 +5,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::hash::Hash;
 
-use hashbrown::HashTable;
-use hashbrown::hash_table::{Entry, VacantEntry};
-
-use super::SPLIT;
+use super::{SPLIT, bucket_limit};
 use crate::hash::{Digest, Engine, Fingerprint};
 use crate::search::{At, Node};
 
@@ -20,72 +17,205 @@ pub(crate) enum Probe {
 	Miss,
 }
 
-/// Each slot packs the insertion index in its low bits and a 50-bit fingerprint
-/// tag (58-bit under Miri) in its high bits. On a tag match, comparing `*kept == *key`
+/// Eight packed `u64` tag+index slots in a single 64-byte cache line.
+/// `0` marks an empty slot; occupied slots store `tag(print) | (index + 1)`.
+#[repr(align(64))]
+#[derive(Clone, Copy, Default)]
+struct PrefixBucket([u64; 8]);
+
+const _: () = assert!(size_of::<PrefixBucket>() == 64 && align_of::<PrefixBucket>() == 64);
+
+/// Low bits hold `index + 1` in `1..=SPLIT` so `0` stays strictly reserved for empty slots.
+const INDEX_BITS: u32 = SPLIT.trailing_zeros() + 1;
+const INDEX_MASK: u64 = (1u64 << INDEX_BITS) - 1;
+const TAG_MASK: u64 = !INDEX_MASK;
+
+#[inline(always)]
+fn tag(print: Fingerprint) -> u64 {
+	print[0] & TAG_MASK
+}
+
+#[inline(always)]
+fn pack_slot(print: Fingerprint, index: usize) -> u64 {
+	tag(print) | (index as u64 + 1)
+}
+
+/// Coordinates of an empty slot found during a read-only probe, written only after
+/// user `Clone`/`Drop` succeeds so unwinding leaves [`Slots`] untouched.
+struct VacantSlot {
+	bucket: usize,
+	slot: usize,
+}
+
+/// Each slot packs `index + 1` in its low 15 bits (7 under Miri) and a 49-bit fingerprint
+/// tag (57-bit under Miri) in its high bits. On a tag match, comparing `*kept == *key`
 /// directly avoids re-hashing on every hit; only an unequal contender re-hashes
 /// to distinguish a rare tag collision from a 128-bit hash collision. Every shallow
 /// key is also re-hashed once on `split` against `digest` to catch unstable `Hash`.
 #[derive(Default)]
-struct Slots(HashTable<u64>);
-
-const MASK: u64 = SPLIT as u64 - 1;
-const SHIFT: u32 = MASK.count_ones();
-
-#[inline(always)]
-fn tag(print: Fingerprint) -> u64 {
-	print[0] & !MASK
+struct Slots {
+	buckets: Box<[PrefixBucket]>,
+	len: usize,
+	limit: usize,
 }
 
 #[inline(always)]
-fn place(slot: u64) -> u64 {
-	// `print[0]` is already AES/SipHash-mixed: its top 7 bits supply hashbrown's
-	// control byte and bits `SHIFT..2*SHIFT` supply an independent bucket index,
-	// avoiding a 64-bit multiply on every probe and rehash.
-	let tag = slot & !MASK;
-	tag | (tag >> SHIFT)
+fn bucket_index(tag: u64, mask: usize) -> usize {
+	((tag >> INDEX_BITS) as usize) & mask
 }
 
 impl Slots {
-	#[cfg_attr(not(debug_assertions), inline)]
-	#[cfg_attr(debug_assertions, inline(never))]
-	fn find_tag(&self, print: Fingerprint) -> Option<u32> {
-		let tag = tag(print);
-		self.0
-			.find(place(tag), |&slot| slot & !MASK == tag)
-			.map(|&slot| (slot & MASK) as u32)
+	#[inline(always)]
+	fn len(&self) -> usize {
+		self.len
+	}
+
+	#[inline(always)]
+	fn limit(&self) -> usize {
+		self.limit
 	}
 
 	#[cfg_attr(not(debug_assertions), inline)]
 	#[cfg_attr(debug_assertions, inline(never))]
-	fn entry_or_tag(&mut self, print: Fingerprint) -> Result<VacantEntry<'_, u64>, u32> {
-		let tag = tag(print);
-		match self.0.entry(place(tag), |&slot| slot & !MASK == tag, |&s| place(s)) {
-			Entry::Occupied(entry) => Err((*entry.get() & MASK) as u32),
-			Entry::Vacant(entry) => Ok(entry),
+	fn find_tag(&self, print: Fingerprint) -> Option<u32> {
+		let n = self.buckets.len();
+		if n == 0 {
+			return None;
 		}
+		let mask = n - 1;
+		let tag = tag(print);
+		let mut idx = bucket_index(tag, mask);
+		loop {
+			let b = &self.buckets[idx].0;
+			for &s in b {
+				if s == 0 {
+					return None;
+				}
+				if (s & TAG_MASK) == tag {
+					return Some(((s & INDEX_MASK) - 1) as u32);
+				}
+			}
+			idx = (idx + 1) & mask;
+		}
+	}
+
+	#[cfg_attr(not(debug_assertions), inline)]
+	#[cfg_attr(debug_assertions, inline(never))]
+	fn entry_or_tag(&self, print: Fingerprint) -> Result<VacantSlot, u32> {
+		let n = self.buckets.len();
+		debug_assert!(n > 0 && self.len < self.limit);
+		let mask = n - 1;
+		let tag = tag(print);
+		let mut idx = bucket_index(tag, mask);
+		loop {
+			let b = &self.buckets[idx].0;
+			for (slot, &s) in b.iter().enumerate() {
+				if s == 0 {
+					return Ok(VacantSlot { bucket: idx, slot });
+				}
+				if (s & TAG_MASK) == tag {
+					return Err(((s & INDEX_MASK) - 1) as u32);
+				}
+			}
+			idx = (idx + 1) & mask;
+		}
+	}
+
+	#[inline(always)]
+	fn insert_vacant(&mut self, vacant: VacantSlot, print: Fingerprint, index: usize) {
+		debug_assert_eq!(self.buckets[vacant.bucket].0[vacant.slot], 0);
+		self.buckets[vacant.bucket].0[vacant.slot] = pack_slot(print, index);
+		self.len += 1;
 	}
 
 	#[cold]
 	#[inline(never)]
 	fn find_collision(&self, print: Fingerprint, skip: u32, matches: &mut dyn FnMut(usize) -> bool) -> Option<u32> {
+		let n = self.buckets.len();
+		if n == 0 {
+			return None;
+		}
+		let mask = n - 1;
 		let tag = tag(print);
-		self.0
-			.find(place(tag), |&slot| {
-				slot & !MASK == tag && (slot & MASK) as u32 != skip && matches((slot & MASK) as usize)
-			})
-			.map(|&slot| (slot & MASK) as u32)
+		let mut idx = bucket_index(tag, mask);
+		loop {
+			let b = &self.buckets[idx].0;
+			for &s in b {
+				if s == 0 {
+					return None;
+				}
+				if (s & TAG_MASK) == tag {
+					let entry = ((s & INDEX_MASK) - 1) as u32;
+					if entry != skip && matches(entry as usize) {
+						return Some(entry);
+					}
+				}
+			}
+			idx = (idx + 1) & mask;
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn grow(&mut self) {
+		let old_n = self.buckets.len();
+		// Power-of-two bucket counts keep probing to a 1-cycle bitmask; grow fourfold through the
+		// first block to stay within short-search allocation budgets, then double (`2048 -> 4096`).
+		let new_n = if old_n == 0 {
+			4
+		} else if old_n * 8 < BLOCK {
+			old_n * 4
+		} else {
+			old_n * 2
+		};
+		let mask = new_n - 1;
+		let mut next = vec![PrefixBucket::default(); new_n].into_boxed_slice();
+		for bucket in &self.buckets {
+			for &s in &bucket.0 {
+				if s == 0 {
+					break;
+				}
+				let mut idx = bucket_index(s & TAG_MASK, mask);
+				loop {
+					let dst = &mut next[idx].0;
+					if dst[7] == 0 {
+						let mut slot = 0;
+						while dst[slot] != 0 {
+							slot += 1;
+						}
+						dst[slot] = s;
+						break;
+					}
+					idx = (idx + 1) & mask;
+				}
+			}
+		}
+		self.buckets = next;
+		self.limit = bucket_limit::<8>(new_n) as usize;
 	}
 
 	#[cold]
 	#[inline(never)]
 	fn insert(&mut self, print: Fingerprint, index: usize) {
-		// Grow geometrically. Fourfold growth up through the first block keeps
-		// allocations within the short-search budget.
-		if index == self.0.capacity() && index < BLOCK {
-			self.0.reserve((3 * index).max(16), |&s| place(s));
+		if self.len >= self.limit {
+			self.grow();
 		}
-		let slot = tag(print) | index as u64;
-		self.0.insert_unique(place(slot), slot, |&s| place(s));
+		let mask = self.buckets.len() - 1;
+		let packed = pack_slot(print, index);
+		let mut idx = bucket_index(packed & TAG_MASK, mask);
+		loop {
+			let b = &mut self.buckets[idx].0;
+			if b[7] == 0 {
+				let mut slot = 0;
+				while b[slot] != 0 {
+					slot += 1;
+				}
+				b[slot] = packed;
+				self.len += 1;
+				return;
+			}
+			idx = (idx + 1) & mask;
+		}
 	}
 }
 
@@ -178,7 +308,7 @@ impl<K: Clone + Eq + Hash, M: Clone> Prefix<K, M> {
 	}
 
 	pub(crate) fn len(&self) -> usize {
-		self.slots.0.len()
+		self.slots.len()
 	}
 
 	pub(crate) fn is_shallow(&self) -> bool {
@@ -245,11 +375,11 @@ impl<K: Clone + Eq + Hash, M: Clone> Prefix<K, M> {
 	where
 		M: 'a,
 	{
-		let len = self.slots.0.len();
+		let len = self.slots.len();
 		// Single-probe path: when the table already has spare capacity, a vacant
-		// entry lets us insert without probing a second time, and dropping the
-		// entry on user-code unwind leaves the table untouched.
-		let hit = if admit && len < SPLIT && len < self.slots.0.capacity() {
+		// slot lets us insert without probing a second time, and unwinding in
+		// `store_key` leaves `slots` untouched.
+		let hit = if admit && len < SPLIT && len < self.slots.limit() {
 			let Self {
 				slots,
 				digest,
@@ -261,7 +391,7 @@ impl<K: Clone + Eq + Hash, M: Clone> Prefix<K, M> {
 			match slots.entry_or_tag(print) {
 				Ok(vacant) => {
 					store_key::<SHALLOW_ONLY, _, _>(keys, deep, recent, len, key, print, via);
-					vacant.insert(tag(print) | len as u64);
+					slots.insert_vacant(vacant, print, len);
 					digest.add(print);
 					return Probe::New;
 				}
@@ -302,7 +432,7 @@ impl<K: Clone + Eq + Hash, M: Clone> Prefix<K, M> {
 	}
 
 	/// Cold path for a tag hit that was not an immediate shallow `Eq` match:
-	/// handles deep replay, 128-bit hash collisions, and 50-bit tag collisions.
+	/// handles deep replay, 128-bit hash collisions, and 49-bit tag collisions.
 	#[cold]
 	#[inline(never)]
 	fn resolve_hit(
@@ -314,7 +444,7 @@ impl<K: Clone + Eq + Hash, M: Clone> Prefix<K, M> {
 		at: Option<&At>,
 		replay: &impl Fn(u32, u32, &M, &[(u32, u32)]) -> K,
 	) -> Option<u32> {
-		let len = self.slots.0.len();
+		let len = self.slots.len();
 		let Self {
 			slots,
 			keys,
@@ -505,4 +635,10 @@ pub(crate) trait Compact: Sized {
 	fn insert(&mut self, print: Fingerprint, index: u32) -> Result<(), u32>;
 	fn insert_batch(&mut self, prints: &[Fingerprint]) -> Result<(), usize>;
 	fn find(&self, print: Fingerprint) -> Option<u32>;
+	/// Touch primary cache lines for up to 32 fingerprints and insert new ones in a single pass,
+	/// returning a bitmask of newly inserted entries (`1` = new) and recording each entry's index
+	/// in `ids[i]` for numbered tables.
+	fn note_serial_batch(&mut self, prints: &[Fingerprint], next_id: u32, ids: &mut [u32]) -> u32;
+	/// Whether this table is large enough to benefit from batched DRAM MLP lookups.
+	fn wants_batch(&self) -> bool;
 }

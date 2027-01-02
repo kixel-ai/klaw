@@ -56,6 +56,7 @@ impl<T, const BYTES: usize> Chunks<T, BYTES> {
 		&self.chunks[index >> Self::SHIFT][index & ((1 << Self::SHIFT) - 1)]
 	}
 
+	#[cfg(test)]
 	#[inline]
 	pub(crate) fn get_mut(&mut self, index: usize) -> &mut T {
 		&mut self.chunks[index >> Self::SHIFT][index & ((1 << Self::SHIFT) - 1)]
@@ -64,10 +65,6 @@ impl<T, const BYTES: usize> Chunks<T, BYTES> {
 	#[cfg(test)]
 	pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
 		self.chunks.iter().flatten()
-	}
-
-	pub(crate) fn into_chunks(self) -> Vec<Vec<T>> {
-		self.chunks
 	}
 }
 
