@@ -1493,7 +1493,9 @@ impl<M: Machine, C: Canonical<M>, D: Mode> Run<'_, M, C, D> {
 		let mut batch = std::mem::replace(frontier.batch_scratch(), BatchScratch::new());
 		batch.clear();
 
-		let max_states = level_end.min(due) - *expanded;
+		// Cap states popped per batch so wide stutter-only levels stay O(SERIAL_BATCH)
+		// in memory and preserve BlockQueue's bounded-block reclamation.
+		let max_states = (level_end.min(due) - *expanded).min(SERIAL_BATCH * 2);
 		let mut next_index = *expanded as u32;
 		let mut transition_hit: Option<(D::Hit, End<M>)> = None;
 		let mut resume_at: Option<usize> = None;

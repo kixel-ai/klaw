@@ -107,7 +107,7 @@ type Vector = uint8x16_t;
 #[cfg(target_arch = "x86_64")]
 type Vector = __m128i;
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "aes")]
 fn load([low, high]: Block) -> Vector {
 	#[cfg(target_arch = "aarch64")]
@@ -116,7 +116,7 @@ fn load([low, high]: Block) -> Vector {
 	return _mm_set_epi64x(high as i64, low as i64);
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "aes")]
 fn store(vector: Vector) -> [u64; 2] {
 	#[cfg(target_arch = "aarch64")]
@@ -131,7 +131,7 @@ fn store(vector: Vector) -> [u64; 2] {
 	]
 }
 
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "aes")]
 fn xor(a: Vector, b: Vector) -> Vector {
 	#[cfg(target_arch = "aarch64")]
@@ -141,7 +141,7 @@ fn xor(a: Vector, b: Vector) -> Vector {
 }
 
 /// Four AES rounds of `a ^ b`, each adding its key first.
-#[inline(always)]
+#[inline]
 #[target_feature(enable = "aes")]
 fn permute(a: Vector, b: Vector) -> Vector {
 	#[cfg(target_arch = "aarch64")]

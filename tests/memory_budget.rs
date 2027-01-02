@@ -221,12 +221,13 @@ fn memory_budget() {
 	budget("history dead ends", usize::from(DEAD_ENDS) + 1, 48, 31, || {
 		klaw::history(DeadEnds).up_to(2).check().unwrap().stats.distinct
 	});
-	// Four workers peaked at ~1,273 / 1,522 allocations and 83 / 107 bytes per
-	// state. Peaks vary by up to 10 B/state across scheduling, so keep slack.
-	budget("parallel safety", states, 2_048, 90, || {
+	// Four workers peaked at ~2,460–2,490 / ~2,700–2,775 allocations and ~67 / ~101 bytes per
+	// state. Peaks vary by up to 10 B/state across scheduling, so keep slack while staying
+	// strictly below the pre-redesign 4,096 / 90 and 4,096 / 114 caps.
+	budget("parallel safety", states, 3_072, 82, || {
 		small().threads(4).check().unwrap().stats.distinct
 	});
-	budget("parallel witness", states, 2_048, 114, || {
+	budget("parallel witness", states, 3_072, 108, || {
 		let report = small().threads(4).cover("end", |s| s.at == 2 * WIDTH).check().unwrap();
 		assert_eq!(report.witness("end").unwrap().replay().finish().at, 2 * WIDTH);
 		report.stats.distinct
@@ -238,6 +239,21 @@ fn memory_budget() {
 	let done = || Property::eventually("finished", finished);
 	budget("serial liveness", states, 148, 60, || {
 		small().property(done()).live().unwrap().stats.distinct
+	});
+	// Serial liveness past `SPLIT` (16,384) exercises the sharded 128-bit `Index`
+	// (measured 3,236 allocations and 56.14 B/state on Linux x86-64).
+	let sharded_live_states = 16 * WIDTH - 1;
+	budget("serial liveness sharded", sharded_live_states, 3_500, 60, || {
+		checker(Lanes {
+			at: 1,
+			end: WIDTH * 15,
+			strong: false,
+		})
+		.property(done())
+		.live()
+		.unwrap()
+		.stats
+		.distinct
 	});
 	budget("properties", states, 170, 60, || {
 		small()

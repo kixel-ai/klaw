@@ -374,3 +374,74 @@ fn sharded_batch_matches_parallel_counts_bounds_verdicts_and_blame_past_split() 
 	assert_eq!(live.stats.distinct, safety.stats.distinct);
 	assert!(live.stats.distinct > crate::matching::SPLIT);
 }
+
+/// A wide level past `SPLIT` where every state only takes a non-quiet stutter step (`cx.stay()`)
+/// must cap `batch.states` per batch (`<= SERIAL_BATCH * 2`) while preserving exact counts and
+/// panic blame.
+#[test]
+fn sharded_batch_caps_states_on_wide_stutter_only_level() {
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	struct StutterLeaves {
+		at: u32,
+		limit: u32,
+		panic_at: u32,
+	}
+	impl Machine for StutterLeaves {
+		type Event = u8;
+		fn events(&self, out: &mut Vec<u8>) {
+			if self.at * 2 + 1 < self.limit {
+				out.extend([0, 1]);
+			} else {
+				// Leaf states on the final wide level offer only a non-quiet stutter.
+				out.push(2);
+			}
+		}
+		fn step(&self, event: &u8, cx: crate::Step<'_, Self>) -> crate::Transition {
+			assert_ne!(self.at, self.panic_at, "stutter leaf boom");
+			if *event == 2 {
+				return cx.stay().done();
+			}
+			let next = self.at * 2 + 1 + u32::from(*event);
+			if next < self.limit {
+				cx.update(|s| s.at = next)
+			} else {
+				cx.refuse()
+			}
+		}
+		fn quiet(&self) -> Result<(), &'static str> {
+			Ok(())
+		}
+	}
+
+	let split = crate::matching::SPLIT as u32;
+	let limit = if cfg!(miri) {
+		split + (crate::matching::SERIAL_BATCH as u32) * 4
+	} else {
+		split + (crate::matching::SERIAL_BATCH as u32) * 16
+	};
+	let base = StutterLeaves {
+		at: 0,
+		limit,
+		panic_at: u32::MAX,
+	};
+	let serial = crate::checker(base).check().unwrap().stats;
+	let parallel = crate::checker(base).threads(2).check().unwrap().stats;
+	assert_eq!(serial.distinct, limit as usize);
+	assert_eq!(
+		Stats {
+			queue: parallel.queue,
+			..serial
+		},
+		parallel
+	);
+
+	// A panic deep into the stutter-only level still reports exact `At` blame.
+	let bad = StutterLeaves {
+		panic_at: limit - 1,
+		..base
+	};
+	let msg = message(|| {
+		let _ = crate::checker(bad).check();
+	});
+	assert!(msg.contains("step") && msg.contains("stutter leaf boom"), "{msg}");
+}

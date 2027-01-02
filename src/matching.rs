@@ -33,7 +33,7 @@ pub(crate) fn fast_range(hash: u64, len: usize) -> usize {
 #[inline]
 pub(crate) fn next_buckets(current: usize) -> usize {
 	if current == 0 {
-		if cfg!(miri) { 2 } else { 8 }
+		2
 	} else if current < 256 {
 		current * 2
 	} else if current < 4096 {
