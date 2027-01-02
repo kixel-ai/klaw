@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import tomllib
@@ -15,6 +17,9 @@ import unittest
 from unittest.mock import patch
 
 import run
+
+sys.path.insert(0, str(run.ROOT / "bench"))
+import check
 
 
 BINARIES = {
@@ -172,6 +177,24 @@ class Cache(unittest.TestCase):
 			self.assertEqual(first.read_bytes(), b"whole")
 			self.assertEqual(get("three"), first)
 			self.assertEqual((extract.call_count, build.call_count), (2, 2))
+
+
+class Check(unittest.TestCase):
+	def test_overlapping_checks_keep_their_own_crates(self):
+		crates = []
+
+		def cargo(command, cwd, env):
+			crates.append(cwd)
+			if len(crates) == 1:
+				check.main()
+			# The other check has come and gone by now, and this one has yet to read its lockfile.
+			self.assertTrue((cwd / "src" / "lib.rs").exists() and (cwd / "Cargo.lock").exists())
+			return subprocess.CompletedProcess(command, 0)
+
+		with patch.object(check.subprocess, "run", cargo):
+			check.main()
+		self.assertEqual(len(set(crates)), 2)
+		self.assertFalse(any(crate.exists() for crate in crates))
 
 
 class Regression(unittest.TestCase):
