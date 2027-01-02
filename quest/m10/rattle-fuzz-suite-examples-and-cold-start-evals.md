@@ -9,7 +9,7 @@
 
 Give native-Rattle `rattle/klaw` the same mechanical verification depth as Rust `klaw`: port the dependency-free SplitMix64 differential fuzzer and brute-force oracle (`rattle/klaw_fuzz/`), memory-budget checks (using Rattle's `#[global_allocator]` counting wrapper + Linux `/proc/self/status`), all 7 runnable examples (`rattle/klaw_examples/`), and add a gated native-Rattle cold-start agent eval suite (`eval/cold-start-rattle/`) with Rattle-native `skills/klaw-rattle/SKILL.md` / `llms-rattle.txt` references — while keeping existing Rust `examples/`, `tests/`, and `eval/cold-start/` intact to verify the published crates.io Rust binding.
 
-Non-goals: deleting consumer-facing Rust `examples/`, `tests/`, or `eval/cold-start/` (those continue verifying crates.io `klaw` until [retire-remaining-rust-generic-shell.md](/quest/m12/retire-remaining-rust-generic-shell.md)); porting `tests/tlc_oracle.rs` or `bench/compare/` (waits on `std::process::Command` in [rattle-tlc-oracle-and-bench-compare.md](/quest/m12/rattle-tlc-oracle-and-bench-compare.md)).
+Non-goals: deleting consumer-facing Rust `examples/`, `tests/`, or `eval/cold-start/` (those stay for as long as `klaw` ships on crates.io, as decided in [retire-remaining-rust-generic-shell.md](/quest/m12/retire-remaining-rust-generic-shell.md)); porting `tests/tlc_oracle.rs` or `bench/compare/` (waits on `std::process::Command` in [rattle-tlc-oracle-and-bench-compare.md](/quest/m12/rattle-tlc-oracle-and-bench-compare.md)).
 
 ## Plan
 

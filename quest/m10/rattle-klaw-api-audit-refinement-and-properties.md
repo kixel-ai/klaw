@@ -6,14 +6,15 @@
 
 ## Goal
 
-After maintainer sign-off on updating `VISION.md`/`AGENTS.md`, upgrade native-Rattle `rattle/klaw/` from its `c426da04` snapshot to full post-`0.11.0` single-threaded API and soundness parity with Rust `klaw` — consuming `Step`/`Commit`/`Rules`, `Refinement`, audit typestates and reduction/agreement/determinism/merge audits, graph/past-time/deadline properties, vacuity and unique-name checks, `on_progress`, and `Display` formatting — with internal search/graph loops proved `#![never_panics]` and loud misuse checks enforced without ever silently skipping broken models.
+Update `VISION.md`/`AGENTS.md` and upgrade native-Rattle `rattle/klaw/` from its `c426da04` snapshot to full post-`0.11.0` single-threaded API and soundness parity with Rust `klaw` — consuming `Step`/`Commit`/`Rules`, `Refinement`, audit typestates and reduction/agreement/determinism/merge audits, graph/past-time/deadline properties, vacuity and unique-name checks, `on_progress`, and `Display` formatting — with internal search/graph loops proved `#![never_panics]` and loud misuse checks enforced without ever silently skipping broken models.
 
 Non-goals: 128-bit fingerprint visited tables (owned by [klaw-core-128bit-hash-and-visited-tables.md](/quest/m11/klaw-core-128bit-hash-and-visited-tables.md)); parallel multi-threaded BFS/liveness (owned by [rattle-klaw-parallel-bfs-and-liveness.md](/quest/m11/rattle-klaw-parallel-bfs-and-liveness.md)); `History` and `Tasks` (owned by [rattle-klaw-history-and-async-tasks.md](/quest/m10/rattle-klaw-history-and-async-tasks.md)); multi-initial-state `checker_all` (owned by [multi-initial-states-and-prover-workflow.md](/quest/m11/multi-initial-states-and-prover-workflow.md)).
 
 ## Plan
 
-- **1. Update `VISION.md` / `AGENTS.md` (once maintainer approves) & set panic/misuse policy:**
-  - Apply the maintainer-approved `VISION.md`/`AGENTS.md` update recording `klaw`'s dual native-Rattle + crates.io-via-`mir2rs` direction.
+- Decided 2027-01-01 (maintainer, `/quest-run`): ✅ **Update `VISION.md`/`AGENTS.md` and grow native `rattle/klaw` to full parity alongside the crates.io Rust facade** — delivers native-Rattle model checking for `moq`/`kodecs`/`snek` while sharing `klaw_core` with crates.io, accepting two public checker APIs until `mir2rs` generic-library support lands ([kixel-ai/snek#948](https://github.com/kixel-ai/snek/issues/948), [kixel-ai/snek#949](https://github.com/kixel-ai/snek/issues/949)) (rejected: limiting the repo to a shared `klaw_core` with a minimal `rattle/klaw`, which delays native `History`/`Tasks`/`Refinement`/audits indefinitely). The maintainer has not seen the exact `VISION.md`/`AGENTS.md` wording, so the PR must flag it for their merge pick.
+- **1. Update `VISION.md` / `AGENTS.md` & set panic/misuse policy:**
+  - Draft the `VISION.md`/`AGENTS.md` update recording `klaw`'s dual native-Rattle + crates.io-via-`mir2rs` direction, and flag its exact wording in the PR's `## Review` for the maintainer.
   - **Explicit misuse vs `#![never_panics]` contract (never silently skip broken models):** keep `#![never_panics]` on all internal search, replay, and `klaw_core` graph/liveness loops, and handle every model-misuse condition loudly rather than ever returning `Disabled` or passing silently:
     - Audit disagreements, non-determinism, duplicate property names, and invalid bounds (`max_states(0)`) either return a distinct fatal `Error::Audit(...)` / `Error::Contract(...)` variant that fails the check loudly, OR are marked explicitly `#[partial]` with tight `panics_only_if { ... }` contracts (matching Rattle stdlib conventions like `btree_map/key_range.rt:44`) so valid models remain proved panic-free while broken models abort loudly.
 - **2. Consuming `Step` / `Commit` / `Rules` & `Machine` (`rattle/klaw/src/{lib,step,walk,trace}.rt`):**
@@ -29,12 +30,6 @@ Non-goals: 128-bit fingerprint visited tables (owned by [klaw-core-128bit-hash-a
 - **5. Verification:**
   - Port unit tests covering every property constructor, vacuity, `Refinement`, loud audit/misuse rejection, `on_progress`, and `Walk`, and verify `snek prove --check klaw` + `snek test klaw` (on both `aarch64` and `x86_64`) + `nix develop --command quest gate just ci`.
   - Document any breaking API bump in `rattle/klaw/README.md` so `kixel-ai/snek#946` consumers (`native_klaw_handoff`, `native_klaw_lifecycle`) can upgrade cleanly when bumping their `[external.klaw]` SHA.
-
-## Waiting
-
-- Maintainer: Approve updating `VISION.md` and `AGENTS.md` to expand `rattle/klaw` into a full native-Rattle checker alongside the `mir2rs`-backed crates.io Rust facade (until `mir2rs` generic-library support in `kixel-ai/snek#948`/`#949` lands)?
-  - Approve updating `VISION.md`/`AGENTS.md` and expanding native `rattle/klaw` to full parity (Recommended) - delivers full native-Rattle model checking for `moq`/`kodecs`/`snek` while sharing `klaw_core` with crates.io
-  - Limit `kixel-ai/klaw` to shared `rattle/klaw_core` only and keep `rattle/klaw` minimal until `mir2rs` generics land - avoids maintaining two high-level checker APIs, but delays native-Rattle `History`/`Tasks`/`Refinement`/audits indefinitely
 
 ## Required
 

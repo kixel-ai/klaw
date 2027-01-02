@@ -9,13 +9,13 @@
 
 Port `tests/tlc_oracle.rs` (invoking `TlcBatch` JVM via `std::process::Command`) and `bench/compare/`'s `klaw` models and runner (`send_credit`, `abp`, `async_sem`, Linux `/proc/self/status` `VmHWM`) to native Rattle (`rattle/klaw_tlc/` and `rattle/klaw_bench/`), wiring native-Rattle `klaw` (`-O3` and `mir2llvm`) directly into `bench/compare/run.py` alongside the crates.io Rust `klaw` crate, Stateright, and TLC.
 
-Non-goals: deleting the Rust Stateright comparison or crates.io Rust `klaw` regression benchmark while crates.io `klaw` continues publishing (both native Rattle and crates.io `mir2rs` Rust numbers are measured side-by-side).
+Non-goals: deleting or replacing the Rust `tests/tlc_oracle.rs`, which keeps checking the published crate, the Rust Stateright comparison or crates.io Rust `klaw` regression benchmark while crates.io `klaw` continues publishing (both native Rattle and crates.io `mir2rs` Rust numbers are measured side-by-side).
 
 ## Plan
 
 - **1. Native-Rattle TLC differential oracle (`rattle/klaw_tlc/`):**
   - Port `tests/tlc_oracle.rs` and `tests/common/tlc.rs` into native Rattle using Rattle's modeled `std::process::Command` to drive `tests/common/TlcBatch.java` across randomized graphs (serial/parallel, plain/quotient/canonical, single/multi-property, refinement), verifying exact verdict agreement with TLC 1.7.4.
-  - Wire into `quest.toml`'s `[tests.tlc-oracle]`, preserving the gate's snapshot check and live fixture guard.
+  - Wire into `quest.toml`'s `[tests.tlc-oracle]` alongside the Rust oracle, preserving the gate's snapshot check and live fixture guard.
 - **2. Native-Rattle `bench/compare/` runner & models (`rattle/klaw_bench/`, `bench/compare/run.py`):**
   - Port `bench/compare/models/{send_credit,abp,async_sem}` and `runner.rs` (reading Linux `/proc/self/status` `VmHWM` and `RssFile`) to native Rattle (`rattle/klaw_bench/`), compiling both native Rattle `-O3` and `mir2llvm` executables.
   - Teach `bench/compare/run.py` to run native-Rattle `klaw` cases in paired `--pair` / `--regress` modes alongside crates.io `klaw`, Stateright, and TLC, gating native-Rattle throughput and `VmHWM` regressions directly in nightly CI.
